@@ -1,0 +1,659 @@
+//! The retained metrics profile `io.github.aizlabs.srui.metrics/1` in a real session (PX-072;
+//! PX-071 spec 3.2, 5.3, 7.3, 8, 13; D1 §11.1, §15, §18).
+//!
+//! - N1 at registration, and fixture 06's negotiation table against real handshakes.
+//! - Reconnect: the snapshot carries every profile model in the fill form (`CREATE_MODEL` with
+//!   its count, then `MODEL_RESET_RANGE` with `total_count` 0) that a capable replica accepts,
+//!   and `RESUME_OK` replays the appends.
+//! - A base client that does not negotiate the profile receives, over the real codec, a valid
+//!   Standard Widget fallback subtree and keeps it current from live transactions.
+//! - Wire traffic follows reads, not a cadence: ticks without a read send nothing, and identical
+//!   and changing samples cost the same frames and bytes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use prost::Message;
+use serde_json::Value as Json;
+use tokio::io::duplex;
+use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::sync::CancellationToken;
+
+use srui_protocol::{srui_message, ClientHello, SruiCodec, SruiMessage};
+use srui_sdk::metrics::{
+    metrics_profile_v1, AxisSpec, GapReason, GraphIds, GraphSpec, MetricsNamespace, MetricsProfile,
+    Reading, Recorded, SampleKind, SeriesAxis, SeriesGraph, SeriesId, SeriesSpec, SessionLedger,
+    TransactionCheck, Unit, METRICS_PROFILE_URI,
+};
+use srui_sdk::Surface;
+use srui_semantic_tree::{
+    CapabilitySet, ModelId, NodeId, Operation, Profile, PropertyRef, SemanticStore,
+    ServerCapabilities, Transaction, TypeRef, Value,
+};
+use srui_sessiond::{handle_connection, Session, SessionError};
+
+const STANDARD: &str = "org.srui.standard-widgets/1";
+const EPOCH: u64 = 1_800_000_000_000;
+
+fn hello(profiles: &[&str]) -> ClientHello {
+    ClientHello {
+        core_version: "0.5.0".to_string(),
+        profiles: profiles.iter().map(|p| p.to_string()).collect(),
+        limits: None,
+        client_instance_id: b"metrics-profile-test".to_vec(),
+        client_metadata: Default::default(),
+        known_resource_hashes: vec![],
+    }
+}
+
+fn n1(result: Result<u32, SessionError>) -> bool {
+    matches!(result, Err(SessionError::InvalidInput(reason)) if reason.contains("metrics_profile_violation:N1"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// N1 and fixture 06
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn n1_one_optional_major_per_session_and_other_profiles_are_unaffected() {
+    let session = Session::new("metrics-n1");
+    let ns = session.register_metrics_profile().expect("register /1");
+    assert_ne!(ns.id(), 0);
+    assert_eq!(session.register_metrics_profile().expect("idempotent"), ns);
+    let v2 = Profile::parse("io.github.aizlabs.srui.metrics/2").unwrap();
+    assert!(n1(session.register_optional_extension_profile(v2.clone())));
+
+    let session = Session::new("metrics-n1-v2-first");
+    session
+        .register_optional_extension_profile(v2)
+        .expect("/2 alone is one major");
+    assert!(n1(
+        session.register_optional_extension_profile(metrics_profile_v1())
+    ));
+
+    for required in [
+        "io.github.aizlabs.srui.metrics/1",
+        "io.github.aizlabs.srui.metrics/2",
+    ] {
+        let session = Session::with_capabilities(
+            "metrics-n1-required",
+            ServerCapabilities::new(
+                CapabilitySet::from_str_slice(&[STANDARD, required]).unwrap(),
+                CapabilitySet::new(),
+            ),
+        );
+        assert!(
+            n1(session.register_optional_extension_profile(metrics_profile_v1())),
+            "{required}"
+        );
+    }
+
+    // Generic registration semantics for every other profile are unchanged: two majors of an
+    // unrelated profile still register independently.
+    let session = Session::new("metrics-n1-unrelated");
+    let a = session
+        .register_optional_extension_profile(Profile::parse("org.example.diff/1").unwrap())
+        .unwrap();
+    let b = session
+        .register_optional_extension_profile(Profile::parse("org.example.diff/2").unwrap())
+        .unwrap();
+    assert_ne!(a, b);
+}
+
+fn fixture(name: &str) -> Json {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../apps/srtop/srui-process-explorer-plan/docs/process-explorer/design/metrics-profile-fixtures/{name}"
+    ));
+    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json")
+}
+
+fn strings(json: &Json) -> Vec<String> {
+    json.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Builds the server a scenario describes and runs a real handshake (fixture notation, spec 12).
+fn negotiate(scenario: &Json) -> String {
+    let required = strings(&scenario["server_required"]);
+    let optional = strings(&scenario["server_optional"]);
+    let mapped: Vec<(String, u32)> = scenario["extension_namespaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["namespace_id"].as_u64() != Some(0))
+        .map(|m| {
+            (
+                m["extension_uri"].as_str().unwrap().to_string(),
+                m["namespace_id"].as_u64().unwrap() as u32,
+            )
+        })
+        .collect();
+    let required_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+    // A profile advertised without a mapping is put into the capabilities directly; one with a
+    // mapping goes through registration, which is the only way to obtain a mapping.
+    let unmapped: Vec<&str> = optional
+        .iter()
+        .filter(|p| !mapped.iter().any(|(uri, _)| uri == *p))
+        .map(String::as_str)
+        .collect();
+    let session = Session::with_capabilities(
+        "metrics-negotiation",
+        ServerCapabilities::new(
+            CapabilitySet::from_str_slice(&required_refs).unwrap(),
+            CapabilitySet::from_str_slice(&unmapped).unwrap(),
+        ),
+    );
+    let mut to_register: Vec<(String, u32)> = mapped.clone();
+    to_register.sort_by_key(|(_, ns)| *ns);
+    let mut padding = 0;
+    for (uri, ns) in &to_register {
+        // Occupy lower namespaces so the session assigns exactly the scenario's number.
+        while session
+            .extension_namespaces()
+            .iter()
+            .map(|m| m.namespace_id)
+            .max()
+            .unwrap_or(0)
+            + 1
+            < *ns
+        {
+            padding += 1;
+            session
+                .register_optional_extension_profile(
+                    Profile::parse(&format!("org.example.padding{padding}/1")).unwrap(),
+                )
+                .unwrap();
+        }
+        match session.register_optional_extension_profile(Profile::parse(uri).unwrap()) {
+            Ok(assigned) => assert_eq!(assigned, *ns, "{uri}"),
+            Err(SessionError::InvalidInput(reason))
+                if reason.contains("metrics_profile_violation:N1") =>
+            {
+                return "server_refuses:N1".to_string()
+            }
+            Err(other) => panic!("{uri}: {other:?}"),
+        }
+    }
+
+    let offers = strings(&scenario["client_offers"]);
+    let offer_refs: Vec<&str> = offers.iter().map(String::as_str).collect();
+    let bootstrap = match session.bootstrap_fresh_client(&hello(&offer_refs)) {
+        Ok(bootstrap) => bootstrap,
+        Err(SessionError::InvalidConfiguration(reason))
+            if reason.contains("has no extension namespace mapping") =>
+        {
+            return "handshake_fails:unmapped_profile".to_string()
+        }
+        Err(other) => panic!("handshake: {other:?}"),
+    };
+    // §15 intersection, computed as a client does from what the server advertised.
+    let welcome = bootstrap.welcome;
+    let active = welcome
+        .required_profiles
+        .iter()
+        .any(|p| p == METRICS_PROFILE_URI)
+        || (welcome
+            .optional_profiles
+            .iter()
+            .any(|p| p == METRICS_PROFILE_URI)
+            && offers.iter().any(|p| p == METRICS_PROFILE_URI));
+    let mapping = welcome
+        .extension_namespaces
+        .iter()
+        .find(|m| m.extension_uri == METRICS_PROFILE_URI)
+        .map(|m| m.namespace_id);
+    let implements = strings(&scenario["client_implements"])
+        .iter()
+        .any(|p| p == METRICS_PROFILE_URI);
+    if active && implements && mapping.is_some() {
+        let expected = mapped
+            .iter()
+            .find(|(uri, _)| uri == METRICS_PROFILE_URI)
+            .map(|(_, ns)| *ns);
+        assert_eq!(
+            mapping, expected,
+            "the client uses the session-assigned number"
+        );
+        "native".to_string()
+    } else {
+        "fallback".to_string()
+    }
+}
+
+#[test]
+fn fixture_negotiation_tables_hold_against_real_handshakes() {
+    let mut checked = 0;
+    for name in [
+        "01-negotiated-cpu-graph.json",
+        "06-profile-version-mismatch.json",
+    ] {
+        for scenario in fixture(name)["negotiation"].as_array().unwrap() {
+            assert_eq!(
+                negotiate(scenario),
+                scenario["expect"].as_str().unwrap(),
+                "{name}: {}",
+                scenario["name"]
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 9, "PX-071 lists 9 negotiation rows");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A session publishing one graph
+// ---------------------------------------------------------------------------------------------
+
+struct Published {
+    session: Arc<Session>,
+    profile: MetricsProfile,
+    graph: SeriesGraph,
+    series: SeriesId,
+}
+
+impl Published {
+    fn new(name: &str) -> Self {
+        let session = Arc::new(Session::new(name));
+        let profile = MetricsProfile::new(session.register_metrics_profile().unwrap());
+        let (graph, series) = session
+            .transaction(|ui| {
+                Surface::builder(1).label("srtop").create(ui)?;
+                profile.transaction(ui, |m| {
+                    let graph = m.create_graph(GraphSpec {
+                        parent: NodeId::new(1),
+                        child_index: None,
+                        ids: GraphIds::sequential(NodeId::new(10), NodeId::new(11), 100),
+                        label: "CPU history".to_string(),
+                        value_description: "CPU busy: warming up".to_string(),
+                        fallback_label: "CPU history samples".to_string(),
+                        epoch_unix_ms: EPOCH,
+                        window_ms: 900_000,
+                        primary_axis: AxisSpec::share(Unit::Percent, 100.0),
+                        secondary_axis: None,
+                        utc_offset_seconds: 0,
+                    })?;
+                    let series = m.add_series(
+                        &graph,
+                        SeriesSpec {
+                            key: "host/cpu/busy".to_string(),
+                            label: "CPU busy".to_string(),
+                            axis: SeriesAxis::Primary,
+                            kind: SampleKind::Interval,
+                            interval_ms: 1000,
+                            subject_key: "host".to_string(),
+                            subject_label: "host".to_string(),
+                            unit: Unit::Percent,
+                            denominator: Some("of 8 logical CPUs".to_string()),
+                        },
+                    )?;
+                    Ok((graph, series))
+                })
+            })
+            .expect("graph");
+        Self {
+            session,
+            profile,
+            graph,
+            series,
+        }
+    }
+
+    fn ns(&self) -> MetricsNamespace {
+        self.profile.namespace()
+    }
+
+    /// One sampler tick: a transaction only when the read appends (spec 5.2).
+    fn read(&self, offset_ms: u64, reading: Reading) -> Recorded {
+        let recorded = self
+            .session
+            .with_store(|store| {
+                self.profile
+                    .classify_read(store, &self.graph, self.series, offset_ms, reading)
+            })
+            .expect("valid read");
+        if recorded == Recorded::Appended {
+            self.session
+                .transaction(|ui| {
+                    self.profile.transaction(ui, |m| {
+                        m.record(&self.graph, self.series, offset_ms, reading)
+                    })
+                })
+                .expect("record");
+        }
+        recorded
+    }
+}
+
+fn held(store: &SemanticStore, id: ModelId) -> Vec<(u64, Value)> {
+    store
+        .get_model(id)
+        .expect("model")
+        .iter_cached_items()
+        .map(|(_, item)| (item.item_id.get(), item.value.clone()))
+        .collect()
+}
+
+fn semantic(wire: srui_protocol::Transaction) -> Transaction {
+    Transaction::try_from(wire).expect("decodable transaction")
+}
+
+fn is_profile_model(ns: MetricsNamespace, store: &SemanticStore, id: ModelId) -> bool {
+    store
+        .get_model(id)
+        .is_some_and(|m| m.model_type.namespace_id == ns.id())
+}
+
+#[test]
+fn reconnect_snapshot_uses_the_fill_form_and_resume_replays_appends() {
+    let published = Published::new("metrics-reconnect");
+    published.read(0, Reading::Gap(GapReason::WarmingUp));
+    for i in 1..70u64 {
+        published.read(i * 1000, Reading::Sample((i % 100) as f64));
+    }
+    let ns = published.ns();
+
+    let bootstrap = published
+        .session
+        .bootstrap_fresh_client(&hello(&[STANDARD, METRICS_PROFILE_URI]))
+        .expect("capable client");
+    let snapshot = semantic(
+        bootstrap
+            .snapshot
+            .expect("populated session has a snapshot"),
+    );
+    let server = published.session.with_store(|s| s.clone_staging());
+    for op in &snapshot.operations {
+        if let Some(id) = op.model_id() {
+            if is_profile_model(ns, &server, id) {
+                match op {
+                    Operation::CreateModel { .. } => {}
+                    Operation::ModelResetRange {
+                        total_count, items, ..
+                    } => {
+                        assert!(
+                            total_count.unwrap_or(0) == 0 && !items.is_empty(),
+                            "fill form"
+                        );
+                    }
+                    other => panic!("snapshot profile op outside the fill form: {other:?}"),
+                }
+            }
+        }
+    }
+
+    // A capable replica applies the snapshot under every profile rule.
+    let mut replica = SemanticStore::new();
+    let mut ledger = TransactionCheck::apply_all(
+        &mut replica,
+        ns,
+        &SessionLedger::default(),
+        &snapshot.operations,
+    )
+    .expect("the snapshot satisfies the profile");
+    for id in published
+        .graph
+        .ids()
+        .slots
+        .iter()
+        .chain([&published.graph.ids().fallback_model])
+    {
+        assert_eq!(held(&replica, *id), held(&server, *id), "model {id}");
+    }
+    let resumed_at = snapshot.new_revision.get();
+
+    // While the client is away the server samples three more times; resume replays the appends.
+    for i in 70..73u64 {
+        published.read(i * 1000, Reading::Sample(50.0));
+    }
+    let replayed = published
+        .session
+        .collect_replayed_transactions(resumed_at)
+        .expect("inside the journal window");
+    assert_eq!(replayed.len(), 3, "one commit per read");
+    for wire in replayed {
+        let tx = semantic(wire);
+        assert!(tx.operations.iter().any(|op| matches!(
+            op,
+            Operation::ModelInsert { id, .. } if *id == published.graph.ids().slots[0]
+        )));
+        assert!(!tx
+            .operations
+            .iter()
+            .any(|op| matches!(op, Operation::ModelResetRange { .. })));
+        ledger = TransactionCheck::apply_all(&mut replica, ns, &ledger, &tx.operations)
+            .expect("replayed appends satisfy the profile");
+    }
+    let server = published.session.with_store(|s| s.clone_staging());
+    for id in published
+        .graph
+        .ids()
+        .slots
+        .iter()
+        .chain([&published.graph.ids().fallback_model])
+    {
+        assert_eq!(
+            held(&replica, *id),
+            held(&server, *id),
+            "model {id} after replay"
+        );
+    }
+    assert_eq!(held(&replica, published.graph.ids().slots[0]).len(), 73);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A base client over the real codec
+// ---------------------------------------------------------------------------------------------
+
+fn frame_bytes(tx: &srui_protocol::Transaction) -> usize {
+    let message = SruiMessage {
+        msg: Some(srui_message::Msg::Transaction(tx.clone())),
+    };
+    let len = message.encoded_len();
+    prost::length_delimiter_len(len) + len
+}
+
+/// The §11.1 mount decision of a base client: every node outside namespace 0 mounts its one
+/// fallback child, which must hold standard widgets only. Returns the graph's fallback rows.
+fn mount_fallback(store: &SemanticStore, graph: NodeId) -> Vec<[String; 3]> {
+    for node in store.iter_nodes() {
+        if !node.node_type.is_standard() {
+            assert_eq!(
+                node.ordered_children.len(),
+                1,
+                "extension {} has its fallback",
+                node.id
+            );
+            let mut stack = vec![node.ordered_children[0]];
+            while let Some(id) = stack.pop() {
+                let child = store.get_node(id).unwrap();
+                assert!(
+                    child.node_type.is_standard(),
+                    "fallback holds standard widgets only"
+                );
+                stack.extend(child.ordered_children.iter().copied());
+            }
+        }
+    }
+    let table = store
+        .get_node(store.get_node(graph).unwrap().ordered_children[0])
+        .unwrap();
+    assert_eq!(table.node_type, TypeRef::TABLE);
+    assert_eq!(
+        table.get_property(PropertyRef::COLUMNS),
+        Some(&Value::List(vec![
+            "Series".into(),
+            "Time".into(),
+            "Value".into()
+        ]))
+    );
+    let model = store.get_model(table.model_ref().unwrap()).unwrap();
+    assert_eq!(model.model_type, TypeRef::TABLE, "a standard Table model");
+    assert_eq!(
+        model.cached_item_count() as u64,
+        model.item_count(),
+        "complete"
+    );
+    model
+        .iter_cached_items()
+        .map(|(_, row)| match &row.value {
+            Value::List(cells) => [0, 1, 2].map(|i| match &cells[i] {
+                Value::String(s) => s.clone(),
+                other => panic!("cell {other:?}"),
+            }),
+            other => panic!("row {other:?}"),
+        })
+        .collect()
+}
+
+async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
+    read: &mut FramedRead<R, SruiCodec>,
+) -> SruiMessage {
+    tokio::time::timeout(Duration::from_secs(2), read.next())
+        .await
+        .expect("frame in time")
+        .expect("stream open")
+        .expect("decodable frame")
+}
+
+#[tokio::test]
+async fn a_base_client_mounts_a_valid_fallback_received_over_the_wire() {
+    let published = Published::new("metrics-base-client");
+    published.read(0, Reading::Gap(GapReason::WarmingUp));
+    published.read(1000, Reading::Sample(12.5));
+    published.read(2000, Reading::Gap(GapReason::CollectorError));
+
+    let shutdown = CancellationToken::new();
+    let (client_io, server_io) = duplex(1 << 20);
+    let server_task = tokio::spawn(handle_connection(
+        server_io,
+        published.session.clone(),
+        shutdown.clone(),
+    ));
+    let (read, write) = tokio::io::split(client_io);
+    let mut read = FramedRead::new(read, SruiCodec::new());
+    let mut write = FramedWrite::new(write, SruiCodec::new());
+    write
+        .send(SruiMessage {
+            msg: Some(srui_message::Msg::ClientHello(hello(&[STANDARD]))),
+        })
+        .await
+        .unwrap();
+    let welcome = match next_frame(&mut read).await.msg {
+        Some(srui_message::Msg::ServerWelcome(w)) => w,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    // Advertised optional and mapped, but this client did not offer it: it is a base client.
+    assert!(welcome
+        .optional_profiles
+        .iter()
+        .any(|p| p == METRICS_PROFILE_URI));
+    assert!(welcome
+        .extension_namespaces
+        .iter()
+        .any(|m| m.extension_uri == METRICS_PROFILE_URI));
+
+    let mut replica = SemanticStore::new();
+    let snapshot = match next_frame(&mut read).await.msg {
+        Some(srui_message::Msg::Transaction(tx)) => tx,
+        other => panic!("expected snapshot, got {other:?}"),
+    };
+    for op in &semantic(snapshot).operations {
+        op.apply(&mut replica)
+            .expect("generic apply of the snapshot");
+    }
+    let rows = mount_fallback(&replica, published.graph.node());
+    assert_eq!(
+        rows,
+        [
+            ["CPU busy", "08:00:00", "warming up 1s"],
+            ["CPU busy", "08:00:01", "12.5%"],
+            ["CPU busy", "08:00:02", "error"],
+        ]
+        .map(|r| r.map(String::from))
+    );
+
+    // A live read reaches the base client as one transaction that keeps the fallback current.
+    published.read(3000, Reading::Sample(37.4));
+    let live = match next_frame(&mut read).await.msg {
+        Some(srui_message::Msg::Transaction(tx)) => tx,
+        other => panic!("expected live transaction, got {other:?}"),
+    };
+    for op in &semantic(live).operations {
+        op.apply(&mut replica).expect("generic apply");
+    }
+    let rows = mount_fallback(&replica, published.graph.node());
+    assert_eq!(rows[2][2], "error 1s", "the ended gap gains its duration");
+    assert_eq!(rows[3], ["CPU busy", "08:00:03", "37.4%"].map(String::from));
+
+    shutdown.cancel();
+    drop(write);
+    drop(read);
+    let _ = server_task.await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Traffic follows reads, not a cadence
+// ---------------------------------------------------------------------------------------------
+
+/// Drives a 60 Hz tick (a client's animation cadence, which never reaches the server) for 10 s
+/// with one read per second; returns (frames, bytes) committed during the run.
+fn run_sampler(values: impl Fn(u64) -> f64, repeat_reads: bool) -> (usize, usize, usize) {
+    let published = Published::new("metrics-traffic");
+    published.read(0, Reading::Gap(GapReason::WarmingUp));
+    let start = published.session.current_revision();
+    let mut suppressed = 0;
+    for tick in 1..=600u64 {
+        let now = tick * 1000 / 60;
+        if now % 1000 == 0 {
+            let reading = Reading::Sample(values(now / 1000));
+            published.read(now, reading);
+            if repeat_reads && published.read(now, reading) == Recorded::Suppressed {
+                suppressed += 1;
+            }
+        }
+    }
+    let frames = published
+        .session
+        .collect_replayed_transactions(start)
+        .unwrap();
+    let bytes = frames.iter().map(frame_bytes).sum();
+    (frames.len(), bytes, suppressed)
+}
+
+#[test]
+fn wire_traffic_follows_sampled_reads_not_a_requested_cadence() {
+    // Values with the same formatted width, so the fallback Value cell has the same length.
+    let (identical_frames, identical_bytes, _) = run_sampler(|_| 12.5, false);
+    let (changing_frames, changing_bytes, _) = run_sampler(|i| 10.0 + (i % 9) as f64 + 0.5, false);
+    let (repeated_frames, repeated_bytes, suppressed) = run_sampler(|_| 12.5, true);
+    println!(
+        "identical: {identical_frames} frames {identical_bytes} B; changing: {changing_frames} \
+         frames {changing_bytes} B; repeated reads: {repeated_frames} frames {repeated_bytes} B \
+         ({suppressed} suppressed)"
+    );
+    assert_eq!(
+        identical_frames, 10,
+        "600 ticks, 10 reads: one frame per read"
+    );
+    assert_eq!(changing_frames, identical_frames);
+    assert_eq!(
+        changing_bytes, identical_bytes,
+        "bytes do not depend on whether values change"
+    );
+    assert_eq!(suppressed, 10);
+    assert_eq!(
+        (repeated_frames, repeated_bytes),
+        (identical_frames, identical_bytes),
+        "a read reported twice costs nothing"
+    );
+    // Per read: one sample append and one fallback row, inside the PX-071 7.3 per-sample budget
+    // (typical 28 + 65 bytes, worst 157 with eviction) plus the transaction envelope.
+    assert!(
+        identical_bytes / identical_frames < 157 + 32,
+        "{identical_bytes}"
+    );
+}

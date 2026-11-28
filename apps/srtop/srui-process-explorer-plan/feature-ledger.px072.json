@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-072",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Metrics-profile server (D1 §§6.4, 11, 11.1, 12, 13, 15, 18; D2 T20, T23, T31): the Rust SDK side of io.github.aizlabs.srui.metrics/1 as PX-071 specifies it — N1 at registration, the profile rules in the specification's evaluation order, a bounded series store with gaps, exact retention, delete-then-insert replace, server-detected staleness and the Standard Widget fallback rows, and the eight golden fixtures as Rust tests; no registry, proto, generated, conformance, Swift client or srtop change; no production graph enabled",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "MP": "docs/process-explorer/design/metrics-profile.md",
+      "DASH": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX072-001",
+      "feature": "A session registers io.github.aizlabs.srui.metrics/1 as an optional extension through register_optional_extension_profile (or the register_metrics_profile wrapper), which assigns its namespace in extension_namespaces; registration refuses a second major of the profile or any major that is required with metrics_profile_violation:N1, every other profile name registers exactly as before, and fixture 01/06's nine negotiation rows hold against real handshakes, including a session-assigned namespace other than 2 and an advertised profile without a mapping",
+      "scope": "server-rust/sessiond/src/session/extensions.rs; server-rust/sdk/src/metrics/mod.rs check_registration",
+      "source_refs": [
+        "D1",
+        "MP"
+      ],
+      "owner": "PX-072",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072-002",
+      "feature": "The profile rules S, G, D, T and U run as a TransactionCheck beside the generic store apply in the specification's section 10.3 order (operation rules, generic apply, counts; then T7, nodes in id order, S4 and S3), with the session-lifetime facts (series ids ever used, graphs ever created) kept in a bounded SessionLedger; MetricsProfile::transaction applies every SDK profile operation through it inside the session transaction and refuses a breaking transaction before it is journaled or broadcast; all 74 fixture cases and 16 setup transactions give the expected outcome and rule ID for a capable client and for a base client (generic store plus the §11.1 mount rule)",
+      "scope": "server-rust/sdk/src/metrics/validate.rs, series.rs MetricsProfile::transaction",
+      "source_refs": [
+        "D1",
+        "MP"
+      ],
+      "owner": "PX-072",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072-003",
+      "feature": "The bounded series store keeps samples only in the graph's SampleSeries models: one item per actual read at its source offset on the graph's monotonic timeline, the same read again or a continuing gap suppressed and equal values from two reads kept as two samples, a counter decrease or lost baseline published as a warming_up gap, evict-then-append for exact age retention and at most 900 samples at every operation boundary, replace by MODEL_DELETE of the whole count then MODEL_INSERT (never a shrinking or emptying MODEL_RESET_RANGE), stale gaps from the server's own timer after 3 intervals without a successful read, fixed slots reused with series ids that are never reused, and at most 16 graphs per session",
+      "scope": "server-rust/sdk/src/metrics/series.rs",
+      "source_refs": [
+        "D1",
+        "MP",
+        "DASH"
+      ],
+      "owner": "PX-072",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072-004",
+      "feature": "Every graph carries its Standard Widget fallback in the same transaction as the samples it mirrors: one model-backed Table with columns Series, Time, Value, series-major, the newest 60 items of each series, gap rows with their word and, once ended, duration, Series cells cut on Unicode scalar boundaries, the section 8.3 formatter (26 formatting, 8 duration and 8 Series-cell parity rows pass), every row at most 64 bytes on the wire; a base client that does not negotiate the profile receives a valid fallback subtree over the real codec and keeps it current from live transactions",
+      "scope": "server-rust/sdk/src/metrics/series.rs, format.rs",
+      "source_refs": [
+        "D1",
+        "MP",
+        "DASH"
+      ],
+      "owner": "PX-072",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072-005",
+      "feature": "Reconnect and traffic follow the specification: a snapshot carries every profile model in the fill form (CREATE_MODEL with its count, then MODEL_RESET_RANGE with total_count 0) that a capable replica accepts under every rule, RESUME_OK replays the appends one commit per read, and wire frames depend on reads only — 600 ticks of a 60 Hz cadence with 10 reads give 10 frames of 868 bytes whether the samples are identical, changing or reported twice",
+      "scope": "server-rust/sessiond/tests/metrics_profile_test.rs; server-rust/sdk/src/metrics/series.rs MetricsProfile::classify_read",
+      "source_refs": [
+        "D1",
+        "MP"
+      ],
+      "owner": "PX-072",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072.md"
+      ]
+    }
+  ]
+}

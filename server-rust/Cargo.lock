@@ -919,6 +919,8 @@ dependencies = [
 name = "srui-sdk"
 version = "0.1.0"
 dependencies = [
+ "prost",
+ "serde_json",
  "srui-protocol",
  "srui-resources",
  "srui-semantic-tree",
@@ -946,6 +948,8 @@ dependencies = [
  "futures",
  "getrandom",
  "libc",
+ "prost",
+ "serde_json",
  "sha2",
  "srui-event-dedupe",
  "srui-journal",

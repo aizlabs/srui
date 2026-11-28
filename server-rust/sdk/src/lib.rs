@@ -13,8 +13,13 @@
 //! `columns` and reports local disclosure through [`Tree::on_expansion_changed`] (§7.6, §22.5).
 //! [`Split`] builds the standard user-resizable pane container with its `split_axis`
 //! ([`SplitAxis`]); each child is a pane, at most [`MAX_SPLIT_PANES`] (§7.3, §10, §22.4, §26).
+//! [`metrics`] publishes the optional retained metrics profile `io.github.aizlabs.srui.metrics/1`
+//! in a session-assigned namespace: bounded sample series with gaps, exact retention and the
+//! Standard Widget fallback, refused before commit when a profile rule breaks (§6.4, §11.1, §13,
+//! §15).
 
 pub mod keep_visible;
+pub mod metrics;
 pub mod selection;
 pub mod session;
 pub mod tree_model;

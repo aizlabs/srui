@@ -210,6 +210,78 @@ fn held_items(store: &SemanticStore, id: ModelId) -> Vec<&ModelItem> {
         .unwrap_or_default()
 }
 
+/// A value kind of spec 4.2's table (S2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    String,
+    Uint,
+    Float,
+    Record,
+    List,
+    Enum,
+}
+
+impl Kind {
+    fn matches(self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::String, Value::String(_))
+                | (Self::Uint, Value::UnsignedInt(_))
+                | (Self::Float, Value::Float64(_))
+                | (Self::Record, Value::Record(_))
+                | (Self::List, Value::List(_))
+                | (Self::Enum, Value::EnumToken(_))
+        )
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Uint => "uint64",
+            Self::Float => "float64",
+            Self::Record => "small record",
+            Self::List => "list",
+            Self::Enum => "enum token",
+        }
+    }
+}
+
+/// The tabled kind of a property admitted on a profile node (spec 4.2; standard properties keep
+/// their standard kinds). `None` for properties no profile node admits.
+pub(crate) fn property_kind(ns: MetricsNamespace, property: PropertyRef) -> Option<Kind> {
+    if property == PropertyRef::LABEL || property == PropertyRef::VALUE_DESCRIPTION {
+        return Some(Kind::String);
+    }
+    if property == PropertyRef::VISIBILITY {
+        return Some(Kind::Enum);
+    }
+    if property == PropertyRef::MODEL_REF {
+        return Some(Kind::Uint);
+    }
+    if property.namespace_id != ns.id() {
+        return None;
+    }
+    Some(match property.local_id {
+        p::UNIT
+        | p::METRIC_STATE
+        | p::AXIS_INTENT
+        | p::DENOMINATOR
+        | p::SUBJECT_KEY
+        | p::SUBJECT_LABEL
+        | p::SERIES_KEY
+        | p::SERIES_LABEL
+        | p::SERIES_AXIS
+        | p::SAMPLE_KIND => Kind::String,
+        p::METRIC_VALUE | p::RANGE_MIN | p::RANGE_MAX => Kind::Float,
+        p::SAMPLE_UNIX_MS | p::INTERVAL_MS | p::EPOCH_UNIX_MS | p::WINDOW_MS | p::SAMPLES_MODEL => {
+            Kind::Uint
+        }
+        p::PRIMARY_AXIS | p::SECONDARY_AXIS => Kind::Record,
+        p::SAMPLE_MODELS => Kind::List,
+        _ => return None,
+    })
+}
+
 /// A parsed `AxisSpec` (G2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Axis {
@@ -230,17 +302,29 @@ pub struct TransactionCheck {
     ledger: SessionLedger,
     /// Slot -> series id bound to it when the transaction began (D4).
     binding_before: HashMap<ModelId, ItemId>,
-    /// Items written to each `SampleSeries` in this transaction (D4: anything else is old).
+    /// Slot -> series id bound to it after the latest operation (D4).
+    binding_now: HashMap<ModelId, ItemId>,
+    /// Items written to each `SampleSeries` in this transaction since the slot last lost or
+    /// changed a binding (D4: anything else is old).
     fresh: HashMap<ModelId, HashSet<ItemId>>,
 }
+
+/// Most intervals a [`SessionLedger`] keeps (D1 history). Writer-assigned series ids are
+/// contiguous and cost one interval for the whole session; only an application that writes
+/// descriptors with sparse ids through [`TransactionCheck`] adds one interval per non-adjacent id.
+/// At about 16 bytes each plus map overhead this bounds the ledger near 2 MiB; a transaction that
+/// would exceed it is refused as a generic server resource limit (fail-closed), not a profile rule.
+pub const MAX_LEDGER_INTERVALS: usize = 65_536;
 
 impl TransactionCheck {
     /// Starts a check against the replica before its first operation.
     pub fn begin(store: &SemanticStore, ns: MetricsNamespace, ledger: &SessionLedger) -> Self {
+        let binding_before = slot_bindings(store, ns);
         Self {
             ns,
             ledger: ledger.clone(),
-            binding_before: slot_bindings(store, ns),
+            binding_now: binding_before.clone(),
+            binding_before,
             fresh: HashMap::new(),
         }
     }
@@ -264,7 +348,25 @@ impl TransactionCheck {
         self.before_op(replica.store(), op)?;
         replica.apply(op).map_err(CheckError::Generic)?;
         self.after_op(replica.store(), op)?;
+        if self.ledger.used_series_ids.interval_count() > MAX_LEDGER_INTERVALS {
+            return Err(CheckError::Generic(StoreError::OperationError(format!(
+                "metrics profile ledger limit: more than {MAX_LEDGER_INTERVALS} disjoint series-id \
+                 ranges in this session; assign series ids contiguously"
+            ))));
+        }
         Ok(())
+    }
+
+    /// D4 bookkeeping: a slot that loses or changes its binding forgets its fresh items, so items
+    /// appended under the old series never count as appended for the new one.
+    fn track_bindings(&mut self, store: &SemanticStore) {
+        let now = slot_bindings(store, self.ns);
+        for (slot, series) in &self.binding_now {
+            if now.get(slot) != Some(series) {
+                self.fresh.remove(slot);
+            }
+        }
+        self.binding_now = now;
     }
 
     /// Runs the transaction-end rules (10.3 steps 2 and 3) and returns the ledger to keep.
@@ -389,7 +491,12 @@ impl TransactionCheck {
         if let Operation::CreateNode { node_type, .. } = op {
             if *node_type == self.ns.ty(t::SERIES_GRAPH) {
                 self.ledger.graphs_created += 1;
+                self.track_bindings(store);
             }
+            return Ok(());
+        }
+        if matches!(op, Operation::DeleteNode { .. }) {
+            self.track_bindings(store);
             return Ok(());
         }
         let Some(id) = op.model_id() else {
@@ -417,6 +524,7 @@ impl TransactionCheck {
             if model.item_count() > MAX_SERIES_PER_GRAPH as u64 {
                 return fail(Rule::D1, "more than 18 series in one graph");
             }
+            self.track_bindings(store);
         }
         Ok(())
     }
@@ -744,9 +852,14 @@ impl End<'_> {
         ty == self.ns.ty(t::SERIES_SET) || ty == self.ns.ty(t::SAMPLE_SERIES)
     }
 
-    // lc-debt: every profile transaction rescans all models and nodes, O(models + nodes), and S3
-    // rescans nodes per graph (at most 16); upgrade path: limit the scan to nodes and models the
-    // transaction touched plus the graphs that own them, since the committed state already held.
+    // lc-debt: every profile transaction costs O(models + nodes + retained profile items): T7 and
+    // S3 walk every model, every node is visited (S2), S3 rescans the nodes once per graph (at most
+    // 16), and T3/T6 walk every held sample of every bound slot, up to 16 x 18 x 900 = 259,200
+    // items, collecting each slot into a Vec. `TransactionCheck::begin` and every SeriesSet or graph
+    // operation recompute the slot bindings over all nodes, and each `MetricsTxn::record` clones the
+    // series' descriptors and held items for `classify`. Upgrade path: check only the models and
+    // nodes the transaction touched plus the graphs that own them (the committed state already held
+    // every rule), keep bindings incrementally, and borrow instead of cloning in `classify`.
     fn run(&self) -> Result<(), MetricsViolation> {
         let mut model_ids: Vec<ModelId> = self.store.model_ids().collect();
         model_ids.sort_by_key(|id| id.get());
@@ -822,6 +935,31 @@ impl End<'_> {
         }
         if let Some(property) = required.iter().find(|key| !properties.contains_key(key)) {
             return fail(rule, format!("required property {property} missing"));
+        }
+        Ok(())
+    }
+
+    /// S2 "value kinds as tabled" for a profile node's admitted properties (spec 4.2), checked in
+    /// property order right after admission, so a wrong kind is S2 rather than the later range or
+    /// coupling rule. Descriptor and `AxisSpec` record properties keep their carriers' rules (D1,
+    /// G2), where spec 10.3 and the PX-071 reference checker place their admission checks.
+    fn check_kinds(
+        &self,
+        properties: &HashMap<PropertyRef, Value>,
+    ) -> Result<(), MetricsViolation> {
+        let mut keys: Vec<&PropertyRef> = properties.keys().collect();
+        keys.sort();
+        for property in keys {
+            let value = &properties[property];
+            let Some(kind) = property_kind(self.ns, *property) else {
+                continue;
+            };
+            if !kind.matches(value) {
+                return fail(
+                    Rule::S2,
+                    format!("{property} is a {}, got {value}", kind.name()),
+                );
+            }
         }
         Ok(())
     }
@@ -911,6 +1049,7 @@ impl End<'_> {
             PropertyRef::VALUE_DESCRIPTION,
         ];
         self.check_props(props, &allowed, &required, Rule::S2)?;
+        self.check_kinds(props)?;
         self.fallback_shape(node)?;
         let axis = parse_axis(ns, get(p::PRIMARY_AXIS).expect("required"))?;
         let Some(state) = as_str(get(p::METRIC_STATE)).and_then(MetricState::from_token) else {
@@ -1003,6 +1142,7 @@ impl End<'_> {
             PropertyRef::VALUE_DESCRIPTION,
         ];
         self.check_props(props, &allowed, &required, Rule::S2)?;
+        self.check_kinds(props)?;
         self.fallback_shape(node)?;
         if !as_uint(get(p::EPOCH_UNIX_MS)).is_some_and(|epoch| epoch > 0) {
             return fail(Rule::G1, "epoch_unix_ms is a positive uint64");
@@ -1126,6 +1266,11 @@ impl End<'_> {
             {
                 return fail(Rule::D1, "sample_kind is instant or interval");
             }
+            // D1 (the slot) before D2 (axis and unit): spec 10.3 "each descriptor, D1 then D2".
+            let slot = match as_uint(dget(p::SAMPLES_MODEL)).map(ModelId::new) {
+                Some(slot) if slots.contains(&slot) && !bound.contains_key(&slot) => slot,
+                _ => return fail(Rule::D1, "samples_model is a distinct slot of this graph"),
+            };
             let axis = match as_str(dget(p::SERIES_AXIS)) {
                 Some("primary") => primary,
                 Some("secondary") if secondary.is_some() => secondary.expect("checked"),
@@ -1137,13 +1282,7 @@ impl End<'_> {
             if unit != axis.unit {
                 return fail(Rule::D2, "series unit differs from its axis unit");
             }
-            let slot = as_uint(dget(p::SAMPLES_MODEL)).map(ModelId::new);
-            match slot {
-                Some(slot) if slots.contains(&slot) && !bound.contains_key(&slot) => {
-                    bound.insert(slot, (descriptor.item_id, axis));
-                }
-                _ => return fail(Rule::D1, "samples_model is a distinct slot of this graph"),
-            }
+            bound.insert(slot, (descriptor.item_id, axis));
         }
         let mut cells = HashSet::new();
         for descriptor in &descriptors {
@@ -1166,6 +1305,9 @@ impl End<'_> {
                 continue;
             };
             if self.binding_before.get(slot) != Some(series) {
+                // D4: a rebound slot holds only items appended after its previous binding ended
+                // (the slot was emptied when that series was removed, spec 4.3/5.6); `fresh` is
+                // cleared whenever a slot loses or changes a binding within the transaction.
                 let fresh = self.fresh.get(slot);
                 if samples
                     .iter()

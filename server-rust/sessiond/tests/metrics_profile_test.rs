@@ -302,6 +302,11 @@ impl Published {
         }
     }
 
+    fn server_samples(&self) -> Vec<(u64, Value)> {
+        self.session
+            .with_store(|store| held(store, self.graph.ids().slots[0]))
+    }
+
     fn ns(&self) -> MetricsNamespace {
         self.profile.namespace()
     }
@@ -599,16 +604,20 @@ async fn a_base_client_mounts_a_valid_fallback_received_over_the_wire() {
 // Traffic follows reads, not a cadence
 // ---------------------------------------------------------------------------------------------
 
-/// Drives a 60 Hz tick (a client's animation cadence, which never reaches the server) for 10 s
-/// with one read per second; returns (frames, bytes) committed during the run.
-fn run_sampler(values: impl Fn(u64) -> f64, repeat_reads: bool) -> (usize, usize, usize) {
+/// Drives a `tick_hz` tick (a client's animation cadence, which never reaches the server) for 10 s
+/// with one read per second; returns (frames, bytes, suppressed repeats) committed during the run.
+fn run_sampler(
+    tick_hz: u64,
+    values: impl Fn(u64) -> f64,
+    repeat_reads: bool,
+) -> (usize, usize, usize) {
     let published = Published::new("metrics-traffic");
     published.read(0, Reading::Gap(GapReason::WarmingUp));
     let start = published.session.current_revision();
     let mut suppressed = 0;
-    for tick in 1..=600u64 {
-        let now = tick * 1000 / 60;
-        if now % 1000 == 0 {
+    for tick in 1..=10 * tick_hz {
+        let now = tick * 1000 / tick_hz;
+        if now.is_multiple_of(1000) {
             let reading = Reading::Sample(values(now / 1000));
             published.read(now, reading);
             if repeat_reads && published.read(now, reading) == Recorded::Suppressed {
@@ -627,9 +636,19 @@ fn run_sampler(values: impl Fn(u64) -> f64, repeat_reads: bool) -> (usize, usize
 #[test]
 fn wire_traffic_follows_sampled_reads_not_a_requested_cadence() {
     // Values with the same formatted width, so the fallback Value cell has the same length.
-    let (identical_frames, identical_bytes, _) = run_sampler(|_| 12.5, false);
-    let (changing_frames, changing_bytes, _) = run_sampler(|i| 10.0 + (i % 9) as f64 + 0.5, false);
-    let (repeated_frames, repeated_bytes, suppressed) = run_sampler(|_| 12.5, true);
+    let (identical_frames, identical_bytes, _) = run_sampler(60, |_| 12.5, false);
+    let (changing_frames, changing_bytes, _) =
+        run_sampler(60, |i| 10.0 + (i % 9) as f64 + 0.5, false);
+    let (repeated_frames, repeated_bytes, suppressed) = run_sampler(60, |_| 12.5, true);
+    // The same reads under a 1 Hz and a 120 Hz cadence: the cadence changes nothing on the wire.
+    for hz in [1, 120] {
+        assert_eq!(
+            run_sampler(hz, |_| 12.5, false),
+            (identical_frames, identical_bytes, 0),
+            "{hz} Hz cadence"
+        );
+        println!("{hz} Hz: {identical_frames} frames {identical_bytes} B");
+    }
     println!(
         "identical: {identical_frames} frames {identical_bytes} B; changing: {changing_frames} \
          frames {changing_bytes} B; repeated reads: {repeated_frames} frames {repeated_bytes} B \
@@ -656,4 +675,118 @@ fn wire_traffic_follows_sampled_reads_not_a_requested_cadence() {
         identical_bytes / identical_frames < 157 + 32,
         "{identical_bytes}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fail-closed SDK path (verification round 1, probes B2 and B3)
+// ---------------------------------------------------------------------------------------------
+
+fn spec(key: &str, label: &str, unit: Unit) -> SeriesSpec {
+    SeriesSpec {
+        key: key.to_string(),
+        label: label.to_string(),
+        axis: SeriesAxis::Primary,
+        kind: SampleKind::Interval,
+        interval_ms: 1000,
+        subject_key: "host".to_string(),
+        subject_label: "host".to_string(),
+        unit,
+        denominator: None,
+    }
+}
+
+#[test]
+fn a_swallowed_profile_refusal_still_fails_the_session_transaction() {
+    let published = Published::new("metrics-swallowed-refusal");
+    let revision = published.session.current_revision();
+    let descriptors = || {
+        published.session.with_store(|s| {
+            s.get_model(published.graph.ids().series_set)
+                .unwrap()
+                .item_count()
+        })
+    };
+    let before = descriptors();
+    // The closure ignores the D2 refusal (bytes on a percent axis) and returns Ok.
+    let result = published.session.transaction(|ui| {
+        let swallowed = published.profile.transaction(ui, |m| {
+            m.add_series(&published.graph, spec("host/x", "X", Unit::Bytes))
+        });
+        assert!(swallowed.is_err());
+        Ok(())
+    });
+    let error = result.expect_err("the refused profile transaction poisons the session one");
+    assert!(
+        error.to_string().contains("metrics_profile_violation:D2"),
+        "{error}"
+    );
+    assert_eq!(published.session.current_revision(), revision);
+    assert_eq!(
+        descriptors(),
+        before,
+        "the staged descriptor never committed"
+    );
+    assert!(published
+        .session
+        .collect_replayed_transactions(revision)
+        .unwrap()
+        .is_empty());
+    // The session is still usable: the next valid read commits as revision + 1.
+    assert_eq!(
+        published.read(1000, Reading::Sample(1.0)),
+        Recorded::Appended
+    );
+    assert_eq!(published.session.current_revision(), revision + 1);
+}
+
+#[test]
+fn raw_profile_operations_before_the_checked_closure_are_refused() {
+    let published = Published::new("metrics-raw-before");
+    published.read(0, Reading::Gap(GapReason::CollectorError));
+    let revision = published.session.current_revision();
+    let slot = published.graph.ids().slots[0];
+    // Two consecutive stale gaps written raw (T4) would never pass through the check.
+    let result = published.session.transaction(|ui| {
+        for (index, offset) in [(1u64, 2000u64), (2, 3000)] {
+            ui.apply_op(&Operation::ModelInsert {
+                id: slot,
+                index,
+                items: vec![srui_semantic_tree::ModelItem::with_value(
+                    offset,
+                    Value::UnsignedInt(GapReason::Stale.code()),
+                )],
+            })?;
+        }
+        published.profile.transaction(ui, |_| Ok(()))
+    });
+    let error = result.expect_err("raw profile operations are refused");
+    assert!(
+        error
+            .to_string()
+            .contains("must be written through MetricsTxn"),
+        "{error}"
+    );
+    assert_eq!(published.session.current_revision(), revision);
+    assert_eq!(published.server_samples().len(), 1);
+
+    // Non-profile operations before the closure are fine.
+    published
+        .session
+        .transaction(|ui| {
+            ui.apply_op(&Operation::set_property(
+                NodeId::new(1),
+                PropertyRef::LABEL,
+                Value::from("srtop (renamed)"),
+            ))?;
+            published.profile.transaction(ui, |m| {
+                m.record(
+                    &published.graph,
+                    published.series,
+                    1000,
+                    Reading::Sample(2.0),
+                )
+            })
+        })
+        .expect("standard operations before the closure are not profile content");
+    assert_eq!(published.server_samples().len(), 2);
 }

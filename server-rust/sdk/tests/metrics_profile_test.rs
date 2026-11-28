@@ -24,10 +24,10 @@ use serde_json::Value as Json;
 use srui_sdk::metrics::{
     format_duration, format_value, series_cell, AxisSpec, CheckError, CounterRate, GapReason,
     GaugeReading, GaugeSpec, GraphIds, GraphSpec, IdIntervals, MetricState, MetricsNamespace,
-    MetricsProfile, MetricsTxn, Reading, Recorded, SampleKind, SeriesAxis, SeriesGraph, SeriesId,
-    SeriesSpec, SessionLedger, TransactionCheck, Unit, FALLBACK_COLUMNS, MAX_FALLBACK_ROW_BYTES,
-    MAX_FALLBACK_ROW_ID, MAX_FALLBACK_SAMPLES, MAX_SERIES_CELL_BYTES, MAX_VALUE_CELL_BYTES,
-    TIME_CELL_BYTES,
+    MetricsProfile, MetricsTxn, Reading, Recorded, Rule, SampleKind, SeriesAxis, SeriesGraph,
+    SeriesId, SeriesSpec, SessionLedger, TransactionCheck, Unit, FALLBACK_COLUMNS,
+    MAX_FALLBACK_ROW_BYTES, MAX_FALLBACK_ROW_ID, MAX_FALLBACK_SAMPLES, MAX_LEDGER_INTERVALS,
+    MAX_SERIES_CELL_BYTES, MAX_VALUE_CELL_BYTES, TIME_CELL_BYTES,
 };
 use srui_sdk::UiTransaction;
 use srui_semantic_tree::{
@@ -671,7 +671,10 @@ impl Harness {
         Ok(value)
     }
 
-    fn commit(&mut self, ui: UiTransaction) {
+    fn commit(&mut self, mut ui: UiTransaction) {
+        // The settlement every SDK and sessiond commit path runs.
+        ui.settle_promoted_selections()
+            .expect("an accepted transaction settles");
         let (staged, ops) = ui.into_staged_and_ops();
         let next = self.server.revision().next();
         self.server.commit_staging(staged, next);
@@ -1446,4 +1449,321 @@ fn id_intervals_merge_and_never_forget() {
     ids.insert(u64::MAX);
     assert_eq!(ids.next_above(), None);
     assert!(ids.contains(u64::MAX));
+}
+
+// =============================================================================================
+// Verification round 1 regressions (probes C, D, E; ledger bound; fail-closed settlement)
+// =============================================================================================
+
+fn rule_of(store: &SemanticStore, ledger: &SessionLedger, ops: Vec<Operation>) -> Option<Rule> {
+    TransactionCheck::apply_all(&mut store.clone_staging(), ns(), ledger, &ops)
+        .err()
+        .map(|e| {
+            e.rule()
+                .unwrap_or_else(|| panic!("generic, not a profile rule: {e:?}"))
+        })
+}
+
+fn cpu_descriptor(id: u64, slot: u64, unit: &str) -> ModelItem {
+    let p = |local: u32| ns().prop(local);
+    ModelItem::new(
+        id,
+        Value::Null,
+        [
+            (p(17), Value::from(format!("host/x{id}").as_str())),
+            (p(18), Value::from(format!("X{id}").as_str())),
+            (p(19), Value::from("primary")),
+            (p(20), Value::UnsignedInt(slot)),
+            (p(21), Value::from("interval")),
+            (p(9), Value::UnsignedInt(1000)),
+            (p(10), Value::from("host")),
+            (p(11), Value::from("host")),
+            (p(1), Value::from(unit)),
+        ],
+    )
+}
+
+/// Spec 10.3: each descriptor reports D1 before D2. A descriptor that breaks both (a slot already
+/// bound, and a unit its axis does not have) is D1; each alone gives its own rule.
+#[test]
+fn a_descriptor_reports_d1_before_d2() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ledger = SessionLedger::default();
+    let insert = |item: ModelItem| {
+        vec![Operation::ModelInsert {
+            id: ModelId::new(100),
+            index: 1,
+            items: vec![item],
+        }]
+    };
+    assert_eq!(
+        rule_of(&store, &ledger, insert(cpu_descriptor(9, 101, "bytes"))),
+        Some(Rule::D1)
+    );
+    assert_eq!(
+        rule_of(&store, &ledger, insert(cpu_descriptor(9, 101, "percent"))),
+        Some(Rule::D1)
+    );
+    assert_eq!(
+        rule_of(&store, &ledger, insert(cpu_descriptor(9, 102, "bytes"))),
+        Some(Rule::D2)
+    );
+    assert_eq!(
+        rule_of(&store, &ledger, insert(cpu_descriptor(9, 102, "percent"))),
+        None
+    );
+}
+
+/// Spec 10.1 S2 "value kinds as tabled": a property of the wrong kind on a profile node is S2,
+/// reported before the range or coupling rule that would otherwise see it. One case per kind
+/// class on each carrier; the right kind with a bad value keeps its own rule.
+#[test]
+fn wrong_value_kinds_on_profile_nodes_are_s2() {
+    let (graphs, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let (gauges, _) = fixture_state("04-gaps-and-staleness.json");
+    let ledger = SessionLedger::default();
+    let set = |node: u64, prop: PropertyRef, value: Value| {
+        vec![Operation::set_property(NodeId::new(node), prop, value)]
+    };
+    let m = |local: u32| ns().prop(local);
+    let cases: Vec<(&SemanticStore, Vec<Operation>, Option<Rule>, &str)> = vec![
+        (
+            &graphs,
+            set(10, m(13), Value::from("60000")),
+            Some(Rule::S2),
+            "window_ms as string",
+        ),
+        (
+            &graphs,
+            set(10, m(13), Value::Float64(60000.0)),
+            Some(Rule::S2),
+            "window_ms as float",
+        ),
+        (
+            &graphs,
+            set(10, PropertyRef::LABEL, Value::UnsignedInt(5)),
+            Some(Rule::S2),
+            "label as uint",
+        ),
+        (
+            &graphs,
+            set(10, m(14), Value::from("percent")),
+            Some(Rule::S2),
+            "primary_axis as string",
+        ),
+        (
+            &graphs,
+            set(10, m(15), Value::List(vec![])),
+            Some(Rule::S2),
+            "secondary_axis as list",
+        ),
+        (
+            &graphs,
+            set(10, PropertyRef::VISIBILITY, Value::from("visible")),
+            Some(Rule::S2),
+            "visibility as string",
+        ),
+        (
+            &graphs,
+            set(10, m(13), Value::UnsignedInt(999)),
+            Some(Rule::G1),
+            "window_ms too small",
+        ),
+        (
+            &gauges,
+            set(40, m(2), Value::UnsignedInt(1)),
+            Some(Rule::S2),
+            "metric_state as uint",
+        ),
+        (
+            &gauges,
+            set(40, m(3), Value::from("37.4")),
+            Some(Rule::S2),
+            "metric_value as string",
+        ),
+        (
+            &gauges,
+            set(40, m(9), Value::SignedInt(1000)),
+            Some(Rule::S2),
+            "interval_ms as int",
+        ),
+        (
+            &gauges,
+            set(40, m(2), Value::from("bogus")),
+            Some(Rule::U1),
+            "unknown metric_state",
+        ),
+    ];
+    for (store, ops, want, what) in cases {
+        assert_eq!(rule_of(store, &ledger, ops), want, "{what}");
+    }
+    // sample_models (a list) is immutable on a graph, so its kind is checked at creation.
+    let mut ops = operations(
+        &load("05-window-bounds.json")["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "sixteenth-graph-in-a-session")
+            .unwrap()["ops"],
+    );
+    let graph_at = ops
+        .iter()
+        .position(
+            |op| matches!(op, Operation::CreateNode { node_type, .. } if *node_type == ns().ty(2)),
+        )
+        .expect("a SeriesGraph create_node");
+    ops.truncate(graph_at + 2);
+    let Operation::CreateNode { properties, .. } = &mut ops[graph_at] else {
+        unreachable!()
+    };
+    for (prop, value) in properties.iter_mut() {
+        if *prop == m(16) {
+            *value = Value::UnsignedInt(101);
+        }
+    }
+    let (store, _) = fixture_state("05-window-bounds.json");
+    assert_eq!(
+        rule_of(&store, &ledger, ops),
+        Some(Rule::S2),
+        "sample_models as uint"
+    );
+}
+
+/// D4 (spec 4.3, 5.6): a slot rebound to a new series holds only items appended after its previous
+/// binding ended. A sample appended under the old series earlier in the same transaction does not
+/// survive the rebinding, even though it is new in this transaction (probe D).
+#[test]
+fn a_rebound_slot_keeps_no_sample_of_its_previous_series() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ledger = SessionLedger::default();
+    let slot = ModelId::new(101);
+    let append = |offset: u64| Operation::ModelInsert {
+        id: slot,
+        index: 0,
+        items: vec![ModelItem::with_value(offset, Value::Float64(1.0))],
+    };
+    let unbind = Operation::ModelDelete {
+        id: ModelId::new(100),
+        index: Some(0),
+        count: Some(1),
+        item_ids: vec![],
+    };
+    let empty = |count: u64| Operation::ModelDelete {
+        id: slot,
+        index: Some(0),
+        count: Some(count),
+        item_ids: vec![],
+    };
+    let rebind = Operation::ModelInsert {
+        id: ModelId::new(100),
+        index: 0,
+        items: vec![cpu_descriptor(2, 101, "percent")],
+    };
+    let fallback_rows = Operation::ModelDelete {
+        id: ModelId::new(119),
+        index: Some(0),
+        count: Some(5),
+        item_ids: vec![],
+    };
+    // Old samples emptied, then a sample appended under the old series, then rebinding: D4.
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            vec![
+                empty(5),
+                append(5000),
+                unbind.clone(),
+                rebind.clone(),
+                fallback_rows.clone()
+            ]
+        ),
+        Some(Rule::D4)
+    );
+    // Emptied after unbinding and appended after rebinding: accepted.
+    let ok = vec![
+        unbind,
+        empty(5),
+        rebind,
+        Operation::ModelInsert {
+            id: slot,
+            index: 0,
+            items: vec![ModelItem::with_value(9000u64, Value::Float64(1.0))],
+        },
+        fallback_rows,
+    ];
+    assert_eq!(rule_of(&store, &ledger, ok), None);
+}
+
+/// The D1 history is bounded: writer ids cost one interval; sparse raw ids are refused fail-closed
+/// once the ledger holds `MAX_LEDGER_INTERVALS` disjoint ranges.
+#[test]
+fn the_session_ledger_is_bounded() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let mut ledger = SessionLedger::default();
+    ledger.used_series_ids.insert(1);
+    for i in 1..MAX_LEDGER_INTERVALS as u64 {
+        ledger.used_series_ids.insert(1_000 + 2 * i);
+    }
+    assert_eq!(
+        ledger.used_series_ids.interval_count(),
+        MAX_LEDGER_INTERVALS
+    );
+    let insert = |id: u64| {
+        vec![Operation::ModelInsert {
+            id: ModelId::new(100),
+            index: 1,
+            items: vec![cpu_descriptor(id, 102, "percent")],
+        }]
+    };
+    // Adjacent to an existing range: no new interval, accepted.
+    assert!(
+        TransactionCheck::apply_all(&mut store.clone_staging(), ns(), &ledger, &insert(2)).is_ok()
+    );
+    // A sparse id would be one interval too many: refused as a generic limit.
+    let error = TransactionCheck::apply_all(
+        &mut store.clone_staging(),
+        ns(),
+        &ledger,
+        &insert(1u64 << 40),
+    )
+    .unwrap_err();
+    assert!(matches!(error, CheckError::Generic(_)), "{error:?}");
+
+    let mut h = Harness::new();
+    let (graph, _) = cpu_graph(&mut h);
+    for i in 0..20 {
+        let id = h
+            .txn(|m| {
+                m.add_series(
+                    &graph,
+                    series_spec(&format!("host/s{i}"), &format!("S{i}"), Unit::Percent, 1000),
+                )
+            })
+            .and_then(|id| h.txn(|m| m.remove_series(&graph, id)).map(|()| id));
+        id.unwrap();
+    }
+    assert_eq!(
+        h.profile.ledger().used_series_ids.interval_count(),
+        1,
+        "writer ids are contiguous"
+    );
+}
+
+/// A refused `MetricsProfile::transaction` fails its session transaction closed even when the
+/// closure swallows the error: the commit path's settlement returns the refusal.
+#[test]
+fn a_refused_profile_transaction_fails_the_session_transaction_closed() {
+    let mut h = Harness::new();
+    let (graph, _) = cpu_graph(&mut h);
+    let mut ui = UiTransaction::new(h.server.clone_staging(), 10_000);
+    let swallowed = h.profile.transaction(&mut ui, |m| {
+        m.add_series(&graph, series_spec("host/x", "X", Unit::Bytes, 1000))
+    });
+    assert!(swallowed.is_err());
+    let error = ui.settle_promoted_selections().unwrap_err();
+    assert!(
+        error.to_string().contains("metrics_profile_violation:D2"),
+        "{error}"
+    );
 }

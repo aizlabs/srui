@@ -277,6 +277,11 @@ impl UiTransaction {
     /// It first runs [`UiTransaction::check_model_trees`], so a transaction that leaves a touched
     /// hierarchical model malformed is refused on every SDK and sessiond commit path (§8).
     pub fn settle_promoted_selections(&mut self) -> Result<(), StoreError> {
+        // A refusal that failed the transaction closed (a swallowed extension-profile refusal)
+        // is returned on every commit path, so its staged operations never commit.
+        if let Some(error) = self.failed_closed() {
+            return Err(error.clone());
+        }
         // Every commit path settles here, so the hierarchical shape check rides along (§8).
         self.check_model_trees()?;
         if !self.promotions.dirty {

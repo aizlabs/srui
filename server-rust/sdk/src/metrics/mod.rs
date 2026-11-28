@@ -24,7 +24,9 @@ pub use series::{
     AxisSpec, CounterRate, GaugeReading, GaugeSpec, GraphIds, GraphSpec, MetricsProfile,
     MetricsTxn, Reading, Recorded, SeriesGraph, SeriesId, SeriesSpec,
 };
-pub use validate::{CheckError, IdIntervals, Replica, SessionLedger, TransactionCheck};
+pub use validate::{
+    CheckError, IdIntervals, Replica, SessionLedger, TransactionCheck, MAX_LEDGER_INTERVALS,
+};
 
 use std::fmt;
 

@@ -29,7 +29,7 @@
     },
     {
       "feature_id": "SRUI-PX072-002",
-      "feature": "The profile rules S, G, D, T and U run as a TransactionCheck beside the generic store apply in the specification's section 10.3 order (operation rules, generic apply, counts; then T7, nodes in id order, S4 and S3), with the session-lifetime facts (series ids ever used, graphs ever created) kept in a bounded SessionLedger; MetricsProfile::transaction applies every SDK profile operation through it inside the session transaction and refuses a breaking transaction before it is journaled or broadcast; all 74 fixture cases and 16 setup transactions give the expected outcome and rule ID for a capable client and for a base client (generic store plus the §11.1 mount rule)",
+      "feature": "The profile rules S, G, D, T and U run as a TransactionCheck beside the generic store apply in the specification's section 10.3 order (operation rules, generic apply, counts; then T7, nodes in id order with S2 admission, required properties and value kinds first, each descriptor D1 before D2, then S4 and S3), with the session-lifetime facts (series ids ever used, graphs ever created) kept in a SessionLedger whose D1 history is one interval for writer-assigned ids and at most 65,536 intervals in all (about 2 MiB; beyond that refused fail-closed); MetricsProfile::transaction applies every SDK profile operation through it inside the session transaction and refuses a breaking transaction before it is journaled or broadcast, fail-closed (a swallowed refusal still fails the session transaction, and raw profile operations earlier in the same session transaction are refused); pre-built Session::commit_transaction content and profile operations after the closure remain unchecked pending the proposed PX-072-G01; all 74 fixture cases and 16 setup transactions give the expected outcome and rule ID for a capable client and for a base client (generic store plus the §11.1 mount rule)",
       "scope": "server-rust/sdk/src/metrics/validate.rs, series.rs MetricsProfile::transaction",
       "source_refs": [
         "D1",
@@ -73,7 +73,7 @@
     },
     {
       "feature_id": "SRUI-PX072-005",
-      "feature": "Reconnect and traffic follow the specification: a snapshot carries every profile model in the fill form (CREATE_MODEL with its count, then MODEL_RESET_RANGE with total_count 0) that a capable replica accepts under every rule, RESUME_OK replays the appends one commit per read, and wire frames depend on reads only — 600 ticks of a 60 Hz cadence with 10 reads give 10 frames of 868 bytes whether the samples are identical, changing or reported twice",
+      "feature": "Reconnect and traffic follow the specification: a snapshot carries every profile model in the fill form (CREATE_MODEL with its count, then MODEL_RESET_RANGE with total_count 0) that a capable replica accepts under every rule, RESUME_OK replays the appends one commit per read, and wire frames depend on reads only — 10 reads give 10 frames of 868 bytes under a 1, 60 or 120 Hz cadence, whether the samples are identical, changing or reported twice",
       "scope": "server-rust/sessiond/tests/metrics_profile_test.rs; server-rust/sdk/src/metrics/series.rs MetricsProfile::classify_read",
       "source_refs": [
         "D1",

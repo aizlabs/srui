@@ -308,10 +308,15 @@ impl MetricsProfile {
 
     /// Runs `f` inside a session transaction's staged replica with every profile operation checked,
     /// then the transaction-end rules (spec 10.3). A refusal fails the session transaction, so
-    /// nothing is journaled or broadcast (spec 10.2, §12.1).
+    /// nothing is journaled or broadcast (spec 10.2, §12.1). It fails closed: the refusal is also
+    /// recorded on `ui`, so a closure that swallows the returned error still cannot commit.
     ///
-    /// Call it as the last profile-touching step of the session transaction closure: operations
-    /// applied to `ui` after it returns are not checked.
+    /// Profile content must be written only through [`MetricsTxn`]. A session transaction that
+    /// already applied a profile operation to `ui` before this call (a raw operation that never
+    /// passed the check) is refused the same way. Not covered, and closed only by a session-level
+    /// commit check (PX-072 completion note, proposed PX-072-G01): profile operations applied to
+    /// `ui` after this returns, and pre-built transactions passed to sessiond's
+    /// `Session::commit_transaction`.
     ///
     /// The ledger advances when the check passes. A session commit that fails afterwards leaves
     /// series ids and graph creations counted that never committed; that is conservative (an id is
@@ -324,16 +329,42 @@ impl MetricsProfile {
             .ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = ui
+            .operations()
+            .iter()
+            .position(|op| touches_profile(ui, self.ns, op))
+        {
+            let error = StoreError::OperationError(format!(
+                "metrics profile content must be written through MetricsTxn: operation {index} of \
+                 this session transaction touched the profile outside the check"
+            ));
+            ui.fail_closed(error.clone());
+            return Err(error);
+        }
         let check = TransactionCheck::begin(ui, self.ns, &ledger);
         let mut txn = MetricsTxn {
             ui,
             check,
             ns: self.ns,
         };
-        let value = f(&mut txn)?;
+        let outcome = f(&mut txn);
         let MetricsTxn { ui, check, .. } = txn;
-        *ledger = check.finish(ui)?;
-        Ok(value)
+        let result = outcome.and_then(|value| {
+            check
+                .finish(ui)
+                .map(|next| (value, next))
+                .map_err(StoreError::from)
+        });
+        match result {
+            Ok((value, next)) => {
+                *ledger = next;
+                Ok(value)
+            }
+            Err(error) => {
+                ui.fail_closed(error.clone());
+                Err(error)
+            }
+        }
     }
 
     /// What [`MetricsTxn::record`] would do with this read against a committed store, without a
@@ -1051,6 +1082,34 @@ fn classify(
         check_domain(v, &axis, Rule::T3).map_err(StoreError::from)?;
     }
     Ok(classified(Recorded::Appended))
+}
+
+/// `true` for an operation a profile operation rule applies to (spec 10.3 step 1.1): a profile
+/// node created or its properties changed, a profile model created, or a profile model edited.
+/// `store` is the replica after the operation.
+fn touches_profile(store: &SemanticStore, ns: MetricsNamespace, op: &Operation) -> bool {
+    let profile_node = |id: &NodeId| {
+        store
+            .get_node(*id)
+            .is_some_and(|node| node.node_type.namespace_id == ns.id())
+    };
+    match op {
+        Operation::CreateNode { node_type, .. } => node_type.namespace_id == ns.id(),
+        Operation::SetProperty { id, property, .. } | Operation::ClearProperty { id, property } => {
+            profile_node(id) || property.namespace_id == ns.id()
+        }
+        Operation::BatchPropertySet { id, properties } => {
+            profile_node(id) || properties.iter().any(|(p, _)| p.namespace_id == ns.id())
+        }
+        Operation::CreateModel { model_type, .. } => model_type.namespace_id == ns.id(),
+        Operation::ModelInsert { id, .. }
+        | Operation::ModelDelete { id, .. }
+        | Operation::ModelUpdate { id, .. }
+        | Operation::ModelResetRange { id, .. } => store
+            .get_model(*id)
+            .is_some_and(|model| model.model_type.namespace_id == ns.id()),
+        _ => false,
+    }
 }
 
 fn violation(rule: Rule, detail: &str) -> StoreError {

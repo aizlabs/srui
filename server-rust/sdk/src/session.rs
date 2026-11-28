@@ -161,6 +161,10 @@ pub struct UiTransaction {
     pub(crate) promotions: PromotionTracker,
     /// Collection models this transaction edited, whose hierarchical shape is checked at commit.
     touched_models: BTreeSet<ModelId>,
+    /// A refusal that must fail the whole transaction even if the closure swallows it: an
+    /// extension check such as [`crate::metrics::MetricsProfile::transaction`] sets it, and the
+    /// commit path's settlement returns it ([`UiTransaction::settle_promoted_selections`]).
+    failed: Option<StoreError>,
 }
 
 impl UiTransaction {
@@ -173,7 +177,20 @@ impl UiTransaction {
             max_ops,
             promotions: PromotionTracker::default(),
             touched_models: BTreeSet::new(),
+            failed: None,
         }
+    }
+
+    /// Makes the transaction fail closed: every later settlement, which every SDK and sessiond
+    /// commit path runs, returns `error`, so the staged operations can never commit. The first
+    /// recorded error is kept.
+    pub(crate) fn fail_closed(&mut self, error: StoreError) {
+        self.failed.get_or_insert(error);
+    }
+
+    /// The error that fails this transaction closed, if any.
+    pub fn failed_closed(&self) -> Option<&StoreError> {
+        self.failed.as_ref()
     }
 
     /// Checks the hierarchical shape of every model this transaction edited (§8, §26).

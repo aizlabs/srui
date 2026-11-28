@@ -1914,7 +1914,12 @@ fn value_kinds_inside_descriptors_records_and_lists_keep_their_carriers_rules() 
         ),
         Some(Rule::D2)
     );
-    let wrong_record = Value::Record(SmallRecord::new(ns().ty(3), vec![]));
+    // A record of another record type whose properties would make a valid share axis: only the
+    // record-type check refuses it.
+    let Value::Record(valid) = AxisSpec::share(Unit::Percent, 100.0).to_value(ns()) else {
+        unreachable!()
+    };
+    let wrong_record = Value::Record(SmallRecord::new(ns().ty(3), valid.properties));
     assert_eq!(
         rule_of(
             &store,
@@ -2227,6 +2232,14 @@ fn remove_graph_leaves_no_owned_items_behind() {
     h.txn(|m| m.remove_graph(&graph)).unwrap();
     assert!(h.server.get_node(graph.node()).is_none());
     assert!(h.samples(&graph, 0).is_empty());
+    for model in [graph.ids().fallback_model, graph.ids().series_set] {
+        let held = h.server.get_model(model).unwrap();
+        assert_eq!(
+            (held.item_count(), held.cached_item_count()),
+            (0, 0),
+            "model {model} emptied"
+        );
+    }
     let next = h
         .txn(|m| {
             m.create_graph(GraphSpec {

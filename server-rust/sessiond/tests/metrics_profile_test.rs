@@ -915,3 +915,98 @@ fn raw_model_creation_or_graph_property_writes_before_the_closure_are_refused() 
         assert_eq!(published.session.current_revision(), revision);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Verification round 3 regressions (probes Q1, Q9; mutant M13)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_raw_graph_property_write_is_refused_even_if_the_graph_is_then_deleted() {
+    let published = Published::new("metrics-write-then-delete");
+    let graph = published.graph.node();
+    let set = published.graph.ids().series_set.get();
+    for delete_after in [false, true] {
+        let revision = published.session.current_revision();
+        let result = published.session.transaction(|ui| {
+            // A standard property (model_ref) on a SeriesGraph: S3 for a capable client.
+            ui.apply_op(&Operation::set_property(
+                graph,
+                PropertyRef::MODEL_REF,
+                Value::UnsignedInt(set),
+            ))?;
+            if delete_after {
+                ui.apply_op(&Operation::delete_node(graph))?;
+            }
+            published.profile.transaction(ui, |_| Ok(()))
+        });
+        let error = result.expect_err("raw write on a profile node refused");
+        assert!(
+            error
+                .to_string()
+                .contains("must be written through MetricsTxn"),
+            "delete_after={delete_after}: {error}"
+        );
+        assert_eq!(published.session.current_revision(), revision);
+    }
+    // A standard node created and deleted in the same transaction is provably not a profile node.
+    published
+        .session
+        .transaction(|ui| {
+            let temp = NodeId::new(900);
+            ui.apply_op(&Operation::create_node(
+                temp,
+                TypeRef::TEXT,
+                Some(NodeId::new(1)),
+                None,
+                [(PropertyRef::TEXT, Value::from("temp"))],
+            ))?;
+            ui.apply_op(&Operation::set_property(
+                temp,
+                PropertyRef::TEXT,
+                Value::from("temp 2"),
+            ))?;
+            ui.apply_op(&Operation::delete_node(temp))?;
+            published.profile.transaction(ui, |m| {
+                m.record(
+                    &published.graph,
+                    published.series,
+                    1000,
+                    Reading::Sample(1.0),
+                )
+            })
+        })
+        .expect("standard operations are not profile content");
+}
+
+#[test]
+fn a_panic_caught_inside_the_session_closure_never_commits_profile_operations() {
+    let published = Published::new("metrics-caught-panic");
+    let revision = published.session.current_revision();
+    let unbound = published.graph.ids().slots[1];
+    let result = published.session.transaction(|ui| {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            published.profile.transaction(ui, |m| -> Result<(), _> {
+                m.apply(Operation::ModelInsert {
+                    id: unbound,
+                    index: 0,
+                    items: vec![srui_semantic_tree::ModelItem::with_value(
+                        5000u64,
+                        Value::Float64(1.0),
+                    )],
+                })?;
+                panic!("collector bug");
+            })
+        }));
+        assert!(caught.is_err());
+        Ok(())
+    });
+    let error = result.expect_err("the staged insert never commits");
+    assert!(error.to_string().contains("panicked"), "{error}");
+    assert_eq!(published.session.current_revision(), revision);
+    assert!(
+        published
+            .session
+            .with_store(|s| s.get_model(unbound).unwrap().item_count())
+            == 0
+    );
+}

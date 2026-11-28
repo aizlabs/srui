@@ -17,6 +17,7 @@
 //! run when [`MetricsProfile::transaction`] returns, so the SDK refuses content that breaks a rule
 //! before the session journals or broadcasts it (spec 10.2).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -316,13 +317,18 @@ impl MetricsProfile {
     /// swallows it and returns `Ok` still gets this call refused, and the session transaction's
     /// settlement refuses the commit (`UiTransaction::settle_promoted_selections`, run by sessiond's
     /// `Session::transaction`/`transaction_with_result` and the SDK's `Session::transaction`/
-    /// `transaction_custom`). Use [`MetricsTxn::classify`] to test a read without that effect.
+    /// `transaction_custom`). A panic in `f` records a failure on `ui` before it unwinds, so even
+    /// an application that catches the panic inside its session closure cannot commit what `f`
+    /// staged. Use [`MetricsTxn::classify`] to test a read without that effect.
     ///
     /// Several calls in one session transaction are fine (several panels per commit, spec 5.1);
     /// each must leave the profile valid, since each runs the transaction-end rules. Profile
     /// content must be written only through [`MetricsTxn`]: a call refuses, fail-closed, when the
-    /// session transaction applied a profile operation to `ui` since the previous checked call
-    /// (or since it began). Not covered, and closed only by a session-level commit check (PX-072
+    /// session transaction applied, since the previous checked call (or since it began), an
+    /// operation a profile operation rule covers: creating a profile node or model, editing a
+    /// profile model, or writing a property of a profile node or in the profile namespace. That
+    /// includes a property write on a node a later operation deleted, whose type can no longer be
+    /// shown to be standard. Not covered, and closed only by a session-level commit check (PX-072
     /// completion note, proposed PX-072-G01): a session transaction that writes profile operations
     /// and never calls this; profile operations applied after the last call returns; and
     /// pre-built transactions passed to sessiond's `Session::commit_transaction`.
@@ -337,14 +343,10 @@ impl MetricsProfile {
         F: FnOnce(&mut MetricsTxn<'_>) -> Result<T, StoreError>,
     {
         let watermark = ui.metrics_checked_ops();
-        if let Some(index) = ui.operations()[watermark..]
-            .iter()
-            .position(|op| touches_profile(ui, self.ns, op))
-        {
+        if let Some(index) = first_raw_profile_op(ui, self.ns, ui.operations(), watermark) {
             let error = StoreError::OperationError(format!(
-                "metrics profile content must be written through MetricsTxn: operation {} of \
-                 this session transaction touched the profile outside the check",
-                watermark + index
+                "metrics profile content must be written through MetricsTxn: operation {index} of \
+                 this session transaction touched the profile outside the check"
             ));
             ui.fail_closed(error.clone());
             return Err(error);
@@ -356,8 +358,19 @@ impl MetricsProfile {
             check,
             ns: self.ns,
         };
-        let outcome = f(&mut txn);
+        // A panic in `f` (even one the application later catches inside its session closure)
+        // fails the transaction closed before unwinding, so its staged operations never commit.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut txn)));
         let MetricsTxn { ui, check, .. } = txn;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(payload) => {
+                ui.fail_closed(StoreError::OperationError(
+                    "a metrics profile transaction panicked".to_string(),
+                ));
+                std::panic::resume_unwind(payload);
+            }
+        };
         let result = outcome.and_then(|value| {
             check
                 .finish(ui)
@@ -1242,16 +1255,36 @@ fn classify(
     Ok(classified(Recorded::Appended))
 }
 
-/// `true` for an operation a profile operation rule applies to (spec 10.3 step 1.1): a profile
-/// node created or its properties changed, a profile model created, or a profile model edited.
-/// `store` is the replica after the operation.
-fn touches_profile(store: &SemanticStore, ns: MetricsNamespace, op: &Operation) -> bool {
+/// The index of the first operation in `ops[from..]` that a profile operation rule applies to
+/// (spec 10.3 step 1.1): a profile node created or its properties changed, a profile model created,
+/// or a profile model edited. `store` is the replica after every operation in `ops`.
+///
+/// A node's type never changes and its id is never reused, so its type is known from the store or
+/// from the operation that created it in this transaction. A property write on a node that has
+/// neither (it existed before the transaction and a later operation deleted it) is treated as a
+/// profile write: fail-safe, since the write cannot be shown not to be one. Models are never
+/// deleted on the wire, so a model operation's target is always in `store`.
+fn first_raw_profile_op(
+    store: &SemanticStore,
+    ns: MetricsNamespace,
+    ops: &[Operation],
+    from: usize,
+) -> Option<usize> {
+    let created: HashMap<NodeId, TypeRef> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Operation::CreateNode { id, node_type, .. } => Some((*id, *node_type)),
+            _ => None,
+        })
+        .collect();
     let profile_node = |id: &NodeId| {
         store
             .get_node(*id)
-            .is_some_and(|node| node.node_type.namespace_id == ns.id())
+            .map(|node| node.node_type)
+            .or_else(|| created.get(id).copied())
+            .is_none_or(|ty| ty.namespace_id == ns.id())
     };
-    match op {
+    let touches = |op: &Operation| match op {
         Operation::CreateNode { node_type, .. } => node_type.namespace_id == ns.id(),
         Operation::SetProperty { id, property, .. } | Operation::ClearProperty { id, property } => {
             profile_node(id) || property.namespace_id == ns.id()
@@ -1267,7 +1300,11 @@ fn touches_profile(store: &SemanticStore, ns: MetricsNamespace, op: &Operation) 
             .get_model(*id)
             .is_some_and(|model| model.model_type.namespace_id == ns.id()),
         _ => false,
-    }
+    };
+    ops.get(from..)?
+        .iter()
+        .position(touches)
+        .map(|index| from + index)
 }
 
 fn violation(rule: Rule, detail: &str) -> StoreError {

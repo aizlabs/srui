@@ -343,6 +343,15 @@ impl MetricsProfile {
         F: FnOnce(&mut MetricsTxn<'_>) -> Result<T, StoreError>,
     {
         let watermark = ui.metrics_checked_ops();
+        if let Some(&index) = ui.unapplied_ops().iter().find(|&&index| index >= watermark) {
+            let error = StoreError::OperationError(format!(
+                "metrics profile content must be written through MetricsTxn: operation {index} of \
+                 this session transaction failed to apply, so its effect on the profile cannot be \
+                 judged"
+            ));
+            ui.fail_closed(error.clone());
+            return Err(error);
+        }
         if let Some(index) = first_raw_profile_op(ui, self.ns, ui.operations(), watermark) {
             let error = StoreError::OperationError(format!(
                 "metrics profile content must be written through MetricsTxn: operation {index} of \
@@ -1260,10 +1269,13 @@ fn classify(
 /// or a profile model edited. `store` is the replica after every operation in `ops`.
 ///
 /// A node's type never changes and its id is never reused, so its type is known from the store or
-/// from the operation that created it in this transaction. A property write on a node that has
-/// neither (it existed before the transaction and a later operation deleted it) is treated as a
-/// profile write: fail-safe, since the write cannot be shown not to be one. Models are never
-/// deleted on the wire, so a model operation's target is always in `store`.
+/// from the operation that created it in this transaction. The caller has already refused any
+/// operation in `ops[from..]` that failed to apply (`UiTransaction`'s unapplied-operation record),
+/// and one before `from` either was refused by an earlier checked call or failed inside one and
+/// failed the transaction closed, so a `CREATE_NODE` that is trusted here took effect. A property write on a node with neither (it existed
+/// before the transaction and a later operation deleted it) is treated as a profile write:
+/// fail-safe, since the write cannot be shown not to be one. Models are never deleted on the wire,
+/// so a model operation's target is always in `store`.
 fn first_raw_profile_op(
     store: &SemanticStore,
     ns: MetricsNamespace,

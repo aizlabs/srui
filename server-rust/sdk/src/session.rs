@@ -168,6 +168,10 @@ pub struct UiTransaction {
     /// How many of [`Self::operations`] passed [`crate::metrics::MetricsProfile::transaction`]'s
     /// check, so a later checked call in the same transaction accepts them.
     metrics_checked_ops: usize,
+    /// Indices into [`Self::operations`] of operations that were recorded but failed to apply.
+    /// Bookkeeping only: nothing here changes how a transaction commits. The metrics profile's
+    /// raw-operation guard refuses a transaction holding one, since its effect cannot be judged.
+    unapplied_ops: Vec<usize>,
 }
 
 impl UiTransaction {
@@ -182,6 +186,7 @@ impl UiTransaction {
             touched_models: BTreeSet::new(),
             failed: None,
             metrics_checked_ops: 0,
+            unapplied_ops: Vec::new(),
         }
     }
 
@@ -191,6 +196,21 @@ impl UiTransaction {
 
     pub(crate) fn set_metrics_checked_ops(&mut self, count: usize) {
         self.metrics_checked_ops = count;
+    }
+
+    /// Indices of recorded operations that failed to apply.
+    pub(crate) fn unapplied_ops(&self) -> &[usize] {
+        &self.unapplied_ops
+    }
+
+    /// Notes that the most recently recorded operation failed to apply.
+    fn note_applied<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if result.is_err() {
+            if let Some(last) = self.operations.len().checked_sub(1) {
+                self.unapplied_ops.push(last);
+            }
+        }
+        result
     }
 
     /// Makes the transaction fail closed: every later settlement, which every SDK and sessiond
@@ -321,8 +341,10 @@ impl UiTransaction {
             new_parent_id,
             new_child_index,
         ));
-        self.staged
-            .move_node(node_id, new_parent_id, new_child_index)
+        let result = self
+            .staged
+            .move_node(node_id, new_parent_id, new_child_index);
+        self.note_applied(result)
     }
 
     /// Reorders the children of a parent node within the active transaction (§13 REORDER_CHILDREN).
@@ -337,7 +359,8 @@ impl UiTransaction {
             parent_id,
             new_order.iter().copied(),
         ));
-        self.staged.reorder_children(parent_id, new_order)
+        let result = self.staged.reorder_children(parent_id, new_order);
+        self.note_applied(result)
     }
 
     /// Applies a low-level mutation [`Operation`] to the staging store (§13).
@@ -348,7 +371,8 @@ impl UiTransaction {
         if let Some(model) = op.model_id() {
             self.touched_models.insert(model);
         }
-        op.apply(&mut self.staged)
+        let result = op.apply(&mut self.staged);
+        self.note_applied(result)
     }
 }
 
@@ -375,8 +399,10 @@ impl StoreMut for UiTransaction {
         let op = Operation::create_node(id, node_type, parent_id, child_index, props.clone());
         self.promotions.observe(&op);
         self.operations.push(op);
-        self.staged
-            .create_node(id, node_type, parent_id, child_index, props)
+        let result = self
+            .staged
+            .create_node(id, node_type, parent_id, child_index, props);
+        self.note_applied(result)
     }
 
     fn set_property(
@@ -389,7 +415,8 @@ impl StoreMut for UiTransaction {
         let op = Operation::set_property(node, prop, val.clone());
         self.promotions.observe(&op);
         self.operations.push(op);
-        self.staged.set_property(node, prop, val)
+        let result = self.staged.set_property(node, prop, val);
+        self.note_applied(result)
     }
 
     fn clear_property(
@@ -401,13 +428,15 @@ impl StoreMut for UiTransaction {
         let op = Operation::clear_property(node, prop);
         self.promotions.observe(&op);
         self.operations.push(op);
-        self.staged.clear_property(node, prop)
+        let result = self.staged.clear_property(node, prop);
+        self.note_applied(result)
     }
 
     fn delete_node(&mut self, node: NodeId) -> Result<Vec<NodeId>, StoreError> {
         self.record_op()?;
         self.operations.push(Operation::delete_node(node));
-        self.staged.delete_node(node)
+        let result = self.staged.delete_node(node);
+        self.note_applied(result)
     }
 }
 

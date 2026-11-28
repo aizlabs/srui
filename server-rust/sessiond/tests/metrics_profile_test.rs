@@ -891,13 +891,29 @@ fn a_swallowed_after_operation_refusal_never_commits() {
 fn raw_model_creation_or_graph_property_writes_before_the_closure_are_refused() {
     let published = Published::new("metrics-raw-kinds");
     let ns = published.ns();
-    let raw: [Operation; 2] = [
+    let raw: [Operation; 4] = [
         Operation::create_model(ModelId::new(900), ns.ty(4), 0),
         Operation::set_property(
             published.graph.node(),
             ns.prop(12),
             Value::UnsignedInt(EPOCH + 1),
         ),
+        // A raw Gauge creation would skip the per-operation S4 count.
+        Operation::create_node(
+            NodeId::new(950),
+            ns.ty(1),
+            Some(NodeId::new(1)),
+            None,
+            [(PropertyRef::LABEL, Value::from("CPU"))],
+        ),
+        // A batch write of a standard property (model_ref, S3) on a profile node.
+        Operation::BatchPropertySet {
+            id: published.graph.node(),
+            properties: vec![(
+                PropertyRef::MODEL_REF,
+                Value::UnsignedInt(published.graph.ids().series_set.get()),
+            )],
+        },
     ];
     for op in raw {
         let revision = published.session.current_revision();
@@ -983,6 +999,7 @@ fn a_panic_caught_inside_the_session_closure_never_commits_profile_operations() 
     let published = Published::new("metrics-caught-panic");
     let revision = published.session.current_revision();
     let unbound = published.graph.ids().slots[1];
+    let mut re_raised = false;
     let result = published.session.transaction(|ui| {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             published.profile.transaction(ui, |m| -> Result<(), _> {
@@ -997,11 +1014,18 @@ fn a_panic_caught_inside_the_session_closure_never_commits_profile_operations() 
                 panic!("collector bug");
             })
         }));
-        assert!(caught.is_err());
+        // Observed outside the session closure: the panic is re-raised, not turned into an Err.
+        re_raised = caught.is_err();
         Ok(())
     });
+    assert!(re_raised, "the profile transaction re-raises the panic");
     let error = result.expect_err("the staged insert never commits");
-    assert!(error.to_string().contains("panicked"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("a metrics profile transaction panicked"),
+        "{error}"
+    );
     assert_eq!(published.session.current_revision(), revision);
     assert!(
         published
@@ -1009,4 +1033,36 @@ fn a_panic_caught_inside_the_session_closure_never_commits_profile_operations() 
             .with_store(|s| s.get_model(unbound).unwrap().item_count())
             == 0
     );
+}
+
+/// Probe R6c: a raw write on a profile node, its deletion, and a swallowed CREATE_NODE of the same
+/// id that failed to apply (the id was used, spec 6.2). The failed operation stays recorded, so the
+/// guard refuses rather than trusting it as the node's type.
+#[test]
+fn a_failed_raw_operation_before_the_closure_is_refused() {
+    let published = Published::new("metrics-failed-raw-create");
+    published
+        .session
+        .transaction(|ui| {
+            published
+                .profile
+                .transaction(ui, |m| m.remove_series(&published.graph, published.series))
+        })
+        .unwrap();
+    let graph = published.graph.node();
+    let revision = published.session.current_revision();
+    let result = published.session.transaction(|ui| {
+        ui.set(
+            graph,
+            PropertyRef::MODEL_REF,
+            Value::UnsignedInt(published.graph.ids().series_set.get()),
+        )?;
+        ui.delete(graph)?;
+        let failed = ui.create_node(graph, TypeRef::TEXT, Some(NodeId::new(1)), None, []);
+        assert!(failed.is_err(), "the id is already used");
+        published.profile.transaction(ui, |_| Ok(()))
+    });
+    let error = result.expect_err("refused");
+    assert!(error.to_string().contains("failed to apply"), "{error}");
+    assert_eq!(published.session.current_revision(), revision);
 }

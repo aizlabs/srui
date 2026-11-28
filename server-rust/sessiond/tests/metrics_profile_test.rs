@@ -790,3 +790,128 @@ fn raw_profile_operations_before_the_checked_closure_are_refused() {
         .expect("standard operations before the closure are not profile content");
     assert_eq!(published.server_samples().len(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Verification round 2 regressions (probes P1, P6, P7; mutants V2, V3)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn several_profile_closures_in_one_session_transaction_commit_together() {
+    let published = Published::new("metrics-two-closures");
+    let revision = published.session.current_revision();
+    published
+        .session
+        .transaction(|ui| {
+            published.profile.transaction(ui, |m| {
+                m.record(
+                    &published.graph,
+                    published.series,
+                    1000,
+                    Reading::Sample(1.0),
+                )
+            })?;
+            published.profile.transaction(ui, |m| {
+                m.record(
+                    &published.graph,
+                    published.series,
+                    2000,
+                    Reading::Sample(2.0),
+                )
+            })
+        })
+        .expect("two panels' writers in one commit (spec 5.1)");
+    assert_eq!(published.session.current_revision(), revision + 1);
+    assert_eq!(published.server_samples().len(), 2);
+}
+
+#[test]
+fn reading_the_ledger_inside_the_closure_does_not_deadlock() {
+    let published = Arc::new(Published::new("metrics-ledger-inside"));
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = published.clone();
+    std::thread::spawn(move || {
+        let result = worker.session.transaction(|ui| {
+            worker.profile.transaction(ui, |m| {
+                let outer = worker.profile.ledger();
+                Ok((outer, m.ledger().clone()))
+            })
+        });
+        let _ = done.send(result.is_ok());
+    });
+    assert_eq!(
+        wait.recv_timeout(Duration::from_secs(10)),
+        Ok(true),
+        "profile.ledger() inside the closure returns"
+    );
+}
+
+#[test]
+fn a_swallowed_after_operation_refusal_never_commits() {
+    let published = Published::new("metrics-swallowed-after-op");
+    published
+        .session
+        .transaction(|ui| {
+            published.profile.transaction(ui, |m| {
+                m.replace_series(
+                    &published.graph,
+                    published.series,
+                    &(0..900u64)
+                        .map(|i| (i * 1000, Reading::Sample(1.0)))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        })
+        .unwrap();
+    let revision = published.session.current_revision();
+    let slot = published.graph.ids().slots[0];
+    let result = published.session.transaction(|ui| {
+        let _ = published.profile.transaction(ui, |m| {
+            let _ = m.apply(Operation::ModelInsert {
+                id: slot,
+                index: 900,
+                items: vec![srui_semantic_tree::ModelItem::with_value(
+                    900_000u64,
+                    Value::Float64(1.0),
+                )],
+            });
+            Ok(())
+        });
+        Ok(())
+    });
+    let error = result.expect_err("a T6 breach never commits");
+    assert!(
+        error.to_string().contains("metrics_profile_violation:T6"),
+        "{error}"
+    );
+    assert_eq!(published.session.current_revision(), revision);
+    assert_eq!(published.server_samples().len(), 900);
+}
+
+#[test]
+fn raw_model_creation_or_graph_property_writes_before_the_closure_are_refused() {
+    let published = Published::new("metrics-raw-kinds");
+    let ns = published.ns();
+    let raw: [Operation; 2] = [
+        Operation::create_model(ModelId::new(900), ns.ty(4), 0),
+        Operation::set_property(
+            published.graph.node(),
+            ns.prop(12),
+            Value::UnsignedInt(EPOCH + 1),
+        ),
+    ];
+    for op in raw {
+        let revision = published.session.current_revision();
+        let result = published.session.transaction(|ui| {
+            ui.apply_op(&op)?;
+            published.profile.transaction(ui, |_| Ok(()))
+        });
+        let error = result.expect_err("raw profile operation refused");
+        assert!(
+            error
+                .to_string()
+                .contains("must be written through MetricsTxn"),
+            "{op:?}: {error}"
+        );
+        assert_eq!(published.session.current_revision(), revision);
+    }
+}

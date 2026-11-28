@@ -26,7 +26,7 @@ use srui_semantic_tree::{
 };
 
 use super::format::{format_clock, format_value, gap_cell, series_cell};
-use super::validate::{check_domain, parse_axis, SessionLedger, TransactionCheck};
+use super::validate::{check_domain, parse_axis, CheckError, SessionLedger, TransactionCheck};
 use super::{
     props as p, types as t, GapReason, MetricState, MetricsNamespace, MetricsViolation, Rule,
     SampleKind, SeriesAxis, Unit, FALLBACK_COLUMNS, FALLBACK_DESCRIPTION, MAX_ABS_VALUE,
@@ -298,7 +298,8 @@ impl MetricsProfile {
         self.ns
     }
 
-    /// A copy of the session-lifetime ledger.
+    /// A copy of the session-lifetime ledger as of the last accepted profile transaction. Inside a
+    /// [`MetricsProfile::transaction`] closure, [`MetricsTxn::ledger`] gives the working copy.
     pub fn ledger(&self) -> SessionLedger {
         self.ledger
             .lock()
@@ -308,40 +309,48 @@ impl MetricsProfile {
 
     /// Runs `f` inside a session transaction's staged replica with every profile operation checked,
     /// then the transaction-end rules (spec 10.3). A refusal fails the session transaction, so
-    /// nothing is journaled or broadcast (spec 10.2, §12.1). It fails closed: the refusal is also
-    /// recorded on `ui`, so a closure that swallows the returned error still cannot commit.
+    /// nothing is journaled or broadcast (spec 10.2, §12.1).
     ///
-    /// Profile content must be written only through [`MetricsTxn`]. A session transaction that
-    /// already applied a profile operation to `ui` before this call (a raw operation that never
-    /// passed the check) is refused the same way. Not covered, and closed only by a session-level
-    /// commit check (PX-072 completion note, proposed PX-072-G01): profile operations applied to
-    /// `ui` after this returns, and pre-built transactions passed to sessiond's
-    /// `Session::commit_transaction`.
+    /// It fails closed at every level: any error returned by [`MetricsTxn::apply`] or by a
+    /// [`MetricsTxn`] writer method is latched in the check and recorded on `ui`, so a closure that
+    /// swallows it and returns `Ok` still gets this call refused, and the session transaction's
+    /// settlement refuses the commit (`UiTransaction::settle_promoted_selections`, run by sessiond's
+    /// `Session::transaction`/`transaction_with_result` and the SDK's `Session::transaction`/
+    /// `transaction_custom`). Use [`MetricsTxn::classify`] to test a read without that effect.
     ///
-    /// The ledger advances when the check passes. A session commit that fails afterwards leaves
-    /// series ids and graph creations counted that never committed; that is conservative (an id is
-    /// never reused, a graph is never under-counted), never permissive.
+    /// Several calls in one session transaction are fine (several panels per commit, spec 5.1);
+    /// each must leave the profile valid, since each runs the transaction-end rules. Profile
+    /// content must be written only through [`MetricsTxn`]: a call refuses, fail-closed, when the
+    /// session transaction applied a profile operation to `ui` since the previous checked call
+    /// (or since it began). Not covered, and closed only by a session-level commit check (PX-072
+    /// completion note, proposed PX-072-G01): a session transaction that writes profile operations
+    /// and never calls this; profile operations applied after the last call returns; and
+    /// pre-built transactions passed to sessiond's `Session::commit_transaction`.
+    ///
+    /// The ledger is not locked while `f` runs. The ledger advances when the check passes; it is
+    /// refused, fail-closed, if another transaction advanced it meanwhile (one `MetricsProfile`
+    /// serves one session, whose commits are serialized). A session commit that fails afterwards
+    /// leaves series ids and graph creations counted that never committed; that is conservative
+    /// (an id is never reused, a graph is never under-counted), never permissive.
     pub fn transaction<T, F>(&self, ui: &mut UiTransaction, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&mut MetricsTxn<'_>) -> Result<T, StoreError>,
     {
-        let mut ledger = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(index) = ui
-            .operations()
+        let watermark = ui.metrics_checked_ops();
+        if let Some(index) = ui.operations()[watermark..]
             .iter()
             .position(|op| touches_profile(ui, self.ns, op))
         {
             let error = StoreError::OperationError(format!(
-                "metrics profile content must be written through MetricsTxn: operation {index} of \
-                 this session transaction touched the profile outside the check"
+                "metrics profile content must be written through MetricsTxn: operation {} of \
+                 this session transaction touched the profile outside the check",
+                watermark + index
             ));
             ui.fail_closed(error.clone());
             return Err(error);
         }
-        let check = TransactionCheck::begin(ui, self.ns, &ledger);
+        let base = self.ledger();
+        let check = TransactionCheck::begin(ui, self.ns, &base);
         let mut txn = MetricsTxn {
             ui,
             check,
@@ -355,9 +364,24 @@ impl MetricsProfile {
                 .map(|next| (value, next))
                 .map_err(StoreError::from)
         });
+        let result = result.and_then(|(value, next)| {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *ledger != base {
+                return Err(StoreError::OperationError(
+                    "metrics profile ledger changed during this transaction: one MetricsProfile \
+                     serves one session"
+                        .to_string(),
+                ));
+            }
+            *ledger = next;
+            Ok(value)
+        });
         match result {
-            Ok((value, next)) => {
-                *ledger = next;
+            Ok(value) => {
+                ui.set_metrics_checked_ops(ui.operations().len());
                 Ok(value)
             }
             Err(error) => {
@@ -366,7 +390,6 @@ impl MetricsProfile {
             }
         }
     }
-
     /// What [`MetricsTxn::record`] would do with this read against a committed store, without a
     /// transaction: a sampler opens a session transaction only for a read that appends, so a
     /// repeated read costs no commit and no frame.
@@ -415,9 +438,38 @@ impl MetricsTxn<'_> {
         self.ui.op_count()
     }
 
-    /// Applies one operation through the profile check.
+    /// Applies one operation through the profile check. Any refusal fails the transaction closed
+    /// (see [`MetricsProfile::transaction`]).
     pub fn apply(&mut self, op: Operation) -> Result<(), StoreError> {
-        self.check.apply(self.ui, &op).map_err(StoreError::from)
+        let result = self.check.apply(self.ui, &op).map_err(StoreError::from);
+        self.latched(result)
+    }
+
+    /// The working ledger, including this transaction's operations so far.
+    pub fn ledger(&self) -> &SessionLedger {
+        self.check.ledger()
+    }
+
+    /// What [`Self::record`] would do with this read against the staged replica, without emitting
+    /// anything or failing the transaction: test a read before recording it.
+    pub fn classify(
+        &self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+        offset_ms: u64,
+        reading: Reading,
+    ) -> Result<Recorded, StoreError> {
+        classify(self.ui, self.ns, graph, series, offset_ms, reading).map(|c| c.recorded)
+    }
+
+    /// Latches any error: the check refuses at `finish` and `ui` refuses at settlement, so a
+    /// swallowed error (and any operations a writer staged before it) can never commit.
+    fn latched<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
+        if let Err(error) = &result {
+            self.check.latch(CheckError::Generic(error.clone()));
+            self.ui.fail_closed(error.clone());
+        }
+        result
     }
 
     // -----------------------------------------------------------------------------------------
@@ -426,6 +478,11 @@ impl MetricsTxn<'_> {
 
     /// Creates a graph with its `SeriesSet`, its 18 slots, and its fallback `Table` (spec 4.3).
     pub fn create_graph(&mut self, spec: GraphSpec) -> Result<SeriesGraph, StoreError> {
+        let result = self.create_graph_inner(spec);
+        self.latched(result)
+    }
+
+    fn create_graph_inner(&mut self, spec: GraphSpec) -> Result<SeriesGraph, StoreError> {
         let ns = self.ns;
         let ids = spec.ids.clone();
         self.apply(Operation::create_model(
@@ -521,6 +578,15 @@ impl MetricsTxn<'_> {
         graph: &SeriesGraph,
         text: impl Into<String>,
     ) -> Result<(), StoreError> {
+        let result = self.set_value_description_inner(graph, text);
+        self.latched(result)
+    }
+
+    fn set_value_description_inner(
+        &mut self,
+        graph: &SeriesGraph,
+        text: impl Into<String>,
+    ) -> Result<(), StoreError> {
         self.apply(Operation::set_property(
             graph.ids.node,
             PropertyRef::VALUE_DESCRIPTION,
@@ -530,6 +596,15 @@ impl MetricsTxn<'_> {
 
     /// Adds a series at the end of the legend, bound to a free slot (spec 4.3, D1, D4).
     pub fn add_series(
+        &mut self,
+        graph: &SeriesGraph,
+        spec: SeriesSpec,
+    ) -> Result<SeriesId, StoreError> {
+        let result = self.add_series_inner(graph, spec);
+        self.latched(result)
+    }
+
+    fn add_series_inner(
         &mut self,
         graph: &SeriesGraph,
         spec: SeriesSpec,
@@ -587,6 +662,15 @@ impl MetricsTxn<'_> {
         graph: &SeriesGraph,
         series: SeriesId,
     ) -> Result<(), StoreError> {
+        let result = self.remove_series_inner(graph, series);
+        self.latched(result)
+    }
+
+    fn remove_series_inner(
+        &mut self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+    ) -> Result<(), StoreError> {
         let descriptors = self.descriptors(graph)?;
         let position = Self::position(&descriptors, series)?;
         let slot = descriptors[position].slot;
@@ -603,6 +687,27 @@ impl MetricsTxn<'_> {
         self.delete_range(graph.ids.fallback_model, block_start, rows)
     }
 
+    /// Removes a graph: its fallback rows, its descriptors and samples, then the graph node and its
+    /// fallback `Table`, in one transaction (S3: no profile model it owned may keep items). Its 20
+    /// models stay in the store (the wire has no model deletion, spec 4.3) and the writer never
+    /// reuses them; the graph still counts toward the 16 a session may create (S4).
+    pub fn remove_graph(&mut self, graph: &SeriesGraph) -> Result<(), StoreError> {
+        let result = self.remove_graph_inner(graph);
+        self.latched(result)
+    }
+
+    fn remove_graph_inner(&mut self, graph: &SeriesGraph) -> Result<(), StoreError> {
+        let descriptors = self.descriptors(graph)?;
+        let rows = self.item_count(graph.ids.fallback_model)?;
+        self.delete_range(graph.ids.fallback_model, 0, rows)?;
+        self.delete_range(graph.ids.series_set, 0, descriptors.len() as u64)?;
+        for slot in graph.ids.slots {
+            let samples = self.item_count(slot)?;
+            self.delete_range(slot, 0, samples)?;
+        }
+        self.apply(Operation::delete_node(graph.ids.node))
+    }
+
     /// Appends one read of `series` taken at `offset_ms` on the graph's monotonic timeline
     /// (the source timestamp, spec 5.1), evicting first to keep exact retention (T6), and keeps the
     /// fallback rows equal to the newest 60 items (F2, F4).
@@ -612,6 +717,17 @@ impl MetricsTxn<'_> {
     /// value at a held offset, an offset that goes backwards, or a value its axis does not admit is
     /// refused before any operation is emitted.
     pub fn record(
+        &mut self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+        offset_ms: u64,
+        reading: Reading,
+    ) -> Result<Recorded, StoreError> {
+        let result = self.record_inner(graph, series, offset_ms, reading);
+        self.latched(result)
+    }
+
+    fn record_inner(
         &mut self,
         graph: &SeriesGraph,
         series: SeriesId,
@@ -692,6 +808,16 @@ impl MetricsTxn<'_> {
         series: SeriesId,
         now_offset_ms: u64,
     ) -> Result<bool, StoreError> {
+        let result = self.mark_stale_if_due_inner(graph, series, now_offset_ms);
+        self.latched(result)
+    }
+
+    fn mark_stale_if_due_inner(
+        &mut self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+        now_offset_ms: u64,
+    ) -> Result<bool, StoreError> {
         let descriptors = self.descriptors(graph)?;
         let descriptor = descriptors[Self::position(&descriptors, series)?].clone();
         let held = self.held(descriptor.slot)?;
@@ -726,6 +852,16 @@ impl MetricsTxn<'_> {
     /// Rebuilds a series' contents (for example after the collector restarts) by delete-then-insert
     /// in this transaction: never a shrinking or emptying `MODEL_RESET_RANGE` (spec 5.3, F2).
     pub fn replace_series(
+        &mut self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+        readings: &[(u64, Reading)],
+    ) -> Result<(), StoreError> {
+        let result = self.replace_series_inner(graph, series, readings);
+        self.latched(result)
+    }
+
+    fn replace_series_inner(
         &mut self,
         graph: &SeriesGraph,
         series: SeriesId,
@@ -782,6 +918,17 @@ impl MetricsTxn<'_> {
         value_description: &str,
         fallback_text: &str,
     ) -> Result<(), StoreError> {
+        let result = self.create_gauge_inner(spec, reading, value_description, fallback_text);
+        self.latched(result)
+    }
+
+    fn create_gauge_inner(
+        &mut self,
+        spec: &GaugeSpec,
+        reading: GaugeReading,
+        value_description: &str,
+        fallback_text: &str,
+    ) -> Result<(), StoreError> {
         let ns = self.ns;
         let mut properties = vec![
             (PropertyRef::LABEL, Value::from(spec.label.as_str())),
@@ -829,6 +976,17 @@ impl MetricsTxn<'_> {
 
     /// Publishes a gauge's new figure, summary and fallback sentence (spec 6, U1).
     pub fn update_gauge(
+        &mut self,
+        spec: &GaugeSpec,
+        reading: GaugeReading,
+        value_description: &str,
+        fallback_text: &str,
+    ) -> Result<(), StoreError> {
+        let result = self.update_gauge_inner(spec, reading, value_description, fallback_text);
+        self.latched(result)
+    }
+
+    fn update_gauge_inner(
         &mut self,
         spec: &GaugeSpec,
         reading: GaugeReading,

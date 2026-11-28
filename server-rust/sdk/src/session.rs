@@ -165,6 +165,9 @@ pub struct UiTransaction {
     /// extension check such as [`crate::metrics::MetricsProfile::transaction`] sets it, and the
     /// commit path's settlement returns it ([`UiTransaction::settle_promoted_selections`]).
     failed: Option<StoreError>,
+    /// How many of [`Self::operations`] passed [`crate::metrics::MetricsProfile::transaction`]'s
+    /// check, so a later checked call in the same transaction accepts them.
+    metrics_checked_ops: usize,
 }
 
 impl UiTransaction {
@@ -178,7 +181,16 @@ impl UiTransaction {
             promotions: PromotionTracker::default(),
             touched_models: BTreeSet::new(),
             failed: None,
+            metrics_checked_ops: 0,
         }
+    }
+
+    pub(crate) fn metrics_checked_ops(&self) -> usize {
+        self.metrics_checked_ops
+    }
+
+    pub(crate) fn set_metrics_checked_ops(&mut self, count: usize) {
+        self.metrics_checked_ops = count;
     }
 
     /// Makes the transaction fail closed: every later settlement, which every SDK and sessiond

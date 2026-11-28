@@ -307,6 +307,10 @@ pub struct TransactionCheck {
     /// Items written to each `SampleSeries` in this transaction since the slot last lost or
     /// changed a binding (D4: anything else is old).
     fresh: HashMap<ModelId, HashSet<ItemId>>,
+    /// The first refusal. Once set, every later [`Self::apply`] and [`Self::finish`] returns it,
+    /// so a caller that swallows a refusal (including one raised after the operation was staged:
+    /// T6 and D1 counts, the ledger limit) can never get the transaction accepted.
+    failed: Option<CheckError>,
 }
 
 /// Most intervals a [`SessionLedger`] keeps (D1 history). Writer-assigned series ids are
@@ -326,6 +330,7 @@ impl TransactionCheck {
             binding_now: binding_before.clone(),
             binding_before,
             fresh: HashMap::new(),
+            failed: None,
         }
     }
 
@@ -340,7 +345,35 @@ impl TransactionCheck {
     }
 
     /// Applies one operation: profile operation rules, generic apply, profile counts (10.3 step 1).
+    ///
+    /// A refusal is latched: this and every later call, and [`Self::finish`], return it.
     pub fn apply<R: Replica + ?Sized>(
+        &mut self,
+        replica: &mut R,
+        op: &Operation,
+    ) -> Result<(), CheckError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = self.apply_unlatched(replica, op);
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
+        }
+        result
+    }
+
+    /// Latches a refusal raised outside [`Self::apply`] (for example by a writer between its
+    /// operations); the first latched refusal wins.
+    pub fn latch(&mut self, error: CheckError) {
+        self.failed.get_or_insert(error);
+    }
+
+    /// The latched refusal, if any.
+    pub fn failed(&self) -> Option<&CheckError> {
+        self.failed.as_ref()
+    }
+
+    fn apply_unlatched<R: Replica + ?Sized>(
         &mut self,
         replica: &mut R,
         op: &Operation,
@@ -369,8 +402,12 @@ impl TransactionCheck {
         self.binding_now = now;
     }
 
-    /// Runs the transaction-end rules (10.3 steps 2 and 3) and returns the ledger to keep.
+    /// Runs the transaction-end rules (10.3 steps 2 and 3) and returns the ledger to keep. A
+    /// latched refusal is returned instead.
     pub fn finish(self, store: &SemanticStore) -> Result<SessionLedger, CheckError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
         End {
             ns: self.ns,
             store,
@@ -538,16 +575,17 @@ impl TransactionCheck {
         let model = store
             .get_model(id)
             .expect("caller checked the model exists");
-        let immutable = [
-            p::SERIES_KEY,
-            p::SERIES_AXIS,
-            p::SAMPLES_MODEL,
-            p::SAMPLE_KIND,
-            p::SUBJECT_KEY,
-            p::UNIT,
-        ];
+        let mutable = [
+            p::SERIES_LABEL,
+            p::SUBJECT_LABEL,
+            p::DENOMINATOR,
+            p::INTERVAL_MS,
+        ]
+        .map(|local| self.ns.prop(local));
         match op {
             Operation::ModelUpdate { index, items, .. } => {
+                // D3: an update keeps the series id and the item value and changes, adds or
+                // removes only series_label, subject_label, denominator and interval_ms.
                 for (offset, item) in items.iter().enumerate() {
                     let old = match index {
                         Some(base) => model.get_item_by_index(base + offset as u64),
@@ -559,11 +597,22 @@ impl TransactionCheck {
                     if item.item_id != old.item_id {
                         return fail(Rule::D3, "a descriptor update keeps its series id");
                     }
-                    for local in immutable {
-                        let prop = self.ns.prop(local);
-                        if old.get_property(prop) != item.get_property(prop) {
-                            return fail(Rule::D3, format!("{prop} is immutable for a series"));
-                        }
+                    if item.value != old.value {
+                        return fail(Rule::D3, "a descriptor update keeps its item value");
+                    }
+                    let mut changed: Vec<&PropertyRef> = old
+                        .properties
+                        .keys()
+                        .chain(item.properties.keys())
+                        .filter(|prop| !mutable.contains(prop))
+                        .filter(|prop| old.get_property(**prop) != item.get_property(**prop))
+                        .collect();
+                    changed.sort();
+                    if let Some(prop) = changed.first() {
+                        return fail(
+                            Rule::D3,
+                            format!("{prop} cannot change in a descriptor update"),
+                        );
                     }
                 }
                 Ok(())

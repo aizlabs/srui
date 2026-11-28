@@ -1767,3 +1767,525 @@ fn a_refused_profile_transaction_fails_the_session_transaction_closed() {
         "{error}"
     );
 }
+
+// =============================================================================================
+// Verification round 2 regressions (probes P2-P4, P8; mutants V6-V9, V11, V12)
+// =============================================================================================
+
+fn with_prop(mut item: ModelItem, local: u32, value: Option<Value>) -> ModelItem {
+    match value {
+        Some(value) => item.set_property(ns().prop(local), value),
+        None => {
+            item.clear_property(ns().prop(local));
+        }
+    }
+    item
+}
+
+/// D3 at the operation (spec 10.1, 10.3 step 1.1): a descriptor update keeps the series id and the
+/// item value and changes, adds or removes only series_label, subject_label, denominator and
+/// interval_ms (probe P2; mutant V6).
+#[test]
+fn a_descriptor_update_changes_only_the_four_mutable_properties() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ledger = SessionLedger::default();
+    let current = store
+        .get_model(ModelId::new(100))
+        .unwrap()
+        .get_item_by_index(0)
+        .unwrap()
+        .clone();
+    let update = |item: ModelItem| {
+        vec![Operation::ModelUpdate {
+            id: ModelId::new(100),
+            index: Some(0),
+            items: vec![item],
+        }]
+    };
+    let mut new_id = current.clone();
+    new_id.item_id = ItemId::new(77);
+    let mut new_value = current.clone();
+    new_value.value = Value::from("not null");
+    let cases = [
+        (new_id, Some(Rule::D3), "series id"),
+        (new_value, Some(Rule::D3), "item value"),
+        (
+            with_prop(current.clone(), 1, Some(Value::from("bytes"))),
+            Some(Rule::D3),
+            "unit",
+        ),
+        (
+            with_prop(current.clone(), 17, Some(Value::from("host/cpu/other"))),
+            Some(Rule::D3),
+            "series_key",
+        ),
+        (
+            with_prop(current.clone(), 19, Some(Value::from("secondary"))),
+            Some(Rule::D3),
+            "series_axis",
+        ),
+        (
+            with_prop(current.clone(), 20, Some(Value::UnsignedInt(102))),
+            Some(Rule::D3),
+            "samples_model",
+        ),
+        (
+            with_prop(current.clone(), 21, Some(Value::from("instant"))),
+            Some(Rule::D3),
+            "sample_kind",
+        ),
+        (
+            with_prop(current.clone(), 10, Some(Value::from("disk:x"))),
+            Some(Rule::D3),
+            "subject_key",
+        ),
+        (
+            with_prop(current.clone(), 21, None),
+            Some(Rule::D3),
+            "sample_kind removed",
+        ),
+        (
+            with_prop(current.clone(), 13, Some(Value::UnsignedInt(60_000))),
+            Some(Rule::D3),
+            "window_ms added",
+        ),
+        (
+            with_prop(current.clone(), 18, Some(Value::from("CPU load"))),
+            None,
+            "series_label",
+        ),
+        (
+            with_prop(current.clone(), 11, Some(Value::from("this host"))),
+            None,
+            "subject_label",
+        ),
+        (
+            with_prop(current.clone(), 7, None),
+            None,
+            "denominator removed",
+        ),
+        (
+            with_prop(current.clone(), 9, Some(Value::UnsignedInt(2000))),
+            None,
+            "interval_ms",
+        ),
+    ];
+    for (item, want, what) in cases {
+        assert_eq!(rule_of(&store, &ledger, update(item)), want, "{what}");
+    }
+}
+
+/// Where a wrong value kind is reported (spec 10.3 placement, completion note): a descriptor's
+/// interval_ms is D1, its unit and series_axis are D2 (probe P3); an AxisSpec record of another
+/// record type is G2 and sample_models elements that are not uint64 are S3 (probe P4).
+#[test]
+fn value_kinds_inside_descriptors_records_and_lists_keep_their_carriers_rules() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ledger = SessionLedger::default();
+    let insert = |item: ModelItem| {
+        vec![Operation::ModelInsert {
+            id: ModelId::new(100),
+            index: 1,
+            items: vec![item],
+        }]
+    };
+    let base = cpu_descriptor(9, 102, "percent");
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            insert(with_prop(base.clone(), 9, Some(Value::from("1000"))))
+        ),
+        Some(Rule::D1)
+    );
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            insert(with_prop(base.clone(), 1, Some(Value::UnsignedInt(1))))
+        ),
+        Some(Rule::D2)
+    );
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            insert(with_prop(base, 19, Some(Value::UnsignedInt(1))))
+        ),
+        Some(Rule::D2)
+    );
+    let wrong_record = Value::Record(SmallRecord::new(ns().ty(3), vec![]));
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            vec![Operation::set_property(
+                NodeId::new(10),
+                ns().prop(14),
+                wrong_record
+            )]
+        ),
+        Some(Rule::G2)
+    );
+    let mut ops = operations(
+        &load("05-window-bounds.json")["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "sixteenth-graph-in-a-session")
+            .unwrap()["ops"],
+    );
+    let graph_at = ops
+        .iter()
+        .position(
+            |op| matches!(op, Operation::CreateNode { node_type, .. } if *node_type == ns().ty(2)),
+        )
+        .unwrap();
+    ops.truncate(graph_at + 2);
+    if let Operation::CreateNode { properties, .. } = &mut ops[graph_at] {
+        for (prop, value) in properties.iter_mut() {
+            if *prop == ns().prop(16) {
+                if let Value::List(slots) = value {
+                    for slot in slots.iter_mut() {
+                        *slot = Value::from("101");
+                    }
+                }
+            }
+        }
+    }
+    let (store05, _) = fixture_state("05-window-bounds.json");
+    assert_eq!(rule_of(&store05, &ledger, ops), Some(Rule::S3));
+}
+
+/// S3: model_ref, epoch_unix_ms and sample_models of a graph cannot be set again, even to the same
+/// value (mutant V7).
+#[test]
+fn graph_references_are_immutable() {
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ledger = SessionLedger::default();
+    for (prop, value) in [
+        (PropertyRef::MODEL_REF, Value::UnsignedInt(100)),
+        (ns().prop(12), Value::UnsignedInt(EPOCH)),
+    ] {
+        assert_eq!(
+            rule_of(
+                &store,
+                &ledger,
+                vec![Operation::set_property(NodeId::new(10), prop, value)]
+            ),
+            Some(Rule::S3),
+            "{prop}"
+        );
+        assert_eq!(
+            rule_of(
+                &store,
+                &ledger,
+                vec![Operation::clear_property(NodeId::new(10), prop)]
+            ),
+            Some(Rule::S3),
+            "clear {prop}"
+        );
+    }
+}
+
+/// S4: at most 64 live Gauge nodes (mutant V8).
+#[test]
+fn a_session_holds_at_most_sixty_four_gauges() {
+    let (store, _) = fixture_state("04-gaps-and-staleness.json");
+    let ledger = SessionLedger::default();
+    let template = store.get_node(NodeId::new(40)).unwrap().clone();
+    let gauges = |count: u64| -> Vec<Operation> {
+        (0..count)
+            .flat_map(|i| {
+                let node = NodeId::new(1000 + 2 * i);
+                [
+                    Operation::create_node(
+                        node,
+                        template.node_type,
+                        Some(NodeId::new(1)),
+                        None,
+                        template.properties.clone(),
+                    ),
+                    Operation::create_node(
+                        NodeId::new(1001 + 2 * i),
+                        TypeRef::TEXT,
+                        Some(node),
+                        None,
+                        [(PropertyRef::TEXT, Value::from("CPU: warming up"))],
+                    ),
+                ]
+            })
+            .collect()
+    };
+    assert_eq!(rule_of(&store, &ledger, gauges(63)), None, "64 gauges");
+    assert_eq!(
+        rule_of(&store, &ledger, gauges(64)),
+        Some(Rule::S4),
+        "65 gauges"
+    );
+}
+
+/// T1 and T4 hold against the right neighbour of a fill-form reset (mutant V9).
+#[test]
+fn a_fill_is_checked_against_its_right_neighbour() {
+    let store = SemanticStore::new();
+    let ledger = SessionLedger::default();
+    let slot = ModelId::new(500);
+    let fill = |start: u64, items: Vec<ModelItem>| Operation::ModelResetRange {
+        id: slot,
+        start_index: start,
+        items,
+        total_count: Some(0),
+    };
+    let create = Operation::create_model(slot, ns().ty(4), 3);
+    let stale = || Value::UnsignedInt(GapReason::Stale.code());
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            vec![
+                create.clone(),
+                fill(2, vec![ModelItem::with_value(5000u64, Value::Float64(1.0))]),
+                fill(
+                    0,
+                    vec![
+                        ModelItem::with_value(1000u64, Value::Float64(1.0)),
+                        ModelItem::with_value(6000u64, Value::Float64(1.0)),
+                    ]
+                ),
+            ]
+        ),
+        Some(Rule::T1)
+    );
+    assert_eq!(
+        rule_of(
+            &store,
+            &ledger,
+            vec![
+                create,
+                fill(2, vec![ModelItem::with_value(5000u64, stale())]),
+                fill(
+                    0,
+                    vec![
+                        ModelItem::with_value(1000u64, Value::Float64(1.0)),
+                        ModelItem::with_value(2000u64, stale()),
+                    ]
+                ),
+            ]
+        ),
+        Some(Rule::T4)
+    );
+}
+
+/// U1: sample_unix_ms only accompanies a value (mutant V11).
+#[test]
+fn a_gauge_sample_time_needs_a_value() {
+    let (store, _) = fixture_state("04-gaps-and-staleness.json");
+    assert_eq!(
+        rule_of(
+            &store,
+            &SessionLedger::default(),
+            vec![Operation::set_property(
+                NodeId::new(40),
+                ns().prop(8),
+                Value::UnsignedInt(EPOCH)
+            )]
+        ),
+        Some(Rule::U1)
+    );
+}
+
+/// D4 bookkeeping survives later SeriesSet operations: a slot bound in this transaction keeps the
+/// samples appended after it was bound when another series is added afterwards (mutant V12), and a
+/// slot written while unbound and then bound keeps them (probe P8, the recorded interpretation).
+#[test]
+fn d4_fresh_samples_survive_unrelated_series_set_operations() {
+    let mut h = Harness::new();
+    let (graph, _) = cpu_graph(&mut h);
+    h.txn(|m| {
+        let c = m.add_series(
+            &graph,
+            series_spec("host/cpu/c", "CPU c", Unit::Percent, 1000),
+        )?;
+        m.record(&graph, c, 1000, Reading::Sample(1.0))?;
+        m.add_series(
+            &graph,
+            series_spec("host/cpu/d", "CPU d", Unit::Percent, 1000),
+        )?;
+        Ok(())
+    })
+    .expect("a later add_series keeps the new series' fresh samples");
+    h.assert_converged("d4 tracking");
+
+    let (store, _) = fixture_state("01-negotiated-cpu-graph.json");
+    let ops = vec![
+        Operation::ModelInsert {
+            id: ModelId::new(102),
+            index: 0,
+            items: vec![ModelItem::with_value(5000u64, Value::Float64(1.0))],
+        },
+        Operation::ModelInsert {
+            id: ModelId::new(100),
+            index: 1,
+            items: vec![cpu_descriptor(2, 102, "percent")],
+        },
+        Operation::ModelInsert {
+            id: ModelId::new(119),
+            index: 5,
+            items: vec![ModelItem::with_value(
+                6u64,
+                Value::List(vec!["X2".into(), "08:00:05".into(), "1.0%".into()]),
+            )],
+        },
+    ];
+    assert_eq!(rule_of(&store, &SessionLedger::default(), ops), None);
+}
+
+/// Any refusal inside a `MetricsProfile::transaction` closure fails it closed, whether it comes
+/// from `apply` after the operation was staged (T6 count, probe P7) or from a writer method; a
+/// closure that swallows it and returns Ok is still refused.
+#[test]
+fn every_swallowed_refusal_inside_the_closure_fails_closed() {
+    let mut h = Harness::new();
+    let graph = h
+        .txn(|m| m.create_graph(graph_spec("Fast", AxisSpec::signed(Unit::Count), 900_000)))
+        .unwrap();
+    let fast = h
+        .txn(|m| m.add_series(&graph, series_spec("host/fast", "Fast", Unit::Count, 50)))
+        .unwrap();
+    h.txn(|m| {
+        m.replace_series(
+            &graph,
+            fast,
+            &(0..900u64)
+                .map(|i| (i * 50, Reading::Sample(1.0)))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .unwrap();
+    let revision = h.server.revision();
+    let slot = graph.ids().slots[0];
+    // After-op refusal: a 901st sample (T6 count) applied raw and swallowed.
+    let error = h
+        .txn(|m| {
+            let refused = m.apply(Operation::ModelInsert {
+                id: slot,
+                index: 900,
+                items: vec![ModelItem::with_value(45_000u64, Value::Float64(1.0))],
+            });
+            assert!(refused
+                .unwrap_err()
+                .to_string()
+                .contains("metrics_profile_violation:T6"));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("metrics_profile_violation:T6"),
+        "{error}"
+    );
+    // Writer refusal (T3 on a signed axis is impossible; use T1) swallowed.
+    let error = h
+        .txn(|m| {
+            let _ = m.record(&graph, fast, 10, Reading::Sample(1.0));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("metrics_profile_violation:T1"),
+        "{error}"
+    );
+    // Even outside the closure the UiTransaction stays failed.
+    let mut ui = UiTransaction::new(h.server.clone_staging(), 10_000);
+    let _ = h.profile.transaction(&mut ui, |m| {
+        let _ = m.apply(Operation::ModelInsert {
+            id: slot,
+            index: 900,
+            items: vec![ModelItem::with_value(45_000u64, Value::Float64(1.0))],
+        });
+        Ok(())
+    });
+    assert!(ui.settle_promoted_selections().is_err());
+    assert_eq!(h.server.revision(), revision);
+    assert_eq!(h.samples(&graph, 0).len(), 900);
+    // `classify` tests a read without failing the transaction.
+    h.txn(|m| {
+        assert!(m.classify(&graph, fast, 10, Reading::Sample(1.0)).is_err());
+        m.record(&graph, fast, 45_000, Reading::Sample(2.0))
+    })
+    .unwrap();
+}
+
+/// A graph can be removed through the writer: its rows, descriptors and samples go with it, so
+/// later profile transactions stay valid (probe P5b's wedge needs a raw delete).
+#[test]
+fn remove_graph_leaves_no_owned_items_behind() {
+    let mut h = Harness::new();
+    let (graph, cpu) = cpu_graph(&mut h);
+    h.txn(|m| m.record(&graph, cpu, 1000, Reading::Sample(5.0)))
+        .unwrap();
+    h.txn(|m| m.remove_graph(&graph)).unwrap();
+    assert!(h.server.get_node(graph.node()).is_none());
+    assert!(h.samples(&graph, 0).is_empty());
+    let next = h
+        .txn(|m| {
+            m.create_graph(GraphSpec {
+                ids: GraphIds::sequential(NodeId::new(30), NodeId::new(31), 300),
+                ..graph_spec("Next", AxisSpec::signed(Unit::Count), 60_000)
+            })
+        })
+        .expect("the profile is still usable");
+    assert_eq!(next.node(), NodeId::new(30));
+    assert_eq!(
+        h.profile.ledger().graphs_created,
+        2,
+        "a removed graph still counts (S4)"
+    );
+    h.assert_converged("remove graph");
+}
+
+/// One `MetricsProfile` serves one session: a profile transaction whose ledger was advanced by
+/// another one meanwhile is refused instead of overwriting it.
+#[test]
+fn an_interleaved_ledger_update_is_refused() {
+    let mut h = Harness::new();
+    let (graph, _) = cpu_graph(&mut h);
+    let mut outer = UiTransaction::new(h.server.clone_staging(), 10_000);
+    let mut inner = UiTransaction::new(h.server.clone_staging(), 10_000);
+    let profile = &h.profile;
+    let result = profile.transaction(&mut outer, |m| {
+        profile
+            .transaction(&mut inner, |n| {
+                n.add_series(&graph, series_spec("host/a", "A", Unit::Percent, 1000))
+            })
+            .expect("the inner transaction advances the ledger");
+        m.add_series(&graph, series_spec("host/b", "B", Unit::Percent, 1000))
+    });
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("ledger changed"), "{error}");
+    assert!(outer.settle_promoted_selections().is_err());
+}
+
+/// A `TransactionCheck` latches its first refusal: a caller that ignores an after-operation
+/// refusal (the operation is already staged) gets it again from every later `apply` and `finish`.
+#[test]
+fn a_transaction_check_latches_its_first_refusal() {
+    let fixture = load("05-window-bounds.json");
+    let mut store = SemanticStore::new();
+    let mut ledger = SessionLedger::default();
+    for txn in fixture["setup"].as_array().unwrap() {
+        ledger = TransactionCheck::apply_all(&mut store, ns(), &ledger, &operations(&txn["ops"]))
+            .expect("setup");
+    }
+    let ops = case_ops(&fixture, "append-at-cap-without-eviction");
+    let mut check = TransactionCheck::begin(&store, ns(), &ledger);
+    let first = check.apply(&mut store, &ops[0]).unwrap_err();
+    assert_eq!(first.rule(), Some(Rule::T6));
+    assert_eq!(check.failed().and_then(CheckError::rule), Some(Rule::T6));
+    let harmless = Operation::set_property(NodeId::new(1), PropertyRef::LABEL, Value::from("x"));
+    assert_eq!(
+        check.apply(&mut store, &harmless).unwrap_err().rule(),
+        Some(Rule::T6)
+    );
+    assert_eq!(check.finish(&store).unwrap_err().rule(), Some(Rule::T6));
+}

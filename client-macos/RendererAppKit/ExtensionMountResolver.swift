@@ -25,6 +25,10 @@ public enum ExtensionMountError: Error, Equatable, Sendable, CustomStringConvert
 /// Extension node kinds resolved from `ServerWelcome.extension_namespaces` (§15, §21).
 public enum ExtensionControlKind: Equatable, Sendable {
     case terminal
+    /// `io.github.aizlabs.srui.metrics/1` `Gauge` (PX-073), registered only while negotiated (N2).
+    case metricsGauge
+    /// `io.github.aizlabs.srui.metrics/1` `SeriesGraph` (PX-073), registered only while negotiated (N2).
+    case metricsSeriesGraph
 }
 
 /// One classification shared by extension validation, native control creation, and tree mounting.

@@ -624,7 +624,7 @@ impl Session {
         let tx_wire = permit.transaction().clone();
         guard.store.commit_staging(staged, commit.new_revision());
         guard.journal.append(permit);
-        srui_sdk::admit_commit(&guard.commit_validators, base_revision);
+        guard.commit_validators.admit(base_revision);
         guard.text_edit_tracker.mark_terminal(
             &event.client_instance_id,
             request.node_id,

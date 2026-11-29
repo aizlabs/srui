@@ -25,6 +25,7 @@ type Seen = (u64, Vec<Operation>, Option<Value>);
 #[derive(Debug, Default)]
 struct Recorder {
     refuse: AtomicBool,
+    panic_on_admit: AtomicBool,
     seen: Mutex<Vec<Seen>>,
     admitted: Mutex<Vec<Revision>>,
 }
@@ -53,6 +54,9 @@ impl CommitValidator for Recorder {
 
     fn admitted(&self, base_revision: Revision) {
         self.admitted.lock().unwrap().push(base_revision);
+        if self.panic_on_admit.load(Ordering::SeqCst) {
+            panic!("validator bug in admitted");
+        }
     }
 }
 
@@ -150,6 +154,33 @@ fn an_accepting_validator_commits_what_a_session_without_one_commits() {
         assert_eq!(
             validator.admitted.lock().unwrap().as_slice(),
             [Revision::new(0), Revision::new(1)]
+        );
+    }
+}
+
+/// VER1-F1 on the SDK session: a panic in `admitted` keeps the commit, never poisons the lock, and
+/// leaves that validator refusing every later commit.
+#[test]
+fn a_panic_in_admitted_keeps_the_commit_and_never_wedges_the_session() {
+    for custom in [false, true] {
+        let validator = Arc::new(Recorder::default());
+        let session = seeded(Some(validator.clone()));
+        validator.panic_on_admit.store(true, Ordering::SeqCst);
+        commit(&session, custom).expect("the commit stands");
+        let after = dump(&session);
+        assert_eq!(after.0, Revision::new(2), "custom={custom}");
+        validator.panic_on_admit.store(false, Ordering::SeqCst);
+        match commit(&session, custom) {
+            Err(SdkError::Store(StoreError::OperationError(reason))) => assert!(
+                reason.contains("panicked while admitting an earlier commit"),
+                "custom={custom}: {reason}"
+            ),
+            other => panic!("custom={custom}: expected fail-closed, got {other:?}"),
+        }
+        assert_eq!(
+            dump(&session),
+            after,
+            "custom={custom}: readable and unchanged"
         );
     }
 }

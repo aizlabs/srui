@@ -28,7 +28,7 @@ pub mod session;
 pub mod tree_model;
 pub mod widgets;
 
-pub use commit::{admit_commit, check_commit, CommitValidator};
+pub use commit::{CommitValidator, CommitValidators};
 pub use session::*;
 pub use tree_model::{TreeModel, TreeModelError, TreeNode};
 pub use widgets::*;

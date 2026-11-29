@@ -2469,6 +2469,52 @@ fn checked_calls_in_one_transaction_share_a_working_ledger() {
     assert!(error.to_string().contains("ledger changed"), "{error}");
 }
 
+/// An admission that does not match the pending check (a profile shared between sessions, or a
+/// path that skipped the check) never installs a ledger and never panics; the ledger may then miss a
+/// commit, so every later commit that touches the profile is refused (VER1-F1).
+#[test]
+fn a_mismatched_admission_fails_closed_without_panicking() {
+    let mut h = Harness::new();
+    let (graph, series) = cpu_graph(&mut h);
+    let admitted = h.profile.ledger();
+    let mut ui = UiTransaction::new(h.server.clone_staging(), 10_000);
+    h.profile
+        .transaction(&mut ui, |m| {
+            m.add_series(&graph, series_spec("host/y", "Y", Unit::Percent, 1000))
+        })
+        .unwrap();
+    h.profile.check(&h.server, ui.operations(), &ui).unwrap();
+    h.profile.admitted(h.server.revision().next());
+    assert_eq!(
+        h.profile.ledger(),
+        admitted,
+        "a mismatched admission installs nothing"
+    );
+    let mut read = UiTransaction::new(h.server.clone_staging(), 10_000);
+    h.profile
+        .transaction(&mut read, |m| {
+            m.record(&graph, series, 1000, Reading::Sample(1.0))
+        })
+        .unwrap();
+    let error = h
+        .profile
+        .check(&h.server, read.operations(), &read)
+        .unwrap_err();
+    assert!(error.to_string().contains("lost track"), "{error}");
+    // A commit that does not touch the profile is unaffected.
+    let mut plain = UiTransaction::new(h.server.clone_staging(), 10_000);
+    plain
+        .apply_op(&Operation::set_property(
+            NodeId::new(1),
+            PropertyRef::LABEL,
+            Value::from("renamed"),
+        ))
+        .unwrap();
+    h.profile
+        .check(&h.server, plain.operations(), &plain)
+        .unwrap();
+}
+
 /// xorshift64*: deterministic, dependency-free.
 struct Rng(u64);
 

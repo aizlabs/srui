@@ -33,7 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::commit::{admit_commit, CommitValidator};
+use crate::commit::{CommitValidator, CommitValidators};
 use crate::metrics::SessionLedger;
 use crate::selection::PromotionTracker;
 use srui_resources::{PublishOutcome, ResourceEntry, ResourceError, ResourceStore};
@@ -468,7 +468,7 @@ struct SessionInner {
     resources: ResourceStore,
     handlers: HashMap<(NodeId, TypeRef), Vec<HandlerFn>>,
     /// Run on every commit after staging; empty unless the application registers one.
-    commit_validators: Vec<Arc<dyn CommitValidator>>,
+    commit_validators: CommitValidators,
 }
 
 impl std::fmt::Debug for SessionInner {
@@ -517,7 +517,7 @@ impl Session {
                 store,
                 resources: ResourceStore::new(),
                 handlers: HashMap::new(),
-                commit_validators: Vec::new(),
+                commit_validators: CommitValidators::default(),
             })),
         }
     }
@@ -660,7 +660,7 @@ impl Session {
                 ui.check_commit(&guard.store, &guard.commit_validators)?;
                 let new_rev = base_revision.next();
                 guard.store.commit_staging(ui.into_staged(), new_rev);
-                admit_commit(&guard.commit_validators, base_revision);
+                guard.commit_validators.admit(base_revision);
                 Ok(val)
             }
             Ok(Err(store_err)) => {
@@ -703,7 +703,7 @@ impl Session {
                 ui.check_commit(&guard.store, &guard.commit_validators)?;
                 let new_rev = base_revision.next();
                 guard.store.commit_staging(ui.into_staged(), new_rev);
-                admit_commit(&guard.commit_validators, base_revision);
+                guard.commit_validators.admit(base_revision);
                 Ok(val)
             }
             Ok(Err(user_err)) => {

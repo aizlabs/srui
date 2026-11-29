@@ -52,6 +52,8 @@ struct Recorder {
     name: &'static str,
     refuse: AtomicBool,
     panic: AtomicBool,
+    /// Panic in `admitted`, after the commit is journaled (VER1-F1).
+    panic_on_admit: AtomicBool,
     seen: Mutex<Vec<Seen>>,
     admitted: Mutex<Vec<Revision>>,
     /// Shared log of `(validator, event)` across several validators, to check order.
@@ -122,6 +124,9 @@ impl CommitValidator for Recorder {
         self.admitted.lock().unwrap().push(base_revision);
         if let Some(log) = &self.log {
             log.lock().unwrap().push(format!("{} admitted", self.name));
+        }
+        if self.panic_on_admit.load(Ordering::SeqCst) {
+            panic!("validator bug in admitted");
         }
     }
 }
@@ -253,7 +258,8 @@ const PATHS: [Path; 5] = [
     Path::TextEdit,
 ];
 
-/// Drives one commit on `path` (`attempt` numbers the text-edit events, starting at 1); `Err`
+/// Drives one commit on `path` (`attempt` numbers the text-edit events and picks a fresh model
+/// window, starting at 1); `Err`
 /// carries the refusal as the path reports it.
 async fn drive(session: &Session, path: Path, attempt: u64) -> Result<(), String> {
     let set_label = |ui: &mut srui_sdk::UiTransaction| {
@@ -284,7 +290,7 @@ async fn drive(session: &Session, path: Path, attempt: u64) -> Result<(), String
         }
         Path::ModelRange => {
             match session
-                .push_visible_model_range(NodeId::new(TABLE), ModelId::new(MODEL), 10, 5)
+                .push_visible_model_range(NodeId::new(TABLE), ModelId::new(MODEL), 10 * attempt, 5)
                 .await
             {
                 Ok(ModelRangeFulfillment::Committed { .. }) => Ok(()),
@@ -431,6 +437,42 @@ async fn a_panicking_validator_refuses_without_wedging_the_session() {
         drive(&session, path, 2)
             .await
             .expect("the session lock is not poisoned");
+    }
+}
+
+/// VER1-F1: a panic in `admitted` comes after the commit is journaled, so the commit stands and is
+/// still broadcast; the session lock is never poisoned. The validator's state may be stale, so it
+/// refuses every later commit (fail-closed) while the session stays readable.
+#[tokio::test]
+async fn a_panic_in_admitted_keeps_the_commit_and_never_wedges_the_session() {
+    for path in PATHS {
+        let validator = Arc::new(Recorder::default());
+        let session = session_with(Some(validator.clone()), "admit-panic");
+        validator.panic_on_admit.store(true, Ordering::SeqCst);
+        let base = session.current_revision();
+        let mut subscriber = session.subscribe_transactions(CLIENT.to_vec()).unwrap();
+
+        drive(&session, path, 1)
+            .await
+            .expect("the commit stands: it was journaled before admitted ran");
+        assert_eq!(session.current_revision(), base + 1, "{path:?}");
+        assert_eq!(delivered(&mut subscriber), 1, "{path:?}: still broadcast");
+        assert_eq!(
+            session.collect_replayed_transactions(base).unwrap().len(),
+            1,
+            "{path:?}: journaled, and the lock is not poisoned"
+        );
+
+        // Fail-closed from now on, without panicking or poisoning anything.
+        validator.panic_on_admit.store(false, Ordering::SeqCst);
+        let before = observe(&session);
+        let refusal = drive(&session, path, 2).await.expect_err("refused");
+        assert!(
+            refusal.contains("panicked while admitting an earlier commit"),
+            "{path:?}: {refusal}"
+        );
+        assert_eq!(observe(&session), before, "{path:?}: nothing changed");
+        assert_eq!(delivered(&mut subscriber), 0, "{path:?}");
     }
 }
 

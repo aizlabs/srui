@@ -11,7 +11,9 @@
 //! ID that client reports (spec 10.3). A commit that cannot change any rule's outcome (see
 //! [`touches_profile`]) is admitted without a copy. The [`SessionLedger`] the replay returns is kept
 //! pending and becomes the profile's ledger only when the session admits the commit
-//! ([`CommitValidator::admitted`]), so a refused or failed commit never advances it.
+//! ([`CommitValidator::admitted`]), so a refused or failed commit never advances it. An admission
+//! that does not match the pending check means the ledger may have missed a commit: every later
+//! commit that touches the profile is then refused (fail-closed).
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -44,6 +46,13 @@ impl CommitValidator for MetricsProfile {
         if !touches_profile(self.namespace(), before, ops, staged) {
             return Ok(());
         }
+        if self.ledger_lost.load(Ordering::SeqCst) {
+            return Err(StoreError::OperationError(
+                "metrics profile ledger lost track of an admitted commit (one MetricsProfile \
+                 serves one session), so every later commit that touches the profile is refused"
+                    .to_string(),
+            ));
+        }
         self.staging_clones.fetch_add(1, Ordering::Relaxed);
         let mut replica = before.clone_staging();
         let next =
@@ -56,12 +65,13 @@ impl CommitValidator for MetricsProfile {
         let Some((revision, next)) = lock(&self.pending).take() else {
             return; // the commit did not touch the profile: the ledger is unchanged
         };
-        debug_assert_eq!(
-            revision, base_revision,
-            "admitted without the check that accepted this commit"
-        );
         if revision == base_revision {
             *lock(&self.ledger) = next;
+        } else {
+            // Admitted without the check that accepted this commit (a profile shared between
+            // sessions, or a commit path that skipped the check): the ledger may now miss a
+            // commit, so it can no longer vouch for D1 or S4. Fail closed from here on.
+            self.ledger_lost.store(true, Ordering::SeqCst);
         }
     }
 }

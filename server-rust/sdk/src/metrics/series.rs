@@ -19,7 +19,7 @@
 //! judged by the profile's session commit check (`admission`, PX-072-G01) on every commit path.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use srui_semantic_tree::{
@@ -298,6 +298,9 @@ pub struct MetricsProfile {
     pub(super) pending: Mutex<Option<(Revision, SessionLedger)>>,
     /// Staging copies the commit check made: at most one per commit that touches the profile.
     pub(super) staging_clones: AtomicU64,
+    /// Set when an admission did not match the pending check: the ledger may miss a commit, so
+    /// every later commit that touches the profile is refused.
+    pub(super) ledger_lost: AtomicBool,
 }
 
 impl MetricsProfile {
@@ -308,6 +311,7 @@ impl MetricsProfile {
             ledger: Mutex::new(SessionLedger::default()),
             pending: Mutex::new(None),
             staging_clones: AtomicU64::new(0),
+            ledger_lost: AtomicBool::new(false),
         }
     }
 

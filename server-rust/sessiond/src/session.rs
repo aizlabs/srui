@@ -113,7 +113,7 @@ use srui_event_dedupe::{EventDeduplicator, EventOutcomeRecord, EventSequenceErro
 use srui_journal::{JournalError, TransactionJournal, DEFAULT_MAX_JOURNAL_ENTRIES};
 use srui_protocol::{Event, ServerLimits, Transaction};
 use srui_resources::{PublishOutcome, ResourceEntry, ResourceStore};
-use srui_sdk::{admit_commit, check_commit, CommitValidator, UiTransaction};
+use srui_sdk::{CommitValidator, CommitValidators, UiTransaction};
 use srui_semantic_tree::{
     AuthoritativeCommit, Event as DomainEvent, EventValidationError, NegotiationError, NodeId,
     Operation, ResourceHash, SemanticStore, ServerCapabilities, StoreError, TxnError, TypeRef,
@@ -394,7 +394,7 @@ pub(crate) struct SessionInner {
     /// stay illegal for the rest of the session's life, not just while a transport is attached.
     pub(crate) has_negotiated: bool,
     /// Run on every commit after staging and before journaling (§12.1; PX-072-G01).
-    pub(crate) commit_validators: Vec<Arc<dyn CommitValidator>>,
+    pub(crate) commit_validators: CommitValidators,
 }
 
 impl std::fmt::Debug for SessionInner {
@@ -589,7 +589,7 @@ impl Session {
             text_edit_policy: None,
             extension_namespaces: vec![terminal::standard_namespace_mapping()],
             has_negotiated: false,
-            commit_validators: config.commit_validators,
+            commit_validators: CommitValidators::new(config.commit_validators),
         };
 
         Self {
@@ -976,7 +976,7 @@ impl Session {
                 let transaction = permit.transaction().clone();
                 guard.store.commit_staging(staged, commit.new_revision());
                 guard.journal.append(permit);
-                admit_commit(&guard.commit_validators, base_revision);
+                guard.commit_validators.admit(base_revision);
                 if deletes_nodes {
                     let SessionInner {
                         store,
@@ -1056,8 +1056,7 @@ impl Session {
                 }
             }
             // Commit validators judge the pre-built commit exactly as a staged one (PX-072-G01).
-            check_commit(
-                &guard.commit_validators,
+            guard.commit_validators.check(
                 &guard.store,
                 &commit.as_transaction().operations,
                 staged.store(),
@@ -1071,7 +1070,7 @@ impl Session {
 
             guard.store.commit_prepared(staged);
             guard.journal.append(permit);
-            admit_commit(&guard.commit_validators, commit.base_revision());
+            guard.commit_validators.admit(commit.base_revision());
             if deletes_nodes {
                 let SessionInner {
                     store,

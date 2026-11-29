@@ -312,7 +312,7 @@ fn commit_ops_locked(
     let tx_wire = permit.transaction().clone();
     guard.store.commit_staging(staged, commit.new_revision());
     guard.journal.append(permit);
-    srui_sdk::admit_commit(&guard.commit_validators, base_revision);
+    guard.commit_validators.admit(base_revision);
     session.publish_committed(&tx_wire);
     Ok(())
 }

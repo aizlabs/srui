@@ -329,8 +329,8 @@ impl MetricsProfile {
     /// profile model, or writing a property of a profile node or in the profile namespace. That
     /// includes a property write on a node a later operation deleted, whose type can no longer be
     /// shown to be standard. Not covered, and closed only by a session-level commit check (PX-072
-    /// completion note, proposed PX-072-G01): a session transaction that writes profile operations
-    /// and never calls this; profile operations applied after the last call returns; and
+    /// completion note; planned as PX-072-G01): a session transaction that writes profile
+    /// operations and never calls this; profile operations applied after the last call returns; and
     /// pre-built transactions passed to sessiond's `Session::commit_transaction`.
     ///
     /// The ledger is not locked while `f` runs. The ledger advances when the check passes; it is

@@ -232,6 +232,163 @@ struct MetricsSessionTests {
         }
     }
 
+    // MARK: Renegotiation on RESUME_OK (validator replaced or cleared, ledger seeded from the replica)
+
+    /// An applier holding `fixture`'s setup at its committed revisions, as a client's replica does
+    /// when it reconnects (applied without a validator, as the earlier session's base path).
+    private func populatedApplier(_ fixture: String) throws -> TransactionApplier {
+        let applier = TransactionApplier()
+        for ops in try MetricsFixtures.setupTransactions(try MetricsFixtures.load(fixture)) {
+            guard case .success = applier.apply(baseRevision: applier.lastAppliedRevision, operations: ops) else {
+                throw MetricsFixtureError.malformed("\(fixture) setup")
+            }
+        }
+        return applier
+    }
+
+    struct Resumed {
+        let controller: SessionController
+        let client: PipeTransport
+        let server: PipeTransport
+        let capture: MetricsClientFrameCapture
+        let failure: ManagedAtomic<SessionFailure?>
+
+        func send(_ ops: [StoreOperation], on applier: TransactionApplier) async throws {
+            let base = applier.lastAppliedRevision
+            var message = SRUIMessage()
+            message.transaction = Transaction(baseRevision: base, newRevision: base.next, operations: ops).toWire()
+            try await server.send(data: try SRUIFraming.encodeFramed(message))
+        }
+
+        func stop() async {
+            await controller.stop()
+            await capture.stop()
+            await client.close()
+            await server.close()
+        }
+    }
+
+    /// Resumes a session over `applier`'s replica; the server answers RESUME_OK advertising the
+    /// metrics profile mapped to `metricsNamespace`, or not advertising it at all.
+    private func resume(applier: TransactionApplier, metricsNamespace: UInt32?) async throws -> Resumed {
+        let (clientTransport, serverTransport) = await PipeTransport.createPair()
+        let controller = SessionController(
+            transport: clientTransport, applier: applier, sessionId: "metrics-resume", clientCapabilities: Self.offeringV1
+        )
+        let failure = ManagedAtomic<SessionFailure?>(nil)
+        controller.onFailure = { failure.store($0) }
+        let capture = MetricsClientFrameCapture()
+        await capture.start(draining: serverTransport)
+        try await controller.start()
+        try await AsyncTestSupport.eventuallyAsync(timeout: .roundTrip, description: "CLIENT_RESUME") {
+            await capture.messages.contains { if case .clientResume = $0.msg { return true }; return false }
+        }
+        var resumeOk = SRUIServerResumeOk()
+        resumeOk.sessionID = "metrics-resume"
+        resumeOk.requiredProfiles = ["org.srui.standard-widgets/1"]
+        if let metricsNamespace {
+            resumeOk.optionalProfiles = [MetricsProfile.uri]
+            var mapping = Srui_Protocol_ExtensionNamespaceMapping()
+            mapping.extensionUri = MetricsProfile.uri
+            mapping.namespaceID = metricsNamespace
+            resumeOk.extensionNamespaces = [mapping]
+        }
+        var message = SRUIMessage()
+        message.serverResumeOk = resumeOk
+        try await serverTransport.send(data: try SRUIFraming.encodeFramed(message))
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "resume handshake") {
+            controller.isHandshakeComplete
+        }
+        return Resumed(controller: controller, client: clientTransport, server: serverTransport, capture: capture, failure: failure)
+    }
+
+    @Test("Renegotiation replaces or clears the validator: no stale namespace ever refuses content")
+    func renegotiationReplacesOrClearsTheValidator() async throws {
+        // Namespace 2 held the metrics profile in an earlier negotiation on this shared applier.
+        // The resumed session maps nothing (or maps the profile to 7), so a node of type (2, 1)
+        // is an unknown extension with a fallback child, which every client accepts.
+        let unknownExtension: [StoreOperation] = [
+            StoreOperation.createNode(id: NodeId(500), nodeType: TypeRef(namespaceID: 2, localID: 1), parentID: NodeId(1), childIndex: nil, properties: [Property]()),
+            StoreOperation.createNode(id: NodeId(501), nodeType: .text, parentID: NodeId(500), childIndex: nil,
+                                      properties: [Property(property: .text, value: .string("fallback"))]),
+        ]
+        for remapped in [Optional<UInt32>.none, 7] {
+            let applier = try populatedApplier("01-negotiated-cpu-graph.json")
+            let stale = MetricsStagingValidator(namespace: MetricsFixtures.namespace, seededFrom: applier.store)
+            applier.stagingValidator = stale
+            let session = try await resume(applier: applier, metricsNamespace: remapped)
+            if let remapped {
+                let current = try #require(applier.stagingValidator as? MetricsStagingValidator)
+                #expect(current !== stale)
+                #expect(current.namespace.id == remapped, "the validator follows the session's mapping")
+            } else {
+                #expect(applier.stagingValidator == nil, "a session without the profile runs no validator")
+            }
+            let target = applier.lastAppliedRevision.next
+            try await session.send(unknownExtension, on: applier)
+            try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "unknown extension applied") {
+                applier.lastAppliedRevision == target || session.controller.isDiverged
+            }
+            #expect(!session.controller.isDiverged, "no false failure: \(String(describing: session.failure.load()))")
+            #expect(applier.lastAppliedRevision == target)
+            await session.stop()
+        }
+    }
+
+    @Test("After RESUME_OK the ledger starts from the held replica: series-id reuse (D1) and a 17th graph (S4) are refused")
+    func resumedLedgerIsSeededFromTheReplica() async throws {
+        // D1: fixture 01's replica holds series 1. Removing it is accepted; re-adding id 1 is reuse.
+        let applier = try populatedApplier("01-negotiated-cpu-graph.json")
+        let session = try await resume(applier: applier, metricsNamespace: MetricsFixtures.namespaceID)
+        let validator = try #require(applier.stagingValidator as? MetricsStagingValidator)
+        #expect(validator.ledger.graphsCreated == 1 && validator.ledger.usedSeriesIDs.contains(1))
+        let removed = applier.lastAppliedRevision.next
+        try await session.send([
+            .modelDelete(id: ModelId(100), index: 0, count: 1, itemIds: []),
+            .modelDelete(id: ModelId(101), index: 0, count: 5, itemIds: []),
+            .modelDelete(id: ModelId(119), index: 0, count: 5, itemIds: []),
+        ], on: applier)
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "series removed") {
+            applier.lastAppliedRevision == removed
+        }
+        let p = { (local: UInt32) in MetricsFixtures.namespace.property(local) }
+        let reused = ModelItem(itemID: ItemId(1), value: .null, properties: [
+            (p(17), .string("host/cpu/busy")), (p(18), .string("CPU busy")), (p(19), .string("primary")),
+            (p(20), .unsignedInt(101)), (p(21), .string("interval")), (p(9), .unsignedInt(1000)),
+            (p(10), .string("host")), (p(11), .string("host")), (p(1), .string("percent")),
+        ])
+        try await session.send([.modelInsert(id: ModelId(100), index: 0, items: [reused])], on: applier)
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "series-id reuse refused") {
+            session.controller.isDiverged && session.failure.load() != nil
+        }
+        if case .replicaDiverged(.opFailed(_, .operationError(let message)))? = session.failure.load() {
+            #expect(message.hasPrefix("metrics_profile_violation:D1"), "\(message)")
+        } else {
+            Issue.record("expected a D1 refusal, got \(String(describing: session.failure.load()))")
+        }
+        #expect(applier.lastAppliedRevision == removed)
+        await session.stop()
+
+        // S4: fixture 05's replica holds 3 graphs; its 17th-graph case creates 14 more.
+        let graphs = try populatedApplier("05-window-bounds.json")
+        let graphSession = try await resume(applier: graphs, metricsNamespace: MetricsFixtures.namespaceID)
+        let before = graphs.lastAppliedRevision
+        let seventeenth = try MetricsFixtures.operations(
+            try MetricsFixtures.caseNamed(try MetricsFixtures.load("05-window-bounds.json"), "seventeenth-graph-in-a-session")["ops"]
+        )
+        try await graphSession.send(seventeenth, on: graphs)
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "17th graph refused") {
+            graphSession.controller.isDiverged && graphSession.failure.load() != nil
+        }
+        if case .replicaDiverged(.opFailed(_, .operationError(let message)))? = graphSession.failure.load() {
+            #expect(message.hasPrefix("metrics_profile_violation:S4"), "\(message)")
+        } else {
+            Issue.record("expected an S4 refusal, got \(String(describing: graphSession.failure.load()))")
+        }
+        #expect(graphs.lastAppliedRevision == before)
+        await graphSession.stop()
+    }
+
     /// Streams ten reads of fixture 01's CPU series while the window takes `sizes` and the graph
     /// redraws at `cadence`; returns every frame each side sent after the mount.
     private func stream(sizes: [NSSize], cadence: Double) async throws -> (server: [Data], client: [Data], duringLocal: Int) {

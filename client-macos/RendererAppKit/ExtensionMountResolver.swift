@@ -64,6 +64,12 @@ public final class ExtensionMountResolver {
         extensionKinds[typeRef]
     }
 
+    /// Whether a native metrics kind is registered (PX-073). Without one no metrics view can be
+    /// mounted, because a native mount decision requires the registration.
+    public var hasMetricsKinds: Bool {
+        extensionKinds.values.contains { $0 == .metricsGauge || $0 == .metricsSeriesGraph }
+    }
+
     /// Resolves native rendering, standard fallback, or a fail-closed error exactly once.
     public func decision(
         for node: Node,

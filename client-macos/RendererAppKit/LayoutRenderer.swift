@@ -241,6 +241,10 @@ public final class LayoutRenderer {
         changedModelIDs: Set<ModelId>,
         store: SemanticStore
     ) {
+        // Sessions without the profile never mount a metrics view: skip the handle scan.
+        // lc-debt: with the profile active this scans every mounted handle per non-structural
+        // commit (type checks only); upgrade path: keep the metrics handles in a set at mount.
+        guard controlFactory.extensionMountResolver.hasMetricsKinds else { return }
         var written: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {

@@ -255,6 +255,48 @@ struct MetricsValidatorTests {
         #expect(ruleOf(store, fresh, ledger: ledger) == nil)
     }
 
+    @Test("Length and interval limits refuse exactly one past the bound (G1, U1)")
+    func limitsRefuseExactlyPastTheBound() throws {
+        let (store, _) = try MetricsFixtures.capableSetupState("07-unsupported-client-fallback.json")
+        let gauge = NodeId(40)
+        let graph = NodeId(10)
+        func set(_ node: NodeId, _ property: PropertyRef, _ value: Value) -> [StoreOperation] {
+            [.setProperty(id: node, property: property, value: value)]
+        }
+        for node in [gauge, graph] {
+            #expect(ruleOf(store, set(node, .label, .string(String(repeating: "l", count: 64)))) == nil)
+            #expect(ruleOf(store, set(node, .label, .string(String(repeating: "l", count: 65)))) == .G1)
+            #expect(ruleOf(store, set(node, .label, .string(""))) == .G1)
+            #expect(ruleOf(store, set(node, .valueDescription, .string(String(repeating: "d", count: 512)))) == nil)
+            #expect(ruleOf(store, set(node, .valueDescription, .string(String(repeating: "d", count: 513)))) == .G1)
+        }
+        let interval = ns.property(MetricsPropertyID.intervalMs)
+        #expect(ruleOf(store, set(gauge, interval, .unsignedInt(49))) == .U1)
+        #expect(ruleOf(store, set(gauge, interval, .unsignedInt(50))) == nil)
+        #expect(ruleOf(store, set(gauge, interval, .unsignedInt(300_000))) == nil)
+        #expect(ruleOf(store, set(gauge, interval, .unsignedInt(300_001))) == .U1)
+        let window = ns.property(MetricsPropertyID.windowMs)
+        #expect(ruleOf(store, set(graph, window, .unsignedInt(999))) == .G1)
+        #expect(ruleOf(store, set(graph, window, .unsignedInt(900_000))) == nil)
+        #expect(ruleOf(store, set(graph, window, .unsignedInt(900_001))) == .G1)
+    }
+
+    @Test("A repeated gap reason is refused right after a gap at offset 0 (T4)")
+    func repeatedGapAfterOffsetZero() throws {
+        let (store, _) = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json")
+        let gap = { (offset: UInt64, reason: GapReason) in ModelItem(itemID: ItemId(offset), value: .unsignedInt(reason.rawValue)) }
+        // Slot 102 is unbound: the per-operation T4 is reported before the end-of-transaction D4.
+        #expect(ruleOf(store, [.modelInsert(id: ModelId(102), index: 0, items: [gap(0, .warmingUp), gap(1000, .warmingUp)])]) == .T4)
+        #expect(ruleOf(store, [.modelInsert(id: ModelId(102), index: 0, items: [gap(0, .warmingUp), gap(1000, .stale)])]) == .D4)
+        // Fixture 01's own series starts with a warming_up gap at offset 0.
+        var emptied = store
+        _ = emptied.applyTransaction(baseRevision: store.revision, operations: [
+            .modelDelete(id: ModelId(101), index: 1, count: 4, itemIds: []),
+        ])
+        #expect(emptied.getModel(ModelId(101))?.itemCount == 1)
+        #expect(ruleOf(emptied, [.modelInsert(id: ModelId(101), index: 1, items: [gap(1000, .warmingUp)])]) == .T4)
+    }
+
     @Test("Id intervals merge and never forget")
     func idIntervalsMerge() {
         var ids = IdIntervals()

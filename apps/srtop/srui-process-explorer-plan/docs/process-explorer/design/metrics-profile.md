@@ -365,6 +365,8 @@ A transaction that breaks any rule is refused whatever the order. The order fixe
    - a `SeriesGraph`: S2, S1, G1, G2, S3 (references and ownership); then each descriptor in `SeriesSet` order, D1 then D2; then D1 (distinct Series cells); then each slot in `sample_models` order, D4, T3, T6 (age).
 3. **Last**, S4 (live gauge count), then S3 (profile models no graph owns that hold items).
 
+**Where a wrong value kind is reported** (clarification added by PX-072; no fixture outcome changes). S2's "value kinds as tabled" is the step-2 S2 check of a `Gauge` or `SeriesGraph`. It judges the top-level kind of each property on the node: string, uint64, float64, small record, list, or the standard enum token of `visibility`. A kind inside a value is judged by the rule that checks that value. An `AxisSpec` record's type and properties are judged by G2, and the elements of `sample_models` by S3. A descriptor property is judged by the check of that property: `unit` and `series_axis` by D2, every other descriptor property by D1.
+
 A base client runs only step 1.2 and the §11.1 mount rule. Every refusing fixture case but one breaks exactly one rule, so its expected ID does not depend on this order. This was checked by re-running each case with its expected rule disabled (completion note, `impl3-fixture-isolation.log`). The exception is `reset-range-cannot-shrink-a-series`: a shrinking reset necessarily also leaves the series sparse (T7), and the order reports T5. Implementations follow the order for any content that breaks several rules.
 
 ### 10.4 Implementable without AppKit

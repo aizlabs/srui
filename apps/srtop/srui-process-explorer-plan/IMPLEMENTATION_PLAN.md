@@ -2504,6 +2504,31 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-072-G01 — Refuse extension-profile rule breaks on every session commit path
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-072
+**Read:** D1 §§4 inv. 13, 12.1, 18, 20.2, 26; `docs/process-explorer/design/metrics-profile.md` sections 10.2–10.3; `docs/process-explorer/completions/PX-072.md`
+
+##### Build
+
+PX-072 enforces the `io.github.aizlabs.srui.metrics/1` rules only for content written through `MetricsProfile::transaction` (`server-rust/sdk/src/metrics/`). Three bypasses remain (PX-072 completion note): B0, a session transaction that writes profile operations and never calls the checked closure; B1, `Session::commit_transaction` with a pre-built transaction; and B4, profile operations applied after the last checked closure returns. Spec section 10.2 (`docs/process-explorer/design/metrics-profile.md`) requires the session itself to refuse such a commit before it is journaled or broadcast. Add a generic, profile-neutral commit-validator hook: `SessionConfig::commit_validators: Vec<Arc<dyn CommitValidator>>`, where `CommitValidator::check(&self, before: &SemanticStore, ops: &[Operation], staged: &SemanticStore) -> Result<(), StoreError>`. It runs after staging and before `journal.prepare` on every commit path: in sessiond, `transaction_with_result` (and so `transaction`), `commit_transaction`, the model-range commit (`model_range.rs`, `commit_ops_locked`) and the text-edit commit (`text_edit.rs`); in the SDK's local `Session`, the equivalent staging step of `transaction` and `transaction_custom`.
+Give the metrics profile a validator that replays the operations through `TransactionCheck` on a staging copy of `before`. Its `SessionLedger` advances only after the commit is admitted, so the ledger update moves out of `MetricsProfile::transaction`. Either close the pre-existing SDK behaviour that a swallowed failed operation stays recorded and commits (PX-072 verification round 4, finding V4-F4; every client then refuses the transaction), or scope it out explicitly with a recorded follow-up. A session without validators behaves exactly as before. This is a generic prerequisite approved by the user on 2026-11-29 (their answer: "a"), to be completed before any srtop graph is enabled (PX-073-G01).
+
+##### Out of scope
+
+No protocol, registry, proto, generated-file, conformance-vector or wire change, and no new message or operation. No change to the metrics profile's rules or to PX-071's specification. No Swift client change. No srtop change beyond what PX-073-G01 needs in order to register the validator.
+
+##### Verification / acceptance criteria
+
+Each new test fails with its behaviour reverted, and the mutants are recorded in the completion note. On every commit path above, a validator refusal leaves the revision, the journal (no replayable entry), the broadcast (no subscriber receives anything) and the store untouched and returns a typed error, and an accepting validator commits exactly as without one. Sessions without validators keep their current behaviour: the existing sessiond, SDK and srtop suites pass unchanged. The metrics validator refuses PX-072's B0, B1 and B4 probes with the rule IDs a capable client reports. It accepts every PX-072 golden-fixture setup and case a capable client accepts, never advances the ledger for a refused or failed commit, and costs at most one staging clone per commit that touches the registered namespace (measured). Conformance suites still pass, with manifest counts unchanged unless a vector is deliberately added.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-072-G01.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073 — Render native retained gauges and history graphs
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
@@ -2533,7 +2558,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-073-G01 — Compose the native host dashboard and process-history drill-down
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-070-G01, PX-070-G02, PX-073, PX-054, PX-055, PX-056, PX-090, PX-095
+**Dependencies:** PX-070-G01, PX-070-G02, PX-073, PX-072-G01, PX-054, PX-055, PX-056, PX-090, PX-095
 **Read:** D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090; sources BT1
 
 ##### Build

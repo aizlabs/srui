@@ -24,6 +24,8 @@ PX-070-G02 adds the generic standard `Split` container that dashboard needs. Wit
 
 PX-071 specifies the optional metrics profile the dashboard's graphs will use, before any of it is built. [The specification](docs/process-explorer/design/metrics-profile.md) names it `io.github.aizlabs.srui.metrics/1`, a project-owned name rather than `org.srui`, and the server assigns its namespace through ordinary negotiation. It defines numeric gauges and graphs of up to 18 sampled series, each series with its own identity, unit, timestamps and explicit gaps, all expressed with existing SRUI models and operations. Each graph falls back to one bounded table of recent samples for clients without the profile. Eight documentation fixtures cover the schema review. The profile needs no protocol or registry change, and no graph is enabled. Its [completion record](docs/process-explorer/completions/PX-071.md) has the evidence, including one open finding for the dashboard's 4 KiB/s traffic bound; `SRUI-PX071-001`..`005` are `in_progress` until independent verification.
 
+PX-072 implements the server side of that profile in the Rust SDK (`srui_sdk::metrics`). A session registers it as an optional extension, and registration refuses a second major or a required profile. The SDK creates graphs with fixed sample slots and records one item per actual read. A gap is an item, and retention by age and by the 900-sample cap is exact. A series is replaced by delete-then-insert, staleness is detected by the server's own timer, and the Standard Widget fallback table is published in every transaction for clients without the profile. Every profile operation passes the specification's rules, in its evaluation order, before the session commits. The eight golden fixtures run as Rust tests. A base client over the real codec mounts the fallback, a reconnect snapshot uses the fill form, resume replays the appends, and wire frames follow reads rather than any cadence. No protocol, registry, Swift or srtop file changed and no graph is enabled. Its [completion record](docs/process-explorer/completions/PX-072.md) has the evidence. PX-072-G01, a generic session commit-validator hook approved by the user on 2026-11-29, closes the remaining bypasses before PX-073-G01 enables graphs in srtop; `SRUI-PX072-001`..`005` are `in_progress` until independent verification.
+
 ## Delivery priorities
 
 1. PX-000–PX-008: real read-only monitor.
@@ -43,7 +45,7 @@ PX-035-G01 resolves advanced-action feasibility before enabling those operations
 - `EXECUTION_TIMELINE.md`: approximate effort, assumptions, and re-estimation points.
 - `TASK_INDEX.md`: priority queue and dependency catalogue.
 - `task-index.json`: structured specification, dependency graph, and execution order.
-- `tickets/`: 140 original IDs plus six suffixed tickets, each self-contained.
+- `tickets/`: 140 original IDs plus 19 suffixed tickets, each self-contained.
 - `feature-ledger.seed.json`: 48 planning families with zero verified parity claims.
 - `feature-ledger.px000.json`: ten individually scoped htop 3.5.3 entries for R0/R1 and safe termination; all remain planned until evidence is attached.
 - `feature-ledger.px001.json`: individually scoped empty-shell implementation evidence against the SRUI design; no htop parity claim.

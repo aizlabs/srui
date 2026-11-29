@@ -9,3 +9,7 @@ srui-protocol = { path = "../protocol" }
 srui-semantic-tree = { path = "../semantic-tree" }
 srui-resources = { path = "../resources" }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+prost = { workspace = true }
+serde_json = { workspace = true }

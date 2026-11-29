@@ -28,4 +28,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+prost = { workspace = true }
+serde_json = { workspace = true }
 

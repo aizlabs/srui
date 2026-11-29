@@ -3,10 +3,16 @@
 //! The registration API is deliberately optional-only: required extensions without a fallback
 //! need profile-specific lifecycle code like Terminal, while Task 31 only needs a placeholder
 //! extension whose Standard Widget subtree remains usable by a base client.
+//!
+//! The retained metrics profile `io.github.aizlabs.srui.metrics/1` (PX-071 spec 3.2 N1) is
+//! optional only and advertised in at most one major per session; [`srui_sdk::metrics::check_registration`]
+//! refuses any other registration of that profile name here, so no path can advertise it twice or
+//! as required. Every other profile name is unaffected.
 
 use std::collections::HashSet;
 
 use srui_protocol::{ExtensionNamespaceMapping, TERMINAL_PROFILE_URI};
+use srui_sdk::metrics::{check_registration, metrics_profile_v1, MetricsNamespace};
 use srui_semantic_tree::Profile;
 
 use super::{Session, SessionError};
@@ -57,6 +63,13 @@ impl Session {
                     .to_string(),
             ));
         }
+        // N1 first, so the metrics profile reports its own rule even when it is also required.
+        check_registration(
+            &profile,
+            &guard.capabilities.required,
+            &guard.capabilities.optional,
+        )
+        .map_err(|violation| SessionError::InvalidInput(violation.to_string()))?;
         if guard.capabilities.required.contains(&profile) {
             return Err(SessionError::InvalidInput(format!(
                 "profile {profile} is already required and cannot also be optional"
@@ -81,5 +94,15 @@ impl Session {
             namespace_id,
         });
         Ok(namespace_id)
+    }
+
+    /// Registers `io.github.aizlabs.srui.metrics/1` as an optional profile and returns its
+    /// session-assigned namespace (PX-071 spec 3.2 N1, §15).
+    ///
+    /// Build one [`srui_sdk::metrics::MetricsProfile`] from the result for the session's lifetime:
+    /// its ledger is what keeps series ids unique and graph creations counted.
+    pub fn register_metrics_profile(&self) -> Result<MetricsNamespace, SessionError> {
+        self.register_optional_extension_profile(metrics_profile_v1())
+            .map(MetricsNamespace::new)
     }
 }

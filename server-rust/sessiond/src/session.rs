@@ -13,6 +13,12 @@
 //! earlier promotion whose item the transaction removed is cleared in that same commit. A
 //! pre-built `commit_transaction` that would leave a dangling promotion is refused.
 //!
+//! Every commit path then runs the session's [`CommitValidator`]s on the staged commit before it
+//! is journaled (§4 inv. 13, §12.1; PX-072-G01): `transaction`/`transaction_with_result`,
+//! `commit_transaction`, the model-range commit and the text-edit commit. A refusal leaves the
+//! revision, the store, the journal and every subscriber untouched; validators learn that a
+//! commit they accepted was admitted only after it is journaled.
+//!
 //! Conforms strictly to [`async-no-lock-await`](rules/async-no-lock-await.md):
 //! internal locks are held only for fast in-memory operations and never across `.await` points.
 //! Conforms to [`async-bounded-channel`](rules/async-bounded-channel.md):
@@ -107,7 +113,7 @@ use srui_event_dedupe::{EventDeduplicator, EventOutcomeRecord, EventSequenceErro
 use srui_journal::{JournalError, TransactionJournal, DEFAULT_MAX_JOURNAL_ENTRIES};
 use srui_protocol::{Event, ServerLimits, Transaction};
 use srui_resources::{PublishOutcome, ResourceEntry, ResourceStore};
-use srui_sdk::UiTransaction;
+use srui_sdk::{admit_commit, check_commit, CommitValidator, UiTransaction};
 use srui_semantic_tree::{
     AuthoritativeCommit, Event as DomainEvent, EventValidationError, NegotiationError, NodeId,
     Operation, ResourceHash, SemanticStore, ServerCapabilities, StoreError, TxnError, TypeRef,
@@ -387,6 +393,8 @@ pub(crate) struct SessionInner {
     /// negotiated can resume without a second `ServerWelcome`, so capability-changing operations
     /// stay illegal for the rest of the session's life, not just while a transport is attached.
     pub(crate) has_negotiated: bool,
+    /// Run on every commit after staging and before journaling (§12.1; PX-072-G01).
+    pub(crate) commit_validators: Vec<Arc<dyn CommitValidator>>,
 }
 
 impl std::fmt::Debug for SessionInner {
@@ -412,6 +420,7 @@ impl std::fmt::Debug for SessionInner {
             )
             .field("text_edit_streams", &self.text_edit_tracker.len())
             .field("extension_namespaces", &self.extension_namespaces)
+            .field("commit_validators", &self.commit_validators.len())
             .finish()
     }
 }
@@ -457,6 +466,11 @@ pub struct SessionConfig {
     /// Capacity of the bounded per-connection outbound transaction queue (§20.2).
     /// Must be positive; zero is rejected at session construction, like `journal_capacity`.
     pub outbound_queue_capacity: usize,
+    /// Profile-neutral checks every commit path runs after staging and before the commit is
+    /// journaled, committed or broadcast (§4 inv. 13, §12.1; PX-072-G01). A refusal leaves the
+    /// revision, store, journal and subscribers untouched. Empty by default; more can be added
+    /// with [`Session::add_commit_validator`].
+    pub commit_validators: Vec<Arc<dyn CommitValidator>>,
 }
 impl Default for SessionConfig {
     fn default() -> Self {
@@ -464,6 +478,7 @@ impl Default for SessionConfig {
             capabilities: ServerCapabilities::standard_widgets(),
             journal_capacity: DEFAULT_MAX_JOURNAL_ENTRIES,
             outbound_queue_capacity: DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+            commit_validators: Vec::new(),
         }
     }
 }
@@ -574,6 +589,7 @@ impl Session {
             text_edit_policy: None,
             extension_namespaces: vec![terminal::standard_namespace_mapping()],
             has_negotiated: false,
+            commit_validators: config.commit_validators,
         };
 
         Self {
@@ -597,6 +613,16 @@ impl Session {
                 ..SessionConfig::default()
             },
         )
+    }
+
+    /// Registers a [`CommitValidator`] that every later commit runs after staging and before it is
+    /// journaled, committed or broadcast, on every commit path (§12.1; PX-072-G01). Same as
+    /// listing it in [`SessionConfig::commit_validators`], for a validator that needs something only
+    /// known after construction (an extension namespace). Register it before writing any content it
+    /// governs.
+    pub fn add_commit_validator(&self, validator: Arc<dyn CommitValidator>) {
+        let mut guard = lock_or_recover(&self.inner);
+        guard.commit_validators.push(validator);
     }
 
     /// Returns the session ID.
@@ -936,6 +962,8 @@ impl Session {
 
         match result {
             Ok(Ok(value)) => {
+                // Commit validators judge the staged commit before anything is journaled.
+                ui.check_commit(&guard.store, &guard.commit_validators)?;
                 let (staged, ops) = ui.into_staged_and_ops();
                 let deletes_nodes = ops
                     .iter()
@@ -948,6 +976,7 @@ impl Session {
                 let transaction = permit.transaction().clone();
                 guard.store.commit_staging(staged, commit.new_revision());
                 guard.journal.append(permit);
+                admit_commit(&guard.commit_validators, base_revision);
                 if deletes_nodes {
                     let SessionInner {
                         store,
@@ -1026,6 +1055,13 @@ impl Session {
                     return Err(SessionError::Store(StoreError::ItemNotFound(item)));
                 }
             }
+            // Commit validators judge the pre-built commit exactly as a staged one (PX-072-G01).
+            check_commit(
+                &guard.commit_validators,
+                &guard.store,
+                &commit.as_transaction().operations,
+                staged.store(),
+            )?;
             let permit = guard.journal.prepare(&commit)?;
             let tx_wire = permit.transaction().clone();
             let deletes_nodes = tx_wire
@@ -1035,6 +1071,7 @@ impl Session {
 
             guard.store.commit_prepared(staged);
             guard.journal.append(permit);
+            admit_commit(&guard.commit_validators, commit.base_revision());
             if deletes_nodes {
                 let SessionInner {
                     store,

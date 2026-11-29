@@ -16,8 +16,11 @@
 //! [`metrics`] publishes the optional retained metrics profile `io.github.aizlabs.srui.metrics/1`
 //! in a session-assigned namespace: bounded sample series with gaps, exact retention and the
 //! Standard Widget fallback, refused before commit when a profile rule breaks (§6.4, §11.1, §13,
-//! §15).
+//! §15). [`commit`] is the profile-neutral [`CommitValidator`] hook every session commit path runs
+//! after staging and before the commit is journaled or broadcast; the metrics profile is one
+//! (§4 inv. 13, §12.1).
 
+pub mod commit;
 pub mod keep_visible;
 pub mod metrics;
 pub mod selection;
@@ -25,6 +28,7 @@ pub mod session;
 pub mod tree_model;
 pub mod widgets;
 
+pub use commit::{admit_commit, check_commit, CommitValidator};
 pub use session::*;
 pub use tree_model::{TreeModel, TreeModelError, TreeNode};
 pub use widgets::*;

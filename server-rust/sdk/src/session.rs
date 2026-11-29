@@ -9,6 +9,10 @@
 //!   `descendant_count` shape of every model the transaction touched
 //!   ([`UiTransaction::check_model_trees`]), so a subtree edit is judged as a whole, exactly as a
 //!   wire commit is.
+//! - **§12.1 Commit validators** (PX-072-G01): after that settlement, every commit runs the
+//!   session's registered [`crate::commit::CommitValidator`]s on the staged commit; a refusal
+//!   discards it. A recorded operation that failed to apply fails the transaction closed even when
+//!   the closure swallowed the error, since every client would refuse it (PX-072 V4-F4).
 //!
 //! - **§29 Reference Server SDK Contract**: The application developer interacts with high-level
 //!   semantic transactions (`session.transaction(|ui| { ... })`) and event handlers (`session.on(node, EVENT, handler)`).
@@ -29,6 +33,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::commit::{admit_commit, CommitValidator};
+use crate::metrics::SessionLedger;
 use crate::selection::PromotionTracker;
 use srui_resources::{PublishOutcome, ResourceEntry, ResourceError, ResourceStore};
 use srui_semantic_tree::{
@@ -169,9 +175,17 @@ pub struct UiTransaction {
     /// check, so a later checked call in the same transaction accepts them.
     metrics_checked_ops: usize,
     /// Indices into [`Self::operations`] of operations that were recorded but failed to apply.
-    /// Bookkeeping only: nothing here changes how a transaction commits. The metrics profile's
-    /// raw-operation guard refuses a transaction holding one, since its effect cannot be judged.
+    /// The first such failure also fails the transaction closed (PX-072 V4-F4): the operation stays
+    /// recorded, so committing would journal and broadcast an operation every client refuses
+    /// (§12.1). The metrics profile's raw-operation guard reads the indices.
     unapplied_ops: Vec<usize>,
+    /// Commit validators this transaction may only commit under (see
+    /// [`UiTransaction::check_commit`]), by [`crate::commit`] identity.
+    pub(crate) required_validators: Vec<usize>,
+    /// The metrics profile's ledger across several checked calls in this transaction: the
+    /// admitted ledger the first call started from, and the working ledger after the last call.
+    /// The profile's own ledger advances only when the commit is admitted (PX-072-G01).
+    pub(crate) metrics_ledger: Option<(SessionLedger, SessionLedger)>,
 }
 
 impl UiTransaction {
@@ -187,6 +201,8 @@ impl UiTransaction {
             failed: None,
             metrics_checked_ops: 0,
             unapplied_ops: Vec::new(),
+            required_validators: Vec::new(),
+            metrics_ledger: None,
         }
     }
 
@@ -203,11 +219,14 @@ impl UiTransaction {
         &self.unapplied_ops
     }
 
-    /// Notes that the most recently recorded operation failed to apply.
+    /// Notes that the most recently recorded operation failed to apply, and fails the transaction
+    /// closed with that error, so a caller that swallows it cannot commit the recorded operation
+    /// (PX-072 V4-F4; every client would refuse the transaction, §12.1).
     fn note_applied<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
-        if result.is_err() {
+        if let Err(error) = &result {
             if let Some(last) = self.operations.len().checked_sub(1) {
                 self.unapplied_ops.push(last);
+                self.fail_closed(error.clone());
             }
         }
         result
@@ -448,6 +467,8 @@ struct SessionInner {
     store: SemanticStore,
     resources: ResourceStore,
     handlers: HashMap<(NodeId, TypeRef), Vec<HandlerFn>>,
+    /// Run on every commit after staging; empty unless the application registers one.
+    commit_validators: Vec<Arc<dyn CommitValidator>>,
 }
 
 impl std::fmt::Debug for SessionInner {
@@ -457,6 +478,7 @@ impl std::fmt::Debug for SessionInner {
             .field("store", &self.store)
             .field("resources", &self.resources)
             .field("handler_count", &self.handlers.len())
+            .field("commit_validators", &self.commit_validators.len())
             .finish()
     }
 }
@@ -495,8 +517,18 @@ impl Session {
                 store,
                 resources: ResourceStore::new(),
                 handlers: HashMap::new(),
+                commit_validators: Vec::new(),
             })),
         }
+    }
+
+    /// Registers a [`CommitValidator`] that every later commit of this session runs after staging
+    /// and before the store advances ([`crate::commit`], PX-072-G01). A refusal discards the whole
+    /// transaction, which returns it as [`SdkError::Store`]. Register before writing any content
+    /// the validator governs.
+    pub fn add_commit_validator(&self, validator: Arc<dyn CommitValidator>) {
+        let mut guard = lock_or_recover(&self.inner);
+        guard.commit_validators.push(validator);
     }
 
     /// Publishes immutable `bytes` into this in-process session resource CAS (§14).
@@ -624,8 +656,11 @@ impl Session {
 
         match result {
             Ok(Ok(val)) => {
+                // Commit validators judge the staged commit before the store advances.
+                ui.check_commit(&guard.store, &guard.commit_validators)?;
                 let new_rev = base_revision.next();
                 guard.store.commit_staging(ui.into_staged(), new_rev);
+                admit_commit(&guard.commit_validators, base_revision);
                 Ok(val)
             }
             Ok(Err(store_err)) => {
@@ -664,8 +699,11 @@ impl Session {
                 if let Err(store_err) = ui.settle_promoted_selections() {
                     return Err(SdkError::Store(store_err));
                 }
+                // Commit validators judge the staged commit before the store advances.
+                ui.check_commit(&guard.store, &guard.commit_validators)?;
                 let new_rev = base_revision.next();
                 guard.store.commit_staging(ui.into_staged(), new_rev);
+                admit_commit(&guard.commit_validators, base_revision);
                 Ok(val)
             }
             Ok(Err(user_err)) => {

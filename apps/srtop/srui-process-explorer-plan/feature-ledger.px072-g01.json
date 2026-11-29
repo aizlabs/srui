@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-072-G01",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic session commit-validator hook (D1 §§4 inv. 13, 12.1, 18, 20.2, 26; MP 10.2-10.3), approved by the user on 2026-11-29 (\"a\"): a profile-neutral CommitValidator run after staging and before journaling on every sessiond and SDK commit path, the metrics profile as one, its ledger advancing only for admitted commits, and PX-072 V4-F4 closed; no protocol, registry, proto, generated, conformance-vector, wire, Swift, srtop or metrics-rule change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "MP": "docs/process-explorer/design/metrics-profile.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX072G01-001",
+      "feature": "A profile-neutral srui_sdk::CommitValidator (check(before, ops, staged) -> Result<(), StoreError>, plus admitted(base_revision) with a no-op default) is registered through sessiond's SessionConfig::commit_validators or Session::add_commit_validator, or the SDK Session::add_commit_validator, and runs in registration order after staging and before journal.prepare on every commit path: sessiond transaction/transaction_with_result, commit_transaction, the model-range commit and the text-edit commit, and the SDK's transaction and transaction_custom; a refusal (or a panic, caught and turned into a refusal) leaves the revision, the journal, every subscriber and the store untouched and returns the validator's StoreError (SessionError::Store / SdkError::Store; a text edit settles rejected), an accepting validator commits exactly what a session without one commits, admitted is called once after the commit is journaled and never for a refused or failed commit, and a session without validators commits exactly as before",
+      "scope": "server-rust/sdk/src/commit.rs; server-rust/sdk/src/session.rs Session::transaction, transaction_custom; server-rust/sessiond/src/session.rs, session/model_range.rs, session/text_edit.rs",
+      "source_refs": [
+        "D1",
+        "MP"
+      ],
+      "owner": "PX-072-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072G01-002",
+      "feature": "A UiTransaction operation that was recorded but failed to apply fails the transaction closed with that operation's own StoreError, so a closure that swallows the error can no longer commit an operation every client would refuse (PX-072 verification round 4, finding V4-F4); this applies on every commit path that settles a UiTransaction, with or without validators",
+      "scope": "server-rust/sdk/src/session.rs UiTransaction::note_applied",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-072-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072G01-003",
+      "feature": "MetricsProfile is the session's CommitValidator for io.github.aizlabs.srui.metrics/1: a commit that touches the profile is replayed through TransactionCheck on one staging copy of the committed store, so PX-072's bypasses B0 (raw profile operations without the checked closure: a repeated gap reason T4, a raw graph delete leaving owned samples S3), B1 (a pre-built commit_transaction, T4) and B4 (profile operations after the last checked closure, T2) are refused with the rule ID a capable client reports; every PX-072 golden-fixture setup is admitted with a capable client's ledger and all 74 cases reach the capable client's outcome; the SessionLedger advances only when the commit is admitted (no longer in MetricsProfile::transaction, whose working ledger rides on the UiTransaction between checked calls), never for a refused commit or one a later validator refused; a transaction that ran MetricsProfile::transaction cannot commit on a session that does not run that profile as a validator",
+      "scope": "server-rust/sdk/src/metrics/admission.rs; series.rs MetricsProfile; server-rust/sdk/src/commit.rs UiTransaction::check_commit",
+      "source_refs": [
+        "D1",
+        "MP"
+      ],
+      "owner": "PX-072-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX072G01-004",
+      "feature": "The metrics commit check costs at most one staging copy per commit that touches the profile and none for any other commit (measured with MetricsProfile::staging_clones on every sessiond path): a commit is skipped only when no operation creates, edits, moves or deletes a profile node or model, a node inside a profile node's subtree, or a subtree holding one, writes a profile-namespace property, or points model_ref at a profile model; a differential test over 32,000 random standard and profile operation mixes on four fixture states finds no skipped commit a capable client refuses or that would change the ledger, and every replayed commit gets the capable client's exact outcome",
+      "scope": "server-rust/sdk/src/metrics/admission.rs touches_profile",
+      "source_refs": [
+        "MP"
+      ],
+      "owner": "PX-072-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-072-G01.md"
+      ]
+    }
+  ]
+}

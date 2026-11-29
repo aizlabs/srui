@@ -29,7 +29,7 @@ use srui_sdk::metrics::{
     MAX_FALLBACK_ROW_BYTES, MAX_FALLBACK_ROW_ID, MAX_FALLBACK_SAMPLES, MAX_LEDGER_INTERVALS,
     MAX_SERIES_CELL_BYTES, MAX_VALUE_CELL_BYTES, TIME_CELL_BYTES,
 };
-use srui_sdk::UiTransaction;
+use srui_sdk::{CommitValidator, UiTransaction};
 use srui_semantic_tree::{
     resolve_standard_enum_value, ItemId, ModelId, ModelItem, NodeId, Operation, Property,
     PropertyRef, SemanticStore, SmallRecord, StoreError, TypeRef, Value,
@@ -672,12 +672,18 @@ impl Harness {
     }
 
     fn commit(&mut self, mut ui: UiTransaction) {
-        // The settlement every SDK and sessiond commit path runs.
+        // The settlement and the commit check every SDK and sessiond commit path runs, then the
+        // admission that advances the profile's ledger (PX-072-G01).
         ui.settle_promoted_selections()
             .expect("an accepted transaction settles");
+        self.profile
+            .check(&self.server, ui.operations(), &ui)
+            .unwrap_or_else(|e| panic!("the commit check refused {:?}: {e}", ui.operations()));
         let (staged, ops) = ui.into_staged_and_ops();
-        let next = self.server.revision().next();
+        let base = self.server.revision();
+        let next = base.next();
         self.server.commit_staging(staged, next);
+        self.profile.admitted(base);
         let mut capable = self.capable.clone_staging();
         self.capable_ledger =
             TransactionCheck::apply_all(&mut capable, ns(), &self.capable_ledger, &ops)
@@ -2258,7 +2264,8 @@ fn remove_graph_leaves_no_owned_items_behind() {
 }
 
 /// One `MetricsProfile` serves one session: a profile transaction whose ledger was advanced by
-/// another one meanwhile is refused instead of overwriting it.
+/// another commit meanwhile is refused instead of building on a stale ledger. Since PX-072-G01 a
+/// profile transaction alone never advances the ledger; only an admitted commit does.
 #[test]
 fn an_interleaved_ledger_update_is_refused() {
     let mut h = Harness::new();
@@ -2266,12 +2273,29 @@ fn an_interleaved_ledger_update_is_refused() {
     let mut outer = UiTransaction::new(h.server.clone_staging(), 10_000);
     let mut inner = UiTransaction::new(h.server.clone_staging(), 10_000);
     let profile = &h.profile;
+    let server = &h.server;
     let result = profile.transaction(&mut outer, |m| {
+        let before = profile.ledger();
         profile
             .transaction(&mut inner, |n| {
                 n.add_series(&graph, series_spec("host/a", "A", Unit::Percent, 1000))
             })
-            .expect("the inner transaction advances the ledger");
+            .expect("the inner transaction is valid");
+        assert_eq!(
+            profile.ledger(),
+            before,
+            "a profile transaction alone advances nothing"
+        );
+        // The inner transaction's commit is checked and admitted: now the ledger advances.
+        profile
+            .check(server, inner.operations(), &inner)
+            .expect("the inner commit is accepted");
+        profile.admitted(server.revision());
+        assert_ne!(
+            profile.ledger(),
+            before,
+            "an admitted commit advances the ledger"
+        );
         m.add_series(&graph, series_spec("host/b", "B", Unit::Percent, 1000))
     });
     let error = result.unwrap_err();
@@ -2301,4 +2325,303 @@ fn a_transaction_check_latches_its_first_refusal() {
         Some(Rule::T6)
     );
     assert_eq!(check.finish(&store).unwrap_err().rule(), Some(Rule::T6));
+}
+
+// =============================================================================================
+// PX-072-G01: the profile as the session's commit check
+// =============================================================================================
+
+/// A session's view of a fixture: the committed store and a profile fed every setup commit
+/// through the commit check and its admission.
+fn admitted_fixture_state(name: &str) -> (SemanticStore, MetricsProfile, Json) {
+    let fixture = load(name);
+    let profile = MetricsProfile::new(ns());
+    let mut store = SemanticStore::new();
+    for (index, txn) in fixture["setup"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let ops = operations(&txn["ops"]);
+        let mut staged = store.clone_staging();
+        staged
+            .apply_transaction(staged.revision(), ops.clone())
+            .unwrap_or_else(|e| panic!("{name}: setup {index} stages: {e}"));
+        profile
+            .check(&store, &ops, &staged)
+            .unwrap_or_else(|e| panic!("{name}: setup {index} is admitted: {e}"));
+        let base = store.revision();
+        store = staged;
+        profile.admitted(base);
+    }
+    (store, profile, fixture)
+}
+
+/// The outcome a session reaches: `generic` when staging fails (the session refuses before any
+/// validator runs), else the commit check's `accept` or `refuse:<rule>`.
+fn session_outcome(store: &SemanticStore, profile: &MetricsProfile, ops: &[Operation]) -> String {
+    let mut staged = store.clone_staging();
+    if staged
+        .apply_transaction(staged.revision(), ops.to_vec())
+        .is_err()
+    {
+        return "generic".to_string();
+    }
+    match profile.check(store, ops, &staged) {
+        Ok(()) => "accept".to_string(),
+        Err(error) => {
+            let text = error.to_string();
+            match text.split("metrics_profile_violation:").nth(1) {
+                Some(rest) => format!("refuse:{}", rest.split(':').next().unwrap()),
+                None => format!("generic-in-check:{text}"),
+            }
+        }
+    }
+}
+
+/// Every PX-072 golden-fixture setup is admitted and its ledger matches a capable client's, and
+/// every case reaches the outcome a capable client reports: accepted cases are accepted, refused
+/// ones are refused with the same rule ID or by the generic staging every session runs first.
+#[test]
+fn the_commit_check_matches_a_capable_client_on_every_golden_fixture() {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for name in fixture_names() {
+        let (store, profile, fixture) = admitted_fixture_state(&name);
+        let (capable, _) = fixture_state(&name);
+        let mut capable_ledger = SessionLedger::default();
+        let mut replay = SemanticStore::new();
+        for txn in fixture["setup"].as_array().into_iter().flatten() {
+            capable_ledger = TransactionCheck::apply_all(
+                &mut replay,
+                ns(),
+                &capable_ledger,
+                &operations(&txn["ops"]),
+            )
+            .unwrap();
+        }
+        assert_eq!(profile.ledger(), capable_ledger, "{name}: admitted ledger");
+        assert_eq!(capable.revision(), replay.revision());
+        for case in fixture["cases"].as_array().into_iter().flatten() {
+            let what = format!("{name} case {}", case["name"].as_str().unwrap());
+            let ops = operations(&case["ops"]);
+            let want = case["expect"]["capable"].as_str().unwrap();
+            let ledger = profile.ledger();
+            let got = session_outcome(&store, &profile, &ops);
+            if got == "generic" {
+                assert_ne!(want, "accept", "{what}: a session refuses generically");
+            } else {
+                assert_eq!(got, want, "{what}");
+            }
+            assert_eq!(
+                profile.ledger(),
+                ledger,
+                "{what}: a check alone advances nothing"
+            );
+            *counts.entry(format!("{want} -> {got}")).or_default() += 1;
+        }
+    }
+    println!("commit check over the golden fixtures: {counts:?}");
+    let total: usize = counts.values().sum();
+    assert_eq!(total, 74, "every fixture case");
+}
+
+/// Several checked calls in one session transaction share a working ledger carried on the
+/// `UiTransaction`, since the profile's own ledger only moves on admission; a call refuses if an
+/// admitted commit moved that ledger since the first call.
+#[test]
+fn checked_calls_in_one_transaction_share_a_working_ledger() {
+    let mut h = Harness::new();
+    let (graph, _) = cpu_graph(&mut h);
+    let admitted = h.profile.ledger();
+    let mut ui = UiTransaction::new(h.server.clone_staging(), 10_000);
+    h.profile
+        .transaction(&mut ui, |m| {
+            m.create_graph(GraphSpec {
+                ids: GraphIds::sequential(NodeId::new(20), NodeId::new(21), 200),
+                ..graph_spec("Second", AxisSpec::signed(Unit::Count), 60_000)
+            })
+        })
+        .unwrap();
+    let seen = h
+        .profile
+        .transaction(&mut ui, |m| Ok(m.ledger().graphs_created))
+        .unwrap();
+    assert_eq!(
+        seen,
+        admitted.graphs_created + 1,
+        "the second call sees the first's graph"
+    );
+    assert_eq!(h.profile.ledger(), admitted, "nothing admitted yet");
+
+    // An admitted commit in between: the next call on `ui` refuses rather than build on it.
+    let mut other = UiTransaction::new(h.server.clone_staging(), 10_000);
+    h.profile
+        .transaction(&mut other, |m| {
+            m.add_series(&graph, series_spec("host/z", "Z", Unit::Percent, 1000))
+        })
+        .unwrap();
+    h.profile
+        .check(&h.server, other.operations(), &other)
+        .unwrap();
+    h.profile.admitted(h.server.revision());
+    let error = h.profile.transaction(&mut ui, |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("ledger changed"), "{error}");
+}
+
+/// xorshift64*: deterministic, dependency-free.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+}
+
+fn random_op(rng: &mut Rng, store: &SemanticStore) -> Operation {
+    let mut nodes: Vec<NodeId> = store.iter_nodes().map(|n| n.id).collect();
+    nodes.sort();
+    nodes.push(NodeId::new(7000 + rng.below(3) as u64));
+    let mut models: Vec<ModelId> = store.model_ids().collect();
+    models.sort();
+    models.push(ModelId::new(8000));
+    let node = rng.pick(&nodes);
+    let model = rng.pick(&models);
+    let properties = [
+        PropertyRef::LABEL,
+        PropertyRef::TEXT,
+        PropertyRef::MODEL_REF,
+        PropertyRef::VALUE_DESCRIPTION,
+        ns().prop(1 + rng.below(25) as u32),
+    ];
+    let property = rng.pick(&properties);
+    let value = match rng.below(3) {
+        0 => Value::from("x"),
+        1 => Value::UnsignedInt(rng.pick(&models).get()),
+        _ => Value::Float64(rng.below(200) as f64 - 50.0),
+    };
+    let item =
+        || ModelItem::with_value(ItemId::new(1 + (rng_item() % 70_000)), Value::Float64(1.0));
+    match rng.below(9) {
+        0 | 1 => Operation::set_property(node, property, value),
+        2 => Operation::clear_property(node, property),
+        3 => {
+            let ty = rng.pick(&[TypeRef::TEXT, TypeRef::TABLE, ns().ty(1), ns().ty(2)]);
+            let props = if rng.below(2) == 0 {
+                vec![(PropertyRef::MODEL_REF, Value::UnsignedInt(model.get()))]
+            } else {
+                vec![(property, value)]
+            };
+            Operation::create_node(
+                NodeId::new(7000 + rng.below(3) as u64),
+                ty,
+                Some(node),
+                None,
+                props,
+            )
+        }
+        4 => Operation::delete_node(node),
+        5 => Operation::move_node(node, Some(rng.pick(&nodes)), None),
+        6 => {
+            let count = store.get_model(model).map_or(0, |m| m.item_count());
+            Operation::ModelInsert {
+                id: model,
+                index: count,
+                items: vec![item()],
+            }
+        }
+        7 => Operation::ModelDelete {
+            id: model,
+            index: Some(0),
+            count: Some(1),
+            item_ids: vec![],
+        },
+        _ => Operation::create_model(
+            ModelId::new(8000),
+            rng.pick(&[TypeRef::TABLE, ns().ty(3), ns().ty(4)]),
+            0,
+        ),
+    }
+}
+
+fn rng_item() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(7919, Ordering::Relaxed)
+}
+
+/// Differential proof for the commit check's skip rule (`touches_profile`): over random mixes of
+/// standard and profile operations on three fixture states, a commit the check skips (no staging
+/// copy) is one a capable client accepts with the ledger unchanged (never fail-open), and a
+/// commit it replays gets exactly the capable client's outcome.
+#[test]
+fn a_skipped_commit_is_always_one_a_capable_client_accepts() {
+    let mut rng = Rng(0x5eed_1234_abcd_0001);
+    let (mut skipped, mut replayed, mut refused, mut generic) = (0, 0, 0, 0);
+    for name in [
+        "01-negotiated-cpu-graph.json",
+        "05-window-bounds.json",
+        "07-unsupported-client-fallback.json",
+        "04-gaps-and-staleness.json",
+    ] {
+        let (store, profile, _) = admitted_fixture_state(name);
+        let ledger = profile.ledger();
+        for _ in 0..8000 {
+            let ops: Vec<Operation> = (0..1 + rng.below(3))
+                .map(|_| random_op(&mut rng, &store))
+                .collect();
+            let mut staged = store.clone_staging();
+            if staged
+                .apply_transaction(staged.revision(), ops.clone())
+                .is_err()
+            {
+                generic += 1;
+                continue;
+            }
+            let clones = profile.staging_clones();
+            let checked = profile.check(&store, &ops, &staged);
+            let capable =
+                TransactionCheck::apply_all(&mut store.clone_staging(), ns(), &ledger, &ops);
+            if profile.staging_clones() == clones {
+                skipped += 1;
+                assert!(checked.is_ok(), "{name}: skipped yet refused {ops:?}");
+                assert_eq!(
+                    capable.as_ref().ok(),
+                    Some(&ledger),
+                    "{name}: FAIL-OPEN skip of {ops:?}: capable {capable:?}"
+                );
+            } else {
+                replayed += 1;
+                assert_eq!(
+                    checked.as_ref().err().map(ToString::to_string),
+                    capable
+                        .as_ref()
+                        .err()
+                        .map(|e| StoreError::from(e.clone()).to_string()),
+                    "{name}: {ops:?}"
+                );
+                refused += usize::from(checked.is_err());
+            }
+            assert_eq!(profile.ledger(), ledger, "never admitted here");
+        }
+    }
+    println!(
+        "skip rule: {skipped} skipped, {replayed} replayed ({refused} refused), {generic} failed \
+         staging"
+    );
+    assert!(
+        skipped > 800 && replayed > 1000 && refused > 100,
+        "both branches exercised"
+    );
 }

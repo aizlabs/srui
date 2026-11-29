@@ -250,7 +250,7 @@ fn fixture_negotiation_tables_hold_against_real_handshakes() {
 
 struct Published {
     session: Arc<Session>,
-    profile: MetricsProfile,
+    profile: Arc<MetricsProfile>,
     graph: SeriesGraph,
     series: SeriesId,
 }
@@ -258,7 +258,11 @@ struct Published {
 impl Published {
     fn new(name: &str) -> Self {
         let session = Arc::new(Session::new(name));
-        let profile = MetricsProfile::new(session.register_metrics_profile().unwrap());
+        let profile = Arc::new(MetricsProfile::new(
+            session.register_metrics_profile().unwrap(),
+        ));
+        // The profile judges every commit of the session (PX-072-G01).
+        session.add_commit_validator(profile.clone());
         let (graph, series) = session
             .transaction(|ui| {
                 Surface::builder(1).label("srtop").create(ui)?;
@@ -1065,4 +1069,533 @@ fn a_failed_raw_operation_before_the_closure_is_refused() {
     let error = result.expect_err("refused");
     assert!(error.to_string().contains("failed to apply"), "{error}");
     assert_eq!(published.session.current_revision(), revision);
+}
+
+// ---------------------------------------------------------------------------------------------
+// PX-072-G01: the profile judges every commit path (bypasses B0, B1, B4)
+// ---------------------------------------------------------------------------------------------
+
+/// Everything a refused commit must leave untouched.
+#[derive(Debug, PartialEq)]
+struct Untouched {
+    revision: u64,
+    journal: Vec<srui_protocol::Transaction>,
+    models: Vec<(u64, Vec<(u64, Value)>)>,
+    nodes: Vec<String>,
+    ledger: SessionLedger,
+}
+
+fn untouched(published: &Published) -> Untouched {
+    // Read the journal first: `with_store` holds the session lock.
+    let journal = published.session.collect_replayed_transactions(0).unwrap();
+    published.session.with_store(|store| {
+        let mut models: Vec<u64> = store.model_ids().map(ModelId::get).collect();
+        models.sort();
+        let mut nodes: Vec<String> = store.iter_nodes().map(|n| format!("{n:?}")).collect();
+        nodes.sort();
+        Untouched {
+            revision: store.revision().get(),
+            journal,
+            models: models
+                .into_iter()
+                .map(|id| (id, held(store, ModelId::new(id))))
+                .collect(),
+            nodes,
+            ledger: published.profile.ledger(),
+        }
+    })
+}
+
+fn delivered(receiver: &mut srui_sessiond::OutboundReceiver) -> usize {
+    let mut count = 0;
+    while receiver
+        .try_recv_class(srui_sessiond::LogicalChannelClass::Ui)
+        .expect("live subscriber")
+        .is_some()
+    {
+        count += 1;
+    }
+    count
+}
+
+/// The rule a capable client reports for `ops` applied to the committed store (spec 10.3).
+fn capable_rule(published: &Published, ops: &[Operation]) -> String {
+    let mut replica = published.session.with_store(SemanticStore::clone_staging);
+    match TransactionCheck::apply_all(
+        &mut replica,
+        published.ns(),
+        &published.profile.ledger(),
+        ops,
+    ) {
+        Err(srui_sdk::metrics::CheckError::Profile(violation)) => {
+            format!("metrics_profile_violation:{}", violation.rule)
+        }
+        other => panic!("a capable client refuses {ops:?} with a profile rule: {other:?}"),
+    }
+}
+
+/// Asserts a refusal with `rule`, the capable client's rule, and that nothing changed or was sent.
+fn assert_refused(
+    published: &Published,
+    error: impl std::fmt::Display,
+    capable: &str,
+    rule: &str,
+    before: &Untouched,
+    subscriber: &mut srui_sessiond::OutboundReceiver,
+    what: &str,
+) {
+    let error = error.to_string();
+    assert_eq!(
+        capable,
+        format!("metrics_profile_violation:{rule}"),
+        "{what}: capable"
+    );
+    assert!(error.contains(capable), "{what}: {error}");
+    assert_eq!(&untouched(published), before, "{what}: nothing changed");
+    assert_eq!(delivered(subscriber), 0, "{what}: nothing broadcast");
+}
+
+fn gap_item(offset: u64, reason: GapReason) -> srui_semantic_tree::ModelItem {
+    srui_semantic_tree::ModelItem::with_value(offset, Value::UnsignedInt(reason.code()))
+}
+
+/// B0 (probe P5a): a session transaction writes a repeated gap reason raw and never calls the
+/// checked closure. The commit check refuses it with T4, as a capable client does.
+#[test]
+fn b0_a_raw_profile_write_without_the_checked_closure_is_refused() {
+    let published = Published::new("metrics-g01-b0");
+    published.read(0, Reading::Gap(GapReason::CollectorError));
+    let before = untouched(&published);
+    let mut subscriber = published
+        .session
+        .subscribe_transactions(b"g01-b0".to_vec())
+        .unwrap();
+    let op = Operation::ModelInsert {
+        id: published.graph.ids().slots[0],
+        index: 1,
+        items: vec![gap_item(2000, GapReason::CollectorError)],
+    };
+    let capable = capable_rule(&published, std::slice::from_ref(&op));
+    let error = published
+        .session
+        .transaction(|ui| ui.apply_op(&op))
+        .expect_err("refused");
+    assert!(matches!(error, SessionError::Store(_)), "{error:?}");
+    assert_refused(
+        &published,
+        error,
+        &capable,
+        "T4",
+        &before,
+        &mut subscriber,
+        "B0 P5a",
+    );
+}
+
+/// B0 (probe P5b): a raw `DELETE_NODE` of a graph whose slots hold samples would leave unowned
+/// profile models holding items and wedge every later profile commit with S3; it is refused.
+#[test]
+fn b0_a_raw_delete_of_a_graph_with_samples_is_refused() {
+    let published = Published::new("metrics-g01-b0-delete");
+    published.read(0, Reading::Sample(1.0));
+    let before = untouched(&published);
+    let mut subscriber = published
+        .session
+        .subscribe_transactions(b"g01-b0-delete".to_vec())
+        .unwrap();
+    let op = Operation::delete_node(published.graph.node());
+    let capable = capable_rule(&published, std::slice::from_ref(&op));
+    let error = published
+        .session
+        .transaction(|ui| ui.apply_op(&op))
+        .expect_err("refused");
+    assert_refused(
+        &published,
+        error,
+        &capable,
+        "S3",
+        &before,
+        &mut subscriber,
+        "B0 P5b",
+    );
+    // The writer's own removal stays possible.
+    published
+        .session
+        .transaction(|ui| {
+            published
+                .profile
+                .transaction(ui, |m| m.remove_graph(&published.graph))
+        })
+        .expect("remove_graph");
+}
+
+/// B1: a pre-built transaction passed to `commit_transaction` is judged like any other commit.
+#[test]
+fn b1_a_pre_built_commit_transaction_is_refused() {
+    let published = Published::new("metrics-g01-b1");
+    published.read(0, Reading::Gap(GapReason::CollectorError));
+    let before = untouched(&published);
+    let mut subscriber = published
+        .session
+        .subscribe_transactions(b"g01-b1".to_vec())
+        .unwrap();
+    let op = Operation::ModelInsert {
+        id: published.graph.ids().slots[0],
+        index: 1,
+        items: vec![gap_item(2000, GapReason::CollectorError)],
+    };
+    let capable = capable_rule(&published, std::slice::from_ref(&op));
+    let tx = Transaction::new(
+        srui_semantic_tree::Revision::new(published.session.current_revision()),
+        [op],
+    );
+    let error = published
+        .session
+        .commit_transaction((&tx).into())
+        .expect_err("refused");
+    assert!(matches!(error, SessionError::Store(_)), "{error:?}");
+    assert_refused(
+        &published,
+        error,
+        &capable,
+        "T4",
+        &before,
+        &mut subscriber,
+        "B1",
+    );
+
+    // A valid pre-built profile append is admitted and advances nothing it should not.
+    let slot = published.graph.ids().slots[0];
+    let ok = Transaction::new(
+        srui_semantic_tree::Revision::new(published.session.current_revision()),
+        [Operation::ModelInsert {
+            id: slot,
+            index: 1,
+            items: vec![srui_semantic_tree::ModelItem::with_value(
+                2000u64,
+                Value::Float64(5.0),
+            )],
+        }],
+    );
+    published
+        .session
+        .commit_transaction((&ok).into())
+        .expect("a valid pre-built append");
+    assert_eq!(published.server_samples().len(), 2);
+}
+
+/// B4: profile operations applied after the last checked closure returns are judged at commit.
+#[test]
+fn b4_profile_operations_after_the_checked_closure_are_refused() {
+    let published = Published::new("metrics-g01-b4");
+    published.read(0, Reading::Sample(1.0));
+    let before = untouched(&published);
+    let mut subscriber = published
+        .session
+        .subscribe_transactions(b"g01-b4".to_vec())
+        .unwrap();
+    let slot = published.graph.ids().slots[0];
+    let recorded = std::cell::RefCell::new(Vec::new());
+    let error = published
+        .session
+        .transaction(|ui| {
+            published.profile.transaction(ui, |m| {
+                m.record(
+                    &published.graph,
+                    published.series,
+                    1000,
+                    Reading::Sample(2.0),
+                )
+            })?;
+            let index = ui.get_model(slot).unwrap().item_count();
+            ui.apply_op(&Operation::ModelInsert {
+                id: slot,
+                index,
+                items: vec![srui_semantic_tree::ModelItem::with_value(
+                    2000u64,
+                    Value::Float64(f64::NAN),
+                )],
+            })?;
+            *recorded.borrow_mut() = ui.operations().to_vec();
+            Ok(())
+        })
+        .expect_err("refused");
+    let capable = capable_rule(&published, &recorded.borrow());
+    assert_refused(
+        &published,
+        error,
+        &capable,
+        "T2",
+        &before,
+        &mut subscriber,
+        "B4",
+    );
+}
+
+/// A test validator that refuses on demand, registered after the profile.
+#[derive(Debug, Default)]
+struct Gate(std::sync::atomic::AtomicBool);
+
+impl srui_sdk::CommitValidator for Gate {
+    fn check(
+        &self,
+        _: &SemanticStore,
+        _: &[Operation],
+        _: &SemanticStore,
+    ) -> Result<(), srui_semantic_tree::StoreError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(srui_semantic_tree::StoreError::OperationError(
+                "closed gate".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The ledger never advances for a refused commit, nor for one the profile accepted that a later
+/// validator then refused; it advances once the commit is admitted.
+#[test]
+fn the_ledger_advances_only_for_admitted_commits() {
+    let published = Published::new("metrics-g01-ledger");
+    let gate = Arc::new(Gate::default());
+    published.session.add_commit_validator(gate.clone());
+    let ledger = published.profile.ledger();
+    assert_eq!(ledger.graphs_created, 1);
+    let second = |ui: &mut srui_sdk::UiTransaction| {
+        published.profile.transaction(ui, |m| {
+            m.create_graph(GraphSpec {
+                parent: NodeId::new(1),
+                child_index: None,
+                ids: GraphIds::sequential(NodeId::new(20), NodeId::new(21), 200),
+                label: "Memory history".to_string(),
+                value_description: "Memory: warming up".to_string(),
+                fallback_label: "Memory history samples".to_string(),
+                epoch_unix_ms: EPOCH,
+                window_ms: 60_000,
+                primary_axis: AxisSpec::zero_based(Unit::Bytes),
+                secondary_axis: None,
+                utc_offset_seconds: 0,
+            })
+        })
+    };
+    // Refused by the profile itself (a raw S2 write after the closure): no advance.
+    let error = published
+        .session
+        .transaction(|ui| {
+            second(ui)?;
+            ui.apply_op(&Operation::set_property(
+                NodeId::new(1),
+                published.ns().prop(12),
+                Value::UnsignedInt(1),
+            ))
+        })
+        .expect_err("refused");
+    assert!(
+        error.to_string().contains("metrics_profile_violation:S2"),
+        "{error}"
+    );
+    assert_eq!(published.profile.ledger(), ledger, "refused: no advance");
+    // Accepted by the profile, refused by the later validator: still no advance.
+    gate.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = published.session.transaction(second).expect_err("gate");
+    assert!(error.to_string().contains("closed gate"), "{error}");
+    assert_eq!(
+        published.profile.ledger(),
+        ledger,
+        "not admitted: no advance"
+    );
+    // The next commit at the same base revision is a standard one: the refused commit's checked
+    // ledger must not ride in on its admission.
+    gate.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    published
+        .session
+        .transaction(|ui| {
+            ui.set(NodeId::new(1), PropertyRef::LABEL, "srtop 2")
+                .map(|_| ())
+        })
+        .expect("standard commit");
+    assert_eq!(
+        published.profile.ledger(),
+        ledger,
+        "a standard commit leaves the ledger alone"
+    );
+    // Admitted: exactly one more graph.
+    published.session.transaction(second).expect("admitted");
+    assert_eq!(published.profile.ledger().graphs_created, 2);
+}
+
+/// A session that never registered the profile as its validator cannot commit profile writes.
+#[test]
+fn a_profile_the_session_does_not_validate_with_cannot_commit() {
+    let session = Session::new("metrics-g01-unregistered");
+    let profile = MetricsProfile::new(session.register_metrics_profile().unwrap());
+    let error = session
+        .transaction(|ui| {
+            Surface::builder(1).label("srtop").create(ui)?;
+            profile.transaction(ui, |m| {
+                m.create_graph(GraphSpec {
+                    parent: NodeId::new(1),
+                    child_index: None,
+                    ids: GraphIds::sequential(NodeId::new(10), NodeId::new(11), 100),
+                    label: "CPU history".to_string(),
+                    value_description: "CPU busy: warming up".to_string(),
+                    fallback_label: "CPU history samples".to_string(),
+                    epoch_unix_ms: EPOCH,
+                    window_ms: 60_000,
+                    primary_axis: AxisSpec::share(Unit::Percent, 100.0),
+                    secondary_axis: None,
+                    utc_offset_seconds: 0,
+                })
+            })
+        })
+        .expect_err("refused");
+    assert!(
+        error.to_string().contains("requires commit validator"),
+        "{error}"
+    );
+    assert_eq!(session.current_revision(), 0);
+}
+
+/// The commit check costs one staging copy per commit that touches the profile and none for any
+/// other commit, on every path (measured with `staging_clones`; timings printed with --nocapture).
+#[test]
+fn the_commit_check_copies_the_store_only_for_commits_that_touch_the_profile() {
+    let published = Published::new("metrics-g01-cost");
+    let session = &published.session;
+    let clones = || published.profile.staging_clones();
+    // A standard workload beside the graph: 2,000 text nodes and an editor.
+    session
+        .transaction(|ui| {
+            for id in 1000..3000u64 {
+                ui.create_node(
+                    id,
+                    TypeRef::TEXT,
+                    Some(NodeId::new(1)),
+                    None,
+                    [(PropertyRef::TEXT, Value::from("row"))],
+                )?;
+            }
+            srui_sdk::TextInput::builder(5000u64)
+                .parent(1u64)
+                .value("")
+                .create(ui)?;
+            Ok(())
+        })
+        .unwrap();
+    let start = clones();
+
+    // Standard commits on every path: no copy.
+    let started = std::time::Instant::now();
+    for i in 0..50u64 {
+        session
+            .transaction(|ui| ui.set(NodeId::new(1000 + i), PropertyRef::TEXT, "changed"))
+            .unwrap();
+    }
+    let standard = started.elapsed() / 50;
+    session
+        .transaction(|ui| {
+            ui.create_node(9000u64, TypeRef::TEXT, Some(NodeId::new(1)), None, [])?;
+            ui.delete(9000u64).map(|_| ())
+        })
+        .unwrap();
+    let rev = srui_semantic_tree::Revision::new(session.current_revision());
+    session
+        .commit_transaction(
+            (&Transaction::new(
+                rev,
+                [Operation::set_property(
+                    NodeId::new(1),
+                    PropertyRef::LABEL,
+                    Value::from("srtop 2"),
+                )],
+            ))
+                .into(),
+        )
+        .unwrap();
+    let edit = srui_semantic_tree::Event::text_edit(
+        1,
+        "g01-edit",
+        0u64,
+        5000u64,
+        "typed",
+        srui_semantic_tree::EditSeq::new(1).unwrap(),
+    )
+    .with_client_instance_id(b"g01-cost".to_vec())
+    .to_wire();
+    assert!(matches!(
+        session.process_event(&edit).unwrap(),
+        srui_sessiond::EventOutcome::Processed { .. }
+    ));
+    assert_eq!(clones(), start, "standard commits never copy the store");
+
+    // Profile commits: exactly one copy each, accepted or refused.
+    let started = std::time::Instant::now();
+    for i in 1..=50u64 {
+        assert_eq!(
+            published.read(i * 1000, Reading::Sample(1.0)),
+            Recorded::Appended
+        );
+    }
+    let profile = started.elapsed() / 50;
+    assert_eq!(clones(), start + 50, "one copy per profile commit");
+    let refused = session.transaction(|ui| {
+        ui.apply_op(&Operation::ModelInsert {
+            id: published.graph.ids().slots[0],
+            index: 0,
+            items: vec![gap_item(0, GapReason::Stale)],
+        })
+    });
+    assert!(refused.is_err());
+    assert_eq!(
+        clones(),
+        start + 51,
+        "a refused profile commit costs one copy too"
+    );
+    // A standard write inside the graph's fallback subtree touches the profile (S1).
+    session
+        .transaction(|ui| {
+            ui.set(
+                published.graph.ids().fallback_node,
+                PropertyRef::LABEL,
+                "CPU samples",
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    assert_eq!(clones(), start + 52);
+
+    // The check alone, on the committed store, for the next read's operations.
+    let committed = session.with_store(SemanticStore::clone_staging);
+    let mut ui = srui_sdk::UiTransaction::new(committed.clone_staging(), 10_000);
+    published
+        .profile
+        .transaction(&mut ui, |m| {
+            m.record(
+                &published.graph,
+                published.series,
+                60_000,
+                Reading::Sample(2.0),
+            )
+        })
+        .unwrap();
+    use srui_sdk::CommitValidator;
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        let _copy = committed.clone_staging();
+    }
+    let copy = started.elapsed() / 50;
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        published
+            .profile
+            .check(&committed, ui.operations(), &ui)
+            .unwrap();
+    }
+    let check = started.elapsed() / 50;
+    println!(
+        "commit check cost over {} nodes: standard commit {standard:?} (no copy), profile read \
+         commit {profile:?}; of which the check {check:?} (one staging copy {copy:?}, then the \
+         replay and the end rules)",
+        session.node_count()
+    );
 }

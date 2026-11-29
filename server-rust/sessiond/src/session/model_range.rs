@@ -8,7 +8,8 @@
 //! fulfilled against current store state. Successful fulfillment is an authoritative
 //! `MODEL_RESET_RANGE` transaction, which is revisioned, journaled, broadcast, and
 //! replayable. Server-initiated hydration uses the same commit path via
-//! [`Session::push_visible_model_range`].
+//! [`Session::push_visible_model_range`]. That commit runs the session's commit validators before
+//! it is journaled, like every other commit path (§12.1; PX-072-G01).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -302,12 +303,16 @@ fn commit_ops_locked(
     // Same promoted-selection and keep_visible settlement as every other commit (§6.3, §8).
     ui.settle_promoted_selections()
         .map_err(|error| ModelRangeError::Session(SessionError::Store(error).to_string()))?;
+    // Same commit validators as every other commit path (PX-072-G01).
+    ui.check_commit(&guard.store, &guard.commit_validators)
+        .map_err(|error| ModelRangeError::Session(SessionError::Store(error).to_string()))?;
     let (staged, recorded) = ui.into_staged_and_ops();
     let commit = AuthoritativeCommit::new(base_revision, recorded);
     let permit = guard.journal.prepare(&commit).map_err(SessionError::from)?;
     let tx_wire = permit.transaction().clone();
     guard.store.commit_staging(staged, commit.new_revision());
     guard.journal.append(permit);
+    guard.commit_validators.admit(base_revision);
     session.publish_committed(&tx_wire);
     Ok(())
 }

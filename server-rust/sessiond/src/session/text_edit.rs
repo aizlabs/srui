@@ -3,6 +3,8 @@
 //!
 //! Policy runs *outside* the session mutex. A per-node generation reserved before the policy call
 //! is rechecked before commit so an older concurrent validator cannot overwrite a newer edit.
+//! The resulting commit runs the session's commit validators before it is journaled, like every
+//! other commit path; a refusal settles the edit as rejected (§12.1; PX-072-G01).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, MutexGuard};
@@ -599,6 +601,13 @@ impl Session {
                 &mut guard, event, request, error,
             )));
         }
+        // Same commit validators as every other commit path (PX-072-G01): a refusal settles the
+        // edit as rejected with the validator's error and commits nothing.
+        if let Err(error) = ui.check_commit(&guard.store, &guard.commit_validators) {
+            return Ok(TextEditCommit::Settled(reject_reserved_store(
+                &mut guard, event, request, error,
+            )));
+        }
         let (staged, ops) = ui.into_staged_and_ops();
         let commit = AuthoritativeCommit::new(base_revision, ops);
         let permit = match guard.journal.prepare(&commit) {
@@ -615,6 +624,7 @@ impl Session {
         let tx_wire = permit.transaction().clone();
         guard.store.commit_staging(staged, commit.new_revision());
         guard.journal.append(permit);
+        guard.commit_validators.admit(base_revision);
         guard.text_edit_tracker.mark_terminal(
             &event.client_instance_id,
             request.node_id,

@@ -99,8 +99,12 @@ impl Session {
     /// Registers `io.github.aizlabs.srui.metrics/1` as an optional profile and returns its
     /// session-assigned namespace (PX-071 spec 3.2 N1, §15).
     ///
-    /// Build one [`srui_sdk::metrics::MetricsProfile`] from the result for the session's lifetime:
-    /// its ledger is what keeps series ids unique and graph creations counted.
+    /// Build one [`srui_sdk::metrics::MetricsProfile`] from the result for the session's lifetime,
+    /// and register that same `Arc` with [`Session::add_commit_validator`] before writing any
+    /// profile content: the session then refuses a commit that breaks a profile rule on every
+    /// commit path, and the profile's ledger (which keeps series ids unique and graph creations
+    /// counted) advances only for admitted commits (PX-072-G01). A profile transaction on a
+    /// session that does not validate with its profile is refused.
     pub fn register_metrics_profile(&self) -> Result<MetricsNamespace, SessionError> {
         self.register_optional_extension_profile(metrics_profile_v1())
             .map(MetricsNamespace::new)

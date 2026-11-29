@@ -15,14 +15,15 @@
 //!
 //! Every operation goes through the profile [`TransactionCheck`], and the transaction-end rules
 //! run when [`MetricsProfile::transaction`] returns, so the SDK refuses content that breaks a rule
-//! before the session journals or broadcasts it (spec 10.2).
+//! before the session journals or broadcasts it (spec 10.2). Content written any other way is
+//! judged by the profile's session commit check (`admission`, PX-072-G01) on every commit path.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use srui_semantic_tree::{
-    ItemId, ModelId, ModelItem, NodeId, Operation, Property, PropertyRef, SemanticStore,
+    ItemId, ModelId, ModelItem, NodeId, Operation, Property, PropertyRef, Revision, SemanticStore,
     SmallRecord, StandardSelectionMode, StoreError, TypeRef, Value,
 };
 
@@ -280,10 +281,26 @@ pub struct GaugeReading {
 }
 
 /// The profile as one session uses it: its namespace and the session-lifetime ledger (D1, S4).
+///
+/// It is also the session's [`crate::CommitValidator`] for the profile (PX-072-G01): register the
+/// same `Arc<MetricsProfile>` with the session (sessiond's `SessionConfig::commit_validators` or
+/// `Session::add_commit_validator`, or [`crate::Session::add_commit_validator`]) before any profile
+/// content is written. Every commit is then judged on every commit path, and the ledger advances
+/// only when a commit is admitted. A session transaction in which [`Self::transaction`] ran refuses
+/// to commit on a session that does not run this profile as a validator.
 #[derive(Debug)]
 pub struct MetricsProfile {
     ns: MetricsNamespace,
-    ledger: Mutex<SessionLedger>,
+    /// The ledger as of the last admitted commit that touched the profile.
+    pub(super) ledger: Mutex<SessionLedger>,
+    /// The ledger the last accepted commit check would leave, keyed by that commit's base
+    /// revision; it replaces `ledger` when the session admits the commit.
+    pub(super) pending: Mutex<Option<(Revision, SessionLedger)>>,
+    /// Staging copies the commit check made: at most one per commit that touches the profile.
+    pub(super) staging_clones: AtomicU64,
+    /// Set when an admission did not match the pending check: the ledger may miss a commit, so
+    /// every later commit that touches the profile is refused.
+    pub(super) ledger_lost: AtomicBool,
 }
 
 impl MetricsProfile {
@@ -292,6 +309,9 @@ impl MetricsProfile {
         Self {
             ns,
             ledger: Mutex::new(SessionLedger::default()),
+            pending: Mutex::new(None),
+            staging_clones: AtomicU64::new(0),
+            ledger_lost: AtomicBool::new(false),
         }
     }
 
@@ -299,13 +319,19 @@ impl MetricsProfile {
         self.ns
     }
 
-    /// A copy of the session-lifetime ledger as of the last accepted profile transaction. Inside a
+    /// A copy of the session-lifetime ledger as of the last admitted commit. Inside a
     /// [`MetricsProfile::transaction`] closure, [`MetricsTxn::ledger`] gives the working copy.
     pub fn ledger(&self) -> SessionLedger {
         self.ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// How many staging copies of the committed store the commit check has made so far: one per
+    /// checked commit that touches the profile, none for any other commit.
+    pub fn staging_clones(&self) -> u64 {
+        self.staging_clones.load(Ordering::Relaxed)
     }
 
     /// Runs `f` inside a session transaction's staged replica with every profile operation checked,
@@ -328,20 +354,22 @@ impl MetricsProfile {
     /// operation a profile operation rule covers: creating a profile node or model, editing a
     /// profile model, or writing a property of a profile node or in the profile namespace. That
     /// includes a property write on a node a later operation deleted, whose type can no longer be
-    /// shown to be standard. Not covered, and closed only by a session-level commit check (PX-072
-    /// completion note; planned as PX-072-G01): a session transaction that writes profile
-    /// operations and never calls this; profile operations applied after the last call returns; and
-    /// pre-built transactions passed to sessiond's `Session::commit_transaction`.
+    /// shown to be standard. Content written another way (a session transaction that never calls
+    /// this, operations applied after the last call returns, a pre-built sessiond
+    /// `Session::commit_transaction`) is judged by the profile's commit check (PX-072-G01), which
+    /// every commit path of a session that registered the profile runs before journaling.
     ///
-    /// The ledger is not locked while `f` runs. The ledger advances when the check passes; it is
-    /// refused, fail-closed, if another transaction advanced it meanwhile (one `MetricsProfile`
-    /// serves one session, whose commits are serialized). A session commit that fails afterwards
-    /// leaves series ids and graph creations counted that never committed; that is conservative
-    /// (an id is never reused, a graph is never under-counted), never permissive.
+    /// The call marks `ui` as requiring this profile as a commit validator, so the transaction
+    /// cannot commit on a session that does not run it. The ledger is not locked while `f` runs,
+    /// and this call never advances it: the working ledger rides on `ui` to the next call, and the
+    /// commit check advances the profile's ledger once the session admits the commit. A call is
+    /// refused, fail-closed, if another commit advanced the ledger meanwhile (one
+    /// `MetricsProfile` serves one session, whose commits are serialized).
     pub fn transaction<T, F>(&self, ui: &mut UiTransaction, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&mut MetricsTxn<'_>) -> Result<T, StoreError>,
     {
+        ui.require_commit_validator(self);
         let watermark = ui.metrics_checked_ops();
         if let Some(&index) = ui.unapplied_ops().iter().find(|&&index| index >= watermark) {
             let error = StoreError::OperationError(format!(
@@ -360,7 +388,23 @@ impl MetricsProfile {
             ui.fail_closed(error.clone());
             return Err(error);
         }
-        let base = self.ledger();
+        let ledger_changed = || {
+            StoreError::OperationError(
+                "metrics profile ledger changed during this transaction: one MetricsProfile \
+                 serves one session"
+                    .to_string(),
+            )
+        };
+        let admitted = self.ledger();
+        let base = match &ui.metrics_ledger {
+            Some((started_from, _)) if *started_from != admitted => {
+                let error = ledger_changed();
+                ui.fail_closed(error.clone());
+                return Err(error);
+            }
+            Some((_, working)) => working.clone(),
+            None => admitted.clone(),
+        };
         let check = TransactionCheck::begin(ui, self.ns, &base);
         let mut txn = MetricsTxn {
             ui,
@@ -387,18 +431,10 @@ impl MetricsProfile {
                 .map_err(StoreError::from)
         });
         let result = result.and_then(|(value, next)| {
-            let mut ledger = self
-                .ledger
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *ledger != base {
-                return Err(StoreError::OperationError(
-                    "metrics profile ledger changed during this transaction: one MetricsProfile \
-                     serves one session"
-                        .to_string(),
-                ));
+            if self.ledger() != admitted {
+                return Err(ledger_changed());
             }
-            *ledger = next;
+            ui.metrics_ledger = Some((admitted, next));
             Ok(value)
         });
         match result {
@@ -412,6 +448,7 @@ impl MetricsProfile {
             }
         }
     }
+
     /// What [`MetricsTxn::record`] would do with this read against a committed store, without a
     /// transaction: a sampler opens a session transaction only for a read that appends, so a
     /// repeated read costs no commit and no frame.

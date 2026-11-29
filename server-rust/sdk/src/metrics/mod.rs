@@ -14,7 +14,12 @@
 //!   fallback rows (F1–F4). The semantic store's models are the only buffer; nothing is kept in a
 //!   scalar value.
 //! - [`format`] is the normative formatting of spec 8.3 and the F3/F4 cells.
+//! - `admission` makes [`MetricsProfile`] a session [`crate::CommitValidator`] (PX-072-G01): every
+//!   commit that touches the profile is replayed through [`TransactionCheck`] on one staging copy
+//!   before it is journaled or broadcast, on every commit path (spec 10.2, §4 inv. 13, §12.1), and
+//!   the session ledger advances only for admitted commits.
 
+mod admission;
 pub mod format;
 pub mod series;
 pub mod validate;

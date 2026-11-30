@@ -389,6 +389,119 @@ struct MetricsSessionTests {
         await graphSession.stop()
     }
 
+    // MARK: Ledger continuity across reconnects (PR #132 review)
+
+    private static let removeSeriesOne: [StoreOperation] = [
+        .modelDelete(id: ModelId(100), index: 0, count: 1, itemIds: []),
+        .modelDelete(id: ModelId(101), index: 0, count: 5, itemIds: []),
+        .modelDelete(id: ModelId(119), index: 0, count: 5, itemIds: []),
+    ]
+
+    private static func seriesOneDescriptor() -> ModelItem {
+        let p = { (local: UInt32) in MetricsFixtures.namespace.property(local) }
+        return ModelItem(itemID: ItemId(1), value: .null, properties: [
+            (p(17), .string("host/cpu/busy")), (p(18), .string("CPU busy")), (p(19), .string("primary")),
+            (p(20), .unsignedInt(101)), (p(21), .string("interval")), (p(9), .unsignedInt(1000)),
+            (p(10), .string("host")), (p(11), .string("host")), (p(1), .string("percent")),
+        ])
+    }
+
+    /// Sends `ops` on a live session and waits for the commit.
+    private func commit(_ run: inout Run, _ ops: [StoreOperation]) async throws {
+        let base = run.applier.lastAppliedRevision
+        try await run.send(Transaction(baseRevision: base, newRevision: base.next, operations: ops))
+        let applier = run.applier
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "commit \(base.next)") {
+            applier.lastAppliedRevision == base.next
+        }
+    }
+
+    private func expectRefusal(_ session: Resumed, _ rule: String) async throws {
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "\(rule) refusal") {
+            session.controller.isDiverged && session.failure.load() != nil
+        }
+        if case .replicaDiverged(.opFailed(_, .operationError(let message)))? = session.failure.load() {
+            #expect(message.hasPrefix("metrics_profile_violation:\(rule)"), "\(message)")
+        } else {
+            Issue.record("expected a \(rule) refusal, got \(String(describing: session.failure.load()))")
+        }
+    }
+
+    @Test("Resuming the same session keeps the observed history: a removed series id and a removed graph still count")
+    func sameSessionResumeKeepsTheObservedLedger() async throws {
+        // D1: the client watched series 1 being removed; after the reconnect its id is still used.
+        var run = try await connect(offering: Self.offeringV1)
+        let applier = run.applier
+        let observed = try #require(applier.stagingValidator as? MetricsStagingValidator)
+        try await commit(&run, Self.removeSeriesOne)
+        await run.stop()
+        let session = try await resume(applier: applier, metricsNamespace: MetricsFixtures.namespaceID)
+        #expect(applier.stagingValidator === observed, "same session, same namespace: the validator is kept")
+        #expect(observed.continuesSessionHistory)
+        #expect(observed.ledger.usedSeriesIDs.contains(1), "a replica-seeded ledger would have forgotten it")
+        let before = applier.lastAppliedRevision
+        try await session.send([.modelInsert(id: ModelId(100), index: 0, items: [Self.seriesOneDescriptor()])], on: applier)
+        try await expectRefusal(session, "D1")
+        #expect(applier.lastAppliedRevision == before)
+        await session.stop()
+
+        // S4: the client watched 16 graphs being created and one removed; a 17th is still refused.
+        let fixture = try MetricsFixtures.load("05-window-bounds.json")
+        let seventeenth = try MetricsFixtures.operations(try MetricsFixtures.caseNamed(fixture, "seventeenth-graph-in-a-session")["ops"])
+        let sixteenth = try MetricsFixtures.operations(try MetricsFixtures.caseNamed(fixture, "sixteenth-graph-in-a-session")["ops"])
+        #expect(Array(seventeenth.prefix(sixteenth.count)) == sixteenth, "the 17th case is the 16th plus one graph")
+        var graphs = try await connect(offering: Self.offeringV1, fixture: "05-window-bounds.json")
+        let graphApplier = graphs.applier
+        try await commit(&graphs, sixteenth)
+        try await commit(&graphs, [.deleteNode(id: NodeId(2024))])
+        #expect((graphApplier.stagingValidator as? MetricsStagingValidator)?.ledger.graphsCreated == 16)
+        await graphs.stop()
+        let graphSession = try await resume(applier: graphApplier, metricsNamespace: MetricsFixtures.namespaceID)
+        let graphsBefore = graphApplier.lastAppliedRevision
+        try await graphSession.send(Array(seventeenth.dropFirst(sixteenth.count)), on: graphApplier)
+        try await expectRefusal(graphSession, "S4")
+        #expect(graphApplier.lastAppliedRevision == graphsBefore)
+        await graphSession.stop()
+    }
+
+    @Test("A fresh session (WELCOME) starts a new ledger instead of continuing the previous session's")
+    func freshSessionStartsANewLedger() async throws {
+        var run = try await connect(offering: Self.offeringV1)
+        let applier = run.applier
+        let observed = try #require(applier.stagingValidator as? MetricsStagingValidator)
+        try await commit(&run, Self.removeSeriesOne)
+        await run.stop()
+
+        let (clientTransport, serverTransport) = await PipeTransport.createPair()
+        let controller = SessionController(transport: clientTransport, applier: applier, clientCapabilities: Self.offeringV1)
+        let capture = MetricsClientFrameCapture()
+        await capture.start(draining: serverTransport)
+        try await controller.start()
+        var welcome = SRUIServerWelcome()
+        welcome.coreVersion = SRUICoreVersion
+        welcome.sessionID = "metrics-session-2"
+        welcome.requiredProfiles = ["org.srui.standard-widgets/1"]
+        welcome.optionalProfiles = [MetricsProfile.uri]
+        var mapping = Srui_Protocol_ExtensionNamespaceMapping()
+        mapping.extensionUri = MetricsProfile.uri
+        mapping.namespaceID = MetricsFixtures.namespaceID
+        welcome.extensionNamespaces = [mapping]
+        var message = SRUIMessage()
+        message.serverWelcome = welcome
+        try await serverTransport.send(data: try SRUIFraming.encodeFramed(message))
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "fresh handshake") {
+            controller.isHandshakeComplete
+        }
+        let fresh = try #require(applier.stagingValidator as? MetricsStagingValidator)
+        #expect(fresh !== observed, "a new session gets a new validator")
+        #expect(!fresh.continuesSessionHistory, "its first snapshot replaces the ledger")
+        #expect(!fresh.ledger.usedSeriesIDs.contains(1), "the previous session's history is not carried over")
+        await controller.stop()
+        await capture.stop()
+        await clientTransport.close()
+        await serverTransport.close()
+    }
+
     /// Streams ten reads of fixture 01's CPU series while the window takes `sizes` and the graph
     /// redraws at `cadence`; returns every frame each side sent after the mount.
     private func stream(sizes: [NSSize], cadence: Double) async throws -> (server: [Data], client: [Data], duringLocal: Int) {

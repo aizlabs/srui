@@ -95,6 +95,22 @@ public enum MetricsFormat {
         return String(format: "%02lld:%02lld:%02lld", ofDay / 3600, (ofDay / 60) % 60, ofDay % 60)
     }
 
+    /// Drawn in place of a time that is not a representable instant (see `sampleClock`).
+    public static let unknownClock = "--:--:--"
+
+    /// `HH:MM:SS` of `epoch_unix_ms + offset`, or `nil` when that sum is not a representable
+    /// uint64 instant (or lies before the epoch's zero). The profile bounds the epoch only below
+    /// (G1: > 0) and the offset only to [0, 2^40) (T1), so a server may legally publish an epoch
+    /// near 2^64 whose sample times overflow; presentation never traps on it.
+    public static func sampleClock(epochUnixMs: UInt64, offset: Int64, utcOffsetSeconds: Int32 = 0) -> String? {
+        guard offset >= 0 else {
+            let (instant, underflow) = epochUnixMs.subtractingReportingOverflow(offset.magnitude)
+            return underflow ? nil : clock(unixMilliseconds: instant, utcOffsetSeconds: utcOffsetSeconds)
+        }
+        let (instant, overflow) = epochUnixMs.addingReportingOverflow(UInt64(offset))
+        return overflow ? nil : clock(unixMilliseconds: instant, utcOffsetSeconds: utcOffsetSeconds)
+    }
+
     /// The fallback Series cell (spec 8.2 F3): the label when it is at most 14 bytes, otherwise the
     /// longest prefix of whole Unicode scalars of at most 7 UTF-8 bytes, `…`, and the longest
     /// suffix of whole scalars of at most 4 bytes. Scalar boundaries, not graphemes (decision A9).

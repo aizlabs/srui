@@ -294,19 +294,24 @@ public struct MetricsPlotLayout: Equatable, Sendable {
             var current: [MetricsPlotPoint] = []
             var gaps: [MetricsGapSpan] = []
             let samples = series.samples
-            for (index, sample) in samples.enumerated() where Int64(sample.offset) >= left && Int64(sample.offset) <= right {
+            for (index, sample) in samples.enumerated() where Int64(sample.offset) <= right {
                 switch sample {
                 case .value(let offset, let v):
+                    guard Int64(offset) >= left else { continue }
                     current.append(MetricsPlotPoint(x: x(offset), y: range.fraction(v) * plotHeight))
                 case .gap(let offset, let reason):
+                    // A gap lasts from its offset until the next item of its series, or to the
+                    // right edge while ongoing (spec 5.2): draw its intersection with the window,
+                    // so a gap that began left of the window still covers the part inside it.
+                    let next = index + 1 < samples.count ? Int64(samples[index + 1].offset) : nil
+                    if let next, next <= left { continue }
                     if !current.isEmpty {
                         segments.append(current)
                         current = []
                     }
-                    let end = index + 1 < samples.count
-                        ? Swift.min(plotWidth, x(samples[index + 1].offset))
-                        : plotWidth
-                    gaps.append(MetricsGapSpan(startX: x(offset), endX: end, reason: reason))
+                    let start = Swift.max(0, x(offset))
+                    let end = next.map { Swift.min(plotWidth, x(UInt64($0))) } ?? plotWidth
+                    gaps.append(MetricsGapSpan(startX: start, endX: end, reason: reason))
                 }
             }
             if !current.isEmpty { segments.append(current) }
@@ -380,16 +385,18 @@ public enum MetricsAccessibility {
         utcOffsetSeconds: Int32
     ) -> String {
         let sample = series.samples[index]
-        let time = MetricsFormat.clock(unixMilliseconds: epochUnixMs + sample.offset, utcOffsetSeconds: utcOffsetSeconds)
+        let time = MetricsFormat.sampleClock(
+            epochUnixMs: epochUnixMs, offset: Int64(sample.offset), utcOffsetSeconds: utcOffsetSeconds
+        )
         switch sample {
         case .value(_, let v):
             let text = MetricsFormat.value(v, unit: series.unit)
             let complete = series.denominator.map { "\(text) \($0)" } ?? text
-            return "\(complete), sampled \(time)"
+            return time.map { "\(complete), sampled \($0)" } ?? "\(complete), sample time unknown"
         case .gap(let offset, let reason):
             let next = index + 1 < series.samples.count ? series.samples[index + 1].offset : nil
             let words = MetricsFormat.gap(reason, durationMilliseconds: next.map { $0 - offset })
-            return "\(words), since \(time)"
+            return time.map { "\(words), since \($0)" } ?? "\(words), start time unknown"
         }
     }
 

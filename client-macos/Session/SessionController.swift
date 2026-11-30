@@ -3427,7 +3427,8 @@ public final class SessionController: @unchecked Sendable {
                 negotiated: negotiated,
                 terminalRequired: serverRequired.contains(.terminalV1),
                 binding: connectionBinding,
-                sessionIncarnation: sessionIncarnation
+                sessionIncarnation: sessionIncarnation,
+                continuesSession: false
             )
         } catch {
             await reportFailure(.protocolViolation("\(error)"))
@@ -3594,7 +3595,8 @@ public final class SessionController: @unchecked Sendable {
                     negotiated: advertisement.negotiated,
                     terminalRequired: advertisement.terminalRequired,
                     binding: connectionBinding,
-                    sessionIncarnation: sessionIncarnation
+                    sessionIncarnation: sessionIncarnation,
+                    continuesSession: true
                 )
                 negotiated = advertisement.negotiated
             } else if let retained = withStateLock({ retainedCapabilities }) {
@@ -3935,7 +3937,8 @@ public final class SessionController: @unchecked Sendable {
                             negotiated: responseNegotiation.negotiated,
                             terminalRequired: responseNegotiation.terminalRequired,
                             binding: connectionBinding,
-                            sessionIncarnation: sessionIncarnation
+                            sessionIncarnation: sessionIncarnation,
+                            continuesSession: true
                         )
                     }
                     guard let preparation = try await outbox.prepareSameSessionResume(
@@ -4086,7 +4089,8 @@ public final class SessionController: @unchecked Sendable {
                         negotiated: replacementCapabilities,
                         terminalRequired: responseNegotiation.terminalRequired,
                         binding: connectionBinding,
-                        sessionIncarnation: replacementSessionIncarnation
+                        sessionIncarnation: replacementSessionIncarnation,
+                        continuesSession: false
                     )
                 } catch {
                     await reportFailure(
@@ -4144,7 +4148,8 @@ public final class SessionController: @unchecked Sendable {
                             negotiated: responseNegotiation.negotiated,
                             terminalRequired: responseNegotiation.terminalRequired,
                             binding: connectionBinding,
-                            sessionIncarnation: sessionIncarnation
+                            sessionIncarnation: sessionIncarnation,
+                            continuesSession: true
                         )
                     }
                     switch try await outbox.applyLiveSameSessionResync(
@@ -4244,7 +4249,8 @@ public final class SessionController: @unchecked Sendable {
                         negotiated: replacementCapabilities,
                         terminalRequired: responseNegotiation.terminalRequired,
                         binding: connectionBinding,
-                        sessionIncarnation: replacementSessionIncarnation
+                        sessionIncarnation: replacementSessionIncarnation,
+                        continuesSession: false
                     )
                 } catch {
                     await reportFailure(
@@ -4410,7 +4416,8 @@ public final class SessionController: @unchecked Sendable {
         negotiated: CapabilitySet,
         terminalRequired: Bool,
         binding: EventOutboxConnectionBinding,
-        sessionIncarnation: EventOutboxSessionIncarnation
+        sessionIncarnation: EventOutboxSessionIncarnation,
+        continuesSession: Bool
     ) async throws {
         var seenIDs = Set<UInt32>()
         var seenURIs = Set<String>()
@@ -4458,9 +4465,23 @@ public final class SessionController: @unchecked Sendable {
             }
             // The capable client checks the profile's apply-time rules on every staged
             // transaction while, and only while, the profile is negotiated and mapped
-            // (metrics-profile.md 3.2 N2, 10.2). The ledger starts from the replica held now.
-            self.applier.stagingValidator = metricsNamespace.map {
-                MetricsStagingValidator(namespace: $0, seededFrom: self.applier.store)
+            // (metrics-profile.md 3.2 N2, 10.2). Resuming the same session in the same namespace
+            // keeps the validator and the D1/S4 history it observed; anything else starts a ledger
+            // from the replica held now (a fresh session's or replacement's first snapshot then
+            // replaces it).
+            let existing = self.applier.stagingValidator as? MetricsStagingValidator
+            if let metricsNamespace {
+                if continuesSession, let existing, existing.namespace == metricsNamespace {
+                    existing.continueSession()
+                } else {
+                    self.applier.stagingValidator = MetricsStagingValidator(
+                        namespace: metricsNamespace,
+                        seededFrom: self.applier.store,
+                        continuesSessionHistory: continuesSession
+                    )
+                }
+            } else {
+                self.applier.stagingValidator = nil
             }
         }
         guard published else {

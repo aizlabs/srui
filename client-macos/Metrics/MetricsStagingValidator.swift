@@ -22,14 +22,39 @@ public final class MetricsStagingValidator: TransactionStagingValidator, @unchec
     // `@unchecked Sendable`: every mutable field below is read and written under `lock`.
     private let lock = NSLock()
     private var committedLedger: MetricsLedger
+    private var snapshotsContinueHistory: Bool
     private var replayCount = 0
     private var skipCount = 0
 
     /// Starts from the ledger the client can reconstruct from `store` (spec 10.2: a client checks
     /// what it was sent; history from before it attached is the server's alone).
-    public init(namespace: MetricsNamespace, seededFrom store: SemanticStore = SemanticStore()) {
+    ///
+    /// `continuesSessionHistory` says whether that ledger is the history of the session the next
+    /// resync snapshot belongs to: `true` for a same-session resume or resync, `false` for a fresh
+    /// session or a replacement, whose first snapshot then replaces the ledger.
+    public init(
+        namespace: MetricsNamespace,
+        seededFrom store: SemanticStore = SemanticStore(),
+        continuesSessionHistory: Bool = false
+    ) {
         self.namespace = namespace
         self.committedLedger = MetricsLedger(seededFrom: store, namespace: namespace)
+        self.snapshotsContinueHistory = continuesSessionHistory
+    }
+
+    /// Whether a resync snapshot merges into this ledger (same session) rather than replacing it.
+    public var continuesSessionHistory: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshotsContinueHistory
+    }
+
+    /// Marks the ledger as the history of the session being resumed (same session, same
+    /// namespace): later resync snapshots of it merge instead of replacing what was observed.
+    public func continueSession() {
+        lock.lock()
+        snapshotsContinueHistory = true
+        lock.unlock()
     }
 
     /// The ledger of every committed transaction this validator admitted.
@@ -71,7 +96,7 @@ public final class MetricsStagingValidator: TransactionStagingValidator, @unchec
         ) {
         case .success(let next):
             return .success(TransactionStagingAdmission { [weak self] in
-                self?.install(next)
+                self?.install(next, fromSnapshot: replacingReplica)
             })
         case .failure(.profile(let violation, let index)):
             return .failure(.opFailed(opIndex: index, source: .operationError(violation.description)))
@@ -80,9 +105,18 @@ public final class MetricsStagingValidator: TransactionStagingValidator, @unchec
         }
     }
 
-    private func install(_ ledger: MetricsLedger) {
+    /// A live transaction's ledger replaces the committed one (it was computed from it). A snapshot
+    /// is replayed from an empty ledger, because it re-creates every graph and series it holds;
+    /// within the same session its ledger is merged into the observed history (series ids stay
+    /// used, the lifetime graph count never decreases), and otherwise it starts the history.
+    private func install(_ ledger: MetricsLedger, fromSnapshot: Bool) {
         lock.lock()
-        committedLedger = ledger
+        if fromSnapshot && snapshotsContinueHistory {
+            committedLedger = committedLedger.merging(ledger)
+        } else {
+            committedLedger = ledger
+        }
+        if fromSnapshot { snapshotsContinueHistory = true }
         lock.unlock()
     }
 

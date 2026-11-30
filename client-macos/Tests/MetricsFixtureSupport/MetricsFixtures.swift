@@ -272,6 +272,37 @@ public enum MetricsFixtures {
         return found
     }
 
+    /// `operations` with every `SeriesGraph` created with `epoch_unix_ms = epoch` (presentation
+    /// overflow tests: the profile bounds the epoch only below, G1).
+    public static func withGraphEpoch(_ operations: [StoreOperation], _ epoch: UInt64) -> [StoreOperation] {
+        let epochProperty = namespace.property(MetricsPropertyID.epochUnixMs)
+        return operations.map { op in
+            guard case .createNode(let id, let type, let parent, let index, let properties) = op,
+                  type == namespace.seriesGraph else { return op }
+            let replaced = properties.map { $0.property == epochProperty ? Property(property: epochProperty, value: .unsignedInt(epoch)) : $0 }
+            return .createNode(id: id, nodeType: type, parentID: parent, childIndex: index, properties: replaced)
+        }
+    }
+
+    /// The capable-client replica after `fixture`'s setup with every graph's epoch set to `epoch`.
+    public static func capableSetupState(_ name: String, graphEpoch epoch: UInt64) throws -> SemanticStore {
+        var store = SemanticStore()
+        var ledger = MetricsLedger()
+        for ops in try setupTransactions(try load(name)) {
+            var staged = store.cloneStaging()
+            switch MetricsTransactionCheck.applyAll(
+                store: &staged, namespace: namespace, ledger: ledger, operations: withGraphEpoch(ops, epoch)
+            ) {
+            case .success(let next):
+                store = staged
+                ledger = next
+            case .failure(let error):
+                throw MetricsFixtureError.malformed("\(name) setup with epoch \(epoch) refused: \(error)")
+            }
+        }
+        return store
+    }
+
     /// The capable-client replica and ledger after a fixture's setup.
     public static func capableSetupState(_ name: String) throws -> (SemanticStore, MetricsLedger) {
         let fixture = try load(name)

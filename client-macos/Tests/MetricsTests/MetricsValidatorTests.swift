@@ -297,6 +297,67 @@ struct MetricsValidatorTests {
         #expect(ruleOf(emptied, [.modelInsert(id: ModelId(101), index: 1, items: [gap(1000, .warmingUp)])]) == .T4)
     }
 
+    @Test("A same-session snapshot merges into the observed history; a fresh session's first snapshot replaces it")
+    func snapshotLedgerContinuity() throws {
+        let setup = try MetricsFixtures.setupTransactions(try MetricsFixtures.load("01-negotiated-cpu-graph.json"))
+        // The same graph with no series: what a snapshot taken after series 1 was removed holds.
+        let emptied = setup.flatMap { $0 }.filter { op in
+            if case .modelInsert(let id, _, _) = op { return ![100, 101, 119].contains(id.value) }
+            return true
+        }
+        var outcomes: [Bool: MetricsLedger] = [:]
+        for continues in [true, false] {
+            let applier = TransactionApplier()
+            let validator = MetricsStagingValidator(namespace: ns)
+            applier.stagingValidator = validator
+            for ops in setup {
+                guard case .success = applier.apply(baseRevision: applier.lastAppliedRevision, operations: ops) else {
+                    Issue.record("setup commits")
+                    return
+                }
+            }
+            #expect(validator.ledger.usedSeriesIDs.contains(1) && validator.ledger.graphsCreated == 1)
+            if continues { validator.continueSession() }
+            let snapshot = Transaction(baseRevision: .initial, newRevision: applier.lastAppliedRevision.next, operations: emptied)
+            guard case .success = applier.applyResyncSnapshot(record: snapshot) else {
+                Issue.record("the snapshot is accepted")
+                return
+            }
+            #expect(validator.continuesSessionHistory, "after a snapshot the ledger is the current session's")
+            outcomes[continues] = validator.ledger
+            let reuse = applier.apply(baseRevision: applier.lastAppliedRevision, operations: [
+                .modelInsert(id: ModelId(100), index: 0, items: [cpuDescriptor(1, slot: 101, unit: "percent")]),
+            ])
+            if continues {
+                guard case .failure(.opFailed(_, .operationError(let message))) = reuse else {
+                    Issue.record("series id 1 was used earlier in this session: \(reuse)")
+                    continue
+                }
+                #expect(message.hasPrefix("metrics_profile_violation:D1"), "\(message)")
+            } else if case .failure(let error) = reuse {
+                Issue.record("a fresh session has no history of series 1: \(error)")
+            }
+        }
+        #expect(outcomes[true]?.usedSeriesIDs.contains(1) == true && outcomes[true]?.graphsCreated == 1)
+        #expect(outcomes[false]?.usedSeriesIDs.contains(1) == false && outcomes[false]?.graphsCreated == 1)
+    }
+
+    @Test("Ledgers merge by union of series ids and the larger graph count")
+    func ledgersMerge() {
+        var a = MetricsLedger()
+        var b = MetricsLedger()
+        for id: UInt64 in [1, 2, 3, 10] { a.usedSeriesIDs.insert(id) }
+        for id: UInt64 in [4, 5, 11, .max] { b.usedSeriesIDs.insert(id) }
+        a.graphsCreated = 3
+        b.graphsCreated = 2
+        let merged = a.merging(b)
+        #expect(merged.graphsCreated == 3)
+        #expect([1, 2, 3, 4, 5, 10, 11, UInt64.max].allSatisfy { merged.usedSeriesIDs.contains($0) })
+        #expect(!merged.usedSeriesIDs.contains(6) && !merged.usedSeriesIDs.contains(12))
+        #expect(merged.usedSeriesIDs.intervalCount == 3, "1-5, 10-11 and max coalesce")
+        #expect(b.merging(a) == merged)
+    }
+
     @Test("Id intervals merge and never forget")
     func idIntervalsMerge() {
         var ids = IdIntervals()

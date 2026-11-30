@@ -282,10 +282,11 @@ public final class MetricsGraphView: NSView {
             NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
             grid.stroke()
         }
-        let right = MetricsFormat.clock(
-            unixMilliseconds: snapshot.epochUnixMs + UInt64(Swift.max(0, layout.rightOffset)),
+        let right = (MetricsFormat.sampleClock(
+            epochUnixMs: snapshot.epochUnixMs,
+            offset: layout.rightOffset,
             utcOffsetSeconds: utcOffsetSeconds
-        ) as NSString
+        ) ?? MetricsFormat.unknownClock) as NSString
         let size = right.size(withAttributes: attributes)
         right.draw(at: NSPoint(x: rect.maxX - size.width, y: 2), withAttributes: attributes)
         let window = MetricsFormat.duration(milliseconds: snapshot.windowMs) as NSString
@@ -369,10 +370,11 @@ public final class MetricsGraphView: NSView {
             needsDisplay = true
             return
         }
-        let time = MetricsFormat.clock(
-            unixMilliseconds: snapshot.epochUnixMs + UInt64(Swift.max(0, offset)),
+        let time = MetricsFormat.sampleClock(
+            epochUnixMs: snapshot.epochUnixMs,
+            offset: offset,
             utcOffsetSeconds: utcOffsetSeconds
-        )
+        ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
             guard let index = series.sampleIndex(atOrBefore: offset) else {
                 return "\(MetricsAccessibility.seriesLabel(series)): no sample"

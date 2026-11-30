@@ -331,6 +331,37 @@ struct MetricsRenderingTests {
         #expect(cpu.sent == 0 && network.sent == 0)
     }
 
+    @Test("A graph whose epoch is near 2^64 draws, reads and tracks the crosshair without trapping")
+    func maximalEpochNeverTraps() throws {
+        for epoch in [UInt64.max, UInt64.max - 2500] {
+            let store = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json", graphEpoch: epoch)
+            let harness = try MetricsHarness(store: store, capable: true)
+            let graph = try #require(harness.graph())
+            graph.display()
+            #expect(graph.lastLayout?.rightOffset == 4000, "axes, the right-edge time label and the lines drew")
+            let series = try #require(graph.accessibilityElements.first { $0.accessibilityLabel() == "CPU busy" })
+            #expect(series.accessibilityValue() as? String == "0.0% of 8 logical CPUs, sample time unknown")
+            graph.setCrosshair(atViewX: graph.plotRect.maxX)
+            #expect(graph.crosshairDescription?.hasPrefix(MetricsFormat.unknownClock) == true)
+            #expect(graph.toolTip == graph.crosshairDescription)
+            for _ in 0..<6 { graph.moveCrosshair(by: -1) }
+            let first = try #require(graph.crosshairDescription)
+            #expect(!first.contains("unknown") && first.contains("warming up 1s, since "), "epoch + 0 is representable: \(first)")
+            graph.moveCrosshair(by: 1)
+            let second = try #require(graph.crosshairDescription)
+            if epoch == .max {
+                #expect(second == "\(MetricsFormat.unknownClock)\nCPU busy: 12.5% of 8 logical CPUs, sample time unknown")
+            } else {
+                #expect(!second.contains("unknown"), "offset 1000 is representable at max - 2500: \(second)")
+            }
+            graph.setCrosshair(atViewX: graph.plotRect.minX - 20)
+            harness.place(NSSize(width: 150, height: 300))
+            graph.display()
+            #expect(graph.isCompact)
+            #expect(harness.sent == 0)
+        }
+    }
+
     @Test("A property commit on a graph refreshes it in place and its A2 value follows")
     func propertyCommitsRefreshInPlace() throws {
         let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)

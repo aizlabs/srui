@@ -68,6 +68,23 @@ public struct IdIntervals: Equatable, Sendable {
 
     /// Number of stored intervals (memory, not ids).
     public var intervalCount: Int { ranges.count }
+
+    /// Every id of `self` and of `other`, coalesced: O((n + m) log(n + m)).
+    public func union(_ other: IdIntervals) -> IdIntervals {
+        let all = (ranges + other.ranges).sorted { $0.lowerBound < $1.lowerBound }
+        var out: [ClosedRange<UInt64>] = []
+        out.reserveCapacity(all.count)
+        for range in all {
+            if let last = out.last, last.upperBound == .max || range.lowerBound <= last.upperBound + 1 {
+                out[out.count - 1] = last.lowerBound...Swift.max(last.upperBound, range.upperBound)
+            } else {
+                out.append(range)
+            }
+        }
+        var merged = IdIntervals()
+        merged.ranges = out
+        return merged
+    }
 }
 
 /// Session-lifetime facts the rules need and a store does not hold (D1, S4).
@@ -78,6 +95,15 @@ public struct MetricsLedger: Equatable, Sendable {
     public var graphsCreated = 0
 
     public init() {}
+
+    /// The history of one session observed in two parts: every series id either saw stays used,
+    /// and the lifetime graph count is the larger one (a lower bound of the truth, never above it).
+    public func merging(_ other: MetricsLedger) -> MetricsLedger {
+        var merged = MetricsLedger()
+        merged.usedSeriesIDs = usedSeriesIDs.union(other.usedSeriesIDs)
+        merged.graphsCreated = Swift.max(graphsCreated, other.graphsCreated)
+        return merged
+    }
 
     /// The ledger a client can reconstruct from a replica it did not watch being built: the graphs
     /// and series ids it holds. A client never learns history it was not sent (spec 10.2).

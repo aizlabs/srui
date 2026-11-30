@@ -1,6 +1,7 @@
 import AppKit
 import SemanticModel
 import Text
+import Metrics
 
 public enum LayoutRendererError: Error, Equatable, Sendable {
     case missingSemanticNode(NodeId)
@@ -202,6 +203,7 @@ public final class LayoutRenderer {
                 }
             }
         }
+        refreshMetricsViews(transaction: transaction, changedModelIDs: changedModelIDs, store: newStore)
 
         for nodeID in affectedCollectionNodeIDs {
             guard let handle = registry.handle(for: nodeID) else {
@@ -229,6 +231,38 @@ public final class LayoutRenderer {
         }
 
         return classifications
+    }
+
+    /// Native metrics views (PX-073) re-read their node and models after a non-structural commit
+    /// that wrote the node's properties or changed one of its models (a graph's `SeriesSet` and its
+    /// 18 sample slots). Each view refreshes once per commit; nothing is sent.
+    private func refreshMetricsViews(
+        transaction: Transaction,
+        changedModelIDs: Set<ModelId>,
+        store: SemanticStore
+    ) {
+        // Sessions without the profile never mount a metrics view: skip the handle scan.
+        // lc-debt: with the profile active this scans every mounted handle per non-structural
+        // commit (type checks only); upgrade path: keep the metrics handles in a set at mount.
+        guard controlFactory.extensionMountResolver.hasMetricsKinds else { return }
+        var written: Set<NodeId> = []
+        for operation in transaction.operations {
+            switch operation {
+            case .setProperty(let id, _, _), .clearProperty(let id, _), .batchPropertySet(let id, _):
+                written.insert(id)
+            default:
+                break
+            }
+        }
+        for handle in registry.allHandles
+        where handle.view is MetricsGraphView || handle.view is MetricsGaugeView {
+            guard let node = store.getNode(handle.nodeID) else { continue }
+            let models = MetricsNamespace(node.nodeType.namespaceID)
+                .map { MetricsGraphSnapshot.modelIDs(of: node, namespace: $0) } ?? []
+            if written.contains(handle.nodeID) || !models.isDisjoint(with: changedModelIDs) {
+                controlFactory.refreshMetrics(in: handle, for: node, store: store)
+            }
+        }
     }
 
     /// Collections whose `keep_visible` an operation of `transaction` sets or clears (§6.3).

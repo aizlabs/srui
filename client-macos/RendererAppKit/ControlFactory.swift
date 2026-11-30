@@ -3,6 +3,7 @@ import SemanticModel
 import Collections
 import Text
 import Terminal
+import Metrics
 
 public enum ControlFactoryError: Error, Equatable, Sendable {
     case unsupportedNodeType(TypeRef)
@@ -59,6 +60,10 @@ public final class ControlFactory {
     public var onTerminalResize: (@MainActor (NodeId, UInt32, UInt32, UInt32, UInt32) -> Void)?
 
     public let extensionMountResolver: ExtensionMountResolver
+
+    /// Presentation offset from UTC for the sample times native metrics graphs show and read aloud
+    /// (PX-073). Local presentation only: the client's time zone unless a caller pins it.
+    public var metricsUTCOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
 
     /// Promoted and local selection per collection node, kept across remounts (§6.3, §22.5).
     var collectionSelectionMemory: [NodeId: CollectionSelectionMemory] = [:]
@@ -127,6 +132,13 @@ public final class ControlFactory {
             switch kind {
             case .terminal:
                 let view = makeTerminalView(for: node)
+                result = (view, nil, nil, nil)
+            case .metricsGauge:
+                result = (MetricsGaugeView(frame: .zero), nil, nil, nil)
+            case .metricsSeriesGraph:
+                let view = MetricsGraphView(frame: .zero)
+                view.utcOffsetSeconds = metricsUTCOffsetSeconds
+                view.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
                 result = (view, nil, nil, nil)
             }
         case .fallback:
@@ -404,6 +416,18 @@ public final class ControlFactory {
         }
         if handle.nodeType == .table || handle.nodeType == .list || handle.nodeType == .tree {
             refreshCollection(in: handle, for: node, store: store ?? SemanticStore())
+        }
+        refreshMetrics(in: handle, for: node, store: store ?? SemanticStore())
+    }
+
+    /// Re-reads a native metrics view's node and models from the committed replica (PX-073). A
+    /// no-op for every other handle.
+    public func refreshMetrics(in handle: RenderHandle, for node: Node, store: SemanticStore) {
+        guard let ns = MetricsNamespace(node.nodeType.namespaceID) else { return }
+        if let graph = handle.view as? MetricsGraphView {
+            graph.update(snapshot: MetricsGraphSnapshot(node: node, store: store, namespace: ns))
+        } else if let gauge = handle.view as? MetricsGaugeView {
+            gauge.update(snapshot: MetricsGaugeSnapshot(node: node, namespace: ns))
         }
     }
 

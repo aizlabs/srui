@@ -17,6 +17,10 @@
 // - §18 Reconnect & Tracking: The client tracks `lastAppliedRevision` across applied commits.
 // - §26 Operational Limits: Transactions pre-check and enforce safety limits, including
 //   max_transaction_operations, prior to applying mutations.
+// - §4 inv. 13 / §11: an opt-in `TransactionStagingValidator` (none by default) lets a negotiated
+//   extension profile refuse a transaction that breaks its apply-time rules before it is staged,
+//   as a whole-transaction failure; its admission runs only once the transaction has committed
+//   (PX-073, `io.github.aizlabs.srui.metrics/1`).
 //
 
 import Foundation
@@ -178,16 +182,52 @@ public struct TransactionSnapshot: Equatable, Sendable {
 public struct PreparedResyncSnapshot: Sendable {
     fileprivate let store: SemanticStore
     fileprivate let revision: Revision
+    fileprivate let admission: TransactionStagingAdmission?
 
     /// Immutable rebuilt state exposed only for validation before publication.
     public var storeForValidation: SemanticStore {
         store
     }
 
-    fileprivate init(store: SemanticStore, revision: Revision) {
+    fileprivate init(store: SemanticStore, revision: Revision, admission: TransactionStagingAdmission?) {
         self.store = store
         self.revision = revision
+        self.admission = admission
     }
+}
+
+// MARK: - Opt-in staging validators (§4 inv. 13, §11, §12.1)
+
+/// What a `TransactionStagingValidator` hands back for a transaction it accepts: work to run once,
+/// after that transaction has committed (never for a refused or failed one).
+public struct TransactionStagingAdmission: Sendable {
+    private let admit: @Sendable () -> Void
+
+    public init(_ admit: @escaping @Sendable () -> Void) {
+        self.admit = admit
+    }
+
+    func run() {
+        admit()
+    }
+}
+
+/// An opt-in check a negotiated extension profile runs over a transaction before it is staged, so
+/// a capable client refuses content that breaks the profile's apply-time rules as a whole-
+/// transaction apply failure (§4 inv. 13, §12.1, §26 "malformed tree operations fail the
+/// transaction"). PX-073 uses it for `io.github.aizlabs.srui.metrics/1` (metrics-profile.md 10.2).
+///
+/// A `TransactionApplier` without a validator behaves exactly as before; a validator is installed
+/// only while the profile it enforces is negotiated.
+public protocol TransactionStagingValidator: AnyObject, Sendable {
+    /// Judges `operations` against `before`, the committed replica (an empty store with the same
+    /// limits for a resync snapshot, `replacingReplica`). Return a failure to refuse the whole
+    /// transaction, or an optional admission to run after it commits.
+    func check(
+        before: SemanticStore,
+        operations: [Operation],
+        replacingReplica: Bool
+    ) -> Result<TransactionStagingAdmission?, TxnError>
 }
 
 /// Synchronous transaction gateway whose mutable state is protected by `lock`.
@@ -198,6 +238,21 @@ public final class TransactionApplier: @unchecked Sendable {
     private let lock = NSLock()
     private var _store: SemanticStore
     private var _lastAppliedRevision: Revision
+    private var _stagingValidator: TransactionStagingValidator?
+
+    /// The negotiated profile's opt-in staging validator, or `nil` (the default: no extra check).
+    public var stagingValidator: TransactionStagingValidator? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _stagingValidator
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _stagingValidator = newValue
+        }
+    }
 
     /// A thread-safe copy of the underlying semantic store replica.
     public var store: SemanticStore {
@@ -248,6 +303,16 @@ public final class TransactionApplier: @unchecked Sendable {
             return .failure(.maxOperationsExceeded(limit: maxOps, actual: operations.count))
         }
 
+        var admission: TransactionStagingAdmission?
+        if let validator = _stagingValidator {
+            switch validator.check(before: _store, operations: operations, replacingReplica: false) {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let accepted):
+                admission = accepted
+            }
+        }
+
         let checkpoints = ModelTreeCheckpoints(operations)
         var staged = _store.cloneStaging()
         for (idx, op) in operations.enumerated() {
@@ -263,6 +328,7 @@ public final class TransactionApplier: @unchecked Sendable {
 
         _store.commitStaging(staged, newRevision: newRevision)
         _lastAppliedRevision = newRevision
+        admission?.run()
         return .success(newRevision)
     }
 
@@ -412,6 +478,7 @@ public final class TransactionApplier: @unchecked Sendable {
         lock.lock()
         let limits = _store.limits
         let lastAppliedRevision = _lastAppliedRevision
+        let validator = _stagingValidator
         lock.unlock()
 
         guard record.baseRevision == .initial else {
@@ -436,6 +503,20 @@ public final class TransactionApplier: @unchecked Sendable {
             return .failure(.maxOperationsExceeded(limit: maxOps, actual: record.operations.count))
         }
 
+        var admission: TransactionStagingAdmission?
+        if let validator {
+            switch validator.check(
+                before: SemanticStore(limits: limits, revision: .initial),
+                operations: record.operations,
+                replacingReplica: true
+            ) {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let accepted):
+                admission = accepted
+            }
+        }
+
         let checkpoints = ModelTreeCheckpoints(record.operations)
         var staged = SemanticStore(limits: limits, revision: .initial)
         for (idx, op) in record.operations.enumerated() {
@@ -454,7 +535,7 @@ public final class TransactionApplier: @unchecked Sendable {
         var committed = SemanticStore(limits: limits, revision: .initial)
         committed.commitStaging(staged, newRevision: record.newRevision)
         return .success(
-            PreparedResyncSnapshot(store: committed, revision: record.newRevision)
+            PreparedResyncSnapshot(store: committed, revision: record.newRevision, admission: admission)
         )
     }
 
@@ -478,6 +559,7 @@ public final class TransactionApplier: @unchecked Sendable {
 
         _store = prepared.store
         _lastAppliedRevision = prepared.revision
+        prepared.admission?.run()
         return .success(TransactionSnapshot(store: _store, revision: _lastAppliedRevision))
     }
 

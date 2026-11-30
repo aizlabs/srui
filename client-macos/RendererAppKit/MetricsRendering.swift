@@ -48,6 +48,71 @@ public final class MetricsAccessibilityElement: NSAccessibilityElement {
     }
 }
 
+/// How one series is drawn: a palette colour, solid for the first twelve series and dashed after,
+/// so colour is never the only channel. The trace, its legend swatch and its crosshair-readout
+/// swatch all use the same style (local presentation; spec 5.4 leaves colour to the client).
+public struct MetricsSeriesStyle: Equatable, Sendable {
+    public let colorIndex: Int
+    public let dashed: Bool
+
+    static let colorNames = [
+        "blue", "orange", "green", "pink", "purple", "teal",
+        "brown", "indigo", "red", "mint", "cyan", "yellow",
+    ]
+
+    public static func forSeries(at index: Int) -> MetricsSeriesStyle {
+        MetricsSeriesStyle(
+            colorIndex: index % colorNames.count,
+            dashed: index >= colorNames.count
+        )
+    }
+
+    @MainActor public var color: NSColor { MetricsGraphView.palette[colorIndex] }
+    public var dashPattern: [CGFloat]? { dashed ? [4, 2] : nil }
+    /// The style in words, for the plain-text system tooltip.
+    public var name: String { "\(Self.colorNames[colorIndex]) \(dashed ? "dashed" : "solid")" }
+
+    /// Strokes a short sample of the trace style ending at `rect`'s right edge.
+    @MainActor func drawSwatch(in rect: NSRect) {
+        let path = NSBezierPath()
+        path.lineWidth = 2
+        if let dashPattern { path.setLineDash(dashPattern, count: dashPattern.count, phase: 0) }
+        path.move(to: NSPoint(x: rect.minX, y: rect.midY))
+        path.line(to: NSPoint(x: rect.maxX, y: rect.midY))
+        color.setStroke()
+        path.stroke()
+    }
+}
+
+/// One legend item of a native graph: a series' style swatch and its label, laid out locally.
+public struct MetricsLegendEntry: Equatable, Sendable {
+    public let seriesIndex: Int
+    /// The series label (A2 wording), and the text drawn: that label, marked `(right)` when the
+    /// series is on the secondary axis, truncated with `…` to fit.
+    public let fullLabel: String
+    public let shownLabel: String
+    public let style: MetricsSeriesStyle
+    public let axis: MetricsSeriesAxis
+    public let rect: NSRect
+}
+
+/// The legend band above the plot. It holds at most `maxRows` rows (about a third of the view's
+/// height); series that do not fit are counted in `hiddenCount` and named by a `+N more` item.
+/// It is drawn only: the series' A2 elements already carry the same labels, so the legend adds no
+/// accessibility elements and nothing is announced twice.
+public struct MetricsLegendLayout: Equatable, Sendable {
+    public var entries: [MetricsLegendEntry] = []
+    public var hiddenCount = 0
+    public var moreRect: NSRect?
+    public var height: CGFloat = 0
+}
+
+/// One row of the drawn crosshair readout: the series' style swatch and its reading.
+public struct MetricsCrosshairRow: Equatable, Sendable {
+    public let style: MetricsSeriesStyle
+    public let text: String
+}
+
 /// The native `SeriesGraph`.
 @MainActor
 public final class MetricsGraphView: NSView {
@@ -62,6 +127,16 @@ public final class MetricsGraphView: NSView {
     static let bottomMargin: CGFloat = 18
     static let topMargin: CGFloat = 6
     static let rightMargin: CGFloat = 8
+    /// Right margin when a secondary axis puts its tick labels on the right edge.
+    static let secondaryAxisMargin: CGFloat = 52
+    static let legendRowHeight: CGFloat = 14
+    static let legendSwatchWidth: CGFloat = 16
+    static let legendSpacing: CGFloat = 10
+    static let legendMaxLabelWidth: CGFloat = 140
+    static let legendAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 10),
+        .foregroundColor: NSColor.labelColor,
+    ]
 
     public private(set) var snapshot: MetricsGraphSnapshot?
     /// Presentation offset from UTC for sample times (local; never sent).
@@ -84,6 +159,12 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastLayout: MetricsPlotLayout?
     public private(set) var crosshairOffset: Int64?
     public private(set) var crosshairDescription: String?
+    /// The drawn crosshair readout: one row per series with its style swatch.
+    public private(set) var crosshairRows: [MetricsCrosshairRow] = []
+    /// The legend, tick labels and trace styles of the last full draw (local presentation).
+    public private(set) var lastLegend: MetricsLegendLayout?
+    public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
+    public private(set) var lastTraceStyles: [MetricsSeriesStyle] = []
     private var animation: (from: UInt64, to: UInt64, start: TimeInterval)?
     private var timer: Timer?
     private var elements: [MetricsAccessibilityElement] = []
@@ -175,14 +256,101 @@ public final class MetricsGraphView: NSView {
         if window == nil { stopTimer() }
     }
 
-    /// The plot rectangle inside the view (axes and labels sit around it).
+    /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
+    /// a secondary axis's tick labels to its right.
     public var plotRect: NSRect {
-        NSRect(
+        let right = snapshot?.secondaryAxis == nil ? Self.rightMargin : Self.secondaryAxisMargin
+        return NSRect(
             x: Self.leftMargin,
             y: Self.bottomMargin,
-            width: Swift.max(0, bounds.width - Self.leftMargin - Self.rightMargin),
-            height: Swift.max(0, bounds.height - Self.bottomMargin - Self.topMargin)
+            width: Swift.max(0, bounds.width - Self.leftMargin - right),
+            height: Swift.max(0, bounds.height - Self.bottomMargin - Self.topMargin - legendLayout().height)
         )
+    }
+
+    /// Lays the legend out for the current size: rows of swatch + label above the plot, wrapping
+    /// at the view's width, at most a third of its height; overflow becomes a `+N more` item.
+    public func legendLayout() -> MetricsLegendLayout {
+        guard let snapshot, !snapshot.series.isEmpty, !isCompact else { return MetricsLegendLayout() }
+        let attributes = Self.legendAttributes
+        let minX: CGFloat = 4
+        let maxX = bounds.width - 4
+        let maxRows = Swift.max(1, Int((bounds.height / 3) / Self.legendRowHeight))
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: attributes).width }
+        func truncated(_ text: String) -> String {
+            guard width(text) > Self.legendMaxLabelWidth else { return text }
+            var characters = Array(text)
+            while !characters.isEmpty, width(String(characters) + "\u{2026}") > Self.legendMaxLabelWidth {
+                characters.removeLast()
+            }
+            return String(characters) + "\u{2026}"
+        }
+        func rowY(_ row: Int) -> CGFloat {
+            bounds.maxY - Self.topMargin - CGFloat(row + 1) * Self.legendRowHeight
+        }
+        let marksAxes = snapshot.secondaryAxis != nil
+        var entries: [MetricsLegendEntry] = []
+        var row = 0
+        var x = minX
+        for (index, series) in snapshot.series.enumerated() {
+            let full = MetricsAccessibility.seriesLabel(series)
+            let marked = marksAxes && series.axis == .secondary ? "\(full) (right)" : full
+            let shown = truncated(marked)
+            let itemWidth = Self.legendSwatchWidth + 4 + width(shown)
+            if x > minX, x + itemWidth > maxX {
+                row += 1
+                x = minX
+            }
+            if row >= maxRows { break }
+            entries.append(MetricsLegendEntry(
+                seriesIndex: index,
+                fullLabel: full,
+                shownLabel: shown,
+                style: MetricsSeriesStyle.forSeries(at: index),
+                axis: series.axis,
+                rect: NSRect(x: x, y: rowY(row), width: Swift.min(itemWidth, maxX - x), height: Self.legendRowHeight)
+            ))
+            x += itemWidth + Self.legendSpacing
+        }
+        var layout = MetricsLegendLayout()
+        var hidden = snapshot.series.count - entries.count
+        if hidden > 0 {
+            // Make room for the overflow item on the last row.
+            while true {
+                let text = "+\(hidden) more"
+                let last = entries.last
+                let start = last.map { $0.rect.maxX + Self.legendSpacing } ?? minX
+                let lastRow = last.map { Int((((bounds.maxY - Self.topMargin) - $0.rect.maxY) / Self.legendRowHeight).rounded()) } ?? 0
+                if start + width(text) <= maxX || entries.isEmpty {
+                    layout.moreRect = NSRect(
+                        x: start, y: rowY(lastRow), width: Swift.min(width(text), maxX - start), height: Self.legendRowHeight
+                    )
+                    break
+                }
+                entries.removeLast()
+                hidden += 1
+            }
+        }
+        layout.entries = entries
+        layout.hiddenCount = hidden
+        let rows = (entries.map { Int((((bounds.maxY - Self.topMargin) - $0.rect.maxY) / Self.legendRowHeight).rounded()) }.max() ?? 0) + 1
+        layout.height = CGFloat(rows) * Self.legendRowHeight + 2
+        return layout
+    }
+
+    /// The tick labels of each value axis for `ticks` intervals: values evenly spaced over the
+    /// axis's local range, formatted per spec 8.3 in that axis's unit.
+    public func tickLabels(_ layout: MetricsPlotLayout, ticks: Int) -> (primary: [String], secondary: [String]) {
+        guard let snapshot else { return ([], []) }
+        func labels(_ range: MetricsAxisRange, _ unit: MetricsUnit) -> [String] {
+            (0...ticks).map { tick in
+                let fraction = Double(tick) / Double(ticks)
+                return MetricsFormat.value(range.lower + fraction * (range.upper - range.lower), unit: unit)
+            }
+        }
+        let primary = labels(layout.primaryRange, snapshot.primaryAxis.unit)
+        guard let range = layout.secondaryRange, let axis = snapshot.secondaryAxis else { return (primary, []) }
+        return (primary, labels(range, axis.unit))
     }
 
     /// The layout for the current size and right edge (pure; nothing is sent).
@@ -216,10 +384,14 @@ public final class MetricsGraphView: NSView {
         lastLayout = layout
         let rect = plotRect
         drawAxes(layout, snapshot: snapshot, in: rect)
+        drawLegend()
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: rect).addClip()
+        var traceStyles: [MetricsSeriesStyle] = []
         for (index, series) in layout.series.enumerated() {
-            let color = Self.palette[index % Self.palette.count]
+            let style = MetricsSeriesStyle.forSeries(at: index)
+            traceStyles.append(style)
+            let color = style.color
             for gap in series.gaps {
                 let span = NSRect(x: rect.minX + gap.startX, y: rect.minY, width: Swift.max(1, gap.endX - gap.startX), height: rect.height)
                 color.withAlphaComponent(0.08).setFill()
@@ -241,8 +413,8 @@ public final class MetricsGraphView: NSView {
                 }
                 let path = NSBezierPath()
                 path.lineWidth = 1.5
-                if index >= Self.palette.count {
-                    path.setLineDash([4, 2], count: 2, phase: 0)
+                if let dash = style.dashPattern {
+                    path.setLineDash(dash, count: dash.count, phase: 0)
                 }
                 for (pointIndex, point) in segment.enumerated() {
                     let p = NSPoint(x: rect.minX + point.x, y: rect.minY + point.y)
@@ -258,8 +430,47 @@ public final class MetricsGraphView: NSView {
             line.line(to: NSPoint(x: x, y: rect.maxY))
             NSColor.secondaryLabelColor.setStroke()
             line.stroke()
+            drawCrosshairReadout(in: rect)
         }
+        lastTraceStyles = traceStyles
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func drawLegend() {
+        let legend = legendLayout()
+        lastLegend = legend
+        for entry in legend.entries {
+            let swatch = NSRect(x: entry.rect.minX, y: entry.rect.minY, width: Self.legendSwatchWidth, height: entry.rect.height)
+            entry.style.drawSwatch(in: swatch)
+            (entry.shownLabel as NSString).draw(
+                at: NSPoint(x: swatch.maxX + 4, y: entry.rect.minY + 1),
+                withAttributes: Self.legendAttributes
+            )
+        }
+        if let more = legend.moreRect {
+            ("+\(legend.hiddenCount) more" as NSString).draw(at: NSPoint(x: more.minX, y: more.minY + 1), withAttributes: Self.legendAttributes)
+        }
+    }
+
+    /// The crosshair readout drawn inside the plot: each series' swatch and reading, as many rows
+    /// as fit (the system tooltip and the announcement carry every row).
+    private func drawCrosshairReadout(in rect: NSRect) {
+        guard !crosshairRows.isEmpty else { return }
+        let rowHeight = Self.legendRowHeight
+        let fitting = Swift.min(crosshairRows.count, Swift.max(0, Int((rect.height - 4) / rowHeight)))
+        guard fitting > 0 else { return }
+        let width = Swift.min(rect.width - 4, 260)
+        let panel = NSRect(x: rect.minX + 2, y: rect.maxY - 2 - CGFloat(fitting) * rowHeight, width: width, height: CGFloat(fitting) * rowHeight)
+        NSColor.windowBackgroundColor.withAlphaComponent(0.85).setFill()
+        panel.fill()
+        for (index, row) in crosshairRows.prefix(fitting).enumerated() {
+            let y = panel.maxY - CGFloat(index + 1) * rowHeight
+            row.style.drawSwatch(in: NSRect(x: panel.minX + 2, y: y, width: Self.legendSwatchWidth, height: rowHeight))
+            (row.text as NSString).draw(
+                in: NSRect(x: panel.minX + Self.legendSwatchWidth + 6, y: y + 1, width: panel.width - Self.legendSwatchWidth - 8, height: rowHeight),
+                withAttributes: Self.legendAttributes
+            )
+        }
     }
 
     private func drawAxes(_ layout: MetricsPlotLayout, snapshot: MetricsGraphSnapshot, in rect: NSRect) {
@@ -270,12 +481,18 @@ public final class MetricsGraphView: NSView {
         NSColor.separatorColor.setStroke()
         NSBezierPath(rect: rect).stroke()
         let ticks = Swift.max(1, Swift.min(4, Int(rect.height / 28)))
+        let labels = tickLabels(layout, ticks: ticks)
+        var drawn: (primary: [String], secondary: [String]) = ([], [])
         for tick in 0...ticks {
             let fraction = Double(tick) / Double(ticks)
             let y = rect.minY + CGFloat(fraction) * rect.height
-            let value = layout.primaryRange.lower + fraction * (layout.primaryRange.upper - layout.primaryRange.lower)
-            let text = MetricsFormat.value(value, unit: snapshot.primaryAxis.unit) as NSString
-            text.draw(at: NSPoint(x: 2, y: y - 5), withAttributes: attributes)
+            (labels.primary[tick] as NSString).draw(at: NSPoint(x: 2, y: y - 5), withAttributes: attributes)
+            drawn.primary.append(labels.primary[tick])
+            if tick < labels.secondary.count {
+                // The secondary axis's own ticks and unit, on the right edge (spec 5.4).
+                (labels.secondary[tick] as NSString).draw(at: NSPoint(x: rect.maxX + 4, y: y - 5), withAttributes: attributes)
+                drawn.secondary.append(labels.secondary[tick])
+            }
             let grid = NSBezierPath()
             grid.move(to: NSPoint(x: rect.minX, y: y))
             grid.line(to: NSPoint(x: rect.maxX, y: y))
@@ -291,6 +508,7 @@ public final class MetricsGraphView: NSView {
         right.draw(at: NSPoint(x: rect.maxX - size.width, y: 2), withAttributes: attributes)
         let window = MetricsFormat.duration(milliseconds: snapshot.windowMs) as NSString
         window.draw(at: NSPoint(x: rect.minX, y: 2), withAttributes: attributes)
+        lastTickLabels = drawn
     }
 
     private func drawCompact(_ snapshot: MetricsGraphSnapshot) {
@@ -300,8 +518,7 @@ public final class MetricsGraphView: NSView {
         ]
         var y = bounds.maxY - 14
         for (index, series) in snapshot.series.enumerated() where y > -14 {
-            Self.palette[index % Self.palette.count].setFill()
-            NSRect(x: 2, y: y + 3, width: 6, height: 6).fill()
+            MetricsSeriesStyle.forSeries(at: index).drawSwatch(in: NSRect(x: 0, y: y, width: 10, height: 12))
             let newest = series.samples.last.map { sample -> String in
                 switch sample {
                 case .value(_, let v): return MetricsFormat.value(v, unit: series.unit)
@@ -366,6 +583,7 @@ public final class MetricsGraphView: NSView {
         crosshairOffset = offset
         guard let offset, let snapshot else {
             crosshairDescription = nil
+            crosshairRows = []
             toolTip = nil
             needsDisplay = true
             return
@@ -383,7 +601,9 @@ public final class MetricsGraphView: NSView {
             return "\(MetricsAccessibility.seriesLabel(series)): \(text)"
         }
         crosshairDescription = ([time] + lines).joined(separator: "\n")
-        toolTip = crosshairDescription
+        crosshairRows = lines.enumerated().map { MetricsCrosshairRow(style: .forSeries(at: $0.offset), text: $0.element) }
+        // The plain-text system tooltip names each row's trace style; the announcement does not.
+        toolTip = ([time] + crosshairRows.map { "[\($0.style.name)] \($0.text)" }).joined(separator: "\n")
         needsDisplay = true
     }
 

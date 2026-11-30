@@ -343,7 +343,8 @@ struct MetricsRenderingTests {
             #expect(series.accessibilityValue() as? String == "0.0% of 8 logical CPUs, sample time unknown")
             graph.setCrosshair(atViewX: graph.plotRect.maxX)
             #expect(graph.crosshairDescription?.hasPrefix(MetricsFormat.unknownClock) == true)
-            #expect(graph.toolTip == graph.crosshairDescription)
+            #expect(graph.toolTip?.hasPrefix(MetricsFormat.unknownClock) == true)
+            #expect(graph.toolTip?.contains("[blue solid] CPU busy: ") == true, "the tooltip names the trace style")
             for _ in 0..<6 { graph.moveCrosshair(by: -1) }
             let first = try #require(graph.crosshairDescription)
             #expect(!first.contains("unknown") && first.contains("warming up 1s, since "), "epoch + 0 is representable: \(first)")
@@ -358,6 +359,139 @@ struct MetricsRenderingTests {
             harness.place(NSSize(width: 150, height: 300))
             graph.display()
             #expect(graph.isCompact)
+            #expect(harness.sent == 0)
+        }
+    }
+
+    // MARK: Secondary axis and legend (PR #132 review, round 2)
+
+    /// Fixture 01 with `count` series in its graph (labels `Series 2`...; one sample each). Built with
+    /// the generic store: these tests are about drawing, not validation.
+    private func seriesStore(count: Int) throws -> SemanticStore {
+        var store = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json").0
+        guard count > 1 else { return store }
+        let p = { (local: UInt32) in ns.property(local) }
+        var ops: [StoreOperation] = []
+        for i in 2...count {
+            let slot = UInt64(100 + i)
+            ops.append(.modelInsert(id: ModelId(100), index: UInt64(i - 1), items: [ModelItem(itemID: ItemId(UInt64(i)), value: .null, properties: [
+                (p(17), .string("host/x\(i)")), (p(18), .string("Series \(i)")), (p(19), .string("primary")),
+                (p(20), .unsignedInt(slot)), (p(21), .string("interval")), (p(9), .unsignedInt(1000)),
+                (p(10), .string("host")), (p(11), .string("host")), (p(1), .string("percent")),
+            ])]))
+            ops.append(.modelInsert(id: ModelId(slot), index: 0, items: [ModelItem(itemID: ItemId(4000), value: .float64(Double(i)))]))
+        }
+        try store.apply(ops)
+        return store
+    }
+
+    private func expectLegendInsideAndAbovePlot(_ graph: MetricsGraphView, _ legend: MetricsLegendLayout, _ what: String) {
+        let plot = graph.plotRect
+        let rects = legend.entries.map(\.rect) + (legend.moreRect.map { [$0] } ?? [])
+        for (index, rect) in rects.enumerated() {
+            #expect(graph.bounds.contains(rect), "\(what): legend item \(index) \(rect) inside \(graph.bounds)")
+            #expect(rect.minY >= plot.maxY, "\(what): legend item \(index) \(rect) above the plot \(plot)")
+            for other in rects[(index + 1)...] {
+                #expect(!rect.intersects(other), "\(what): legend items \(rect) and \(other) overlap")
+            }
+        }
+        #expect(plot.height > 0, "\(what): the plot keeps a height")
+    }
+
+    @Test("A secondary axis draws its own ticks and unit from its own range; its series are marked")
+    func secondaryAxisHasItsOwnTicks() throws {
+        let fixture = try MetricsFixtures.load("02-units-and-axes.json")
+        var store = try MetricsFixtures.capableSetupState("02-units-and-axes.json").0
+        try store.apply(try MetricsFixtures.operations(try MetricsFixtures.caseNamed(fixture, "secondary-axis-with-its-own-unit")["ops"]))
+        try store.apply([.modelInsert(id: ModelId(103), index: 0, items: [ModelItem(itemID: ItemId(1000), value: .float64(36))])])
+        let harness = try MetricsHarness(store: store, capable: true)
+        let graph = try #require(harness.graph())
+        graph.display()
+        let layout = try #require(graph.lastLayout)
+        let secondary = try #require(layout.secondaryRange)
+        #expect(secondary.lower == 0 && secondary.upper == 100, "the share axis's own range")
+        let labels = graph.lastTickLabels
+        #expect(labels.secondary.count == labels.primary.count && !labels.secondary.isEmpty)
+        let ticks = labels.secondary.count - 1
+        let expected = (0...ticks).map { MetricsFormat.value(Double($0) / Double(ticks) * 100, unit: .percent) }
+        #expect(labels.secondary == expected, "computed from the secondary range in its unit")
+        #expect(labels.primary.allSatisfy { $0.hasSuffix("B") }, "the primary axis keeps bytes: \(labels.primary)")
+        #expect(labels.primary != labels.secondary)
+        #expect(abs(graph.plotRect.maxX - (graph.bounds.width - MetricsGraphView.secondaryAxisMargin)) < 0.001, "room for the right-hand ticks")
+        let legend = try #require(graph.lastLegend)
+        #expect(legend.entries.map(\.axis) == [.primary, .primary, .secondary])
+        #expect(legend.entries.map(\.shownLabel) == ["Memory used", "Swap used", "Memory share (right)"])
+        #expect(harness.sent == 0)
+    }
+
+    @Test("The legend names every series with its trace style for 1, 3 and 18 series")
+    func legendMatchesTraceStyles() throws {
+        for count in [1, 3, 18] {
+            let harness = try MetricsHarness(store: try seriesStore(count: count), capable: true)
+            harness.place(NSSize(width: 1000, height: 700))
+            let graph = try #require(harness.graph())
+            graph.display()
+            let legend = try #require(graph.lastLegend)
+            let styles = (0..<count).map { MetricsSeriesStyle.forSeries(at: $0) }
+            #expect(legend.hiddenCount == 0 && legend.moreRect == nil, "\(count) series fit at \(graph.bounds.size)")
+            #expect(legend.entries.map(\.style) == styles, "legend swatches")
+            #expect(graph.lastTraceStyles == styles, "trace styles equal the legend's")
+            let labels = ["CPU busy"] + (count > 1 ? (2...count).map { "Series \($0)" } : [])
+            #expect(legend.entries.map(\.fullLabel) == labels)
+            #expect(legend.entries.map(\.shownLabel) == labels, "no axis mark without a secondary axis")
+            #expect(Set(styles.map(\.name)).count == count, "every series' style differs")
+            if count == 18 {
+                #expect(styles[11].dashed == false && styles[12].dashed && styles[17].dashed)
+            }
+            expectLegendInsideAndAbovePlot(graph, legend, "\(count) series")
+            #expect(harness.sent == 0)
+        }
+    }
+
+    @Test("At small sizes the legend stays above the plot and collapses to a +N more item")
+    func legendCollapsesAtSmallSizes() throws {
+        let harness = try MetricsHarness(store: try seriesStore(count: 18), capable: true)
+        let graph = try #require(harness.graph())
+        var sawOverflow = false
+        for size in [NSSize(width: 420, height: 260), NSSize(width: 330, height: 200), NSSize(width: 260, height: 170)] {
+            harness.place(size)
+            graph.display()
+            guard !graph.isCompact else { continue }
+            let legend = try #require(graph.lastLegend)
+            #expect(legend.entries.count + legend.hiddenCount == 18, "\(graph.bounds.size): every series is shown or counted")
+            #expect(legend.height <= graph.bounds.height / 3 + MetricsGraphView.legendRowHeight + 2)
+            if legend.hiddenCount > 0 {
+                sawOverflow = true
+                #expect(legend.moreRect != nil, "\(graph.bounds.size): the overflow is named")
+                #expect(legend.entries.map(\.seriesIndex) == Array(0..<legend.entries.count), "the first series stay listed")
+            }
+            expectLegendInsideAndAbovePlot(graph, legend, "\(graph.bounds.size)")
+        }
+        #expect(sawOverflow, "some small size overflowed the legend")
+        harness.place(NSSize(width: 150, height: 300))
+        graph.display()
+        #expect(graph.isCompact && graph.legendLayout().entries.isEmpty, "compact mode lists the series as text instead")
+        #expect(harness.sent == 0)
+    }
+
+    @Test("The crosshair readout and tooltip carry each series' trace style")
+    func tooltipSwatchesMatchTraces() throws {
+        for count in [3, 18] {
+            let harness = try MetricsHarness(store: try seriesStore(count: count), capable: true)
+            harness.place(NSSize(width: 1000, height: 700))
+            let graph = try #require(harness.graph())
+            graph.setCrosshair(atViewX: graph.plotRect.maxX)
+            graph.display()
+            let styles = (0..<count).map { MetricsSeriesStyle.forSeries(at: $0) }
+            #expect(graph.crosshairRows.map(\.style) == styles)
+            #expect(graph.crosshairRows.map(\.style) == graph.lastTraceStyles)
+            #expect(graph.crosshairRows.first?.text.hasPrefix("CPU busy: ") == true)
+            let tooltip = try #require(graph.toolTip)
+            #expect(tooltip.contains("[blue solid] CPU busy: ") && tooltip.contains("[orange solid] Series 2: "))
+            if count == 18 {
+                #expect(tooltip.contains("[blue dashed] Series 13: "))
+            }
+            #expect(graph.crosshairDescription?.contains("[") == false, "the announcement carries no style words")
             #expect(harness.sent == 0)
         }
     }

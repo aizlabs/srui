@@ -222,7 +222,9 @@ struct MetricsRenderingTests {
         let cpu = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
         let cpuLayout = try #require(cpu.graph()?.currentLayout())
         let line = try #require(cpuLayout.series.first)
-        #expect(line.segments.count == 1 && line.segments[0].count == 4)
+        // Interval samples are steps: 12.5 at its own offset (after the gap), then 37.4, 100.0
+        // and 0.0 each held over the interval that ends at its offset (spec 5.2).
+        #expect(line.segments.count == 1 && line.segments[0].count == 7)
         #expect(line.segments[0].last?.y == 0, "the measured 0.0% is drawn at zero")
         #expect(line.segments[0].first?.y == 0.125 * cpuLayout.height)
         #expect(line.gaps.count == 1 && line.gaps[0].startX < line.segments[0][0].x, "the warming-up start is a gap, not a point")
@@ -494,6 +496,45 @@ struct MetricsRenderingTests {
             #expect(graph.crosshairDescription?.contains("[") == false, "the announcement carries no style words")
             #expect(harness.sent == 0)
         }
+    }
+
+    // MARK: Interval steps and gauge details (PR #132 review, round 3)
+
+    @Test("The crosshair inside an interval reads the value that interval ends with")
+    func crosshairReadsTheCoveringInterval() throws {
+        let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
+        let graph = try #require(harness.graph())
+        // 37.4% is the mean over (1000, 2000]: at 1500 the reading is 37.4%, not 12.5%.
+        graph.setCrosshair(offset: 1500)
+        #expect(graph.crosshairRows.first?.text == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        graph.setCrosshair(offset: 2000)
+        #expect(graph.crosshairRows.first?.text == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        // Inside the warming-up gap the reading is the gap, never the value after it.
+        graph.setCrosshair(offset: 500)
+        #expect(graph.crosshairRows.first?.text == "CPU busy: warming up 1s, since 08:00:00")
+        #expect(harness.sent == 0)
+    }
+
+    @Test("A gauge shows its denominator and its (last good) sample time on screen and in its tooltip")
+    func gaugeShowsDenominatorAndSampleTime() throws {
+        let ok = try MetricsHarness(fixture: "07-unsupported-client-fallback.json", capable: true)
+        let gauge = try #require(ok.gauge())
+        gauge.display()
+        let okDetail = try #require(gauge.lastDetailText)
+        #expect(okDetail.hasPrefix("of 8 logical CPUs, sampled "), "\(okDetail)")
+        #expect(gauge.toolTip == "CPU 37.4%\n\(okDetail)")
+
+        let fixture = try MetricsFixtures.load("04-gaps-and-staleness.json")
+        var store = try MetricsFixtures.capableSetupState("04-gaps-and-staleness.json").0
+        try store.apply(try MetricsFixtures.operations(try MetricsFixtures.caseNamed(fixture, "gauge-stale-keeps-last-good-value")["ops"]))
+        let stale = try MetricsHarness(store: store, capable: true)
+        let staleGauge = try #require(stale.gauge())
+        staleGauge.display()
+        #expect(staleGauge.snapshot?.displayText == "12.5% (stale)")
+        #expect(staleGauge.lastDetailText == "of 8 logical CPUs, last good value sampled 08:00:04")
+        #expect(staleGauge.toolTip == "CPU 12.5% (stale)\nof 8 logical CPUs, last good value sampled 08:00:04")
+        #expect(staleGauge.accessibilityValue() as? String == staleGauge.snapshot?.summary, "the A2 value stays the server's summary")
+        #expect(ok.sent == 0 && stale.sent == 0)
     }
 
     @Test("A property commit on a graph refreshes it in place and its A2 value follows")

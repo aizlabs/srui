@@ -594,7 +594,7 @@ public final class MetricsGraphView: NSView {
             utcOffsetSeconds: utcOffsetSeconds
         ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
-            guard let index = series.sampleIndex(atOrBefore: offset) else {
+            guard let index = series.sampleIndex(covering: offset) else {
                 return "\(MetricsAccessibility.seriesLabel(series)): no sample"
             }
             let text = MetricsAccessibility.itemText(series, at: index, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: utcOffsetSeconds)
@@ -681,6 +681,12 @@ public final class MetricsGaugeView: NSView {
     public private(set) var drawCount = 0
     /// Segments drawn filled at the last draw (`nil` when no level was drawn).
     public private(set) var lastFilledSegments: Double?
+    /// The secondary line drawn at the last draw: denominator and sample time (`detailText`).
+    public private(set) var lastDetailText: String?
+    /// Presentation offset from UTC for the sample time (local; never sent).
+    public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds() {
+        didSet { refreshToolTip() }
+    }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -693,7 +699,7 @@ public final class MetricsGaugeView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    public override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 36) }
+    public override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 48) }
 
     public var isCompact: Bool { bounds.width < Self.compactWidth }
 
@@ -701,7 +707,19 @@ public final class MetricsGaugeView: NSView {
         self.snapshot = snapshot
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
+        refreshToolTip()
         needsDisplay = true
+    }
+
+    /// The figure with its denominator and sample time, also when compact mode or a narrow view
+    /// cuts the drawn lines short. The accessibility value stays the server's summary (A2).
+    private func refreshToolTip() {
+        guard let snapshot else {
+            toolTip = nil
+            return
+        }
+        let first = "\(snapshot.label) \(snapshot.displayText)"
+        toolTip = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds).map { "\(first)\n\($0)" } ?? first
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -714,8 +732,24 @@ public final class MetricsGaugeView: NSView {
         ]
         let text = "\(snapshot.label) \(snapshot.displayText)" as NSString
         text.draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
+        // Secondary line: the denominator and the figure's sample time (spec 5.4, 6), which the
+        // suppressed fallback sentence would otherwise have carried.
+        let detail = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds)
+        lastDetailText = nil
+        if let detail {
+            lastDetailText = detail
+            let detailAttributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+            (detail as NSString).draw(
+                in: NSRect(x: 0, y: bounds.maxY - 28, width: bounds.width, height: 14),
+                withAttributes: detailAttributes
+            )
+        }
         guard !isCompact, snapshot.axis.intent == .share else { return }
-        let bar = NSRect(x: 0, y: 2, width: bounds.width, height: Swift.max(4, bounds.height - 20))
+        let top: CGFloat = detail == nil ? 20 : 32
+        let bar = NSRect(x: 0, y: 2, width: bounds.width, height: Swift.max(4, bounds.height - top))
         let gap: CGFloat = 2
         let width = (bar.width - gap * CGFloat(Self.segments - 1)) / CGFloat(Self.segments)
         let filled = snapshot.shareFraction.map { $0 * Double(Self.segments) }

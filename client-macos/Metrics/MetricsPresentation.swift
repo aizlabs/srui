@@ -59,6 +59,24 @@ public struct MetricsSeriesSnapshot: Equatable, Sendable {
         }
         return lo == 0 ? nil : lo - 1
     }
+
+    /// Index of the item whose span covers `offset`, for a crosshair reading (spec 5.2).
+    ///
+    /// - An `interval` value covers (previous item's offset, its offset] when the previous item is a
+    ///   value, so inside that interval the reading is the later value, not the earlier one.
+    /// - A gap covers [its offset, the next item's offset); a value after a gap, an `instant` value
+    ///   and the oldest retained item cover only from their own offset (`sampleIndex(atOrBefore:)`).
+    public func sampleIndex(covering offset: Int64) -> Int? {
+        let atOrBefore = sampleIndex(atOrBefore: offset)
+        guard kind == .interval else { return atOrBefore }
+        let next = atOrBefore.map { $0 + 1 } ?? 0
+        guard next < samples.count, next > 0,
+              case .value = samples[next], case .value = samples[next - 1],
+              Int64(samples[next - 1].offset) < offset else {
+            return atOrBefore
+        }
+        return next
+    }
 }
 
 /// A `SeriesGraph` as the replica holds it.
@@ -185,6 +203,20 @@ public struct MetricsGaugeSnapshot: Equatable, Sendable {
         return state == .ok ? text : "\(text) (\(state.word))"
     }
 
+    /// The words that complete the figure on screen (spec 5.4, 6): the server's `denominator`, and
+    /// the figure's own sample time, named as the last good value while the gauge is `stale` or
+    /// `collector_error`. `nil` when there is neither. The sample time is the source read time,
+    /// never a client clock.
+    public func detailText(utcOffsetSeconds: Int32) -> String? {
+        var parts: [String] = []
+        if let denominator { parts.append(denominator) }
+        if value != nil, let sampleUnixMs {
+            let time = MetricsFormat.clock(unixMilliseconds: sampleUnixMs, utcOffsetSeconds: utcOffsetSeconds)
+            parts.append(state == .ok ? "sampled \(time)" : "last good value sampled \(time)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
     /// Filled share of a `share` gauge in [0, 1], or `nil` when there is no figure or the axis is
     /// not a share (a non-share gauge is drawn as a number, spec 6).
     public var shareFraction: Double? {
@@ -298,7 +330,16 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                 switch sample {
                 case .value(let offset, let v):
                     guard Int64(offset) >= left else { continue }
-                    current.append(MetricsPlotPoint(x: x(offset), y: range.fraction(v) * plotHeight))
+                    let y = range.fraction(v) * plotHeight
+                    // An `interval` value is the mean over the interval that ends at its offset and
+                    // starts at the previous item's offset (spec 5.2): it is held as a step over
+                    // (previous, offset]. After a gap, or for the oldest retained item, the step
+                    // starts at its own offset: the gap already covers that span until this item
+                    // (5.2), and no step is ever drawn across a gap (section 11's worked example).
+                    if series.kind == .interval, index > 0, case .value(let previous, _) = samples[index - 1] {
+                        current.append(MetricsPlotPoint(x: Swift.max(0, x(previous)), y: y))
+                    }
+                    current.append(MetricsPlotPoint(x: x(offset), y: y))
                 case .gap(let offset, let reason):
                     // A gap lasts from its offset until the next item of its series, or to the
                     // right edge while ongoing (spec 5.2): draw its intersection with the window,

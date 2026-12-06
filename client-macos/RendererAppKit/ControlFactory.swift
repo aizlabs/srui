@@ -134,7 +134,9 @@ public final class ControlFactory {
                 let view = makeTerminalView(for: node)
                 result = (view, nil, nil, nil)
             case .metricsGauge:
-                result = (MetricsGaugeView(frame: .zero), nil, nil, nil)
+                let view = MetricsGaugeView(frame: .zero)
+                view.utcOffsetSeconds = metricsUTCOffsetSeconds
+                result = (view, nil, nil, nil)
             case .metricsSeriesGraph:
                 let view = MetricsGraphView(frame: .zero)
                 view.utcOffsetSeconds = metricsUTCOffsetSeconds

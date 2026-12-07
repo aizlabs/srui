@@ -295,7 +295,7 @@ pub struct HugePagePool {
 pub struct HugePages {
     pools: [Option<HugePagePool>; MAX_HUGE_PAGE_SIZES],
     /// Sizes the source listed beyond [`MAX_HUGE_PAGE_SIZES`], which were not
-    /// read: the largest ones.
+    /// read: the largest ones. Their pools are unknown, never empty.
     pub omitted: usize,
     /// Whether the source lists every size the kernel supports (the sysfs
     /// pool directory) or only the default one (`meminfo`).
@@ -319,6 +319,14 @@ impl HugePages {
         }
     }
 
+    /// These pools and `unread` more sizes the source listed and did not
+    /// read (PX-054): counted, and never stated as empty.
+    #[must_use]
+    pub fn with_unread_sizes(mut self, unread: usize) -> Self {
+        self.omitted = self.omitted.saturating_add(unread);
+        self
+    }
+
     /// The pools, in ascending page size.
     pub fn pools(&self) -> impl Iterator<Item = &HugePagePool> {
         self.pools.iter().flatten()
@@ -334,6 +342,33 @@ pub struct LoadAverages {
     pub fifteen: u64,
 }
 
+/// Why the memory detail could not be stated (PX-054): the gap, and, for a
+/// `meminfo` the collector read but could not use, the first field whose line
+/// was missing (a required field) or malformed (any field), so the published
+/// reason names that field and never blames one that parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryDetailGap {
+    pub gap: FigureGap,
+    /// The `meminfo` key at fault, where the gap is [`FigureGap::Unusable`].
+    pub field: Option<&'static str>,
+}
+
+impl MemoryDetailGap {
+    /// `meminfo` was read and its line for `field` is missing or malformed.
+    pub fn unusable(field: &'static str) -> Self {
+        Self {
+            gap: FigureGap::Unusable,
+            field: Some(field),
+        }
+    }
+}
+
+impl From<FigureGap> for MemoryDetailGap {
+    fn from(gap: FigureGap) -> Self {
+        Self { gap, field: None }
+    }
+}
+
 /// The system-wide figures one scan read beside its records (PX-007). Each is
 /// read, and can be missing, on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,7 +380,7 @@ pub struct SystemSample {
     pub uptime: Figure<u64>,
     pub load: Figure<LoadAverages>,
     /// Memory by kind (PX-054), from the same read as `memory` and `swap`.
-    pub memory_detail: Figure<MemoryDetail>,
+    pub memory_detail: Result<MemoryDetail, MemoryDetailGap>,
     /// The huge-page pools (PX-054).
     pub huge_pages: Figure<HugePages>,
 }
@@ -364,12 +399,11 @@ impl SystemSample {
             swap: Err(gap),
             uptime: Err(gap),
             load: Err(gap),
-            memory_detail: Err(gap),
+            memory_detail: Err(gap.into()),
             huge_pages: Err(gap),
         }
     }
 }
-/// Longest display name published to the UI, in characters.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
 /// Shown when a record's name sanitizes to nothing.
 pub const UNNAMED_PROCESS: &str = "(unnamed)";

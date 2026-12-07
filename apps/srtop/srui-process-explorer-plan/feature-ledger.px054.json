@@ -31,7 +31,7 @@
     },
     {
       "feature_id": "SRUI-PX054-002",
-      "feature": "Absent is never zero: MemAvailable, Shmem, SReclaimable and SwapCached are optional and an absent line is said to be not reported, its bytes staying inside the kind that contains them; a present but malformed meminfo line, an unreadable or non-numeric pool counter, an unlistable pool directory and a denied file each make their line say why in the warning role with no digit; a failed scan keeps every line of the last successful sample and only the shared freshness line says the collector failed",
+      "feature": "Absent is never zero: MemAvailable, Shmem, SReclaimable and SwapCached are optional and an absent line is said to be not reported, its bytes staying inside the kind that contains them; a present but malformed meminfo line (named on the totals and kinds lines, never blaming a required field that parsed), an unreadable or non-numeric pool counter, an unlistable pool directory and a denied file each make their line say why in the warning role with no digit; a failed scan keeps every line of the last successful sample and only the shared freshness line says the collector failed",
       "scope": "PX-054/apps/srtop src/procfs.rs parse_memory_detail, meminfo_optional, read_huge_page_pools; procfs memory_detail_tests; tests/hostmemory_test.rs each_pool_size_is_read_from_its_own_directory_and_a_bad_counter_is_never_zero, a_failed_scan_keeps_the_last_sample_and_never_publishes_its_own_figures",
       "source_refs": [
         "D1",
@@ -58,7 +58,7 @@
     },
     {
       "feature_id": "SRUI-PX054-004",
-      "feature": "Huge pages: one pool per page size from /sys/kernel/mm/hugepages/hugepages-<size>kB (pages, in use, free, reserved, surplus, pool bytes) or, without that directory, the default-size pool of meminfo labelled as the only size listed; no pool is 'Unsupported' and pools of no page are 'none allocated', both states; a pool product past 64 bits is said to be too large, a zero page size, a repeated size or free above pages is unavailable; at most 8 sizes read and 64 entries listed, sizes past the bound counted, a long line keeps whole clauses and counts the rest",
+      "feature": "Huge pages: one pool per page size from /sys/kernel/mm/hugepages/hugepages-<size>kB (pages, in use, free, reserved, surplus, pool bytes) or, without that directory, the default-size pool of meminfo labelled as the only size listed; no pool is 'Unsupported' and pools of no page are 'none allocated', both states; a pool product past 64 bits is said to be too large, a zero page size, a repeated size or free above pages is unavailable; at most 8 sizes read and 64 entries listed, sizes past the bound counted as unread and never stated as empty or summed (\"none allocated\" and the pool sum then cover only the sizes read, and say so), a long line keeps whole clauses and counts the rest",
       "scope": "PX-054/apps/srtop src/procfs.rs read_huge_page_pools, parse_meminfo_huge_pages; src/source.rs HugePages, MAX_HUGE_PAGE_SIZES; src/hostmem.rs huge_page_use, huge_pages_line, fitted; tests/hostmemory_test.rs the_pool_listing_is_bounded_and_says_what_it_left_out",
       "source_refs": [
         "K1",

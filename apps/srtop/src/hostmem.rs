@@ -37,6 +37,9 @@
 //!   of zero is unavailable.
 //! * **No wrapped product.** A pool's bytes are pages times page size, and a
 //!   product past `u64` is said to be too large rather than wrapped.
+//! * **Unread is unknown.** A page size the collector listed past its bound
+//!   and did not read is counted and is never an empty pool: "none allocated"
+//!   and the sum then cover only the sizes read, and say so.
 //! * **Host, not container.** Every figure is the whole host's, as its kernel
 //!   reports it. A cgroup memory limit is a different limit and is neither
 //!   applied to these figures nor shown beside them; the first line says so.
@@ -46,8 +49,8 @@
 //!   figure is never presented as fresh and is never replaced by a zero.
 use crate::metric::{self, format_cpu_tenths, format_iec_bytes, missing_text, share_tenths};
 use crate::source::{
-    Figure, FigureGap, HugePagePool, HugePages, MemoryDetail, MissingReason, SwapFigures,
-    SystemSample,
+    Figure, FigureGap, HugePagePool, HugePages, MemoryDetail, MemoryDetailGap, MissingReason,
+    SwapFigures, SystemSample,
 };
 use crate::summary::{gap, Line, MAX_SUMMARY_TEXT_BYTES, NOT_SAMPLED};
 use srui_sdk::TextRole;
@@ -401,17 +404,23 @@ fn percent(part: u64, total: u64) -> Option<String> {
     share_tenths(part, total).map(format_cpu_tenths)
 }
 
-fn totals(detail: &Figure<MemoryDetail>) -> Line {
+/// A line of the memory detail that `meminfo` could not give: the reason
+/// names the field at fault (its line missing or malformed), or the detail as
+/// a whole where the source named none, and never a required field that
+/// parsed.
+fn detail_unread(label: &str, why: MemoryDetailGap) -> Line {
+    unread(
+        label,
+        why.gap,
+        "meminfo",
+        why.field.unwrap_or("memory detail"),
+    )
+}
+
+fn totals(detail: &Result<MemoryDetail, MemoryDetailGap>) -> Line {
     let detail = match detail {
         Ok(detail) => detail,
-        Err(why) => {
-            return unread(
-                TOTALS_LABEL,
-                *why,
-                "meminfo",
-                "MemTotal, MemFree, Buffers and Cached",
-            )
-        }
+        Err(why) => return detail_unread(TOTALS_LABEL, *why),
     };
     let headline = match headline(detail) {
         Ok(headline) => headline,
@@ -442,17 +451,10 @@ fn totals(detail: &Figure<MemoryDetail>) -> Line {
     )
 }
 
-fn kinds(detail: &Figure<MemoryDetail>) -> Line {
+fn kinds(detail: &Result<MemoryDetail, MemoryDetailGap>) -> Line {
     let detail = match detail {
         Ok(detail) => detail,
-        Err(why) => {
-            return unread(
-                KINDS_LABEL,
-                *why,
-                "meminfo",
-                "MemTotal, MemFree, Buffers and Cached",
-            )
-        }
+        Err(why) => return detail_unread(KINDS_LABEL, *why),
     };
     let partition = match partition(detail) {
         Ok(partition) => partition,
@@ -496,7 +498,10 @@ fn kinds(detail: &Figure<MemoryDetail>) -> Line {
     )
 }
 
-fn swap_line(figures: &Figure<SwapFigures>, detail: &Figure<MemoryDetail>) -> Line {
+fn swap_line(
+    figures: &Figure<SwapFigures>,
+    detail: &Result<MemoryDetail, MemoryDetailGap>,
+) -> Line {
     let figures = match figures {
         Ok(figures) => figures,
         Err(why) => return unread(SWAP_LABEL, *why, "meminfo", "SwapTotal and SwapFree"),
@@ -568,33 +573,51 @@ fn huge_pages_line(pages: &Figure<HugePages>) -> Line {
     // and how much, then what this source did not list or read. The clause of
     // each page size follows, so a line that cannot hold every size leaves
     // out per-size detail and says how much, never the sum or a caveat.
+    // A size the source listed and did not read is unknown, never empty: with
+    // one, "none allocated" and the sum are only of the sizes read.
+    let unread = pages.omitted > 0;
     let mut clauses = Vec::new();
     if filled.is_empty() {
-        clauses.push("none allocated".to_string());
-        clauses.push(format!(
-            "{}: {}",
-            if pages.every_size {
-                "sizes this kernel offers"
-            } else {
-                "default size"
-            },
-            sizes(&empty)
-        ));
+        if unread {
+            clauses.push(format!(
+                "none allocated in the sizes read: {}",
+                sizes(&empty)
+            ));
+        } else {
+            clauses.push("none allocated".to_string());
+            clauses.push(format!(
+                "{}: {}",
+                if pages.every_size {
+                    "sizes this kernel offers"
+                } else {
+                    "default size"
+                },
+                sizes(&empty)
+            ));
+        }
     } else {
+        let scope = if unread {
+            "in the sizes read"
+        } else {
+            "in all"
+        };
         clauses.push(match held.bytes {
             Some(bytes) => format!(
-                "{} of pool memory in all, which is inside total and counted under processes \
+                "{} of pool memory {scope}, which is inside total and counted under processes \
                  and kernel whether a page is in use or free",
                 format_iec_bytes(bytes)
             ),
-            None => "pool memory in all: more than this counter can state".to_string(),
+            None => format!("pool memory {scope}: more than this counter can state"),
         });
     }
     if !pages.every_size {
         clauses.push("other sizes are not listed by this source".to_string());
     }
-    if pages.omitted > 0 {
-        clauses.push(format!("{} larger sizes not read", pages.omitted));
+    if unread {
+        clauses.push(match pages.omitted {
+            1 => "1 larger size not read, so its pool is not stated".to_string(),
+            count => format!("{count} larger sizes not read, so their pools are not stated"),
+        });
     }
     for held in &filled {
         let memory = match held.bytes {
@@ -1208,7 +1231,7 @@ mod tests {
             "Swap detail: Denied (reading meminfo was refused)"
         );
         system = ScriptedFakeSource::system();
-        system.memory_detail = Err(FigureGap::Unusable);
+        system.memory_detail = Err(FigureGap::Unusable.into());
         assert!(describe(&system)
             .swap
             .text
@@ -1401,9 +1424,10 @@ mod tests {
         // even where the line cannot hold every size.
         assert!(
             line.starts_with(
-                "Huge pages: 15.9 MiB of pool memory in all, which is inside total and counted \
-                 under processes and kernel whether a page is in use or free · 3 larger sizes \
-                 not read · 64.0 KiB pages: 1 in the pool (64.0 KiB), 1 in use, 0 free"
+                "Huge pages: 15.9 MiB of pool memory in the sizes read, which is inside total \
+                 and counted under processes and kernel whether a page is in use or free · 3 \
+                 larger sizes not read, so their pools are not stated · 64.0 KiB pages: 1 in \
+                 the pool (64.0 KiB), 1 in use, 0 free"
             ),
             "{line}"
         );
@@ -1508,8 +1532,7 @@ mod tests {
             describe(&SystemSample::missing(FigureGap::Unusable))
                 .kinds
                 .text,
-            "Memory by kind: Unavailable (meminfo has no usable MemTotal, MemFree, Buffers \
-             and Cached)"
+            "Memory by kind: Unavailable (meminfo has no usable memory detail)"
         );
         assert_eq!(
             describe(&SystemSample::missing(FigureGap::Unread(
@@ -1553,5 +1576,110 @@ mod tests {
         ] {
             assert_eq!(describe(&system).scope, scope);
         }
+    }
+
+    fn with_pages(pages: HugePages) -> SystemSample {
+        SystemSample {
+            huge_pages: Ok(pages),
+            ..SystemSample::not_provided()
+        }
+    }
+
+    /// Verification round 1, F1: a size the source listed and did not read is
+    /// unknown. "None allocated" is said only when every size was read and is
+    /// empty, and a sum covers only the sizes read and says so.
+    #[test]
+    fn a_size_not_read_is_never_stated_as_empty_or_summed() {
+        // The verifier's layout P5: eight empty sizes read, one larger not.
+        let read: Vec<HugePagePool> = (0..MAX_HUGE_PAGE_SIZES as u32)
+            .map(|index| pool((64 << 10) << index, 0, 0))
+            .collect();
+        let line = describe(&with_pages(
+            HugePages::new(read.clone(), true).with_unread_sizes(1),
+        ))
+        .huge_pages
+        .text;
+        assert_eq!(
+            line,
+            "Huge pages: none allocated in the sizes read: 64.0 KiB, 128.0 KiB, 256.0 KiB, \
+             512.0 KiB, 1.0 MiB, 2.0 MiB, 4.0 MiB, 8.0 MiB · 1 larger size not read, so its \
+             pool is not stated"
+        );
+        assert!(!line.contains("sizes this kernel offers"), "{line}");
+        // Every size read and empty: then, and only then, none allocated.
+        assert_eq!(
+            describe(&with_pools(read, true)).huge_pages.text,
+            "Huge pages: none allocated · sizes this kernel offers: 64.0 KiB, 128.0 KiB, \
+             256.0 KiB, 512.0 KiB, 1.0 MiB, 2.0 MiB, 4.0 MiB, 8.0 MiB"
+        );
+        // Populated sizes read and two not: the sum is of the sizes read.
+        let filled: Vec<HugePagePool> = (0..MAX_HUGE_PAGE_SIZES as u32)
+            .map(|index| pool((64 << 10) << index, 1, 0))
+            .collect();
+        let line = describe(&with_pages(
+            HugePages::new(filled.clone(), true).with_unread_sizes(2),
+        ))
+        .huge_pages
+        .text;
+        assert!(
+            line.starts_with(
+                "Huge pages: 15.9 MiB of pool memory in the sizes read, which is inside total \
+                 and counted under processes and kernel whether a page is in use or free · 2 \
+                 larger sizes not read, so their pools are not stated · 64.0 KiB pages: "
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("in all"), "{line}");
+        // A sum too large to state is qualified the same way.
+        let line = describe(&with_pages(
+            HugePages::new(vec![pool(GIB, u64::MAX, 0)], true).with_unread_sizes(1),
+        ))
+        .huge_pages
+        .text;
+        assert!(
+            line.starts_with(
+                "Huge pages: pool memory in the sizes read: more than this counter can state \
+                 · 1 larger size not read, so its pool is not stated · "
+            ),
+            "{line}"
+        );
+        // With every size read the sum is the whole, as before.
+        assert!(describe(&with_pools(filled, true))
+            .huge_pages
+            .text
+            .starts_with("Huge pages: 15.9 MiB of pool memory in all, "));
+    }
+
+    /// Verification round 1, F2: a malformed `meminfo` line is named, and a
+    /// required field that parsed is never blamed for it.
+    #[test]
+    fn a_malformed_field_is_named_and_a_required_field_that_parsed_is_not_blamed() {
+        let detail = describe(&SystemSample {
+            memory_detail: Err(MemoryDetailGap::unusable("Shmem")),
+            ..ScriptedFakeSource::system()
+        });
+        assert_eq!(
+            detail.totals.text,
+            "Host memory: Unavailable (meminfo has no usable Shmem)"
+        );
+        assert_eq!(
+            detail.kinds.text,
+            "Memory by kind: Unavailable (meminfo has no usable Shmem)"
+        );
+        for line in [&detail.totals, &detail.kinds] {
+            assert_eq!(line.role, TextRole::Warning);
+            for required in ["MemTotal", "MemFree", "Buffers", "Cached"] {
+                assert!(!line.text.contains(required), "{}", line.text);
+            }
+        }
+        // A required field at fault is named alone.
+        let detail = describe(&SystemSample {
+            memory_detail: Err(MemoryDetailGap::unusable("Buffers")),
+            ..ScriptedFakeSource::system()
+        });
+        assert_eq!(
+            detail.kinds.text,
+            "Memory by kind: Unavailable (meminfo has no usable Buffers)"
+        );
     }
 }

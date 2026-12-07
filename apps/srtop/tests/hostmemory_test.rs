@@ -738,7 +738,12 @@ fn the_pool_listing_is_bounded_and_says_what_it_left_out() {
     let session = Session::mint();
     start_from_source(&session, &mut host.source()).unwrap();
     let line = text(&session, MEMORY_DETAIL_HUGE_PAGES);
-    assert!(line.contains(" · 3 larger sizes not read · "), "{line}");
+    assert!(
+        line.contains(" · 3 larger sizes not read, so their pools are not stated · "),
+        "{line}"
+    );
+    assert!(line.contains("of pool memory in the sizes read"), "{line}");
+    assert!(!line.contains("in all"), "{line}");
     assert!(line.len() <= summary::MAX_SUMMARY_TEXT_BYTES);
 
     // The directory's own bound: exactly MAX_HUGE_PAGE_ENTRIES entries are
@@ -1072,6 +1077,91 @@ fn no_meter_layout_hides_moves_or_freezes_the_detail() {
         .click_meter(&session, MeterAction::RestoreDefaults)
         .unwrap());
     assert_eq!(detail_sets(&operations_since(&session, revision)), []);
+}
+
+/// Verification round 1, F1, the verifier's probe P5: eight empty pool sizes
+/// that are read and one larger size with pages that is past the bound and
+/// not read. Its pages are unknown, so the line never says that nothing is
+/// allocated, and a sum is only ever of the sizes read.
+#[test]
+fn a_size_past_the_bound_is_unknown_and_never_reported_empty() {
+    let host = Host::new(POOLED);
+    for index in 0..MAX_HUGE_PAGE_SIZES as u32 {
+        host.pool((
+            &format!("hugepages-{}kB", 64u64 << index),
+            ["0\n", "0\n", "0\n", "0\n"],
+        ));
+    }
+    host.pool(("hugepages-1073741824kB", ["5\n", "5\n", "0\n", "0\n"]));
+    let pages = host.system().huge_pages.unwrap();
+    assert_eq!(
+        (pages.pools().count(), pages.omitted),
+        (MAX_HUGE_PAGE_SIZES, 1)
+    );
+    assert!(pages.pools().all(|pool| pool.page_bytes < 1 << 40));
+    let session = Session::mint();
+    start_from_source(&session, &mut host.source()).unwrap();
+    assert_eq!(
+        text(&session, MEMORY_DETAIL_HUGE_PAGES),
+        "Huge pages: none allocated in the sizes read: 64.0 KiB, 128.0 KiB, 256.0 KiB, \
+         512.0 KiB, 1.0 MiB, 2.0 MiB, 4.0 MiB, 8.0 MiB · 1 larger size not read, so its pool \
+         is not stated"
+    );
+    // The same sizes, each holding one page: the sum is of the sizes read.
+    for index in 0..MAX_HUGE_PAGE_SIZES as u32 {
+        host.pool((
+            &format!("hugepages-{}kB", 64u64 << index),
+            ["1\n", "0\n", "0\n", "0\n"],
+        ));
+    }
+    let session = Session::mint();
+    start_from_source(&session, &mut host.source()).unwrap();
+    let line = text(&session, MEMORY_DETAIL_HUGE_PAGES);
+    assert!(
+        line.starts_with(
+            "Huge pages: 15.9 MiB of pool memory in the sizes read, which is inside total and \
+             counted under processes and kernel whether a page is in use or free · 1 larger \
+             size not read, so its pool is not stated · "
+        ),
+        "{line}"
+    );
+    assert!(!line.contains("in all"), "{line}");
+}
+
+/// Verification round 1, F2: a malformed optional `meminfo` line refuses the
+/// whole detail, and the two lines name that field, not the required fields
+/// that parsed; the memory meter, read from the same file, still states them.
+#[test]
+fn a_malformed_optional_line_is_named_and_the_required_fields_are_not_blamed() {
+    let host =
+        Host::new(&POOLED.replace("Shmem:            500000 kB", "Shmem:             abc kB"));
+    let system = host.rooted().snapshot().system;
+    assert_eq!(
+        system.memory_detail,
+        Err(MemoryDetailGap::unusable("Shmem"))
+    );
+    let session = Session::mint();
+    start_from_source(&session, &mut host.rooted()).unwrap();
+    assert_eq!(
+        text(&session, MEMORY_DETAIL_TOTALS),
+        "Host memory: Unavailable (meminfo has no usable Shmem)"
+    );
+    assert_eq!(
+        text(&session, MEMORY_DETAIL_KINDS),
+        "Memory by kind: Unavailable (meminfo has no usable Shmem)"
+    );
+    for node in [MEMORY_DETAIL_TOTALS, MEMORY_DETAIL_KINDS] {
+        assert_eq!(role(&session, node), TextRole::Warning);
+        let line = text(&session, node);
+        for required in ["MemTotal", "MemFree", "Buffers", "Cached"] {
+            assert!(!line.contains(required), "{line}");
+        }
+    }
+    assert!(
+        text(&session, MEMORY_TEXT).starts_with("Memory: 18.2 GiB used of 64.0 GiB"),
+        "{}",
+        text(&session, MEMORY_TEXT)
+    );
 }
 
 #[cfg(target_os = "linux")]

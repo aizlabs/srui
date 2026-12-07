@@ -102,10 +102,10 @@ use crate::owner::Accounts;
 use crate::source::{
     record_issue, BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken,
     DisplayName, EnumerationIssue, Figure, FigureGap, HostId, HugePagePool, HugePages, IssueScope,
-    Lineage, LoadAverages, MemoryDetail, MemoryFigures, MissingReason, Observed, PidNamespaceId,
-    ProcessKey, ProcessRecord, ProcessSnapshot, ProcessSource, SkippedRecords, SnapshotTime,
-    SourceId, SwapFigures, SystemCpu, SystemCpuInterval, SystemSample, TaskKind, ThreadIdentity,
-    ThreadRecords, ThreadScan, MAX_THREAD_RECORDS,
+    Lineage, LoadAverages, MemoryDetail, MemoryDetailGap, MemoryFigures, MissingReason, Observed,
+    PidNamespaceId, ProcessKey, ProcessRecord, ProcessSnapshot, ProcessSource, SkippedRecords,
+    SnapshotTime, SourceId, SwapFigures, SystemCpu, SystemCpuInterval, SystemSample, TaskKind,
+    ThreadIdentity, ThreadRecords, ThreadScan, MAX_THREAD_RECORDS,
 };
 use srui_semantic_tree::DEFAULT_MAX_CACHED_ITEMS_PER_MODEL;
 use std::collections::HashMap;
@@ -1483,7 +1483,7 @@ impl ProcFsSource {
                 parse_swap(meminfo),
                 parse_memory_detail(meminfo),
             ),
-            Err(gap) => (Err(*gap), Err(*gap), Err(*gap)),
+            Err(gap) => (Err(*gap), Err(*gap), Err((*gap).into())),
         };
         // The default-size pool `meminfo` states, for a source with no pool
         // directory, or whose kernel has none.
@@ -2426,11 +2426,12 @@ fn meminfo_optional(
 /// The memory detail `meminfo` states (PX-054), field by field as written.
 /// `MemTotal`, `MemFree`, `Buffers` and `Cached` are required; the four
 /// fields a kernel may not write are optional, and a malformed line for any
-/// of the eight refuses the whole detail. No field is compared with another
-/// here: [`crate::hostmem`] holds the accounting rules.
-fn parse_memory_detail(meminfo: &[u8]) -> Figure<MemoryDetail> {
-    let required = |key| meminfo_bytes(meminfo, key).ok_or(FigureGap::Unusable);
-    let optional = |key| meminfo_optional(meminfo, key, kibibytes);
+/// of the eight refuses the whole detail, naming that field. No field is
+/// compared with another here: [`crate::hostmem`] holds the accounting rules.
+fn parse_memory_detail(meminfo: &[u8]) -> Result<MemoryDetail, MemoryDetailGap> {
+    let required = |key| meminfo_bytes(meminfo, key).ok_or(MemoryDetailGap::unusable(key));
+    let optional =
+        |key| meminfo_optional(meminfo, key, kibibytes).map_err(|_| MemoryDetailGap::unusable(key));
     Ok(MemoryDetail {
         total: required("MemTotal")?,
         free: required("MemFree")?,
@@ -2503,7 +2504,8 @@ fn read_pool_count(path: &Path) -> io::Result<Option<u64>> {
 /// Entries that are not pool directories are ignored, and a directory with
 /// more than [`MAX_HUGE_PAGE_ENTRIES`] entries is refused whole. Only the
 /// [`crate::source::MAX_HUGE_PAGE_SIZES`] smallest sizes are opened; the
-/// sizes beyond them are counted by [`HugePages::new`] and never read.
+/// sizes beyond them are counted as unread ([`HugePages::with_unread_sizes`])
+/// and never stated, as empty or otherwise.
 fn read_huge_page_pools(root: &Path) -> io::Result<Figure<HugePages>> {
     let mut sizes = Vec::new();
     for (listed, entry) in std::fs::read_dir(root)?.enumerate() {
@@ -2516,21 +2518,12 @@ fn read_huge_page_pools(root: &Path) -> io::Result<Figure<HugePages>> {
         }
     }
     sizes.sort();
+    let unread = sizes
+        .len()
+        .saturating_sub(crate::source::MAX_HUGE_PAGE_SIZES);
+    sizes.truncate(crate::source::MAX_HUGE_PAGE_SIZES);
     let mut pools = Vec::with_capacity(sizes.len());
-    for (index, (page_bytes, name)) in sizes.into_iter().enumerate() {
-        // A pool of no pages, which is also what a size beyond the bound is
-        // listed as: it is counted as left out and never published.
-        let empty = HugePagePool {
-            page_bytes,
-            total: 0,
-            free: 0,
-            reserved: 0,
-            surplus: 0,
-        };
-        if index >= crate::source::MAX_HUGE_PAGE_SIZES {
-            pools.push(empty);
-            continue;
-        }
+    for (page_bytes, name) in sizes {
         let directory = root.join(&name);
         let count = |file: &str| match read_pool_count(&directory.join(file)) {
             Ok(Some(count)) => Ok(count),
@@ -2540,7 +2533,14 @@ fn read_huge_page_pools(root: &Path) -> io::Result<Figure<HugePages>> {
         let read = || -> Figure<HugePagePool> {
             let total = count("nr_hugepages")?;
             if total == 0 {
-                return Ok(empty);
+                // A pool of no pages has no free, reserved or surplus page.
+                return Ok(HugePagePool {
+                    page_bytes,
+                    total: 0,
+                    free: 0,
+                    reserved: 0,
+                    surplus: 0,
+                });
             }
             Ok(HugePagePool {
                 page_bytes,
@@ -2555,7 +2555,7 @@ fn read_huge_page_pools(root: &Path) -> io::Result<Figure<HugePages>> {
             Err(gap) => return Ok(Err(gap)),
         }
     }
-    Ok(Ok(HugePages::new(pools, true)))
+    Ok(Ok(HugePages::new(pools, true).with_unread_sizes(unread)))
 }
 
 /// Memory as `meminfo` states it, or why it cannot be published: a missing or
@@ -3871,7 +3871,7 @@ mod memory_detail_tests {
         for required in ["MemTotal", "MemFree", "Buffers", "Cached"] {
             assert_eq!(
                 parse_memory_detail(&without(&[required])),
-                Err(FigureGap::Unusable),
+                Err(MemoryDetailGap::unusable(required)),
                 "{required}"
             );
         }
@@ -3905,9 +3905,10 @@ mod memory_detail_tests {
                 " 18446744073709551615 kB",
             ] {
                 let meminfo = with_line(key, &format!("{key}:{value}\n"));
+                // The field at fault is named, whichever it is.
                 assert_eq!(
                     parse_memory_detail(&meminfo),
-                    Err(FigureGap::Unusable),
+                    Err(MemoryDetailGap::unusable(key)),
                     "{key}:{value}"
                 );
             }
@@ -3917,7 +3918,10 @@ mod memory_detail_tests {
         let meminfo = with_line("MemTotal", &format!("MemTotal: {largest} kB\n"));
         assert_eq!(parse_memory_detail(&meminfo).unwrap().total, largest * 1024);
         let meminfo = with_line("MemTotal", &format!("MemTotal: {} kB\n", largest + 1));
-        assert_eq!(parse_memory_detail(&meminfo), Err(FigureGap::Unusable));
+        assert_eq!(
+            parse_memory_detail(&meminfo),
+            Err(MemoryDetailGap::unusable("MemTotal"))
+        );
     }
 
     #[test]

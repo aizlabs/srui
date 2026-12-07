@@ -9,8 +9,9 @@
 // replica lays out at any size and density, and nothing is sent.
 //
 // Rules: a gap is never a zero, never interpolated across, and the line never crosses it; the
-// right edge is the graph's newest offset (no extrapolation, no client clock; spec 5.7); eviction
-// is the server's, so the layout only decimates what it draws.
+// right edge is the graph's newest offset (no extrapolation, no client clock; spec 5.7); each
+// series draws exactly the part of its trace inside the window, cut at either edge, and the axis
+// range follows what is drawn; eviction is the server's, so the layout only decimates what it draws.
 //
 // Normative requirement: this target must NEVER import AppKit or Cocoa.
 //
@@ -290,10 +291,15 @@ public struct MetricsPlotLayout: Equatable, Sendable {
     public let secondaryRange: MetricsAxisRange?
     public let series: [MetricsPlotSeries]
 
-    /// Lays `graph` out in a `width` x `height` plot (y grows upward from 0). Each segment keeps at
-    /// most four points per whole pixel column (first, lowest, highest, last), which keeps every
-    /// extreme and never bridges a gap. `rightOffset` lets a scroll animation trail the newest
-    /// offset; it is clamped to it, so nothing right of the newest sample is ever drawn.
+    /// Lays `graph` out in a `width` x `height` plot (y grows upward from 0). `rightOffset` lets a
+    /// scroll animation trail the newest offset; it is clamped to it, so nothing right of the newest
+    /// sample is ever drawn.
+    ///
+    /// One clipping rule for both edges: each series draws the part of its trace that lies inside
+    /// the window [left, right] (`trace(_:left:right:)`), and each axis range is chosen from exactly
+    /// those drawn values. Each segment then keeps at most four points per whole pixel column
+    /// (first, lowest, highest, last), which keeps every extreme and both edge points and never
+    /// bridges a gap.
     public init(graph: MetricsGraphSnapshot, width: Double, height: Double, rightOffset: UInt64? = nil) {
         self.width = Swift.max(0, width)
         self.height = Swift.max(0, height)
@@ -302,99 +308,120 @@ public struct MetricsPlotLayout: Equatable, Sendable {
         let left = right - Int64(graph.windowMs)
         self.leftOffset = left
         self.rightOffset = right
-        func visibleValues(_ axis: MetricsSeriesAxis) -> [Double] {
-            graph.series.filter { $0.axis == axis }.flatMap { series -> [Double] in
-                var shown = series.samples.compactMap { sample -> Double? in
-                    if case .value(let offset, let v) = sample, Int64(offset) >= left, Int64(offset) <= right { return v }
-                    return nil
-                }
-                // The interval value whose span crosses the right edge is drawn up to it, so it
-                // also takes part in choosing the range.
-                if let crossing = Self.intervalCrossing(series, right: right) { shown.append(crossing.value) }
-                return shown
-            }
+        let traces = graph.series.map { Self.trace($0, left: left, right: right) }
+        // The range follows the drawn geometry: values inside the window and the values at the
+        // edges where a segment is clipped, never a raw value outside the window.
+        func shownValues(_ axis: MetricsSeriesAxis) -> [Double] {
+            zip(graph.series, traces).filter { $0.0.axis == axis }.flatMap { $0.1.segments.joined().map(\.value) }
         }
-        let primaryRange = MetricsAxisRange.choose(for: graph.primaryAxis, shown: visibleValues(.primary))
-        let secondaryRange = graph.secondaryAxis.map { MetricsAxisRange.choose(for: $0, shown: visibleValues(.secondary)) }
+        let primaryRange = MetricsAxisRange.choose(for: graph.primaryAxis, shown: shownValues(.primary))
+        let secondaryRange = graph.secondaryAxis.map { MetricsAxisRange.choose(for: $0, shown: shownValues(.secondary)) }
         self.primaryRange = primaryRange
         self.secondaryRange = secondaryRange
         let span = Double(Swift.max(1, right - left))
         let plotWidth = self.width
         let plotHeight = self.height
-        func x(_ offset: UInt64) -> Double {
-            (Double(Int64(offset) - left) / span) * plotWidth
+        // Edge offsets map to exactly 0 and `plotWidth` (d / d is exactly 1).
+        func x(_ offset: Int64) -> Double {
+            (Double(offset - left) / span) * plotWidth
         }
-        self.series = graph.series.map { series in
+        self.series = zip(graph.series, traces).map { series, trace in
             let range = series.axis == .secondary ? (secondaryRange ?? primaryRange) : primaryRange
-            var segments: [[MetricsPlotPoint]] = []
-            var current: [MetricsPlotPoint] = []
-            var gaps: [MetricsGapSpan] = []
-            let samples = series.samples
-            for (index, sample) in samples.enumerated() {
-                if Int64(sample.offset) > right {
-                    // The first item beyond the right edge (the edge trails the newest offset during
-                    // a scroll animation). An `interval` value covers (previous value, its offset]
-                    // (spec 5.2), so the part of its span inside the window is drawn, clamped to
-                    // the right edge. An `instant` value, a gap, and a value after a gap begin at
-                    // their own offset and are not drawn yet.
-                    if let crossing = Self.intervalCrossing(series, right: right) {
-                        let y = range.fraction(crossing.value) * plotHeight
-                        current.append(MetricsPlotPoint(x: Swift.max(0, x(crossing.start)), y: y))
-                        current.append(MetricsPlotPoint(x: plotWidth, y: y))
-                    }
-                    break
-                }
-                switch sample {
-                case .value(let offset, let v):
-                    guard Int64(offset) >= left else { continue }
-                    let y = range.fraction(v) * plotHeight
-                    // An `interval` value is the mean over the interval that ends at its offset and
-                    // starts at the previous item's offset (spec 5.2): it is held as a step over
-                    // (previous, offset]. After a gap, or for the oldest retained item, the step
-                    // starts at its own offset: the gap already covers that span until this item
-                    // (5.2), and no step is ever drawn across a gap (section 11's worked example).
-                    if series.kind == .interval, index > 0, case .value(let previous, _) = samples[index - 1] {
-                        current.append(MetricsPlotPoint(x: Swift.max(0, x(previous)), y: y))
-                    }
-                    current.append(MetricsPlotPoint(x: x(offset), y: y))
-                case .gap(let offset, let reason):
-                    // A gap lasts from its offset until the next item of its series, or to the
-                    // right edge while ongoing (spec 5.2): draw its intersection with the window,
-                    // so a gap that began left of the window still covers the part inside it.
-                    let next = index + 1 < samples.count ? Int64(samples[index + 1].offset) : nil
-                    if let next, next <= left { continue }
-                    if !current.isEmpty {
-                        segments.append(current)
-                        current = []
-                    }
-                    let start = Swift.max(0, x(offset))
-                    let end = next.map { Swift.min(plotWidth, x(UInt64($0))) } ?? plotWidth
-                    gaps.append(MetricsGapSpan(startX: start, endX: end, reason: reason))
-                }
-            }
-            if !current.isEmpty { segments.append(current) }
             return MetricsPlotSeries(
                 seriesID: series.seriesID,
                 axis: series.axis,
-                segments: segments.map { Self.decimate($0) },
-                gaps: gaps
+                segments: trace.segments.map { segment in
+                    Self.decimate(segment.map { MetricsPlotPoint(x: x($0.offset), y: range.fraction($0.value) * plotHeight) })
+                },
+                gaps: trace.gaps.map { MetricsGapSpan(startX: x($0.start), endX: x($0.end), reason: $0.reason) }
             )
         }
     }
 
-    /// The `interval` value whose span (previous value's offset, its offset] crosses `right`: the
-    /// first item beyond `right`, when it and the item before it are values and that earlier value
-    /// lies strictly left of `right`. `nil` for an `instant` series, and when the item beyond the
-    /// edge is a gap or follows a gap (no step is drawn across a gap).
-    static func intervalCrossing(_ series: MetricsSeriesSnapshot, right: Int64) -> (start: UInt64, value: Double)? {
-        guard series.kind == .interval,
-              let before = series.sampleIndex(atOrBefore: right), before + 1 < series.samples.count,
-              case .value(let start, _) = series.samples[before],
-              case .value(_, let value) = series.samples[before + 1],
-              Int64(start) < right else {
-            return nil
+    /// A point of a series' trace on the timeline, before scaling.
+    struct TracePoint: Equatable {
+        var offset: Int64
+        var value: Double
+    }
+
+    /// A series' trace inside [left, right], on the timeline.
+    struct Trace {
+        /// Polylines; consecutive ones are separated by at least one gap.
+        var segments: [[TracePoint]] = []
+        var gaps: [(start: Int64, end: Int64, reason: GapReason)] = []
+    }
+
+    /// The part of `series`' trace inside the window [left, right]: the clip shared by both edges.
+    ///
+    /// - A segment joins two consecutive values; after a gap, and for the oldest retained item, a
+    ///   value has no segment before it, so nothing is ever drawn across a gap (spec 5.2, section
+    ///   11's worked example).
+    /// - `instant` (a level at its offset, spec 5.2): a straight line between consecutive values. A
+    ///   segment crossing the left or right edge is cut there at the linearly interpolated height,
+    ///   and one spanning the whole window is drawn edge to edge. That is the same line clipped to
+    ///   the plot; the edge value is geometry only, never a reading.
+    /// - `interval` (the mean over (previous item's offset, its offset], spec 5.2): a step held at
+    ///   the value over (previous value's offset, its offset], cut at either edge, including a step
+    ///   that spans the whole window.
+    /// - A gap lasts from its offset until the next item, or to the right edge while ongoing (spec
+    ///   5.2): its intersection with the window is drawn, never bridged and never a zero.
+    /// - Spans keep their spec-5.2 ends at both edges: a value exactly at either edge is drawn, a
+    ///   gap [its offset, next item) that ends exactly at the left edge is not, an `interval` step
+    ///   (previous, offset] that starts exactly at the right edge is not, and nothing beyond the
+    ///   right edge is drawn.
+    static func trace(_ series: MetricsSeriesSnapshot, left: Int64, right: Int64) -> Trace {
+        var trace = Trace()
+        var current: [TracePoint] = []
+        let samples = series.samples
+        items: for (index, sample) in samples.enumerated() {
+            let offset = Int64(sample.offset)
+            switch sample {
+            case .value(_, let v):
+                // The span of a value ends at its offset: one left of the window shows nothing.
+                guard offset >= left else { continue }
+                var previous: TracePoint?
+                if index > 0, case .value(let p, let pv) = samples[index - 1] {
+                    previous = TracePoint(offset: Int64(p), value: pv)
+                }
+                if offset > right {
+                    // The first item beyond the right edge (the edge trails the newest offset during
+                    // a scroll animation): only the part of its segment left of the edge is drawn.
+                    guard let previous, previous.offset < right else { break items }
+                }
+                let point = TracePoint(offset: offset, value: v)
+                switch series.kind {
+                case .interval:
+                    if let previous { current.append(TracePoint(offset: Swift.max(left, previous.offset), value: v)) }
+                    current.append(TracePoint(offset: Swift.min(offset, right), value: v))
+                case .instant:
+                    if let previous, previous.offset < left, offset > left {
+                        current.append(TracePoint(offset: left, value: Self.interpolate(previous, point, at: left)))
+                    }
+                    if offset <= right {
+                        current.append(point)
+                    } else if let previous {
+                        current.append(TracePoint(offset: right, value: Self.interpolate(previous, point, at: right)))
+                    }
+                }
+                if offset > right { break items }
+            case .gap(_, let reason):
+                if offset > right { break items }
+                let next = index + 1 < samples.count ? Int64(samples[index + 1].offset) : nil
+                if let next, next <= left { continue }
+                if !current.isEmpty {
+                    trace.segments.append(current)
+                    current = []
+                }
+                trace.gaps.append((start: Swift.max(left, offset), end: Swift.min(next ?? right, right), reason: reason))
+            }
         }
-        return (start, value)
+        if !current.isEmpty { trace.segments.append(current) }
+        return trace
+    }
+
+    /// The height at `offset` of the straight line from `a` to `b` (`a.offset < offset < b.offset`).
+    static func interpolate(_ a: TracePoint, _ b: TracePoint, at offset: Int64) -> Double {
+        a.value + (b.value - a.value) * (Double(offset - a.offset) / Double(b.offset - a.offset))
     }
 
     /// Keeps the first, lowest, highest and last point of each whole pixel column.

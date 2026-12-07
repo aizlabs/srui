@@ -574,4 +574,43 @@ struct MetricsRenderingTests {
         let series = try #require(graph.accessibilityElements.first { $0.accessibilityLabel() == "CPU busy" })
         #expect(series.accessibilityValue() as? String == "42.0% of 8 logical CPUs, sampled 08:00:05")
     }
+
+    // MARK: One clip at both edges (PR #132 review, round 5)
+
+    @Test("An instant line from a retained sample left of the window is drawn from the left edge; the crosshair there reads that sample")
+    func instantLineStartsAtTheLeftEdge() throws {
+        // Fixture 02 with a 1,000 ms window: "Memory used" holds 0 B at 3500 and 4 KiB at 4500,
+        // while "Swap used" advances the graph to 5000. The window is [4000, 5000].
+        var store = try MetricsFixtures.capableSetupState("02-units-and-axes.json").0
+        try store.apply([
+            .setProperty(id: NodeId(10), property: ns.property(MetricsPropertyID.windowMs), value: .unsignedInt(1000)),
+            .modelDelete(id: ModelId(101), index: 0, count: 2, itemIds: []),
+            .modelDelete(id: ModelId(102), index: 0, count: 2, itemIds: []),
+            .modelInsert(id: ModelId(101), index: 0, items: [
+                ModelItem(itemID: ItemId(3500), value: .float64(0)),
+                ModelItem(itemID: ItemId(4500), value: .float64(4096)),
+            ]),
+            .modelInsert(id: ModelId(102), index: 0, items: [ModelItem(itemID: ItemId(5000), value: .float64(1024))]),
+        ])
+        let harness = try MetricsHarness(store: store, capable: true)
+        let graph = try #require(harness.graph())
+        graph.display()
+        let layout = try #require(graph.lastLayout)
+        #expect(layout.leftOffset == 4000 && layout.rightOffset == 5000)
+        #expect(layout.primaryRange.upper == 4096)
+        let memory = try #require(layout.series.first?.segments.first)
+        #expect(layout.series.first?.segments.count == 1 && memory.count == 2)
+        #expect(memory[0].x == 0 && abs(memory[0].y - 0.5 * layout.height) < 0.001, "from the left edge at the interpolated 2 KiB")
+        #expect(abs(memory[1].x - 0.5 * layout.width) < 0.001 && abs(memory[1].y - layout.height) < 0.001)
+
+        // A quarter into the window, between the left edge and 4500, the reading is the retained
+        // 3500 sample (an instant series reads at or before), never the interpolated height.
+        graph.setCrosshair(atViewX: graph.plotRect.minX + graph.plotRect.width * 0.25)
+        #expect(graph.crosshairOffset == 4250)
+        let snapshot = try #require(graph.snapshot)
+        let reading = MetricsAccessibility.itemText(snapshot.series[0], at: 0, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: 0)
+        #expect(graph.crosshairRows.first?.text == "Memory used: \(reading)")
+        #expect(reading.hasPrefix(MetricsFormat.value(0, unit: .bytes)), "\(reading)")
+        #expect(harness.sent == 0)
+    }
 }

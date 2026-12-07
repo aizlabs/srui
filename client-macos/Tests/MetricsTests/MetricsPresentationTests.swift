@@ -249,8 +249,9 @@ struct MetricsPresentationTests {
         #expect(layout.series[1].segments.isEmpty, "B's only value has no known interval and starts at 2000")
     }
 
-    @Test("An instant value beyond the animated right edge is not drawn and not in the range")
-    func instantSeriesIgnoreTheAnimatedEdge() throws {
+    @Test("An instant segment crossing the animated right edge is cut there at its interpolated height")
+    func instantSegmentIsClippedAtTheAnimatedRightEdge() throws {
+        // Fixture 02: two instant series on a zero_based bytes axis, samples at 0 and 1000.
         let snapshot = try graph(try MetricsFixtures.capableSetupState("02-units-and-axes.json").0)
         #expect(snapshot.series.allSatisfy { $0.kind == .instant })
         guard case .value(_, let first)? = snapshot.series[0].samples.first,
@@ -260,8 +261,24 @@ struct MetricsPresentationTests {
         }
         #expect(second > first)
         let layout = MetricsPlotLayout(graph: snapshot, width: 400, height: 100, rightOffset: 500)
-        #expect(layout.series.map { $0.segments.map(\.count) } == [[1], [1]], "only the samples at offset 0")
-        #expect(layout.primaryRange.upper == first, "the 1000 ms sample is not shown yet")
+        #expect(layout.series.map { $0.segments.map(\.count) } == [[2], [2]], "each line runs from its 0 sample to the edge")
+        let edge = first + (second - first) * 0.5
+        #expect(layout.primaryRange.upper == edge, "the range follows the line's height at the edge, not the later raw sample")
+        #expect(edge < second)
+        #expect(layout.series[0].segments[0].last == MetricsPlotPoint(x: 400, y: 100))
+        let swap = try #require(layout.series[1].segments.first?.last)
+        #expect(swap.x == 400 && abs(swap.y - 768 / edge * 100) < 1e-9, "swap: halfway from 0 to 1536")
+
+        // At every edge position the line ends exactly on the edge, at the height of the segment there.
+        for right in stride(from: UInt64(0), through: 1000, by: 50) {
+            let moving = MetricsPlotLayout(graph: snapshot, width: 400, height: 100, rightOffset: right)
+            let last = try #require(moving.series[0].segments.last?.last)
+            #expect(last.x == 400, "the line reaches the edge at \(right)")
+            let shown = moving.primaryRange.lower + last.y / 100 * (moving.primaryRange.upper - moving.primaryRange.lower)
+            let expected = first + (second - first) * Double(right) / 1000
+            #expect(abs(shown - expected) <= 1e-6 * expected, "at \(right): \(shown) vs \(expected)")
+        }
+        #expect(MetricsPlotLayout(graph: snapshot, width: 400, height: 100, rightOffset: 1000) == MetricsPlotLayout(graph: snapshot, width: 400, height: 100))
     }
 
     @Test("A gap that crosses the animated right edge is drawn up to it; a value after it is not drawn early")
@@ -306,5 +323,153 @@ struct MetricsPresentationTests {
         #expect(a.gaps.first?.endX == 200, "ends at its next item, 4500")
         #expect(a.segments.map(\.count) == [1])
         #expect(a.segments.first?.first?.x == 200)
+    }
+
+    // MARK: One clip at both edges (round 5)
+
+    /// Fixture 02's memory graph (`instant` series on a zero_based bytes axis) made a 1,000 ms
+    /// window: "Memory used" (slot 101) holds `aItems` and "Swap used" (slot 102) `bItems`. With
+    /// `secondary`, the fixture's "Memory share" series (slot 103, `instant`) is added on a
+    /// zero_based percent secondary axis and holds those items. Built with the generic store: this
+    /// tests layout, not validation.
+    private func instantGraph(a aItems: [ModelItem], b bItems: [ModelItem], secondary: [ModelItem]? = nil) throws -> MetricsGraphSnapshot {
+        let fixture = try MetricsFixtures.load("02-units-and-axes.json")
+        var store = try MetricsFixtures.capableSetupState("02-units-and-axes.json").0
+        var ops: [StoreOperation] = [
+            .setProperty(id: NodeId(10), property: ns.property(MetricsPropertyID.windowMs), value: .unsignedInt(1000)),
+            .modelDelete(id: ModelId(101), index: 0, count: 2, itemIds: []),
+            .modelDelete(id: ModelId(102), index: 0, count: 2, itemIds: []),
+            .modelInsert(id: ModelId(101), index: 0, items: aItems),
+            .modelInsert(id: ModelId(102), index: 0, items: bItems),
+        ]
+        if let secondary {
+            ops += try MetricsFixtures.operations(try MetricsFixtures.caseNamed(fixture, "secondary-axis-with-its-own-unit")["ops"])
+            let zeroBasedPercent = try MetricsFixtures.value(["record": [
+                "type": "m:AxisSpec",
+                "props": ["m:unit": ["string": "percent"], "m:axis_intent": ["string": "zero_based"]],
+            ]])
+            ops += [
+                .setProperty(id: NodeId(10), property: ns.property(MetricsPropertyID.secondaryAxis), value: zeroBasedPercent),
+                .modelInsert(id: ModelId(103), index: 0, items: secondary),
+            ]
+        }
+        try store.apply(ops)
+        let snapshot = try graph(store)
+        #expect(snapshot.series.allSatisfy { $0.kind == .instant })
+        return snapshot
+    }
+
+    private func points(_ layout: MetricsPlotLayout, _ index: Int) -> [[[Double]]] {
+        layout.series[index].segments.map { $0.map { [$0.x, $0.y] } }
+    }
+
+    @Test("Codex's example: an instant segment from a retained sample left of the window starts at the left edge")
+    func instantSegmentIsClippedAtTheLeftEdge() throws {
+        // A advanced to 4500 while B advanced the graph to 5000: A's 3500 sample is retained but
+        // left of the 1,000 ms window [4000, 5000].
+        let snapshot = try instantGraph(a: [value(3500, 0), value(4500, 400)], b: [value(5000, 100)])
+        let layout = MetricsPlotLayout(graph: snapshot, width: 400, height: 100)
+        #expect(layout.leftOffset == 4000 && layout.rightOffset == 5000)
+        #expect(layout.primaryRange.upper == 400)
+        #expect(points(layout, 0) == [[[0, 50], [200, 100]]], "from the left edge at the interpolated 200 to the 4500 sample")
+        #expect(points(layout, 1) == [[[400, 25]]])
+
+        // The crosshair is unchanged: an instant series reads the newest item at or before the
+        // offset, so between the left edge and 4500 it reads the retained 3500 sample (a level,
+        // spec 5.2), never the interpolated edge height.
+        let a = snapshot.series[0]
+        #expect(a.sampleIndex(covering: 4000) == 0 && a.sampleIndex(covering: 4499) == 0)
+        #expect(a.sampleIndex(covering: 4500) == 1)
+
+        // A sample exactly at the left edge is drawn itself: no extra edge point.
+        let atEdge = MetricsPlotLayout(graph: try instantGraph(a: [value(3500, 0), value(4000, 400), value(4500, 200)], b: [value(5000, 100)]), width: 400, height: 100)
+        #expect(points(atEdge, 0) == [[[0, 100], [200, 50]]])
+    }
+
+    @Test("An instant segment spanning the whole window is drawn edge to edge, cut on both edges")
+    func instantSegmentSpanningTheWindow() throws {
+        // A: 0 at 3000 and 300 at 6000. With the edge animated to 5000 the window is [4000, 5000].
+        let snapshot = try instantGraph(a: [value(3000, 0), value(6000, 300)], b: [value(5000, 50)])
+        let layout = MetricsPlotLayout(graph: snapshot, width: 400, height: 100, rightOffset: 5000)
+        #expect(layout.leftOffset == 4000 && layout.rightOffset == 5000)
+        #expect(points(layout, 0) == [[[0, 50], [400, 100]]], "100 at the left edge, 200 at the right edge")
+        #expect(layout.primaryRange.upper == 200, "neither raw sample (0, 300) is drawn; the edge heights are")
+        #expect(points(layout, 1) == [[[400, 25]]])
+    }
+
+    @Test("The axis range takes the interpolated edge value, never the raw value outside the window")
+    func instantRangeFollowsTheClippedLine() throws {
+        // A falls from 800 at 3500 to 0 at 4500: at the left edge 4000 the line is at 400.
+        let snapshot = try instantGraph(a: [value(3500, 800), value(4500, 0)], b: [value(5000, 100)])
+        let layout = MetricsPlotLayout(graph: snapshot, width: 400, height: 100)
+        #expect(layout.primaryRange.upper == 400, "not 800: that sample lies outside the window")
+        #expect(points(layout, 0) == [[[0, 100], [200, 0]]])
+        #expect(points(layout, 1) == [[[400, 25]]])
+
+        // A secondary zero_based axis follows the same rule, and only from its own series.
+        let both = try instantGraph(
+            a: [value(4500, 1024)], b: [value(5000, 2048)],
+            secondary: [value(3500, 80), value(4500, 0)]
+        )
+        let layout2 = MetricsPlotLayout(graph: both, width: 400, height: 100)
+        #expect(layout2.secondaryRange?.upper == 40, "the share line is at 40 at the left edge, not 80")
+        #expect(layout2.primaryRange.upper == 2048)
+        #expect(points(layout2, 2) == [[[0, 100], [200, 0]]])
+    }
+
+    @Test("A gap next to either edge is never bridged by a clipped segment")
+    func clippedSegmentsNeverCrossAGap() throws {
+        // Left: a gap between the retained 3500 sample and 4500. No segment reaches the left edge.
+        let left = MetricsPlotLayout(
+            graph: try instantGraph(a: [value(3500, 100), gap(3800, .stale), value(4500, 200)], b: [value(5000, 100)]),
+            width: 400, height: 100
+        )
+        #expect(points(left, 0) == [[[200, 100]]])
+        #expect(left.series[0].gaps.map { [$0.startX, $0.endX] } == [[0, 200]])
+
+        // The gap starts inside the window: nothing is drawn left of it.
+        let inside = MetricsPlotLayout(
+            graph: try instantGraph(a: [value(3500, 100), gap(4200, .collectorError), value(4500, 200)], b: [value(5000, 100)]),
+            width: 400, height: 100
+        )
+        #expect(points(inside, 0) == [[[200, 100]]])
+        #expect(inside.series[0].gaps.map { [$0.startX, $0.endX] } == [[80, 200]])
+
+        // Right: a gap between 4500 and the next sample at 6000, edge animated to 5000.
+        let right = MetricsPlotLayout(
+            graph: try instantGraph(a: [value(4500, 100), gap(4800, .stale), value(6000, 300)], b: [value(5000, 200)]),
+            width: 400, height: 100, rightOffset: 5000
+        )
+        #expect(points(right, 0) == [[[200, 50]]], "the 6000 sample follows a gap: no line toward it")
+        #expect(right.series[0].gaps.map { [$0.startX, $0.endX] } == [[320, 400]])
+        #expect(right.primaryRange.upper == 200, "300 is neither drawn nor in the range")
+    }
+
+    @Test("Decimation keeps both edge points of a dense clipped line")
+    func decimationKeepsTheEdgePoints() throws {
+        // 0 and 400 alternating every 50 ms from 3975 to 5025; the edge is animated to 5000, so the
+        // line is cut at both edges halfway between a 0 and a 400: 200, at y 50. Four pixel columns
+        // of 250 ms each hold five or six points.
+        let dense = stride(from: UInt64(3975), through: 5025, by: 50).enumerated().map { value($0.element, $0.offset % 2 == 0 ? 0 : 400) }
+        let snapshot = try instantGraph(a: dense, b: [value(5000, 100)])
+        let layout = MetricsPlotLayout(graph: snapshot, width: 4, height: 100, rightOffset: 5000)
+        let segment = try #require(layout.series[0].segments.first)
+        #expect(layout.series[0].segments.count == 1)
+        #expect(segment.count < 22, "decimated from 22 points")
+        #expect(segment.first == MetricsPlotPoint(x: 0, y: 50), "the left edge point survives decimation")
+        #expect(segment.last == MetricsPlotPoint(x: 4, y: 50), "the right edge point survives decimation")
+        #expect(segment.contains { $0.y == 0 } && segment.contains { $0.y == 100 }, "the extremes survive")
+    }
+
+    @Test("Interval series keep their step at the left edge: the same samples are a held step, not a line")
+    func intervalStepsAreUnchangedByTheInstantClip() throws {
+        // The same samples as Codex's example on fixture 07's interval series: 400 covers
+        // (3500, 4500], so it is held from the left edge, and the crosshair there reads 400.
+        let snapshot = try windowedGraph(a: [value(3500, 0), value(4500, 400)], b: [value(5000, 100)])
+        let layout = MetricsPlotLayout(graph: snapshot, width: 400, height: 100)
+        #expect(layout.primaryRange.upper == 400)
+        #expect(layout.series[0].segments.map { $0.map { [$0.x, $0.y] } } == [[[0, 100], [200, 100]]])
+        #expect(layout.series[1].segments.map { $0.map { [$0.x, $0.y] } } == [[[400, 25]]])
+        #expect(snapshot.series[0].sampleIndex(covering: 4200) == 1)
     }
 }

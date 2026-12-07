@@ -23,6 +23,13 @@
 //! * Which meters are shown, where, and as a bar or as text is the meter layout
 //!   (PX-070, [`crate::meters`]): a refresh computes every node's properties
 //!   here and publishes only those of the meters the layout shows.
+//! * Under the summary's column sits the memory detail (PX-054): the host's
+//!   memory by kind, its swap detail and its huge-page pools, as five `Text`
+//!   lines in a `Column` of their own. [`crate::hostmem`] holds the accounting
+//!   rules and the wording; the lines are published and refreshed with the
+//!   summary, from the same sample, and are not meters: no layout moves or
+//!   hides them. They share the summary's freshness line, which their first
+//!   line names: a failed scan keeps every figure and changes that line alone.
 //! * Nothing reaches the wire unless what a client sees changed. The published
 //!   properties are kept per node and per property, and a refresh sets only the
 //!   ones that differ, as scalar `SET_PROPERTY` operations inside its own
@@ -38,8 +45,10 @@ use crate::source::{
     FigureGap, LoadAverages, MemoryFigures, MissingReason, ProcessSnapshot, SnapshotTime, SourceId,
     SwapFigures, SystemCpu, SystemSample,
 };
-use crate::{bounded, ScanReport, COLUMN, MAX_SOURCE_STATUS_BYTES};
-use srui_sdk::{EnumToken, NodeId, PropertyRef, SpacingRole, TextRole, TypeRef, Value, Visibility};
+use crate::{bounded, hostmem, ScanReport, COLUMN, MAX_SOURCE_STATUS_BYTES};
+use srui_sdk::{
+    EnumToken, NodeId, Operation, PropertyRef, SpacingRole, TextRole, TypeRef, Value, Visibility,
+};
 use std::collections::BTreeMap;
 
 /// The summary's own column, between the status line and the process table.
@@ -108,6 +117,48 @@ pub const LAYOUT: [(NodeId, TypeRef, NodeId); 18] = [
 
 /// How many nodes the summary adds to the shell, in every meter layout.
 pub const NODE_COUNT: usize = LAYOUT.len();
+
+/// The memory detail's own column (PX-054): a child of the shell's column,
+/// right under the summary and its freshness line.
+pub const MEMORY_DETAIL: NodeId = NodeId::new(133);
+/// What the detail's figures describe: the whole host, never a container
+/// limit; and, while the collector is failing, that they are kept.
+pub const MEMORY_DETAIL_SCOPE: NodeId = NodeId::new(134);
+/// Total, available and used memory.
+pub const MEMORY_DETAIL_TOTALS: NodeId = NodeId::new(135);
+/// The total by kind.
+pub const MEMORY_DETAIL_KINDS: NodeId = NodeId::new(136);
+/// Swap total, used and free, and the swap cache.
+pub const MEMORY_DETAIL_SWAP: NodeId = NodeId::new(137);
+/// The huge-page pools, one clause per page size.
+pub const MEMORY_DETAIL_HUGE_PAGES: NodeId = NodeId::new(138);
+
+/// The memory detail's lines (PX-054), in published order: the order of
+/// [`hostmem::Detail::lines`].
+pub const MEMORY_DETAIL_LINES: [NodeId; 5] = [
+    MEMORY_DETAIL_SCOPE,
+    MEMORY_DETAIL_TOTALS,
+    MEMORY_DETAIL_KINDS,
+    MEMORY_DETAIL_SWAP,
+    MEMORY_DETAIL_HUGE_PAGES,
+];
+
+/// How many nodes the memory detail adds to the shell (PX-054): its column
+/// and its lines, numbered consecutively from [`MEMORY_DETAIL`].
+pub const MEMORY_DETAIL_NODE_COUNT: usize = 1 + MEMORY_DETAIL_LINES.len();
+const _: () = assert!(
+    MEMORY_DETAIL_HUGE_PAGES.get() - MEMORY_DETAIL.get() + 1 == MEMORY_DETAIL_NODE_COUNT as u64
+);
+
+/// Every node a sample sets properties on: the summary's own, in
+/// [`LAYOUT`] order, then the memory detail's lines (PX-054), which every
+/// meter layout publishes whole.
+pub fn sampled_nodes() -> impl Iterator<Item = NodeId> {
+    LAYOUT
+        .into_iter()
+        .map(|(node, ..)| node)
+        .chain(MEMORY_DETAIL_LINES)
+}
 
 /// The longest text one summary line may publish, in encoded bytes.
 ///
@@ -214,7 +265,7 @@ pub struct Line {
 }
 
 impl Line {
-    fn new(text: String, role: TextRole) -> Self {
+    pub(crate) fn new(text: String, role: TextRole) -> Self {
         Self { text, role }
     }
 }
@@ -264,10 +315,12 @@ pub struct Summary {
     pub uptime: Line,
     pub processes: Line,
     pub freshness: Line,
+    /// The memory detail's lines (PX-054).
+    pub memory_detail: hostmem::Detail,
 }
 
 /// Every line's state when there is no sample to show.
-const NOT_SAMPLED: &str = "Not sampled";
+pub(crate) const NOT_SAMPLED: &str = "Not sampled";
 
 /// The summary `state` describes.
 pub fn summarize(state: &State<'_>) -> Summary {
@@ -305,6 +358,7 @@ fn unsampled(freshness: Line) -> Summary {
         uptime: line(metric::UPTIME.label),
         processes: line(metric::PROCESS_COUNT.label),
         freshness,
+        memory_detail: hostmem::unsampled(),
     }
 }
 
@@ -324,13 +378,14 @@ fn sampled(sample: &Sample, freshness: Line, filter_matches: Option<usize>) -> S
         uptime: uptime(&sample.system.uptime),
         processes: processes(&sample.processes, filter_matches),
         freshness,
+        memory_detail: hostmem::describe(&sample.system),
     }
 }
 
 /// A figure this sample could not state, in words and never as a number, with
 /// the role that marks a collector error. `file` is the file the figure comes
 /// from, named relative to the source's root, and `needs` what it needs from it.
-fn gap(gap: FigureGap, file: &str, needs: &str) -> (String, TextRole) {
+pub(crate) fn gap(gap: FigureGap, file: &str, needs: &str) -> (String, TextRole) {
     match gap {
         // Not an error: the source simply has no such figure.
         FigureGap::NotProvided => (
@@ -613,7 +668,13 @@ pub fn properties(summary: &Summary) -> Properties {
         (UPTIME_TEXT, &summary.uptime),
         (PROCESSES_TEXT, &summary.processes),
         (FRESHNESS_TEXT, &summary.freshness),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        MEMORY_DETAIL_LINES
+            .into_iter()
+            .zip(summary.memory_detail.lines()),
+    ) {
         properties.insert(
             (id, PropertyRef::TEXT),
             Value::String(bounded(&line.text, MAX_SUMMARY_TEXT_BYTES)),
@@ -665,8 +726,32 @@ pub(crate) fn fixed(id: NodeId) -> Vec<(PropertyRef, Value)> {
         CPU_BAR => vec![label("Overall CPU")],
         MEMORY_BAR => vec![label("Memory used")],
         SWAP_BAR => vec![label("Swap used")],
+        MEMORY_DETAIL => vec![label("Memory detail"), spacing(SpacingRole::Tight)],
         _ => Vec::new(),
     }
+}
+
+/// The operations that create the memory detail under the shell's column
+/// (PX-054): its column, then its lines, each carrying its share of
+/// `properties` — the same single `CREATE_NODE` per node a catch-up snapshot
+/// carries (§13, §18). No node is created or deleted afterwards.
+pub fn memory_detail_create_operations(properties: &Properties) -> Vec<Operation> {
+    let lines = MEMORY_DETAIL_LINES
+        .into_iter()
+        .map(|line| (line, TypeRef::TEXT, MEMORY_DETAIL));
+    std::iter::once((MEMORY_DETAIL, TypeRef::COLUMN, COLUMN))
+        .chain(lines)
+        .map(|(id, node_type, parent)| {
+            let mut node = fixed(id);
+            node.extend(
+                properties
+                    .iter()
+                    .filter(|((owner, _), _)| *owner == id)
+                    .map(|((_, property), value)| (*property, value.clone())),
+            );
+            Operation::create_node(id, node_type, Some(parent), None, node)
+        })
+        .collect()
 }
 
 /// One property a refresh sets, or clears where `value` is `None`.
@@ -1244,6 +1329,30 @@ mod tests {
                 five: u64::MAX,
                 fifteen: u64::MAX,
             }),
+            // PX-054: every optional field stated, and one pool more than a
+            // sample carries, each with the widest counts.
+            memory_detail: Ok(crate::source::MemoryDetail {
+                total: u64::MAX,
+                free: 1,
+                available: Some(1),
+                buffers: 1,
+                cached: 2,
+                shared: Some(1),
+                reclaimable_slab: Some(1),
+                swap_cached: Some(u64::MAX),
+            }),
+            huge_pages: Ok(crate::source::HugePages::new(
+                (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
+                    .map(|size| crate::source::HugePagePool {
+                        page_bytes: (1 << 40) + size,
+                        total: u64::MAX,
+                        free: u64::MAX - 1,
+                        reserved: u64::MAX,
+                        surplus: u64::MAX,
+                    })
+                    .collect(),
+                false,
+            )),
         };
         let latest = UNIX_EPOCH
             .checked_add(Duration::from_secs(i64::MAX as u64 / 2))
@@ -1299,7 +1408,10 @@ mod tests {
                 &summary.uptime,
                 &summary.processes,
                 &summary.freshness,
-            ] {
+            ]
+            .into_iter()
+            .chain(summary.memory_detail.lines())
+            {
                 assert!(line.text.len() <= MAX_SUMMARY_TEXT_BYTES, "{}", line.text);
                 widest_line = widest_line.max(line.text.len());
             }

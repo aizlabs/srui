@@ -83,16 +83,29 @@
 //! two consecutive successful reads. The sample time is taken on an injected
 //! [`WallClock`], so a fixture's sample time, which the freshness line
 //! publishes, is a fact of the test rather than of the moment it ran.
+//!
+//! The memory detail (PX-054) is read from that same one read of `meminfo`:
+//! `MemTotal`, `MemFree`, `Buffers` and `Cached`, which every kernel writes,
+//! and `MemAvailable`, `Shmem`, `SReclaimable` and `SwapCached` where the
+//! kernel writes them — an absent line is absent, never zero, and a line that
+//! is present and malformed refuses the whole detail. The huge-page pools are
+//! the one figure not under the scanned root: every page size has its own
+//! directory in sysfs (`/sys/kernel/mm/hugepages/hugepages-<size>kB`), which
+//! the live source reads and a fixture names with
+//! [`ProcFsSource::with_huge_pages_root`]. Where that directory does not
+//! exist the default-size pool of `meminfo` is published instead, and says
+//! that other sizes are not listed. Nothing here subtracts or compares the
+//! fields: [`crate::hostmem`] does.
 use crate::command::{ArgumentsRead, CommandContext, Memoryless, PathRead};
 use crate::inspector::{DetailRead, DetailSource, ProcessDetails, ProcessState, StartTime};
 use crate::owner::Accounts;
 use crate::source::{
     record_issue, BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken,
-    DisplayName, EnumerationIssue, Figure, FigureGap, HostId, IssueScope, Lineage, LoadAverages,
-    MemoryFigures, MissingReason, Observed, PidNamespaceId, ProcessKey, ProcessRecord,
-    ProcessSnapshot, ProcessSource, SkippedRecords, SnapshotTime, SourceId, SwapFigures, SystemCpu,
-    SystemCpuInterval, SystemSample, TaskKind, ThreadIdentity, ThreadRecords, ThreadScan,
-    MAX_THREAD_RECORDS,
+    DisplayName, EnumerationIssue, Figure, FigureGap, HostId, HugePagePool, HugePages, IssueScope,
+    Lineage, LoadAverages, MemoryDetail, MemoryDetailGap, MemoryFigures, MissingReason, Observed,
+    PidNamespaceId, ProcessKey, ProcessRecord, ProcessSnapshot, ProcessSource, SkippedRecords,
+    SnapshotTime, SourceId, SwapFigures, SystemCpu, SystemCpuInterval, SystemSample, TaskKind,
+    ThreadIdentity, ThreadRecords, ThreadScan, MAX_THREAD_RECORDS,
 };
 use srui_semantic_tree::DEFAULT_MAX_CACHED_ITEMS_PER_MODEL;
 use std::collections::HashMap;
@@ -135,6 +148,14 @@ pub const MAX_UNCERTAIN_PIDS: usize = (DEFAULT_MAX_CACHED_ITEMS_PER_MODEL - MAX_
 const _: () = assert!(MAX_RECORDS + 2 * MAX_UNCERTAIN_PIDS <= DEFAULT_MAX_CACHED_ITEMS_PER_MODEL);
 /// Bound on every single file this scan reads.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// Where a Linux kernel lists its huge-page pools, one directory per page
+/// size (PX-054; Documentation/admin-guide/mm/hugetlbpage.rst).
+pub const DEFAULT_HUGE_PAGES_ROOT: &str = "/sys/kernel/mm/hugepages";
+/// The most entries of a huge-page pool directory one scan lists (PX-054). A
+/// kernel creates one entry per page size, a handful at most; a directory
+/// with more is not a pool listing and is refused whole rather than read in
+/// part.
+pub const MAX_HUGE_PAGE_ENTRIES: usize = 64;
 /// `/proc/<pid>/stat` field 22 (start time) is the 20th field after `comm`.
 const STARTTIME_FIELD_AFTER_COMM: usize = 19;
 /// `/proc/<pid>/statm` is seven unsigned page counts — `size resident shared
@@ -611,6 +632,10 @@ pub struct ProcFsSource {
     /// Rebuilt on every scan that reads threads, so it is bounded by the
     /// thread bound and forgets every thread that ended.
     thread_baselines: HashMap<ThreadInstance, CpuBaseline>,
+    /// The sysfs directory that lists the huge-page pools (PX-054): the
+    /// kernel's own for the live source, and none for any other tree, whose
+    /// `meminfo` then states its default-size pool alone.
+    huge_pages_root: Option<PathBuf>,
 }
 
 /// A thread instance, for its CPU baseline (PX-019): the process's PID and
@@ -624,6 +649,8 @@ impl ProcFsSource {
         Self {
             // Only a Linux host's own `/proc` has per-thread records (PX-019).
             threads_supported: cfg!(target_os = "linux"),
+            // The live host's own pools, every page size (PX-054).
+            huge_pages_root: Some(PathBuf::from(DEFAULT_HUGE_PAGES_ROOT)),
             ..Self::rooted(
                 PathBuf::from(DEFAULT_PROC_ROOT),
                 LIVE_STATUS_TEXT.to_string(),
@@ -676,6 +703,7 @@ impl ProcFsSource {
                 threads_supported: true,
                 thread_limit: MAX_THREAD_RECORDS,
                 thread_baselines: HashMap::new(),
+                huge_pages_root: None,
             };
         };
         let status = format!(
@@ -705,7 +733,18 @@ impl ProcFsSource {
             threads_supported: true,
             thread_limit: MAX_THREAD_RECORDS,
             thread_baselines: HashMap::new(),
+            huge_pages_root: None,
         }
+    }
+
+    /// Reads the huge-page pools from `root`, a directory shaped like the
+    /// kernel's `/sys/kernel/mm/hugepages` (PX-054): one
+    /// `hugepages-<size>kB` directory per page size. Without one, a tree's
+    /// `meminfo` states its default-size pool alone.
+    #[must_use]
+    pub fn with_huge_pages_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.huge_pages_root = Some(root.into());
+        self
     }
 
     /// States whose processes "my processes" means for this tree's records,
@@ -1435,12 +1474,30 @@ impl ProcFsSource {
                 SystemCpu::Missing(unread(error))
             }
         };
-        let (memory, swap) = match read_bounded(&self.root.join("meminfo")) {
-            Ok(meminfo) => (parse_memory(&meminfo), parse_swap(&meminfo)),
-            Err(error) => {
-                let gap = unread(error);
-                (Err(gap), Err(gap))
-            }
+        // One read of `meminfo` states memory, swap and the memory detail
+        // (PX-054), so the three describe the same instant.
+        let meminfo = read_bounded(&self.root.join("meminfo")).map_err(unread);
+        let (memory, swap, memory_detail) = match &meminfo {
+            Ok(meminfo) => (
+                parse_memory(meminfo),
+                parse_swap(meminfo),
+                parse_memory_detail(meminfo),
+            ),
+            Err(gap) => (Err(*gap), Err(*gap), Err((*gap).into())),
+        };
+        // The default-size pool `meminfo` states, for a source with no pool
+        // directory, or whose kernel has none.
+        let default_pool = || match &meminfo {
+            Ok(meminfo) => parse_meminfo_huge_pages(meminfo),
+            Err(gap) => Err(*gap),
+        };
+        let huge_pages = match &self.huge_pages_root {
+            Some(root) => match read_huge_page_pools(root) {
+                Ok(pools) => pools,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => default_pool(),
+                Err(error) => Err(unread(error)),
+            },
+            None => default_pool(),
         };
         let uptime = read_bounded(&self.root.join("uptime"))
             .map_err(unread)
@@ -1454,6 +1511,8 @@ impl ProcFsSource {
             swap,
             uptime,
             load,
+            memory_detail,
+            huge_pages,
         }
     }
 }
@@ -2321,17 +2380,182 @@ fn parse_stat_cpu_line(line: &[u8]) -> Option<(u64, u64)> {
 /// count and ` kB` — kibibytes, as `show_val_kb` writes them
 /// (fs/proc/meminfo.c) — or `None` if no line for `key` is that.
 fn meminfo_bytes(meminfo: &[u8], key: &str) -> Option<u64> {
+    kibibytes(meminfo_value(meminfo, key)?)
+}
+
+/// What follows `<key>:` on the first `meminfo` line for `key`, or `None` if
+/// the file has no such line. A key is the whole text before the colon:
+/// `Cached` is not `SwapCached`, and `Shmem` is not `ShmemHugePages`.
+fn meminfo_value<'a>(meminfo: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let line = meminfo.split(|byte| *byte == b'\n').find(|line| {
         line.strip_prefix(key.as_bytes())
             .is_some_and(|rest| rest.first() == Some(&b':'))
     })?;
-    let value = &line[key.len() + 1..];
+    Some(&line[key.len() + 1..])
+}
+
+/// A `meminfo` value's plain count: one or more spaces, then digits to the
+/// end of the line.
+fn padded_count(value: &[u8]) -> Option<u64> {
     let digits = value.iter().position(|byte| *byte != b' ')?;
     if digits == 0 {
         return None;
     }
-    let count = value[digits..].strip_suffix(b" kB")?;
-    parse_count(count)?.checked_mul(1024)
+    parse_count(&value[digits..])
+}
+
+/// A `meminfo` value in bytes: one or more spaces, a plain count and ` kB`.
+fn kibibytes(value: &[u8]) -> Option<u64> {
+    padded_count(value.strip_suffix(b" kB")?)?.checked_mul(1024)
+}
+
+/// A `meminfo` field a kernel may not write at all, read with `parse`:
+/// `Ok(None)` where the file has no line for `key`, and unusable where it has
+/// one that is not what the kernel writes. An absent field is never a zero.
+fn meminfo_optional(
+    meminfo: &[u8],
+    key: &str,
+    parse: fn(&[u8]) -> Option<u64>,
+) -> Figure<Option<u64>> {
+    match meminfo_value(meminfo, key) {
+        None => Ok(None),
+        Some(value) => parse(value).map(Some).ok_or(FigureGap::Unusable),
+    }
+}
+
+/// The memory detail `meminfo` states (PX-054), field by field as written.
+/// `MemTotal`, `MemFree`, `Buffers` and `Cached` are required; the four
+/// fields a kernel may not write are optional, and a malformed line for any
+/// of the eight refuses the whole detail, naming that field. No field is
+/// compared with another here: [`crate::hostmem`] holds the accounting rules.
+fn parse_memory_detail(meminfo: &[u8]) -> Result<MemoryDetail, MemoryDetailGap> {
+    let required = |key| meminfo_bytes(meminfo, key).ok_or(MemoryDetailGap::unusable(key));
+    let optional =
+        |key| meminfo_optional(meminfo, key, kibibytes).map_err(|_| MemoryDetailGap::unusable(key));
+    Ok(MemoryDetail {
+        total: required("MemTotal")?,
+        free: required("MemFree")?,
+        available: optional("MemAvailable")?,
+        buffers: required("Buffers")?,
+        cached: required("Cached")?,
+        shared: optional("Shmem")?,
+        reclaimable_slab: optional("SReclaimable")?,
+        swap_cached: optional("SwapCached")?,
+    })
+}
+
+/// The default-size huge-page pool `meminfo` states (PX-054):
+/// `HugePages_Total`, `HugePages_Free`, `HugePages_Rsvd` and `HugePages_Surp`
+/// in pages and `Hugepagesize` in kB, which a kernel with huge-page support
+/// writes together (`hugetlb_report_meminfo`) and one without writes none of.
+/// None of the five is a host without huge-page support; some of them, or a
+/// malformed one, is unusable. Other sizes are not in this file.
+fn parse_meminfo_huge_pages(meminfo: &[u8]) -> Figure<HugePages> {
+    let pages = |key| meminfo_optional(meminfo, key, padded_count);
+    let fields = [
+        pages("HugePages_Total")?,
+        pages("HugePages_Free")?,
+        pages("HugePages_Rsvd")?,
+        pages("HugePages_Surp")?,
+        meminfo_optional(meminfo, "Hugepagesize", kibibytes)?,
+    ];
+    match fields {
+        [None, None, None, None, None] => Ok(HugePages::new(Vec::new(), false)),
+        [Some(total), Some(free), Some(reserved), Some(surplus), Some(page_bytes)] => {
+            Ok(HugePages::new(
+                vec![HugePagePool {
+                    page_bytes,
+                    total,
+                    free,
+                    reserved,
+                    surplus,
+                }],
+                false,
+            ))
+        }
+        _ => Err(FigureGap::Unusable),
+    }
+}
+
+/// The page size a pool directory is named for: `hugepages-<size>kB`, as the
+/// kernel names each one (`hugetlb_add_hstate`), in bytes.
+fn huge_page_directory_size(name: &[u8]) -> Option<u64> {
+    let size = name.strip_prefix(b"hugepages-")?.strip_suffix(b"kB")?;
+    parse_count(size)?.checked_mul(1024)
+}
+
+/// One pool counter: a plain count and a newline, as `sysfs_emit("%lu\n")`
+/// writes it (mm/hugetlb_sysfs.c).
+fn read_pool_count(path: &Path) -> io::Result<Option<u64>> {
+    let bytes = read_bounded(path)?;
+    Ok(bytes.strip_suffix(b"\n").and_then(parse_count))
+}
+
+/// Every huge-page pool listed under `root` (PX-054): one per
+/// `hugepages-<size>kB` directory, each read from its `nr_hugepages`,
+/// `free_hugepages`, `resv_hugepages` and `surplus_hugepages`.
+///
+/// `Err` is the listing itself failing, which the caller words (a root that
+/// does not exist is a kernel without the directory, and falls back to
+/// `meminfo`). A pool whose counter cannot be read or is not a count makes the
+/// whole figure unread or unusable: a pool is never published in part, and a
+/// counter that could not be read is never a zero. A pool of no pages has no
+/// free, reserved or surplus page, so its other three counters are not read.
+/// Entries that are not pool directories are ignored, and a directory with
+/// more than [`MAX_HUGE_PAGE_ENTRIES`] entries is refused whole. Only the
+/// [`crate::source::MAX_HUGE_PAGE_SIZES`] smallest sizes are opened; the
+/// sizes beyond them are counted as unread ([`HugePages::with_unread_sizes`])
+/// and never stated, as empty or otherwise.
+fn read_huge_page_pools(root: &Path) -> io::Result<Figure<HugePages>> {
+    let mut sizes = Vec::new();
+    for (listed, entry) in std::fs::read_dir(root)?.enumerate() {
+        if listed == MAX_HUGE_PAGE_ENTRIES {
+            return Ok(Err(FigureGap::Unusable));
+        }
+        let name = entry?.file_name();
+        if let Some(page_bytes) = huge_page_directory_size(name.as_bytes()) {
+            sizes.push((page_bytes, name));
+        }
+    }
+    sizes.sort();
+    let unread = sizes
+        .len()
+        .saturating_sub(crate::source::MAX_HUGE_PAGE_SIZES);
+    sizes.truncate(crate::source::MAX_HUGE_PAGE_SIZES);
+    let mut pools = Vec::with_capacity(sizes.len());
+    for (page_bytes, name) in sizes {
+        let directory = root.join(&name);
+        let count = |file: &str| match read_pool_count(&directory.join(file)) {
+            Ok(Some(count)) => Ok(count),
+            Ok(None) => Err(FigureGap::Unusable),
+            Err(error) => Err(FigureGap::Unread(reason_for(&error))),
+        };
+        let read = || -> Figure<HugePagePool> {
+            let total = count("nr_hugepages")?;
+            if total == 0 {
+                // A pool of no pages has no free, reserved or surplus page.
+                return Ok(HugePagePool {
+                    page_bytes,
+                    total: 0,
+                    free: 0,
+                    reserved: 0,
+                    surplus: 0,
+                });
+            }
+            Ok(HugePagePool {
+                page_bytes,
+                total,
+                free: count("free_hugepages")?,
+                reserved: count("resv_hugepages")?,
+                surplus: count("surplus_hugepages")?,
+            })
+        };
+        match read() {
+            Ok(pool) => pools.push(pool),
+            Err(gap) => return Ok(Err(gap)),
+        }
+    }
+    Ok(Ok(HugePages::new(pools, true).with_unread_sizes(unread)))
 }
 
 /// Memory as `meminfo` states it, or why it cannot be published: a missing or
@@ -3559,5 +3783,233 @@ mod tests {
             system_cpu_since(Some(&read(0, 0, Some(4))), huge),
             (SystemCpu::Interrupted, huge)
         );
+    }
+}
+
+/// PX-054: the memory detail's parsers, which read each `meminfo` line exactly
+/// as the kernel writes it and compare nothing.
+#[cfg(test)]
+mod memory_detail_tests {
+    use super::*;
+
+    const MEMINFO: &[u8] = b"MemTotal:       16303736 kB\nMemFree:         1000000 kB\n\
+        MemAvailable:   12000000 kB\nBuffers:          300000 kB\nCached:          5000000 kB\n\
+        SwapCached:         4096 kB\nSwapTotal:       2097148 kB\nSwapFree:        2000000 kB\n\
+        ShmemHugePages:        7 kB\nShmem:             80000 kB\nSlab:             700000 kB\n\
+        SReclaimable:     500000 kB\nSUnreclaim:       200000 kB\nHugePages_Total:      16\n\
+        HugePages_Free:       12\nHugePages_Rsvd:        3\nHugePages_Surp:        1\n\
+        Hugepagesize:       2048 kB\nHugetlb:           32768 kB\n";
+
+    /// `meminfo` without the lines for `keys`.
+    fn without(keys: &[&str]) -> Vec<u8> {
+        MEMINFO
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| {
+                !keys.iter().any(|key| {
+                    line.strip_prefix(key.as_bytes())
+                        .is_some_and(|rest| rest.first() == Some(&b':'))
+                })
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// `meminfo` with the line for `key` replaced by `line`.
+    fn with_line(key: &str, line: &str) -> Vec<u8> {
+        let mut meminfo = without(&[key]);
+        meminfo.extend_from_slice(line.as_bytes());
+        meminfo
+    }
+
+    #[test]
+    fn each_field_is_its_own_line_in_kibibytes_and_a_longer_key_is_another_field() {
+        // `Cached` is not `SwapCached`, and `Shmem` is not the
+        // `ShmemHugePages` line written before it.
+        assert_eq!(
+            parse_memory_detail(MEMINFO),
+            Ok(MemoryDetail {
+                total: 16_303_736 * 1024,
+                free: 1_000_000 * 1024,
+                available: Some(12_000_000 * 1024),
+                buffers: 300_000 * 1024,
+                cached: 5_000_000 * 1024,
+                shared: Some(80_000 * 1024),
+                reclaimable_slab: Some(500_000 * 1024),
+                swap_cached: Some(4096 * 1024),
+            })
+        );
+        // The parser compares nothing: fields that cannot add up are stored
+        // as written, for the accounting rules to refuse.
+        let impossible = with_line("Shmem", "Shmem:          99999999 kB\n");
+        assert_eq!(
+            parse_memory_detail(&impossible).unwrap().shared,
+            Some(99_999_999 * 1024)
+        );
+    }
+
+    #[test]
+    fn an_absent_optional_field_is_absent_and_a_missing_required_one_is_unusable() {
+        let old = parse_memory_detail(&without(&[
+            "MemAvailable",
+            "Shmem",
+            "SReclaimable",
+            "SwapCached",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                old.available,
+                old.shared,
+                old.reclaimable_slab,
+                old.swap_cached
+            ),
+            (None, None, None, None),
+            "a line the kernel did not write is not a zero"
+        );
+        assert_eq!(old.total, 16_303_736 * 1024);
+        for required in ["MemTotal", "MemFree", "Buffers", "Cached"] {
+            assert_eq!(
+                parse_memory_detail(&without(&[required])),
+                Err(MemoryDetailGap::unusable(required)),
+                "{required}"
+            );
+        }
+        // A measured zero is a value, and is kept apart from an absent line.
+        let zero = with_line("Shmem", "Shmem:                 0 kB\n");
+        assert_eq!(parse_memory_detail(&zero).unwrap().shared, Some(0));
+    }
+
+    #[test]
+    fn a_line_that_is_present_and_malformed_refuses_the_whole_detail() {
+        for key in [
+            "MemTotal",
+            "MemFree",
+            "MemAvailable",
+            "Buffers",
+            "Cached",
+            "Shmem",
+            "SReclaimable",
+            "SwapCached",
+        ] {
+            for value in [
+                " 100 MB",
+                " 100",
+                "100 kB",
+                " -1 kB",
+                " 1.5 kB",
+                " kB",
+                "",
+                " 0x10 kB",
+                // A count whose bytes do not fit a u64 is not wrapped.
+                " 18446744073709551615 kB",
+            ] {
+                let meminfo = with_line(key, &format!("{key}:{value}\n"));
+                // The field at fault is named, whichever it is.
+                assert_eq!(
+                    parse_memory_detail(&meminfo),
+                    Err(MemoryDetailGap::unusable(key)),
+                    "{key}:{value}"
+                );
+            }
+        }
+        // The largest count whose bytes fit is read exactly.
+        let largest = u64::MAX / 1024;
+        let meminfo = with_line("MemTotal", &format!("MemTotal: {largest} kB\n"));
+        assert_eq!(parse_memory_detail(&meminfo).unwrap().total, largest * 1024);
+        let meminfo = with_line("MemTotal", &format!("MemTotal: {} kB\n", largest + 1));
+        assert_eq!(
+            parse_memory_detail(&meminfo),
+            Err(MemoryDetailGap::unusable("MemTotal"))
+        );
+    }
+
+    #[test]
+    fn the_default_huge_page_pool_is_all_five_lines_or_none_of_them() {
+        // Pages are plain counts; the page size is in kB.
+        assert_eq!(
+            parse_meminfo_huge_pages(MEMINFO),
+            Ok(HugePages::new(
+                vec![HugePagePool {
+                    page_bytes: 2048 * 1024,
+                    total: 16,
+                    free: 12,
+                    reserved: 3,
+                    surplus: 1,
+                }],
+                false
+            ))
+        );
+        const LINES: [&str; 5] = [
+            "HugePages_Total",
+            "HugePages_Free",
+            "HugePages_Rsvd",
+            "HugePages_Surp",
+            "Hugepagesize",
+        ];
+        // None of them: a kernel without huge-page support, which is a
+        // state, with no pool at all.
+        let unsupported = parse_meminfo_huge_pages(&without(&LINES)).unwrap();
+        assert_eq!(unsupported.pools().count(), 0);
+        assert!(!unsupported.every_size);
+        // Some of them, or a malformed one, is not what a kernel writes.
+        for missing in LINES {
+            assert_eq!(
+                parse_meminfo_huge_pages(&without(&[missing])),
+                Err(FigureGap::Unusable),
+                "{missing}"
+            );
+        }
+        for (key, line) in [
+            ("HugePages_Total", "HugePages_Total:      16 kB\n"),
+            ("HugePages_Free", "HugePages_Free: -1\n"),
+            ("HugePages_Rsvd", "HugePages_Rsvd:3\n"),
+            ("Hugepagesize", "Hugepagesize:       2048\n"),
+            ("Hugepagesize", "Hugepagesize: 18446744073709551615 kB\n"),
+        ] {
+            assert_eq!(
+                parse_meminfo_huge_pages(&with_line(key, line)),
+                Err(FigureGap::Unusable),
+                "{line}"
+            );
+        }
+        // The largest page count a u64 holds is read exactly.
+        let full = with_line("HugePages_Total", "HugePages_Total: 18446744073709551615\n");
+        assert_eq!(
+            parse_meminfo_huge_pages(&full)
+                .unwrap()
+                .pools()
+                .next()
+                .unwrap()
+                .total,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn a_pool_directory_is_named_for_its_page_size_in_kibibytes() {
+        for (name, bytes) in [
+            (&b"hugepages-64kB"[..], Some(64 << 10)),
+            (b"hugepages-2048kB", Some(2 << 20)),
+            (b"hugepages-1048576kB", Some(1 << 30)),
+            (b"hugepages-16777216kB", Some(16 << 30)),
+            (b"hugepages-18014398509481983kB", Some(u64::MAX - 1023)),
+            // One more kibibyte does not fit a u64 of bytes.
+            (b"hugepages-18014398509481984kB", None),
+            (b"hugepages-kB", None),
+            (b"hugepages-2048", None),
+            (b"hugepages-2048MB", None),
+            (b"hugepages--2048kB", None),
+            (b"hugepages-2048kB.bak", None),
+            (b"Hugepages-2048kB", None),
+            (b"power", None),
+        ] {
+            assert_eq!(
+                huge_page_directory_size(name),
+                bytes,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 }

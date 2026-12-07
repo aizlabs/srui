@@ -400,6 +400,14 @@ pub const SAVED_VIEWS_RESERVE_BYTES: usize = 6144;
 /// default does.
 pub const METERS_RESERVE_BYTES: usize = 6144;
 
+/// Bytes reserved for the memory detail in a catch-up snapshot (PX-054): its
+/// column and its five lines, each at [`summary::MAX_SUMMARY_TEXT_BYTES`].
+/// Charged at this fixed reserve whatever the lines say, for the summary's
+/// reason: a detail that grew because a figure failed must not shrink the
+/// row budget. `the_shell_status_and_summary_fit_their_snapshot_allowances`
+/// measures it on the protocol's encoder.
+pub const MEMORY_DETAIL_RESERVE_BYTES: usize = 4096;
+
 /// What every row's tag cell is charged in the row ceiling (PX-020): an
 /// untagged, empty cell, whether the row is tagged or not, so tagging or
 /// untagging a row never changes which rows fit.
@@ -5280,7 +5288,8 @@ fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
             + TAG_CELLS_RESERVE_BYTES
             + ACTIONS_RESERVE_BYTES
             + SAVED_VIEWS_RESERVE_BYTES
-            + METERS_RESERVE_BYTES,
+            + METERS_RESERVE_BYTES
+            + MEMORY_DETAIL_RESERVE_BYTES,
     );
     let mut spent = 0usize;
     let mut kept = 0usize;
@@ -7357,6 +7366,31 @@ mod tests {
                 five: u64::MAX,
                 fifteen: u64::MAX,
             }),
+            // PX-054: the widest memory detail a sample can state, with
+            // every optional field and the most huge-page pools, each of the
+            // widest counts.
+            memory_detail: Ok(crate::source::MemoryDetail {
+                total: u64::MAX,
+                free: 1,
+                available: Some(1),
+                buffers: 1,
+                cached: 2,
+                shared: Some(1),
+                reclaimable_slab: Some(1),
+                swap_cached: Some(u64::MAX),
+            }),
+            huge_pages: Ok(crate::source::HugePages::new(
+                (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
+                    .map(|size| crate::source::HugePagePool {
+                        page_bytes: (1 << 40) + size,
+                        total: u64::MAX,
+                        free: u64::MAX - 1,
+                        reserved: u64::MAX,
+                        surplus: u64::MAX,
+                    })
+                    .collect(),
+                false,
+            )),
         };
         let budget = MAX_TRANSACTION_PAYLOAD_BYTES
             - (SNAPSHOT_SHELL_BYTES
@@ -7375,7 +7409,8 @@ mod tests {
                 + TAG_CELLS_RESERVE_BYTES
                 + ACTIONS_RESERVE_BYTES
                 + SAVED_VIEWS_RESERVE_BYTES
-                + METERS_RESERVE_BYTES);
+                + METERS_RESERVE_BYTES
+                + MEMORY_DETAIL_RESERVE_BYTES);
         let mut published = Vec::new();
         for system in [
             SystemSample::not_provided(),
@@ -7879,6 +7914,34 @@ mod tests {
             "PX-070 meter controls at their widest: encoded={meter_controls} \
              reserve={METERS_RESERVE_BYTES}"
         );
+        // PX-054: the memory detail with every line at the summary's text
+        // bound, against its own reserve.
+        let mut memory_detail = vec![summary::MEMORY_DETAIL];
+        memory_detail.extend(summary::MEMORY_DETAIL_LINES);
+        session.with_store(|store| {
+            for line in summary::MEMORY_DETAIL_LINES {
+                let Some(Value::String(text)) = store.get_node(line).unwrap().get_property(TEXT)
+                else {
+                    panic!("memory detail line {line:?} carries no text")
+                };
+                assert_eq!(text.len(), summary::MAX_SUMMARY_TEXT_BYTES);
+            }
+        });
+        let memory_detail = encoded(&memory_detail);
+        assert!(
+            memory_detail <= MEMORY_DETAIL_RESERVE_BYTES,
+            "the widest memory detail encodes to {memory_detail} bytes, above its \
+             {MEMORY_DETAIL_RESERVE_BYTES} byte reserve"
+        );
+        assert!(
+            memory_detail > MEMORY_DETAIL_RESERVE_BYTES / 2,
+            "the reserve must be measured against a memory detail that really is wide: \
+             {memory_detail}"
+        );
+        println!(
+            "PX-054 memory detail at its widest: encoded={memory_detail} \
+             reserve={MEMORY_DETAIL_RESERVE_BYTES}"
+        );
         let inspector = encoded(&[
             crate::INSPECTOR,
             INSPECTOR_STATUS,
@@ -8129,6 +8192,7 @@ mod tests {
                     + THREADS_RESERVE_BYTES
                     + TAGS_RESERVE_BYTES
                     + METERS_RESERVE_BYTES
+                    + MEMORY_DETAIL_RESERVE_BYTES
                     + TRANSACTION_ENVELOPE_BYTES,
             "a snapshot with no row is {frame} bytes, above the allowances the row budget \
              leaves for it"
@@ -8149,6 +8213,7 @@ mod tests {
                 + THREADS_RESERVE_BYTES
                 + TAGS_RESERVE_BYTES
                 + METERS_RESERVE_BYTES
+                + MEMORY_DETAIL_RESERVE_BYTES
         );
         println!(
             "PX-018 view switch and tree at their widest: encoded={view} reserve={VIEW_RESERVE_BYTES}"

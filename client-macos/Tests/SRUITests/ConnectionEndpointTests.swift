@@ -833,7 +833,12 @@ struct KnownHostsLookupTests {
         defer { TestFixtureDirectory.release(directory) }
         let key = directory.appendingPathComponent("host_key").path
         try await BoundedProcessTestSupport.generateEd25519Key(at: key)
+        // ssh-keygen's default key comment is `user@hostname`, so the generated line's length follows
+        // the machine's name: a short DHCP name (`Mac.lan`) left 500 entries under 64 KiB. A fixed
+        // comment makes the fixture's size the same on every host.
         let line = try Self.entry("[127.0.0.1]:2222", key: key)
+            .split(whereSeparator: \.isWhitespace).prefix(3).joined(separator: " ")
+            + " px023-many-matching-entries-fixed-length-comment\n"
         let knownHosts = directory.appendingPathComponent("known_hosts").path
         // Past one 64 KiB pipe buffer of `ssh-keygen -F` output at 500 entries, far past at 3000.
         try String(repeating: line, count: count).write(toFile: knownHosts, atomically: true, encoding: .utf8)

@@ -25,6 +25,10 @@ public enum ExtensionMountError: Error, Equatable, Sendable, CustomStringConvert
 /// Extension node kinds resolved from `ServerWelcome.extension_namespaces` (§15, §21).
 public enum ExtensionControlKind: Equatable, Sendable {
     case terminal
+    /// `io.github.aizlabs.srui.metrics/1` `Gauge` (PX-073), registered only while negotiated (N2).
+    case metricsGauge
+    /// `io.github.aizlabs.srui.metrics/1` `SeriesGraph` (PX-073), registered only while negotiated (N2).
+    case metricsSeriesGraph
 }
 
 /// One classification shared by extension validation, native control creation, and tree mounting.
@@ -58,6 +62,12 @@ public final class ExtensionMountResolver {
 
     public func extensionKind(for typeRef: TypeRef) -> ExtensionControlKind? {
         extensionKinds[typeRef]
+    }
+
+    /// Whether a native metrics kind is registered (PX-073). Without one no metrics view can be
+    /// mounted, because a native mount decision requires the registration.
+    public var hasMetricsKinds: Bool {
+        extensionKinds.values.contains { $0 == .metricsGauge || $0 == .metricsSeriesGraph }
     }
 
     /// Resolves native rendering, standard fallback, or a fail-closed error exactly once.

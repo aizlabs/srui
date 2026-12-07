@@ -489,8 +489,12 @@ struct MetricsSessionTests {
         var message = SRUIMessage()
         message.serverWelcome = welcome
         try await serverTransport.send(data: try SRUIFraming.encodeFramed(message))
-        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "fresh handshake") {
-            controller.isHandshakeComplete
+        // WELCOME sets the phase, and with it `isHandshakeComplete`, before the controller applies the
+        // extension namespaces and installs the new session's validator (the receive loop handles no
+        // further message until it has). Wait for that last step, not only for the phase: the poll
+        // otherwise sometimes reads the previous session's validator.
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "fresh session's validator installed") {
+            controller.isHandshakeComplete && applier.stagingValidator !== observed
         }
         let fresh = try #require(applier.stagingValidator as? MetricsStagingValidator)
         #expect(fresh !== observed, "a new session gets a new validator")

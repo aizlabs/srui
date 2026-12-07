@@ -303,11 +303,15 @@ public struct MetricsPlotLayout: Equatable, Sendable {
         self.leftOffset = left
         self.rightOffset = right
         func visibleValues(_ axis: MetricsSeriesAxis) -> [Double] {
-            graph.series.filter { $0.axis == axis }.flatMap { series in
-                series.samples.compactMap { sample -> Double? in
+            graph.series.filter { $0.axis == axis }.flatMap { series -> [Double] in
+                var shown = series.samples.compactMap { sample -> Double? in
                     if case .value(let offset, let v) = sample, Int64(offset) >= left, Int64(offset) <= right { return v }
                     return nil
                 }
+                // The interval value whose span crosses the right edge is drawn up to it, so it
+                // also takes part in choosing the range.
+                if let crossing = Self.intervalCrossing(series, right: right) { shown.append(crossing.value) }
+                return shown
             }
         }
         let primaryRange = MetricsAxisRange.choose(for: graph.primaryAxis, shown: visibleValues(.primary))
@@ -326,7 +330,20 @@ public struct MetricsPlotLayout: Equatable, Sendable {
             var current: [MetricsPlotPoint] = []
             var gaps: [MetricsGapSpan] = []
             let samples = series.samples
-            for (index, sample) in samples.enumerated() where Int64(sample.offset) <= right {
+            for (index, sample) in samples.enumerated() {
+                if Int64(sample.offset) > right {
+                    // The first item beyond the right edge (the edge trails the newest offset during
+                    // a scroll animation). An `interval` value covers (previous value, its offset]
+                    // (spec 5.2), so the part of its span inside the window is drawn, clamped to
+                    // the right edge. An `instant` value, a gap, and a value after a gap begin at
+                    // their own offset and are not drawn yet.
+                    if let crossing = Self.intervalCrossing(series, right: right) {
+                        let y = range.fraction(crossing.value) * plotHeight
+                        current.append(MetricsPlotPoint(x: Swift.max(0, x(crossing.start)), y: y))
+                        current.append(MetricsPlotPoint(x: plotWidth, y: y))
+                    }
+                    break
+                }
                 switch sample {
                 case .value(let offset, let v):
                     guard Int64(offset) >= left else { continue }
@@ -363,6 +380,21 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                 gaps: gaps
             )
         }
+    }
+
+    /// The `interval` value whose span (previous value's offset, its offset] crosses `right`: the
+    /// first item beyond `right`, when it and the item before it are values and that earlier value
+    /// lies strictly left of `right`. `nil` for an `instant` series, and when the item beyond the
+    /// edge is a gap or follows a gap (no step is drawn across a gap).
+    static func intervalCrossing(_ series: MetricsSeriesSnapshot, right: Int64) -> (start: UInt64, value: Double)? {
+        guard series.kind == .interval,
+              let before = series.sampleIndex(atOrBefore: right), before + 1 < series.samples.count,
+              case .value(let start, _) = series.samples[before],
+              case .value(_, let value) = series.samples[before + 1],
+              Int64(start) < right else {
+            return nil
+        }
+        return (start, value)
     }
 
     /// Keeps the first, lowest, highest and last point of each whole pixel column.

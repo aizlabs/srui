@@ -537,6 +537,31 @@ struct MetricsRenderingTests {
         #expect(ok.sent == 0 && stale.sent == 0)
     }
 
+    @Test("During the scroll animation the new interval value is drawn up to the moving right edge")
+    func animatedRightEdgeShowsTheNewInterval() throws {
+        let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
+        let graph = try #require(harness.graph())
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        graph.scrollAnimationDuration = 0.25
+        _ = try harness.commit(appendCPU(offset: 5000, value: 42.0, row: 6, time: "08:00:05"))
+        #expect(graph.isAnimating && graph.displayedRightOffset == 4000)
+        now += 0.125
+        graph.display()
+        let layout = try #require(graph.lastLayout)
+        #expect(layout.rightOffset == 4500, "halfway through the animation")
+        let last = try #require(layout.series.first?.segments.last?.last)
+        #expect(abs(last.x - layout.width) < 0.001, "the trace reaches the animated right edge")
+        #expect(abs(last.y - 0.42 * layout.height) < 0.001, "at the new 42.0% value, which covers (4000, 5000]")
+        graph.setCrosshair(atViewX: graph.plotRect.maxX)
+        #expect(graph.crosshairRows.first?.text == "CPU busy: 42.0% of 8 logical CPUs, sampled 08:00:05", "the crosshair agrees with the trace")
+        now += 0.2
+        graph.animationTick()
+        #expect(!graph.isAnimating && graph.displayedRightOffset == 5000)
+        #expect(harness.sent == 0)
+    }
+
     @Test("A property commit on a graph refreshes it in place and its A2 value follows")
     func propertyCommitsRefreshInPlace() throws {
         let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)

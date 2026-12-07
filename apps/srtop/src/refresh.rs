@@ -537,6 +537,9 @@ pub struct Refreshed {
     pub status_changed: bool,
     /// Summary properties this refresh set or cleared (PX-007).
     pub summary: usize,
+    /// Transactions that published the disk activity section (PX-055),
+    /// counted in `transactions` too.
+    pub disks: usize,
     /// Sort-button labels a sort request set (PX-009), filter controls
     /// (PX-010), and the table headings and chooser buttons a column layout
     /// change set (PX-068).
@@ -720,6 +723,13 @@ pub struct ProcessView {
     /// request (PX-031, verification round 3 F1): its own notify, so it
     /// never consumes or stands in for a sampling wake.
     observation_wake: Arc<tokio::sync::Notify>,
+    /// The disk activity section as the client holds it (PX-055).
+    disks: crate::disks::DiskView,
+    /// Whether the last applied scan was a successful sample whose disk
+    /// figures are not yet published (PX-055): set where the summary
+    /// accepts a sample, so the section shows the same sample as the
+    /// summary, and a failed or rejected scan keeps it as it is.
+    disks_due: bool,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -895,6 +905,20 @@ impl ProcessView {
             source: &snapshot.source,
             filter_matches: None,
         }));
+        // The disk activity section (PX-055) shows the first sample's disk
+        // figures, or that nothing was sampled.
+        let disk_target = match &sample {
+            Some(sample) => crate::disks::target(&sample.system.disks),
+            None => crate::disks::unsampled(),
+        };
+        let disk_batch = session.with_store(|store| {
+            store
+                .limits()
+                .max_items_per_model_operation
+                .clamp(1, srui_semantic_tree::DEFAULT_MAX_ITEMS_PER_MODEL_OPERATION)
+        });
+        let (disks, disk_model, disk_nodes) =
+            crate::disks::DiskView::start(disk_target, disk_batch);
         // The shell starts in the default meter layout (PX-070); a saved view
         // may change it once the first snapshot is published.
         let meters = MeterLayout::default();
@@ -932,6 +956,7 @@ impl ProcessView {
             Some(&sampling),
             &threads_published.status,
             &tags_published.status,
+            (&disk_model, &disk_nodes),
         )?;
         let sampling_published = sampling.view();
         ids.retain(&unfiltered_rows);
@@ -1002,6 +1027,8 @@ impl ProcessView {
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
+                disks,
+                disks_due: false,
             },
             snapshot,
         ))
@@ -1232,6 +1259,19 @@ impl ProcessView {
         snapshot: &ProcessSnapshot,
     ) -> Result<Refreshed, SessionError> {
         let applied = self.apply_sample(session, source_status, snapshot);
+        // The disk activity section (PX-055) follows the sample the summary
+        // accepted, in its own transaction after the rows and the summary.
+        let applied = match (applied, std::mem::take(&mut self.disks_due)) {
+            (Ok(mut refreshed), true) => match self.publish_disks(session) {
+                Ok(transactions) => {
+                    refreshed.disks = transactions;
+                    refreshed.transactions += transactions;
+                    Ok(refreshed)
+                }
+                Err(error) => Err(error),
+            },
+            (applied, _) => applied,
+        };
         self.debug_check_tag_accounting();
         // The first sample after Resume view ends the resume: the action
         // controls are republished for the rows it confirmed (PX-028).
@@ -1965,6 +2005,8 @@ impl ProcessView {
             match Sample::of(snapshot) {
                 Ok(sample) => {
                     self.sample = Some(sample);
+                    // Its disk figures are published with it (PX-055).
+                    self.disks_due = true;
                     None
                 }
                 Err(error) => Some(error),
@@ -1986,6 +2028,22 @@ impl ProcessView {
         let target = self.meters.properties(&full, &self.summary);
         self.summary_full = full;
         target
+    }
+
+    /// Publishes the last successful sample's disk figures (PX-055) and
+    /// says how many transactions that committed: none when the client
+    /// already holds them.
+    fn publish_disks(&mut self, session: &Session) -> Result<usize, SessionError> {
+        let Some(sample) = &self.sample else {
+            return Ok(0);
+        };
+        let target = crate::disks::target(&sample.system.disks);
+        self.disks.publish(session, target)
+    }
+
+    /// The disk activity section as the client holds it (PX-055).
+    pub fn disks(&self) -> &crate::disks::DiskView {
+        &self.disks
     }
 
     /// The published meter layout (PX-070).
@@ -5289,7 +5347,8 @@ fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
             + ACTIONS_RESERVE_BYTES
             + SAVED_VIEWS_RESERVE_BYTES
             + METERS_RESERVE_BYTES
-            + MEMORY_DETAIL_RESERVE_BYTES,
+            + MEMORY_DETAIL_RESERVE_BYTES
+            + crate::disks::DISKS_RESERVE_BYTES,
     );
     let mut spent = 0usize;
     let mut kept = 0usize;
@@ -7333,7 +7392,7 @@ mod tests {
 
         fn snapshot(&mut self) -> ProcessSnapshot {
             let mut snapshot = self.0.scan(0);
-            snapshot.system = self.1;
+            snapshot.system = self.1.clone();
             snapshot
         }
     }
@@ -7379,6 +7438,7 @@ mod tests {
                 reclaimable_slab: Some(1),
                 swap_cached: Some(u64::MAX),
             }),
+            disks: Err(crate::source::FigureGap::NotProvided),
             huge_pages: Ok(crate::source::HugePages::new(
                 (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
                     .map(|size| crate::source::HugePagePool {
@@ -7410,15 +7470,16 @@ mod tests {
                 + ACTIONS_RESERVE_BYTES
                 + SAVED_VIEWS_RESERVE_BYTES
                 + METERS_RESERVE_BYTES
-                + MEMORY_DETAIL_RESERVE_BYTES);
+                + MEMORY_DETAIL_RESERVE_BYTES
+                + crate::disks::DISKS_RESERVE_BYTES);
         let mut published = Vec::new();
         for system in [
             SystemSample::not_provided(),
             FakeProcessSource::system(),
-            widest,
+            widest.clone(),
         ] {
             let session = srui_sessiond::Session::mint();
-            let mut source = HostWith(Host::new(58_000, 48), system);
+            let mut source = HostWith(Host::new(58_000, 48), system.clone());
             let (mut view, snapshot) = ProcessView::start(&session, &mut source).unwrap();
             // Every row of this host costs the same, so the rows that fit are a
             // function of the budget alone.
@@ -7542,9 +7603,18 @@ mod tests {
             "{cells} bytes for {} tagged cells",
             crate::tags::MAX_TAGGED
         );
+        // A tagged row's list value and model item are each one cell longer,
+        // so either length prefix can grow by a byte. Every row is charged
+        // its prefixes at their widest varint already
+        // (`VALUE_FRAMING_BYTES`, `MODEL_ITEM_FRAMING_BYTES`), so those bytes
+        // are inside the row's own charge, not the cells' reserve. Which rows
+        // cross a prefix boundary depends on which rows the ceiling keeps
+        // (PX-055's disk reserve moved it).
+        let prefix_growth = 2 * crate::tags::MAX_TAGGED;
         assert!(
-            cells <= TAG_CELLS_RESERVE_BYTES,
-            "the tagged cells take {cells} bytes, above their {TAG_CELLS_RESERVE_BYTES} byte reserve"
+            cells <= TAG_CELLS_RESERVE_BYTES + prefix_growth,
+            "the tagged cells take {cells} bytes, above their {TAG_CELLS_RESERVE_BYTES} byte \
+             reserve and {prefix_growth} bytes of prefix growth"
         );
         assert!(tagged <= DEFAULT_MAX_FRAME_SIZE, "{tagged}");
         println!(
@@ -7733,6 +7803,12 @@ mod tests {
             &crate::bounded(
                 &"\u{20000}".repeat(crate::tags::MAX_TAGS_STATUS_BYTES),
                 crate::tags::MAX_TAGS_STATUS_BYTES,
+            ),
+            // PX-055: the disk section's own reserve is measured on its
+            // widest table by `disks::tests`; here it is created empty.
+            (
+                &crate::disks::DiskView::start(crate::disks::unsampled(), 1).1,
+                &crate::disks::DiskView::start(crate::disks::unsampled(), 1).2,
             ),
         )
         .unwrap();
@@ -8193,6 +8269,7 @@ mod tests {
                     + TAGS_RESERVE_BYTES
                     + METERS_RESERVE_BYTES
                     + MEMORY_DETAIL_RESERVE_BYTES
+                    + crate::disks::DISKS_RESERVE_BYTES
                     + TRANSACTION_ENVELOPE_BYTES,
             "a snapshot with no row is {frame} bytes, above the allowances the row budget \
              leaves for it"
@@ -8214,6 +8291,7 @@ mod tests {
                 + TAGS_RESERVE_BYTES
                 + METERS_RESERVE_BYTES
                 + MEMORY_DETAIL_RESERVE_BYTES
+                + crate::disks::DISKS_RESERVE_BYTES
         );
         println!(
             "PX-018 view switch and tree at their widest: encoded={view} reserve={VIEW_RESERVE_BYTES}"

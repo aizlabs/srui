@@ -5,7 +5,8 @@
 //! sampling interval, Pause view/Resume view and manual refresh, PX-016
 //! keyboard shortcuts, PX-017 follow selected process, PX-018 parent/child
 //! process tree, PX-019 threads, PX-020 tags, PX-021 last-observed records,
-//! PX-069 saved views, §§6.3, 26–27; PX-070 meter layout, §§7.4, 10–12).
+//! PX-069 saved views, §§6.3, 26–27; PX-070 meter layout, §§7.4, 10–12;
+//! PX-054 host memory detail; PX-055 disk activity, §§6–8, 12, 22, 29).
 //! No process
 //! is ever opened for control: the only client-input handlers are the sort
 //! buttons', the filter input's, the column chooser buttons', the search
@@ -22,6 +23,8 @@
 pub mod actions;
 pub mod catalogue;
 pub mod command;
+pub mod diskio;
+pub mod disks;
 pub mod filter;
 pub mod follow;
 pub mod handle;
@@ -323,13 +326,21 @@ const _: () = assert!(
 /// detail (PX-054) are numbered after the action and saved views nodes, so
 /// [`SHELL_NODE_COUNT`] is this plus [`SHELL_METER_NODE_COUNT`] plus
 /// [`summary::MEMORY_DETAIL_NODE_COUNT`].
-pub const SHELL_CONTIGUOUS_NODE_COUNT: usize =
-    SHELL_NODE_COUNT - SHELL_METER_NODE_COUNT - summary::MEMORY_DETAIL_NODE_COUNT;
+pub const SHELL_CONTIGUOUS_NODE_COUNT: usize = SHELL_NODE_COUNT
+    - SHELL_METER_NODE_COUNT
+    - summary::MEMORY_DETAIL_NODE_COUNT
+    - disks::NODE_COUNT;
 // The memory detail (PX-054) is numbered right after the meter layout
 // controls, 133 to 138, below the action panels' range.
 const _: () = assert!(
     summary::MEMORY_DETAIL.get() == METERS_STATUS.get() + 1
         && summary::MEMORY_DETAIL_HUGE_PAGES.get() < actions::PANEL_RANGE_START
+);
+// The disk activity section (PX-055) is numbered right after the memory
+// detail, 139 to 143, below the action panels' range.
+const _: () = assert!(
+    disks::DISKS.get() == summary::MEMORY_DETAIL_HUGE_PAGES.get() + 1
+        && disks::DISK_TABLE.get() < actions::PANEL_RANGE_START
 );
 /// The shell's meter nodes (PX-070), 104 to 132: the row of groups, the two
 /// group columns and the hidden meters' container of the summary, and the
@@ -337,11 +348,12 @@ const _: () = assert!(
 pub const SHELL_METER_NODE_COUNT: usize = 4 + METER_CONTROLS_NODE_COUNT;
 /// Every shell node ID, in ascending order (PX-070): 1 to
 /// [`SHELL_CONTIGUOUS_NODE_COUNT`], then [`summary::METER_GROUPS`] to
-/// [`METERS_STATUS`], then the memory detail's (PX-054), which follow them
-/// without a gap, to [`summary::MEMORY_DETAIL_HUGE_PAGES`].
+/// [`METERS_STATUS`], then the memory detail's (PX-054) and the disk
+/// activity section's (PX-055), which follow them without a gap, to
+/// [`disks::DISK_TABLE`].
 pub fn shell_node_ids() -> impl Iterator<Item = NodeId> {
     (1..=SHELL_CONTIGUOUS_NODE_COUNT as u64)
-        .chain(summary::METER_GROUPS.get()..=summary::MEMORY_DETAIL_HUGE_PAGES.get())
+        .chain(summary::METER_GROUPS.get()..=disks::DISK_TABLE.get())
         .map(NodeId::new)
 }
 pub const VIEW_LABEL: &str = "Show process tree";
@@ -487,12 +499,14 @@ pub const STATUS_TEXT: &str = "Read-only · Process collection not started";
 /// the inspector (PX-013, PX-014), the six sampling controls (PX-015) and the
 /// three follow controls (PX-017), the view switch and tree (PX-018), the
 /// four thread controls (PX-019) and the five tag controls (PX-020), and the
-/// meter layout controls (PX-070), and the six of the memory detail
-/// (PX-054). Rows are model items, never nodes. The summary's count is the
-/// default meter layout's, which shows every meter.
+/// meter layout controls (PX-070), the six of the memory detail (PX-054)
+/// and the five of the disk activity section (PX-055). Rows are model items,
+/// never nodes. The summary's count is the default meter layout's, which
+/// shows every meter.
 pub const SHELL_NODE_COUNT: usize = 5
     + summary::NODE_COUNT
     + summary::MEMORY_DETAIL_NODE_COUNT
+    + disks::NODE_COUNT
     + METER_CONTROLS_NODE_COUNT
     + SAMPLING_NODE_COUNT
     + FILTER_NODE_COUNT
@@ -992,6 +1006,8 @@ pub fn initialize(session: &Session) -> Result<(), SessionError> {
         &summary::properties(&summary::summarize(&summary::State::NotStarted)),
         &summary::Properties::new(),
     );
+    // No disk figure either (PX-055): the section says nothing was sampled.
+    let (_, disk_model, disk_nodes) = disks::DiskView::start(disks::unsampled(), 1);
     initialize_rows(
         session,
         vec![],
@@ -1003,6 +1019,7 @@ pub fn initialize(session: &Session) -> Result<(), SessionError> {
         None,
         threads::UNCOLLECTED_STATUS,
         tags::UNCOLLECTED_STATUS,
+        (&disk_model, &disk_nodes),
     )
 }
 
@@ -1196,6 +1213,10 @@ fn plural(count: usize) -> &'static str {
 ///
 /// `threads_status` is the threads status (PX-019) for `items`, and
 /// `tags_status` the tags status (PX-020).
+///
+/// `disks` is what [`disks::DiskView::start`] returned (PX-055): the
+/// operations that create the device table's model with its rows, and those
+/// that create the disk activity section's nodes.
 // One commit's worth of shell state; each argument is a separate part of it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn initialize_rows(
@@ -1209,6 +1230,7 @@ pub(crate) fn initialize_rows(
     sampling: Option<&sampling::Sampling>,
     threads_status: &str,
     tags_status: &str,
+    disks: (&[Operation], &[Operation]),
 ) -> Result<(), SessionError> {
     let (sampling_view, interval_text) = match sampling {
         Some(sampling) => (sampling.view(), sampling.input().to_string()),
@@ -1234,6 +1256,10 @@ pub(crate) fn initialize_rows(
         // The process tree's model starts empty: the table shows the rows
         // until the view switch moves them (PX-018).
         ui.apply_op(&Operation::create_model(TREE_MODEL, TypeRef::TREE, 0))?;
+        // The device table's model and its rows (PX-055).
+        for operation in disks.0 {
+            ui.apply_op(operation)?;
+        }
         for (batch_index, chunk) in items.chunks(batch).enumerate() {
             ui.apply_op(&Operation::model_insert(
                 MODEL,
@@ -1264,11 +1290,13 @@ pub(crate) fn initialize_rows(
         // meter layout (PX-070), then the memory detail's Column of Text
         // lines (PX-054), and the meter layout controls under them.
         // `summary` is already that layout's properties, the detail's
-        // lines among them.
+        // lines among them. The disk activity section (PX-055) follows the
+        // memory detail.
         let meter_layout = meters::MeterLayout::default();
         for operation in meters::create_operations(&meter_layout, summary)
             .into_iter()
             .chain(summary::memory_detail_create_operations(summary))
+            .chain(disks.1.iter().cloned())
             .chain(meters::create_control_operations(
                 &meter_layout,
                 sort_enabled,
@@ -1846,8 +1874,10 @@ mod tests {
             // and hidden meters' container, and the meter layout controls'
             // row, twenty-three buttons and status.
             // PX-054: the memory detail's column and its five lines.
-            assert_eq!(store.node_count(), 117);
-            assert_eq!(SHELL_NODE_COUNT, 117);
+            // PX-055: the disk activity section's column, three lines and
+            // device table.
+            assert_eq!(store.node_count(), 122);
+            assert_eq!(SHELL_NODE_COUNT, 122);
             assert_eq!(shell_node_ids().count(), SHELL_NODE_COUNT);
             assert!(shell_node_ids().all(|id| store.get_node(id).is_some()));
             // A shell that samples nothing has nothing to tag, and says so
@@ -1962,6 +1992,7 @@ mod tests {
                         STATUS,
                         summary::SUMMARY,
                         summary::MEMORY_DETAIL,
+                        disks::DISKS,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,
@@ -1980,6 +2011,44 @@ mod tests {
                     .as_slice()
                 )
             );
+            // PX-055: the disk activity section is a Column of three Text
+            // lines and a read-only Table over its own empty model, whose
+            // headings are the catalogued device columns; nothing was
+            // sampled, so neither line states a figure.
+            assert_eq!(
+                store.children_of(disks::DISKS),
+                Some(
+                    [
+                        disks::DISK_SCOPE,
+                        disks::DISK_TOTAL,
+                        disks::DISK_DEVICES,
+                        disks::DISK_TABLE
+                    ]
+                    .as_slice()
+                )
+            );
+            assert_eq!(
+                store.get_node(disks::DISKS).unwrap().node_type,
+                TypeRef::COLUMN
+            );
+            for line in [disks::DISK_TOTAL, disks::DISK_DEVICES] {
+                let node = store.get_node(line).unwrap();
+                assert_eq!(node.node_type, TypeRef::TEXT);
+                let Some(Value::String(text)) = node.get_property(TEXT) else {
+                    panic!("disk line {line:?} carries no text")
+                };
+                assert!(text.ends_with(": Not sampled"), "{text}");
+                assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
+            }
+            let disk_table = store.get_node(disks::DISK_TABLE).unwrap();
+            assert_eq!(disk_table.node_type, TypeRef::TABLE);
+            assert_eq!(disk_table.model_ref(), Some(disks::DISK_MODEL));
+            assert_eq!(disk_table.get_property(READ_ONLY), Some(&Value::Bool(true)));
+            assert_eq!(
+                disk_table.get_property(COLUMNS),
+                Some(&Value::List(disks::headings()))
+            );
+            assert_eq!(store.get_model(disks::DISK_MODEL).unwrap().item_count, 0);
             // PX-054: the memory detail is a Column of five Text lines, each
             // saying that nothing was sampled, and nothing else.
             assert_eq!(
@@ -2345,6 +2414,7 @@ mod tests {
                         STATUS,
                         summary::SUMMARY,
                         summary::MEMORY_DETAIL,
+                        disks::DISKS,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,

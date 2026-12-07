@@ -80,6 +80,8 @@ impl fmt::Display for MetricKey {
 pub enum Scope {
     Process,
     System,
+    /// One block device (PX-055): a row of the disk table.
+    Device,
 }
 
 /// The unit of a stored value. Its [`Self::describe`] text is exactly the
@@ -101,6 +103,14 @@ pub enum Unit {
     /// A wall-clock instant: seconds since the Unix epoch, UTC.
     UnixSeconds,
     Processes,
+    /// A transfer rate (PX-055).
+    BytesPerSecond,
+    /// Completed requests per second (PX-055).
+    OperationsPerSecond,
+    /// Tenths of a percent of a measured interval (PX-055).
+    TenthsOfInterval,
+    /// Requests in progress (PX-055).
+    Requests,
 }
 
 impl Unit {
@@ -115,6 +125,10 @@ impl Unit {
             Self::HundredthsOfTask => "hundredths of a task",
             Self::UnixSeconds => "seconds since 1970-01-01 00:00:00 UTC",
             Self::Processes => "processes",
+            Self::BytesPerSecond => "bytes per second",
+            Self::OperationsPerSecond => "operations per second",
+            Self::TenthsOfInterval => "tenths of a percent of the interval",
+            Self::Requests => "requests",
         }
     }
 
@@ -141,6 +155,11 @@ impl Unit {
                 | (Self::HundredthsOfTask, UnsignedInteger | LoadAveragesRecord)
                 | (Self::UnixSeconds, WallClock)
                 | (Self::Processes, UnsignedInteger)
+                | (
+                    Self::BytesPerSecond | Self::OperationsPerSecond | Self::TenthsOfInterval,
+                    DiskIntervalRecord
+                )
+                | (Self::Requests, UnsignedInteger)
         )
     }
 }
@@ -165,6 +184,9 @@ pub enum RawType {
     /// [`crate::source::HugePages`]: per page size, the pages in the pool and
     /// the free, reserved and surplus ones (PX-054).
     HugePagePoolsRecord,
+    /// [`crate::source::DiskInterval`]: one device's counter differences and
+    /// the monotonic time between its two reads (PX-055).
+    DiskIntervalRecord,
 }
 
 /// The interface a field is read from. The definition's `source` text states
@@ -188,6 +210,10 @@ pub enum Origin {
     /// `/sys/kernel/mm/hugepages`, one directory per page size, or the
     /// default-size pool of `/proc/meminfo` where it does not exist (PX-054).
     SysHugepages,
+    /// `/proc/diskstats` (PX-055).
+    ProcDiskstats,
+    /// `/sys/class/block/<name>`, one entry per block device (PX-055).
+    SysClassBlock,
     /// The collecting server's own wall clock.
     ServerClock,
     /// A deterministic test source; never an OS claim.
@@ -239,6 +265,14 @@ pub enum Formatter {
     /// Per page size, the page counts and the pool's bytes, as
     /// [`crate::hostmem`] words them (PX-054).
     HugePagePools,
+    /// [`crate::diskio::bytes_rate_text`]: IEC multiples per second, truncated.
+    IecBytesPerSecond,
+    /// [`crate::diskio::operations_rate_text`]: per second, to a tenth.
+    OperationsPerSecond,
+    /// [`crate::diskio::busy_text`]: a share of the interval, to a tenth.
+    ShareOfInterval,
+    /// A decimal count of requests.
+    RequestCount,
 }
 
 impl Formatter {
@@ -256,6 +290,10 @@ impl Formatter {
             Self::UtcTime => (Unit::UnixSeconds, RawType::WallClock),
             Self::Count => (Unit::Processes, RawType::UnsignedInteger),
             Self::HugePagePools => (Unit::Bytes, RawType::HugePagePoolsRecord),
+            Self::IecBytesPerSecond => (Unit::BytesPerSecond, RawType::DiskIntervalRecord),
+            Self::OperationsPerSecond => (Unit::OperationsPerSecond, RawType::DiskIntervalRecord),
+            Self::ShareOfInterval => (Unit::TenthsOfInterval, RawType::DiskIntervalRecord),
+            Self::RequestCount => (Unit::Requests, RawType::UnsignedInteger),
         }
     }
 }
@@ -596,11 +634,67 @@ const fn memory_field(definition: MetricDefinition) -> MetricSpec {
     )
 }
 
+/// A column of the disk table (PX-055): one block device's field, read with
+/// every sample, from `diskstats` or its sysfs entry.
+const fn device_field(
+    definition: MetricDefinition,
+    unit: Unit,
+    raw: RawType,
+    origin: Origin,
+    aggregation: Aggregation,
+    formatter: Formatter,
+    sort: DefaultSort,
+) -> MetricSpec {
+    MetricSpec {
+        definition,
+        scope: Scope::Device,
+        unit,
+        raw,
+        origin,
+        aggregation,
+        formatter,
+        sort,
+        capability: Capability::Unprivileged,
+        sensitivity: Sensitivity::Host,
+        cost: CollectionCost::Cheap,
+        tiers: EVERY_SAMPLE,
+    }
+}
+
+/// A text column of the disk table (PX-055).
+const fn device_text(definition: MetricDefinition, origin: Origin) -> MetricSpec {
+    device_field(
+        definition,
+        Unit::Text,
+        RawType::String,
+        origin,
+        Aggregation::None,
+        Formatter::SanitizedText,
+        DefaultSort::new(SortKey::Lexical, SortDirection::Ascending),
+    )
+}
+
+/// A rate column of the disk table (PX-055): a difference of two reads of
+/// one device. The host total sums it over the devices it adds.
+const fn device_rate(definition: MetricDefinition, unit: Unit, formatter: Formatter) -> MetricSpec {
+    device_field(
+        definition,
+        unit,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        Aggregation::Sum,
+        formatter,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    )
+}
+
 /// Every field srtop publishes today, each cheap and collected with every
 /// sample: the four process columns (PX-002, PX-005, PX-006), the seven
-/// system-summary figures (PX-007) and the ten of the host memory detail
-/// (PX-054), which are appended so that no earlier entry moves.
-pub const BUILTIN: [MetricSpec; 21] = [
+/// system-summary figures (PX-007), the ten of the host memory detail
+/// (PX-054), and the fifteen columns of the disk table and four figures of
+/// the host disk total (PX-055), which are appended so that no earlier entry
+/// moves.
+pub const BUILTIN: [MetricSpec; 40] = [
     process_field(
         metric::PROCESS_ID,
         Unit::ProcessId,
@@ -701,6 +795,108 @@ pub const BUILTIN: [MetricSpec; 21] = [
         RawType::HugePagePoolsRecord,
         Origin::SysHugepages,
         Formatter::HugePagePools,
+    ),
+    // PX-055: the disk table's columns, in table order.
+    device_text(metric::DISK_DEVICE, Origin::ProcDiskstats),
+    device_text(metric::DISK_KIND, Origin::SysClassBlock),
+    device_text(metric::DISK_COUNTED, Origin::SysClassBlock),
+    device_rate(
+        metric::DISK_READ_RATE,
+        Unit::BytesPerSecond,
+        Formatter::IecBytesPerSecond,
+    ),
+    device_rate(
+        metric::DISK_WRITE_RATE,
+        Unit::BytesPerSecond,
+        Formatter::IecBytesPerSecond,
+    ),
+    device_rate(
+        metric::DISK_READ_OPERATIONS,
+        Unit::OperationsPerSecond,
+        Formatter::OperationsPerSecond,
+    ),
+    device_rate(
+        metric::DISK_WRITE_OPERATIONS,
+        Unit::OperationsPerSecond,
+        Formatter::OperationsPerSecond,
+    ),
+    device_field(
+        metric::DISK_BUSY,
+        Unit::TenthsOfInterval,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        // The busy shares of several devices do not add up to anything.
+        Aggregation::None,
+        Formatter::ShareOfInterval,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    ),
+    device_field(
+        metric::DISK_IN_FLIGHT,
+        Unit::Requests,
+        RawType::UnsignedInteger,
+        Origin::ProcDiskstats,
+        Aggregation::Sum,
+        Formatter::RequestCount,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    ),
+    device_rate(
+        metric::DISK_DISCARD_RATE,
+        Unit::BytesPerSecond,
+        Formatter::IecBytesPerSecond,
+    ),
+    device_rate(
+        metric::DISK_FLUSH_OPERATIONS,
+        Unit::OperationsPerSecond,
+        Formatter::OperationsPerSecond,
+    ),
+    device_field(
+        metric::DISK_READ_TOTAL,
+        Unit::Bytes,
+        RawType::UnsignedInteger,
+        Origin::ProcDiskstats,
+        Aggregation::Sum,
+        Formatter::IecBytes,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    ),
+    device_field(
+        metric::DISK_WRITTEN_TOTAL,
+        Unit::Bytes,
+        RawType::UnsignedInteger,
+        Origin::ProcDiskstats,
+        Aggregation::Sum,
+        Formatter::IecBytes,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    ),
+    device_text(metric::DISK_RATE_BASELINE, Origin::ProcDiskstats),
+    device_text(metric::DISK_IDENTITY, Origin::SysClassBlock),
+    // PX-055: the host disk total.
+    system_field(
+        metric::SYSTEM_DISK_READ_RATE,
+        Unit::BytesPerSecond,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        Formatter::IecBytesPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_DISK_WRITE_RATE,
+        Unit::BytesPerSecond,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        Formatter::IecBytesPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_DISK_READ_OPERATIONS,
+        Unit::OperationsPerSecond,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        Formatter::OperationsPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_DISK_WRITE_OPERATIONS,
+        Unit::OperationsPerSecond,
+        RawType::DiskIntervalRecord,
+        Origin::ProcDiskstats,
+        Formatter::OperationsPerSecond,
     ),
 ];
 
@@ -1099,6 +1295,26 @@ mod tests {
                 "system.memory_processes_and_kernel",
                 "system.swap_cached",
                 "system.huge_pages",
+                // PX-055: the disk table's columns and the host disk total.
+                "disk.device",
+                "disk.kind",
+                "disk.counted",
+                "disk.read_rate",
+                "disk.write_rate",
+                "disk.read_operations",
+                "disk.write_operations",
+                "disk.busy",
+                "disk.in_flight",
+                "disk.discard_rate",
+                "disk.flush_operations",
+                "disk.read_total",
+                "disk.written_total",
+                "disk.rate_baseline",
+                "disk.identity",
+                "system.disk_read_rate",
+                "system.disk_write_rate",
+                "system.disk_read_operations",
+                "system.disk_write_operations",
             ]
         );
         // Every field srtop publishes today is cheap and sampled every time;
@@ -1117,7 +1333,17 @@ mod tests {
             .map(|field| field.spec().key())
             .collect();
         assert_eq!(process, columns, "every cheap process field is a column");
-        assert_eq!(catalogue.every_sample(Scope::System).count(), 17);
+        assert_eq!(catalogue.every_sample(Scope::System).count(), 21);
+        // PX-055: every device field is a column of the disk table, in order.
+        let devices: Vec<MetricKey> = catalogue
+            .every_sample(Scope::Device)
+            .map(MetricSpec::key)
+            .collect();
+        let disk_columns: Vec<MetricKey> = crate::disks::DEVICE_COLUMNS
+            .iter()
+            .map(|definition| MetricKey::new(definition.id))
+            .collect();
+        assert_eq!(devices, disk_columns, "every device field is a disk column");
         assert_eq!(catalogue.get(MetricKey::new("process.unknown")), None);
     }
 

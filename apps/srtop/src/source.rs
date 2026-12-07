@@ -369,9 +369,202 @@ impl From<FigureGap> for MemoryDetailGap {
     }
 }
 
+/// The most block devices one sample reads (PX-055): the first this many
+/// lines of `/proc/diskstats`, in the kernel's order. Each is read with its
+/// sysfs entry, and each is one row of the disk table, so this bounds the
+/// sample's reads, its memory and the table's catch-up snapshot. Lines past
+/// it are counted and never read, and the host total is then unavailable,
+/// because a disk among them would be missing from it.
+pub const MAX_DISK_DEVICES: usize = 1024;
+
+/// The most lower devices one device's stacking names (PX-055): the entries
+/// of its sysfs `slaves` directory. The rest are counted.
+pub const MAX_LOWER_DEVICES: usize = 16;
+
+/// The discard counters of one `/proc/diskstats` line (PX-055), written by
+/// kernels since 4.18 (fields 12 and 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiscardCounters {
+    /// Field 12: discards completed.
+    pub completed: u64,
+    /// Field 14: sectors discarded, in 512-byte units.
+    pub sectors: u64,
+}
+
+/// One block device's line of `/proc/diskstats` (PX-055;
+/// Documentation/admin-guide/iostats.rst), stored exactly as read: no field
+/// is subtracted, compared or clamped here. Every counter is cumulative
+/// except `in_flight`, and every one resets at boot, on reattachment or
+/// reinitialization of the device, or when it overflows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskCounters {
+    pub major: u32,
+    pub minor: u32,
+    /// The kernel's name for the device, as printed: printable ASCII with no
+    /// space, at most [`MAX_DISK_NAME_BYTES`] bytes.
+    pub name: String,
+    /// Field 1: reads completed.
+    pub reads: u64,
+    /// Field 3: sectors read, in 512-byte units.
+    pub sectors_read: u64,
+    /// Field 5: writes completed.
+    pub writes: u64,
+    /// Field 7: sectors written, in 512-byte units.
+    pub sectors_written: u64,
+    /// Field 9: I/Os in progress now. A level, not a counter.
+    pub in_flight: u64,
+    /// Field 10: milliseconds during which I/O was in progress.
+    pub io_ms: u64,
+    /// Fields 12 and 14, absent before Linux 4.18.
+    pub discards: Option<DiscardCounters>,
+    /// Field 16: flush requests completed, absent before Linux 5.5. The
+    /// kernel does not track it for partitions.
+    pub flushes: Option<u64>,
+}
+
+/// The longest device name a `/proc/diskstats` line may carry (PX-055). The
+/// kernel's own bound is 32 bytes (`DISK_NAME_LEN`); a longer name is not
+/// the kernel's and refuses the file.
+pub const MAX_DISK_NAME_BYTES: usize = 64;
+
+/// What a block device is, as its sysfs entry states it (PX-055). The kind
+/// decides whether the device is added to the host total
+/// ([`crate::diskio::counted`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DiskKind {
+    /// A whole disk with no lower device: the bottom of a stack.
+    Disk,
+    /// A partition (its sysfs entry has a `partition` file) of the disk
+    /// `parent` names: the kernel's name for it, or its `major:minor` where
+    /// that disk is not among the devices read.
+    Partition { parent: String },
+    /// A device-mapper device (`dm/`), with its `dm/name` where readable.
+    DeviceMapper { name: Option<String> },
+    /// An md RAID array (`md/`).
+    Md,
+    /// A loop device (major 7, or a `loop/` directory).
+    Loop,
+    /// A compressed RAM disk (`comp_algorithm`, zram).
+    Zram,
+    /// A RAM disk (major 1, brd).
+    RamDisk,
+    /// Any other device with lower devices (`slaves/`): bcache, for one.
+    Stacked,
+    /// A path of a native NVMe multipath device (`hidden` is 1): its I/O is
+    /// the visible device's.
+    HiddenPath,
+    /// A whole disk with no medium (`size` is 0): an empty optical drive or
+    /// card reader, an unconnected network block device. It can do no I/O.
+    NoMedium,
+}
+
+/// A block device's place in the stacking (PX-055), from its sysfs entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskTopology {
+    pub kind: DiskKind,
+    /// The devices directly beneath it (`slaves/`), at most
+    /// [`MAX_LOWER_DEVICES`], sorted.
+    pub lower: Vec<String>,
+    /// Lower devices listed beyond that bound.
+    pub lower_omitted: usize,
+    /// The disk sequence number (`diskseq`, Linux 5.15+): a new number for
+    /// every disk the kernel creates, and for a loop device whose backing
+    /// file changes. A partition's is its disk's.
+    pub diskseq: Option<u64>,
+    /// A stable identifier where sysfs states one: a device-mapper UUID, or
+    /// the disk's `wwid`. Sanitized.
+    pub stable_id: Option<String>,
+}
+
+/// Why a device's stacking is not known (PX-055). Never guessed from its
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopologyGap {
+    /// The source reads no sysfs block directory at all.
+    NotProvided,
+    /// No sysfs entry by the device's name.
+    NotListed,
+    /// The entry could not be read, or reading it was refused.
+    Unread(MissingReason),
+    /// The entry's `dev` is another device's, or not a `major:minor`.
+    Mismatch,
+}
+
+/// Why a device has no rate this sample (PX-055): every case is a new
+/// baseline, published as warming up and never as a zero rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NewBaseline {
+    /// The first read of the disk statistics, or the first after a read that
+    /// failed.
+    FirstRead,
+    /// A device the previous read did not list: hot-plugged, or back after
+    /// it was removed.
+    NewDevice,
+    /// The same name with another `major:minor` or disk sequence number: the
+    /// device was removed and created again between the two reads.
+    Recreated,
+    /// A counter went back: the device was reset or reinitialized, or a
+    /// counter overflowed.
+    CountersWentBack,
+    /// No time passed between the two reads: there is no interval to divide.
+    NoInterval,
+}
+
+/// The counter differences of one device across one measured interval
+/// (PX-055). Stored exactly; [`crate::diskio`] turns them into rates once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiskInterval {
+    /// Monotonic time between the two reads; never a wall-clock difference.
+    pub elapsed: Duration,
+    pub reads: u64,
+    pub sectors_read: u64,
+    pub writes: u64,
+    pub sectors_written: u64,
+    pub io_ms: u64,
+    /// Present only where both reads carried the discard counters.
+    pub discard_sectors: Option<u64>,
+    /// Present only where both reads carried the flush counter.
+    pub flushes: Option<u64>,
+}
+
+/// A device's rates this sample (PX-055).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiskRate {
+    Measured(DiskInterval),
+    /// A new baseline: no rate until the next read.
+    WarmingUp(NewBaseline),
+}
+
+/// One block device of a sample (PX-055).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskDevice {
+    pub counters: DiskCounters,
+    pub topology: Result<DiskTopology, TopologyGap>,
+    pub rate: DiskRate,
+}
+
+/// The block devices one sample read (PX-055), in the kernel's order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskActivity {
+    /// At most [`MAX_DISK_DEVICES`].
+    pub devices: Vec<DiskDevice>,
+    /// Complete lines listed past that bound, which were not read.
+    pub not_read: usize,
+    /// Whether the file ran past the byte bound of its read, so that more
+    /// devices than `not_read` may have been left out.
+    pub truncated: bool,
+}
+
+impl DiskActivity {
+    /// Whether every device the kernel listed was read.
+    pub fn complete(&self) -> bool {
+        self.not_read == 0 && !self.truncated
+    }
+}
+
 /// The system-wide figures one scan read beside its records (PX-007). Each is
 /// read, and can be missing, on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SystemSample {
     pub cpu: SystemCpu,
     pub memory: Figure<MemoryFigures>,
@@ -383,6 +576,8 @@ pub struct SystemSample {
     pub memory_detail: Result<MemoryDetail, MemoryDetailGap>,
     /// The huge-page pools (PX-054).
     pub huge_pages: Figure<HugePages>,
+    /// Block device activity (PX-055).
+    pub disks: Figure<DiskActivity>,
 }
 
 impl SystemSample {
@@ -401,6 +596,7 @@ impl SystemSample {
             load: Err(gap),
             memory_detail: Err(gap.into()),
             huge_pages: Err(gap),
+            disks: Err(gap),
         }
     }
 }
@@ -1371,6 +1567,7 @@ impl FakeProcessSource {
                 reclaimable_slab: Some(1 << 30),
                 swap_cached: Some(0),
             }),
+            disks: Err(FigureGap::NotProvided),
             huge_pages: Ok(HugePages::new(
                 vec![HugePagePool {
                     page_bytes: 2 << 20,
@@ -2104,6 +2301,7 @@ impl ScriptedFakeSource {
                 reclaimable_slab: Some(512 << 20),
                 swap_cached: Some(16 << 20),
             }),
+            disks: Err(FigureGap::NotProvided),
             huge_pages: Ok(HugePages::new(
                 vec![
                     HugePagePool {
@@ -2772,6 +2970,7 @@ impl SyntheticProcessSource {
                 swap_cached: Some(64 << 20),
             }),
             // This synthetic source states no huge-page pool at all.
+            disks: Err(FigureGap::NotProvided),
             huge_pages: Err(FigureGap::NotProvided),
         }
     }

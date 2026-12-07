@@ -222,7 +222,7 @@ impl Sample {
         Ok(Self {
             sampled_at: snapshot.sampled_at,
             source: snapshot.source.clone(),
-            system: snapshot.system,
+            system: snapshot.system.clone(),
             processes: ProcessCount::of(snapshot),
         })
     }
@@ -900,7 +900,7 @@ mod tests {
             total: 3 << 30,
             free: 2 << 30,
         });
-        let summary = healthy(&sample(system));
+        let summary = healthy(&sample(system.clone()));
         // Two thirds is 66.66…%, published as 66.6%; a third as 33.3%.
         assert_eq!(
             summary.memory.text,
@@ -922,7 +922,7 @@ mod tests {
             total: 4096,
             free: 4096,
         });
-        let summary = healthy(&sample(system));
+        let summary = healthy(&sample(system.clone()));
         assert_eq!(
             summary.memory.text,
             "Memory: 4.0 KiB used of 4.0 KiB (100.0% of total)"
@@ -963,7 +963,7 @@ mod tests {
             total: 0,
             free: 4096,
         });
-        let summary = healthy(&sample(system));
+        let summary = healthy(&sample(system.clone()));
         assert_eq!(
             summary.swap.text,
             "Swap: Unavailable (meminfo has no usable SwapTotal and SwapFree)"
@@ -980,7 +980,7 @@ mod tests {
                 total: 4,
                 cpus,
             });
-            healthy(&sample(system)).cpu.text
+            healthy(&sample(system.clone())).cpu.text
         };
         assert_eq!(
             measured(Some(12)),
@@ -1044,7 +1044,7 @@ mod tests {
             cases.push((system, TextRole::Body));
         }
         for (system, role) in cases {
-            let summary = healthy(&sample(system));
+            let summary = healthy(&sample(system.clone()));
             for line in [
                 &summary.cpu,
                 &summary.memory,
@@ -1079,7 +1079,7 @@ mod tests {
         // The wording of each state, and the file each figure is read from.
         let mut system = SystemSample::missing(FigureGap::Unread(MissingReason::Denied));
         system.cpu = SystemCpu::WarmingUp;
-        let summary = healthy(&sample(system));
+        let summary = healthy(&sample(system.clone()));
         assert_eq!(
             summary.cpu.text,
             "Overall CPU (100% = all logical CPUs): Warming up"
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(summary.cpu.role, TextRole::Warning);
         let mut system = SystemSample::missing(FigureGap::Unusable);
         system.cpu = SystemCpu::Interrupted;
-        let summary = healthy(&sample(system));
+        let summary = healthy(&sample(system.clone()));
         assert_eq!(
             summary.cpu.text,
             "Overall CPU (100% = all logical CPUs): Unavailable (no measurable interval since \
@@ -1123,7 +1123,7 @@ mod tests {
             available: 8192,
         });
         assert_eq!(
-            healthy(&sample(system)).memory.text,
+            healthy(&sample(system.clone())).memory.text,
             "Memory: Unavailable (meminfo has no usable MemTotal and MemAvailable)"
         );
         let summary = healthy(&sample(SystemSample::not_provided()));
@@ -1341,6 +1341,7 @@ mod tests {
                 reclaimable_slab: Some(1),
                 swap_cached: Some(u64::MAX),
             }),
+            disks: Err(crate::source::FigureGap::NotProvided),
             huge_pages: Ok(crate::source::HugePages::new(
                 (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
                     .map(|size| crate::source::HugePagePool {
@@ -1435,7 +1436,7 @@ mod tests {
         assert!(changes(&shown, &shown).is_empty(), "nothing changed");
         let mut system = FakeProcessSource::system();
         system.memory = Err(FigureGap::Unread(MissingReason::Denied));
-        let hidden = properties(&healthy(&sample(system)));
+        let hidden = properties(&healthy(&sample(system.clone())));
         let planned = changes(&shown, &hidden);
         let keys: Vec<(NodeId, PropertyRef)> = planned
             .iter()

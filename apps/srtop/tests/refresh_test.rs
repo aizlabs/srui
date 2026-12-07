@@ -120,6 +120,8 @@ fn assert_shell_intact(session: &Session) {
                     SUMMARY,
                     // PX-054: the memory detail, under the summary.
                     srui_process_explorer::summary::MEMORY_DETAIL,
+                    // PX-055: the disk activity section, under it.
+                    srui_process_explorer::disks::DISKS,
                     srui_process_explorer::METER_CONTROLS_ROW,
                     SAMPLING_ROW,
                     FILTER_ROW,
@@ -861,8 +863,9 @@ fn a_refresh_beyond_the_frame_bound_commits_as_frames_a_client_accepts() {
     // Their deletions are what carries the plan past one frame: the inserted
     // rows alone fill the row budget, which every fixed shell reserve
     // (PX-014's command line among them) keeps below a frame, so there must be
-    // more deletion bytes than all the reserves together.
-    let vanishing = 8_000;
+    // more deletion bytes than all the reserves together. PX-055's disk
+    // activity reserve (128 KiB) raised this from 8,000.
+    let vanishing = 21_000;
     let (mut view, _) = start_from_source(
         &session,
         &mut Widest {

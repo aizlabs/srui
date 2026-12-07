@@ -239,6 +239,100 @@ pub struct SwapFigures {
     pub free: u64,
 }
 
+/// The host's memory as its kernel breaks it down, in bytes (PX-054): the
+/// `meminfo` fields [`crate::hostmem`] accounts for. `MemTotal`, `MemFree`,
+/// `Buffers` and `Cached` are written by every kernel; a field an older kernel
+/// or another configuration does not write is `None` — absent, which is never
+/// the same as zero. Stored exactly as read: no field is clamped, subtracted or
+/// checked against another here, so the rules live in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryDetail {
+    /// `MemTotal`: usable RAM.
+    pub total: u64,
+    /// `MemFree`: RAM in no use at all.
+    pub free: u64,
+    /// `MemAvailable`: the kernel's estimate of what new applications can use
+    /// without swapping. Not free memory, and not a sum of other fields.
+    pub available: Option<u64>,
+    /// `Buffers`: raw block-device pages.
+    pub buffers: u64,
+    /// `Cached`: the page cache, which includes `Shmem` and excludes
+    /// `SwapCached`.
+    pub cached: u64,
+    /// `Shmem`: shared memory and tmpfs, a part of `Cached`.
+    pub shared: Option<u64>,
+    /// `SReclaimable`: the part of the kernel's slab it can reclaim.
+    pub reclaimable_slab: Option<u64>,
+    /// `SwapCached`: pages in RAM that also still hold their swap space.
+    pub swap_cached: Option<u64>,
+}
+
+/// The most huge-page sizes one sample carries (PX-054). No architecture
+/// Linux runs on offers this many (arm64 with 4 KiB pages has four), and a
+/// source that lists more says how many were left out.
+pub const MAX_HUGE_PAGE_SIZES: usize = 8;
+
+/// One pool of persistent huge pages of one size, in pages (PX-054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HugePagePool {
+    /// The size of one page of this pool, in bytes.
+    pub page_bytes: u64,
+    /// Pages in the pool (`nr_hugepages`, `HugePages_Total`), surplus pages
+    /// included.
+    pub total: u64,
+    /// Pages of the pool not yet allocated (`free_hugepages`).
+    pub free: u64,
+    /// Free pages already promised to a mapping (`resv_hugepages`).
+    pub reserved: u64,
+    /// Pages in the pool above its configured size (`surplus_hugepages`).
+    pub surplus: u64,
+}
+
+/// The host's huge-page pools, one per page size, in ascending size (PX-054).
+/// No pool at all is a kernel without huge-page support, and a pool of zero
+/// pages is a size nothing was allocated for: both are states, not failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HugePages {
+    pools: [Option<HugePagePool>; MAX_HUGE_PAGE_SIZES],
+    /// Sizes the source listed beyond [`MAX_HUGE_PAGE_SIZES`], which were not
+    /// read: the largest ones. Their pools are unknown, never empty.
+    pub omitted: usize,
+    /// Whether the source lists every size the kernel supports (the sysfs
+    /// pool directory) or only the default one (`meminfo`).
+    pub every_size: bool,
+}
+
+impl HugePages {
+    /// The `pools` a source listed, kept in ascending page size up to the
+    /// bound; the rest are counted, never silently dropped.
+    pub fn new(mut pools: Vec<HugePagePool>, every_size: bool) -> Self {
+        pools.sort();
+        let omitted = pools.len().saturating_sub(MAX_HUGE_PAGE_SIZES);
+        let mut kept = [None; MAX_HUGE_PAGE_SIZES];
+        for (slot, pool) in kept.iter_mut().zip(pools) {
+            *slot = Some(pool);
+        }
+        Self {
+            pools: kept,
+            omitted,
+            every_size,
+        }
+    }
+
+    /// These pools and `unread` more sizes the source listed and did not
+    /// read (PX-054): counted, and never stated as empty.
+    #[must_use]
+    pub fn with_unread_sizes(mut self, unread: usize) -> Self {
+        self.omitted = self.omitted.saturating_add(unread);
+        self
+    }
+
+    /// The pools, in ascending page size.
+    pub fn pools(&self) -> impl Iterator<Item = &HugePagePool> {
+        self.pools.iter().flatten()
+    }
+}
+
 /// The kernel's 1-, 5- and 15-minute load averages in hundredths, exactly as it
 /// prints them (PX-007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -246,6 +340,33 @@ pub struct LoadAverages {
     pub one: u64,
     pub five: u64,
     pub fifteen: u64,
+}
+
+/// Why the memory detail could not be stated (PX-054): the gap, and, for a
+/// `meminfo` the collector read but could not use, the first field whose line
+/// was missing (a required field) or malformed (any field), so the published
+/// reason names that field and never blames one that parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryDetailGap {
+    pub gap: FigureGap,
+    /// The `meminfo` key at fault, where the gap is [`FigureGap::Unusable`].
+    pub field: Option<&'static str>,
+}
+
+impl MemoryDetailGap {
+    /// `meminfo` was read and its line for `field` is missing or malformed.
+    pub fn unusable(field: &'static str) -> Self {
+        Self {
+            gap: FigureGap::Unusable,
+            field: Some(field),
+        }
+    }
+}
+
+impl From<FigureGap> for MemoryDetailGap {
+    fn from(gap: FigureGap) -> Self {
+        Self { gap, field: None }
+    }
 }
 
 /// The system-wide figures one scan read beside its records (PX-007). Each is
@@ -258,6 +379,10 @@ pub struct SystemSample {
     /// Whole seconds since boot.
     pub uptime: Figure<u64>,
     pub load: Figure<LoadAverages>,
+    /// Memory by kind (PX-054), from the same read as `memory` and `swap`.
+    pub memory_detail: Result<MemoryDetail, MemoryDetailGap>,
+    /// The huge-page pools (PX-054).
+    pub huge_pages: Figure<HugePages>,
 }
 
 impl SystemSample {
@@ -274,10 +399,11 @@ impl SystemSample {
             swap: Err(gap),
             uptime: Err(gap),
             load: Err(gap),
+            memory_detail: Err(gap.into()),
+            huge_pages: Err(gap),
         }
     }
 }
-/// Longest display name published to the UI, in characters.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
 /// Shown when a record's name sanitizes to nothing.
 pub const UNNAMED_PROCESS: &str = "(unnamed)";
@@ -1214,7 +1340,9 @@ impl FakeProcessSource {
     /// The fixture's system-wide figures (PX-007): 250 of 800 ticks busy on
     /// eight logical CPUs, which truncates to 31.2%; 4 GiB of 16 GiB in use; a
     /// host with no swap space at all; up 3 days, 4 h 05 min 6 s; and three load
-    /// averages. Constants, like every record here.
+    /// averages. Constants, like every record here. Its memory by kind
+    /// (PX-054) adds up to the same 16 GiB, and it supports one huge-page size
+    /// with nothing allocated: no swap and no huge pages, both valid states.
     pub fn system() -> SystemSample {
         SystemSample {
             cpu: SystemCpu::Measured(SystemCpuInterval {
@@ -1233,6 +1361,26 @@ impl FakeProcessSource {
                 five: 58,
                 fifteen: 59,
             }),
+            memory_detail: Ok(MemoryDetail {
+                total: 16 << 30,
+                free: 3 << 30,
+                available: Some(12 << 30),
+                buffers: 1 << 30,
+                cached: 9 << 30,
+                shared: Some(1 << 30),
+                reclaimable_slab: Some(1 << 30),
+                swap_cached: Some(0),
+            }),
+            huge_pages: Ok(HugePages::new(
+                vec![HugePagePool {
+                    page_bytes: 2 << 20,
+                    total: 0,
+                    free: 0,
+                    reserved: 0,
+                    surplus: 0,
+                }],
+                true,
+            )),
         }
     }
 }
@@ -1923,6 +2071,8 @@ impl ScriptedFakeSource {
     /// use (25.0%), 256 MiB of 2 GiB swap in use (12.5%), up 1 day, 2 h 30 min,
     /// and three load averages. Swap is configured here, where
     /// [`FakeProcessSource::system`] has none, so the two fixtures cover both.
+    /// Its memory by kind (PX-054) adds up to the same 8 GiB, and two
+    /// huge-page sizes hold pages, where the other fixture holds none.
     pub fn system() -> SystemSample {
         SystemSample {
             cpu: SystemCpu::Measured(SystemCpuInterval {
@@ -1944,6 +2094,35 @@ impl ScriptedFakeSource {
                 five: 100,
                 fifteen: 75,
             }),
+            memory_detail: Ok(MemoryDetail {
+                total: 8 << 30,
+                free: 2 << 30,
+                available: Some(6 << 30),
+                buffers: 512 << 20,
+                cached: 4 << 30,
+                shared: Some(512 << 20),
+                reclaimable_slab: Some(512 << 20),
+                swap_cached: Some(16 << 20),
+            }),
+            huge_pages: Ok(HugePages::new(
+                vec![
+                    HugePagePool {
+                        page_bytes: 2 << 20,
+                        total: 64,
+                        free: 60,
+                        reserved: 2,
+                        surplus: 0,
+                    },
+                    HugePagePool {
+                        page_bytes: 32 << 20,
+                        total: 4,
+                        free: 1,
+                        reserved: 0,
+                        surplus: 1,
+                    },
+                ],
+                true,
+            )),
         }
     }
 
@@ -2582,6 +2761,18 @@ impl SyntheticProcessSource {
                 five: 110,
                 fifteen: 95,
             }),
+            memory_detail: Ok(MemoryDetail {
+                total: 64 << 30,
+                free: 20 << 30,
+                available: Some(48 << 30),
+                buffers: 2 << 30,
+                cached: 30 << 30,
+                shared: Some(2 << 30),
+                reclaimable_slab: Some(2 << 30),
+                swap_cached: Some(64 << 20),
+            }),
+            // This synthetic source states no huge-page pool at all.
+            huge_pages: Err(FigureGap::NotProvided),
         }
     }
 }

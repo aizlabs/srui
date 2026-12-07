@@ -481,7 +481,9 @@ impl MeterLayout {
     /// the container of hidden meters always is.
     pub fn properties(&self, full: &Properties, published: &Properties) -> Properties {
         let mut properties = Properties::new();
-        for (node, ..) in summary::LAYOUT {
+        // The memory detail's lines (PX-054) are not meters: every layout
+        // updates them, like the freshness line.
+        for node in summary::sampled_nodes() {
             let held = || published.keys().any(|(owner, _)| *owner == node);
             let source = if self.updates(node) || !held() {
                 full
@@ -607,7 +609,7 @@ pub fn transition(
     full: &Properties,
 ) -> (Vec<Operation>, Properties) {
     let mut merged = Properties::new();
-    for (node, ..) in summary::LAYOUT {
+    for node in summary::sampled_nodes() {
         let source = if from.updates(node) && to.updates(node) {
             published
         } else {

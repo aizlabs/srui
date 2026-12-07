@@ -25,6 +25,7 @@ pub mod command;
 pub mod filter;
 pub mod follow;
 pub mod handle;
+pub mod hostmem;
 pub mod inspector;
 pub mod lastseen;
 pub mod meters;
@@ -318,20 +319,29 @@ const _: () = assert!(
         && METERS_STATUS.get() < actions::PANEL_RANGE_START
 );
 /// The shell's nodes numbered from 1 without a gap: everything up to the tag
-/// controls (PX-020). The meter groups and controls (PX-070) are numbered
-/// after the action and saved views nodes, so [`SHELL_NODE_COUNT`] is this
-/// plus [`SHELL_METER_NODE_COUNT`].
-pub const SHELL_CONTIGUOUS_NODE_COUNT: usize = SHELL_NODE_COUNT - SHELL_METER_NODE_COUNT;
+/// controls (PX-020). The meter groups and controls (PX-070) and the memory
+/// detail (PX-054) are numbered after the action and saved views nodes, so
+/// [`SHELL_NODE_COUNT`] is this plus [`SHELL_METER_NODE_COUNT`] plus
+/// [`summary::MEMORY_DETAIL_NODE_COUNT`].
+pub const SHELL_CONTIGUOUS_NODE_COUNT: usize =
+    SHELL_NODE_COUNT - SHELL_METER_NODE_COUNT - summary::MEMORY_DETAIL_NODE_COUNT;
+// The memory detail (PX-054) is numbered right after the meter layout
+// controls, 133 to 138, below the action panels' range.
+const _: () = assert!(
+    summary::MEMORY_DETAIL.get() == METERS_STATUS.get() + 1
+        && summary::MEMORY_DETAIL_HUGE_PAGES.get() < actions::PANEL_RANGE_START
+);
 /// The shell's meter nodes (PX-070), 104 to 132: the row of groups, the two
 /// group columns and the hidden meters' container of the summary, and the
 /// meter layout controls.
 pub const SHELL_METER_NODE_COUNT: usize = 4 + METER_CONTROLS_NODE_COUNT;
 /// Every shell node ID, in ascending order (PX-070): 1 to
 /// [`SHELL_CONTIGUOUS_NODE_COUNT`], then [`summary::METER_GROUPS`] to
-/// [`METERS_STATUS`].
+/// [`METERS_STATUS`], then the memory detail's (PX-054), which follow them
+/// without a gap, to [`summary::MEMORY_DETAIL_HUGE_PAGES`].
 pub fn shell_node_ids() -> impl Iterator<Item = NodeId> {
     (1..=SHELL_CONTIGUOUS_NODE_COUNT as u64)
-        .chain(summary::METER_GROUPS.get()..=METERS_STATUS.get())
+        .chain(summary::METER_GROUPS.get()..=summary::MEMORY_DETAIL_HUGE_PAGES.get())
         .map(NodeId::new)
 }
 pub const VIEW_LABEL: &str = "Show process tree";
@@ -477,10 +487,12 @@ pub const STATUS_TEXT: &str = "Read-only · Process collection not started";
 /// the inspector (PX-013, PX-014), the six sampling controls (PX-015) and the
 /// three follow controls (PX-017), the view switch and tree (PX-018), the
 /// four thread controls (PX-019) and the five tag controls (PX-020), and the
-/// meter layout controls (PX-070). Rows are model items, never nodes. The
-/// summary's count is the default meter layout's, which shows every meter.
+/// meter layout controls (PX-070), and the six of the memory detail
+/// (PX-054). Rows are model items, never nodes. The summary's count is the
+/// default meter layout's, which shows every meter.
 pub const SHELL_NODE_COUNT: usize = 5
     + summary::NODE_COUNT
+    + summary::MEMORY_DETAIL_NODE_COUNT
     + METER_CONTROLS_NODE_COUNT
     + SAMPLING_NODE_COUNT
     + FILTER_NODE_COUNT
@@ -1249,11 +1261,14 @@ pub(crate) fn initialize_rows(
         ui.set(STATUS, READ_ONLY, true)?;
         // The system summary, between the status line and the filter controls:
         // standard Text and Progress nodes only (PX-007), in the default
-        // meter layout (PX-070), and the meter layout controls under it.
-        // `summary` is already that layout's properties.
+        // meter layout (PX-070), then the memory detail's Column of Text
+        // lines (PX-054), and the meter layout controls under them.
+        // `summary` is already that layout's properties, the detail's
+        // lines among them.
         let meter_layout = meters::MeterLayout::default();
         for operation in meters::create_operations(&meter_layout, summary)
             .into_iter()
+            .chain(summary::memory_detail_create_operations(summary))
             .chain(meters::create_control_operations(
                 &meter_layout,
                 sort_enabled,
@@ -1830,8 +1845,9 @@ mod tests {
             // PX-070: the summary's row of meter groups, two group columns
             // and hidden meters' container, and the meter layout controls'
             // row, twenty-three buttons and status.
-            assert_eq!(store.node_count(), 111);
-            assert_eq!(SHELL_NODE_COUNT, 111);
+            // PX-054: the memory detail's column and its five lines.
+            assert_eq!(store.node_count(), 117);
+            assert_eq!(SHELL_NODE_COUNT, 117);
             assert_eq!(shell_node_ids().count(), SHELL_NODE_COUNT);
             assert!(shell_node_ids().all(|id| store.get_node(id).is_some()));
             // A shell that samples nothing has nothing to tag, and says so
@@ -1945,6 +1961,7 @@ mod tests {
                         HEADING,
                         STATUS,
                         summary::SUMMARY,
+                        summary::MEMORY_DETAIL,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,
@@ -1963,6 +1980,25 @@ mod tests {
                     .as_slice()
                 )
             );
+            // PX-054: the memory detail is a Column of five Text lines, each
+            // saying that nothing was sampled, and nothing else.
+            assert_eq!(
+                store.children_of(summary::MEMORY_DETAIL),
+                Some(summary::MEMORY_DETAIL_LINES.as_slice())
+            );
+            assert_eq!(
+                store.get_node(summary::MEMORY_DETAIL).unwrap().node_type,
+                TypeRef::COLUMN
+            );
+            for line in summary::MEMORY_DETAIL_LINES {
+                let node = store.get_node(line).unwrap();
+                assert_eq!(node.node_type, TypeRef::TEXT);
+                let Some(Value::String(text)) = node.get_property(TEXT) else {
+                    panic!("memory detail line {line:?} carries no text")
+                };
+                assert!(text.ends_with(": Not sampled"), "{text}");
+                assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
+            }
             assert_eq!(
                 store.children_of(FILTER_ROW),
                 Some([FILTER_INPUT, FILTER_STATUS].as_slice())
@@ -2308,6 +2344,7 @@ mod tests {
                         HEADING,
                         STATUS,
                         summary::SUMMARY,
+                        summary::MEMORY_DETAIL,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,

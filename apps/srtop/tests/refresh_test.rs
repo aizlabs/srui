@@ -118,6 +118,8 @@ fn assert_shell_intact(session: &Session) {
                     HEADING,
                     STATUS,
                     SUMMARY,
+                    // PX-054: the memory detail, under the summary.
+                    srui_process_explorer::summary::MEMORY_DETAIL,
                     srui_process_explorer::METER_CONTROLS_ROW,
                     SAMPLING_ROW,
                     FILTER_ROW,

@@ -303,6 +303,149 @@ pub const SWAP_USED: MetricDefinition = MetricDefinition {
                      is unavailable.",
 };
 
+/// The host's usable RAM (PX-054): the total every memory share is of.
+pub const MEMORY_TOTAL: MetricDefinition = MetricDefinition {
+    id: "system.memory_total",
+    label: "Host memory",
+    unit: "bytes",
+    source: "Linux /proc/meminfo MemTotal, in kB of 1024 bytes, read through the scanned root \
+             (K1)",
+    interpretation: "Total usable RAM of the host whose kernel wrote the file: physical RAM \
+                     less what the kernel reserved for itself at boot. It is the host's, not a \
+                     container's: a cgroup memory limit is a separate limit and is neither \
+                     applied to this figure nor shown beside it. A MemTotal of 0 is \
+                     unavailable, never a total to divide by.",
+};
+
+/// What the kernel estimates new applications can use (PX-054).
+pub const MEMORY_AVAILABLE: MetricDefinition = MetricDefinition {
+    id: "system.memory_available",
+    label: "available",
+    unit: "bytes",
+    source: "Linux /proc/meminfo MemAvailable, in kB of 1024 bytes, read through the scanned \
+             root (K1)",
+    interpretation: "The kernel's estimate of the memory available for starting new \
+                     applications without swapping, calculated from MemFree, SReclaimable, \
+                     the file LRU lists and the low watermarks. It is not free memory, and it \
+                     overlaps free, cache and reclaimable slab, so it is never listed among \
+                     the kinds of memory and never added to them; used is MemTotal - \
+                     MemAvailable, so used and available add up to the total and to nothing \
+                     else. A kernel that does not write the field has no available figure: \
+                     free memory is never substituted for it.",
+};
+
+/// Memory in no use at all (PX-054).
+pub const MEMORY_FREE: MetricDefinition = MetricDefinition {
+    id: "system.memory_free",
+    label: "free",
+    unit: "bytes",
+    source: "Linux /proc/meminfo MemFree, in kB of 1024 bytes, read through the scanned root \
+             (K1)",
+    interpretation: "RAM in no use at all: one kind in the partition of MemTotal. It is not \
+                     the memory an application can get: that is the available estimate, which \
+                     may be larger or smaller.",
+};
+
+/// Raw block-device pages (PX-054).
+pub const MEMORY_BUFFERS: MetricDefinition = MetricDefinition {
+    id: "system.memory_buffers",
+    label: "buffers",
+    unit: "bytes",
+    source: "Linux /proc/meminfo Buffers, in kB of 1024 bytes, read through the scanned root \
+             (K1)",
+    interpretation: "Temporary storage for raw disk blocks: one kind in the partition of \
+                     MemTotal, counted apart from the file cache, which does not include it.",
+};
+
+/// The page cache of files (PX-054).
+pub const MEMORY_FILE_CACHE: MetricDefinition = MetricDefinition {
+    id: "system.memory_file_cache",
+    label: "file cache",
+    unit: "bytes",
+    source: "Linux /proc/meminfo Cached less Shmem, in kB of 1024 bytes, read through the \
+             scanned root (K1)",
+    interpretation: "Cached is the page cache, which includes tmpfs and shared memory (Shmem) \
+                     and excludes the swap cache. Shmem is taken out before it is shown as \
+                     its own kind, so no byte is in both; on a kernel that does not write \
+                     Shmem the kind is Cached whole and is named cache with shared memory. A \
+                     Shmem above Cached is unavailable, never a cache clamped to zero.",
+};
+
+/// Shared memory and tmpfs (PX-054).
+pub const MEMORY_SHARED: MetricDefinition = MetricDefinition {
+    id: "system.memory_shared",
+    label: "shared",
+    unit: "bytes",
+    source: "Linux /proc/meminfo Shmem, in kB of 1024 bytes, read through the scanned root \
+             (K1)",
+    interpretation: "Memory used by shared memory and tmpfs: a part of Cached that is shown as \
+                     its own kind and removed from the file cache, so it is counted once. A \
+                     kernel that does not write the field has no shared figure, and those \
+                     bytes stay inside the cache.",
+};
+
+/// The part of the kernel's slab it can reclaim (PX-054).
+pub const MEMORY_RECLAIMABLE_SLAB: MetricDefinition = MetricDefinition {
+    id: "system.memory_reclaimable_slab",
+    label: "reclaimable kernel slab",
+    unit: "bytes",
+    source: "Linux /proc/meminfo SReclaimable, in kB of 1024 bytes, read through the scanned \
+             root (K1)",
+    interpretation: "The part of the kernel's slab caches that might be reclaimed: one kind \
+                     in the partition of MemTotal. A kernel that does not write the field has \
+                     no such figure, and those bytes stay inside processes and kernel.",
+};
+
+/// Everything that is none of the other kinds (PX-054).
+pub const MEMORY_PROCESSES_AND_KERNEL: MetricDefinition = MetricDefinition {
+    id: "system.memory_processes_and_kernel",
+    label: "processes and kernel",
+    unit: "bytes",
+    source: "Linux /proc/meminfo MemTotal - MemFree - Buffers - Cached - SReclaimable, in kB \
+             of 1024 bytes, read through the scanned root (K1; the partition htop 3.5.3 and \
+             procps free use, H4)",
+    interpretation: "The remainder of the partition: anonymous memory, the kernel's own \
+                     allocations, the swap cache and the huge-page pools, in use or not. \
+                     Computed last, so the kinds add up to MemTotal exactly. It is not the \
+                     summary's used figure, which is MemTotal - MemAvailable. The fields of \
+                     meminfo are not one atomic snapshot: where they add up to more than \
+                     MemTotal the partition is unavailable, never clamped.",
+};
+
+/// Pages in memory that still hold their swap space (PX-054).
+pub const SWAP_CACHED: MetricDefinition = MetricDefinition {
+    id: "system.swap_cached",
+    label: "swap cache",
+    unit: "bytes",
+    source: "Linux /proc/meminfo SwapCached, in kB of 1024 bytes, read through the scanned \
+             root (K1)",
+    interpretation: "Memory that was swapped out, is swapped back in and still also is in \
+                     the swap space. It is counted in memory, under processes and kernel, and \
+                     in used swap (SwapTotal - SwapFree) at once, so it is added to neither \
+                     and taken from neither. A host with no swap space states none.",
+};
+
+/// The host's persistent huge-page pools (PX-054).
+pub const HUGE_PAGES: MetricDefinition = MetricDefinition {
+    id: "system.huge_pages",
+    label: "Huge pages",
+    unit: "bytes",
+    source: "Linux /sys/kernel/mm/hugepages/hugepages-<size>kB/nr_hugepages, free_hugepages, \
+             resv_hugepages and surplus_hugepages, one directory per page size the kernel \
+             supports; where that directory does not exist, the default-size pool of \
+             /proc/meminfo HugePages_Total, HugePages_Free, HugePages_Rsvd, HugePages_Surp \
+             and Hugepagesize (Linux Documentation/admin-guide/mm/hugetlbpage.rst; H4)",
+    interpretation: "Per page size: the pages in the pool, the free ones, the free ones \
+                     already reserved for a mapping, and the surplus ones above the \
+                     configured pool; in use is pool minus free, and a pool's memory is its \
+                     pages times its page size, said to be too large rather than wrapped \
+                     where that product passes 64 bits. Pool memory is inside MemTotal and \
+                     inside processes and kernel whether a page is in use or free, and is \
+                     never in free or available memory. A size with no page reads none \
+                     allocated and a kernel with no pool unsupported: states, not failures. \
+                     Transparent huge pages are not pool pages and are not counted here.",
+};
+
 /// Time since the host booted (PX-007).
 pub const UPTIME: MetricDefinition = MetricDefinition {
     id: "system.uptime",

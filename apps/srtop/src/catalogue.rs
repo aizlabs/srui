@@ -131,7 +131,10 @@ impl Unit {
             (self, raw),
             (Self::ProcessId, UnsignedInteger)
                 | (Self::Text, String)
-                | (Self::Bytes, UnsignedInteger | UsedOfTotalRecord)
+                | (
+                    Self::Bytes,
+                    UnsignedInteger | UsedOfTotalRecord | HugePagePoolsRecord
+                )
                 | (Self::TenthsOfOneCpu, CpuTicksRecord)
                 | (Self::TenthsOfAllCpus, SystemTicksRecord)
                 | (Self::Seconds, UnsignedInteger)
@@ -159,6 +162,9 @@ pub enum RawType {
     LoadAveragesRecord,
     /// [`crate::source::SnapshotTime`].
     WallClock,
+    /// [`crate::source::HugePages`]: per page size, the pages in the pool and
+    /// the free, reserved and surplus ones (PX-054).
+    HugePagePoolsRecord,
 }
 
 /// The interface a field is read from. The definition's `source` text states
@@ -179,6 +185,9 @@ pub enum Origin {
     ProcUptime,
     /// `/proc/loadavg`.
     ProcLoadavg,
+    /// `/sys/kernel/mm/hugepages`, one directory per page size, or the
+    /// default-size pool of `/proc/meminfo` where it does not exist (PX-054).
+    SysHugepages,
     /// The collecting server's own wall clock.
     ServerClock,
     /// A deterministic test source; never an OS claim.
@@ -227,6 +236,9 @@ pub enum Formatter {
     /// [`metric::format_iec_bytes`] of an unsigned integer collected on demand;
     /// the same text as [`Self::IecBytes`].
     OnDemandBytes,
+    /// Per page size, the page counts and the pool's bytes, as
+    /// [`crate::hostmem`] words them (PX-054).
+    HugePagePools,
 }
 
 impl Formatter {
@@ -243,6 +255,7 @@ impl Formatter {
             Self::LoadAverages => (Unit::HundredthsOfTask, RawType::LoadAveragesRecord),
             Self::UtcTime => (Unit::UnixSeconds, RawType::WallClock),
             Self::Count => (Unit::Processes, RawType::UnsignedInteger),
+            Self::HugePagePools => (Unit::Bytes, RawType::HugePagePoolsRecord),
         }
     }
 }
@@ -571,10 +584,23 @@ const fn system_field(
     }
 }
 
+/// A host memory figure of the memory detail (PX-054): bytes read from
+/// `meminfo` with every sample.
+const fn memory_field(definition: MetricDefinition) -> MetricSpec {
+    system_field(
+        definition,
+        Unit::Bytes,
+        RawType::UnsignedInteger,
+        Origin::ProcMeminfo,
+        Formatter::IecBytes,
+    )
+}
+
 /// Every field srtop publishes today, each cheap and collected with every
-/// sample: the four process columns (PX-002, PX-005, PX-006) and the seven
-/// system-summary figures (PX-007). No new metric family is added here.
-pub const BUILTIN: [MetricSpec; 11] = [
+/// sample: the four process columns (PX-002, PX-005, PX-006), the seven
+/// system-summary figures (PX-007) and the ten of the host memory detail
+/// (PX-054), which are appended so that no earlier entry moves.
+pub const BUILTIN: [MetricSpec; 21] = [
     process_field(
         metric::PROCESS_ID,
         Unit::ProcessId,
@@ -659,6 +685,22 @@ pub const BUILTIN: [MetricSpec; 11] = [
         RawType::WallClock,
         Origin::ServerClock,
         Formatter::UtcTime,
+    ),
+    memory_field(metric::MEMORY_TOTAL),
+    memory_field(metric::MEMORY_AVAILABLE),
+    memory_field(metric::MEMORY_FREE),
+    memory_field(metric::MEMORY_BUFFERS),
+    memory_field(metric::MEMORY_FILE_CACHE),
+    memory_field(metric::MEMORY_SHARED),
+    memory_field(metric::MEMORY_RECLAIMABLE_SLAB),
+    memory_field(metric::MEMORY_PROCESSES_AND_KERNEL),
+    memory_field(metric::SWAP_CACHED),
+    system_field(
+        metric::HUGE_PAGES,
+        Unit::Bytes,
+        RawType::HugePagePoolsRecord,
+        Origin::SysHugepages,
+        Formatter::HugePagePools,
     ),
 ];
 
@@ -1046,6 +1088,17 @@ mod tests {
                 "system.load_average",
                 "system.process_count",
                 "system.sample_time",
+                // PX-054: the host memory detail.
+                "system.memory_total",
+                "system.memory_available",
+                "system.memory_free",
+                "system.memory_buffers",
+                "system.memory_file_cache",
+                "system.memory_shared",
+                "system.memory_reclaimable_slab",
+                "system.memory_processes_and_kernel",
+                "system.swap_cached",
+                "system.huge_pages",
             ]
         );
         // Every field srtop publishes today is cheap and sampled every time;
@@ -1064,7 +1117,7 @@ mod tests {
             .map(|field| field.spec().key())
             .collect();
         assert_eq!(process, columns, "every cheap process field is a column");
-        assert_eq!(catalogue.every_sample(Scope::System).count(), 7);
+        assert_eq!(catalogue.every_sample(Scope::System).count(), 17);
         assert_eq!(catalogue.get(MetricKey::new("process.unknown")), None);
     }
 

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-054",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Detailed host memory for srtop (B25): memory by kind (used, available, free, buffers, file cache, shared, reclaimable slab, processes and kernel), swap detail with the swap cache, and the persistent huge-page pools of every supported size, read from the same meminfo read as the PX-007 summary and from the kernel's sysfs pool directory, accounted for in one server-side module and published as five standard Text lines in a Column under the summary; host figures only, a cgroup limit is named as separate and is not read; no metrics-profile gauge or graph, no protocol, registry, SDK, client or dependency change; disk (PX-055), network (PX-056) and the dashboard (PX-073-G01) out of scope",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "H4": "https://raw.githubusercontent.com/htop-dev/htop/3.5.3/linux/Platform.c",
+      "K1": "https://docs.kernel.org/filesystems/proc.html",
+      "K2": "https://docs.kernel.org/admin-guide/mm/hugetlbpage.html"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX054-001",
+      "feature": "MemTotal is split into kinds that share no byte and add up to it exactly in bytes: processes and kernel (the remainder MemTotal - MemFree - Buffers - Cached - SReclaimable, computed last), shared (Shmem), buffers, file cache (Cached - Shmem), reclaimable kernel slab and free; available is never a kind and used is MemTotal - MemAvailable, so used and available add up to the total; parts above MemTotal, Shmem above Cached, MemAvailable above MemTotal or a MemTotal of 0 make the line unavailable in the warning role, never a clamped figure and never a division by zero",
+      "scope": "PX-054/apps/srtop src/hostmem.rs partition, headline, Inconsistency; hostmem unit tests over 20,000 generated layouts and fixed edge layouts; tests/hostmemory_test.rs recorded and constructed hosts",
+      "source_refs": [
+        "D1",
+        "H4",
+        "K1"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX054-002",
+      "feature": "Absent is never zero: MemAvailable, Shmem, SReclaimable and SwapCached are optional and an absent line is said to be not reported, its bytes staying inside the kind that contains them; a present but malformed meminfo line, an unreadable or non-numeric pool counter, an unlistable pool directory and a denied file each make their line say why in the warning role with no digit; a failed scan keeps every line of the last successful sample and only the shared freshness line says the collector failed",
+      "scope": "PX-054/apps/srtop src/procfs.rs parse_memory_detail, meminfo_optional, read_huge_page_pools; procfs memory_detail_tests; tests/hostmemory_test.rs each_pool_size_is_read_from_its_own_directory_and_a_bad_counter_is_never_zero, a_failed_scan_keeps_the_last_sample_and_never_publishes_its_own_figures",
+      "source_refs": [
+        "D1",
+        "K1"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX054-003",
+      "feature": "Swap detail states total, used (total - free), free and the swap cache, named as counted in memory and in used swap so added to neither; no swap is the state 'none configured' with no share; SwapFree above SwapTotal is unavailable",
+      "scope": "PX-054/apps/srtop src/hostmem.rs swap, swap_line; hostmem unit tests",
+      "source_refs": [
+        "K1"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX054-004",
+      "feature": "Huge pages: one pool per page size from /sys/kernel/mm/hugepages/hugepages-<size>kB (pages, in use, free, reserved, surplus, pool bytes) or, without that directory, the default-size pool of meminfo labelled as the only size listed; no pool is 'Unsupported' and pools of no page are 'none allocated', both states; a pool product past 64 bits is said to be too large, a zero page size, a repeated size or free above pages is unavailable; at most 8 sizes read and 64 entries listed, sizes past the bound counted, a long line keeps whole clauses and counts the rest",
+      "scope": "PX-054/apps/srtop src/procfs.rs read_huge_page_pools, parse_meminfo_huge_pages; src/source.rs HugePages, MAX_HUGE_PAGE_SIZES; src/hostmem.rs huge_page_use, huge_pages_line, fitted; tests/hostmemory_test.rs the_pool_listing_is_bounded_and_says_what_it_left_out",
+      "source_refs": [
+        "K1",
+        "K2"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX054-005",
+      "feature": "The detail is published as a Column labelled Memory detail of five standard Text lines (scope, totals, kinds, swap, huge pages) under the summary, created once with the shell and afterwards changed by scalar SET_PROPERTY only on the lines that changed; no meter layout hides, moves or freezes it; the scope line states that the figures are the whole host's and that a container or cgroup limit is separate, neither applied nor shown; labels distinguish available from free; ten catalogue entries system.memory_* , system.swap_cached and system.huge_pages",
+      "scope": "PX-054/apps/srtop src/summary.rs MEMORY_DETAIL nodes 133-138, memory_detail_create_operations; src/meters.rs sampled_nodes; src/catalogue.rs BUILTIN; src/refresh.rs MEMORY_DETAIL_RESERVE_BYTES; tests/hostmemory_test.rs the_detail_is_standard_text_and_a_refresh_sets_only_the_lines_that_changed, no_meter_layout_hides_moves_or_freezes_the_detail",
+      "source_refs": [
+        "D1",
+        "D2"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX054-006",
+      "feature": "On a real Linux kernel the live source's memory detail and pools equal the kernel's own /proc/meminfo and /sys/kernel/mm/hugepages around one scan, satisfy the partition, and publish every line through a session",
+      "scope": "PX-054/apps/srtop tests/hostmemory_test.rs live::the_live_memory_detail_agrees_with_the_kernels_own_files on Linux 6.10.14-linuxkit aarch64",
+      "source_refs": [
+        "K1",
+        "K2"
+      ],
+      "owner": "PX-054",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-054.md"
+      ]
+    }
+  ]
+}

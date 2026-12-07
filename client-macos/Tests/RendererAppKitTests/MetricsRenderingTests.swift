@@ -88,6 +88,7 @@ private func appendCPU(offset: UInt64, value: Double, row: UInt64, time: String)
     ]
 }
 
+@MainActor
 private func descendants(of view: NSView) -> [NSView] {
     view.subviews + view.subviews.flatMap(descendants(of:))
 }

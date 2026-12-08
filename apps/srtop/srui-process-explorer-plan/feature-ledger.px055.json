@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-055",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Host and per-device disk activity for srtop: bounded reads of /proc/diskstats and each block device's /sys/class/block entry, per-device transfer and activity rates with explicit rate baselines, a documented host total that adds once each disk with hardware behind it and nothing beneath it, and a standard read-only Table over its own model (virtualized by the generic client) with three standard Text lines in a Column under the memory detail; no metrics-profile gauge or graph, no protocol, registry, SDK, client or dependency change; per-process I/O, network (PX-056) and the dashboard (PX-073-G01) out of scope",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "H4": "https://raw.githubusercontent.com/htop-dev/htop/3.5.3/linux/Platform.c",
+      "K3": "https://raw.githubusercontent.com/torvalds/linux/master/Documentation/admin-guide/iostats.rst",
+      "K4": "https://raw.githubusercontent.com/torvalds/linux/master/Documentation/ABI/stable/sysfs-block"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX055-001",
+      "feature": "The host disk total adds once each whole disk with hardware behind it (a device link) and nothing listed beneath it, decided from sysfs and never from a name (verification round 2: and whose queue accounts its I/O and whose device is not on a network block bus such as rbd; an NVMe multipath head accounting no I/O, Linux 5.15-6.1, is replaced by its hidden paths, found through the subsystem's controller links and nsid): partitions, device-mapper and LVM, md RAID and other stacked devices, loop devices, zram and RAM disks, hidden NVMe multipath paths, disks with no medium and virtual disks with no device link (ZFS volumes, network and userspace block devices, which may sit on added disks) are listed and not added, each with its reason; devices past the read bound or of unknown stacking make the total unavailable, a counted disk warming up makes it warm up, and a sum past 64 bits is refused, so the total never covers part of the host",
+      "scope": "PX-055/apps/srtop src/diskio.rs counted, total, add; src/procfs.rs read_disk_topology; diskio unit tests over 20,000 generated stacks; tests/disks_test.rs partitions_and_stacked_devices_are_listed_and_only_bottom_disks_are_added, unavailable_denied_and_unknown_figures_are_words_and_the_total_is_never_partial; verification rounds 2 and 3: src/procfs.rs resolve_multipath (each head's parent directory listed once per sample, MultipathCost), read_iostats (a partition takes its disk's); tests/disks_multipath_test.rs",
+      "source_refs": [
+        "D1",
+        "H4",
+        "K3",
+        "K4"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX055-002",
+      "feature": "A rate is the difference of two reads of the same device over the monotonic interval between them; the first read, a hot-plugged device, a device back after removal, the same name under another major:minor or disk sequence number, any counter that went back and an interval of zero each start a new baseline that reads Warming up with its reason, never a zero or wrapped rate; a failed or malformed read of diskstats discards every baseline",
+      "scope": "PX-055/apps/srtop src/diskio.rs rates_since, rate, interval; src/procfs.rs disk_activity; tests/disks_test.rs hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire",
+      "source_refs": [
+        "D1",
+        "K3",
+        "K4"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX055-003",
+      "feature": "Every transfer and activity field diskstats writes is exposed per device (read and written bytes per second, reads and writes per second, busy share never clamped, I/Os in flight, discarded bytes per second, flushes per second, read and written totals) with kind, host-total status, rate baseline and identity (major:minor, diskseq, WWID or device-mapper UUID); a field the kernel does not write is Not reported, a partition's flushes Not tracked, unreadable or denied figures are words in the warning role and values past 64 bits are Too large, never zero; every field is a catalogued metric",
+      "scope": "PX-055/apps/srtop src/diskio.rs cells, describe; src/procfs.rs parse_diskstats, parse_diskstats_line; src/metric.rs and src/catalogue.rs disk.* and system.disk_* entries; tests/disks_test.rs every_kernel_field_set_is_read_exactly_and_an_absent_field_is_not_zero",
+      "source_refs": [
+        "D1",
+        "K3"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX055-004",
+      "feature": "Large device sets are a standard read-only Table over its own dense model, which the generic client virtualizes; reads are bounded (2.06 MiB of diskstats, which always holds 1,024 lines of the longest accepted length, 1024 devices, bounded sysfs attributes and slaves listings) with the rest counted, and the section is charged a fixed 128 KiB of every catch-up snapshot: rows are listed as a prefix while their stable charges fit and the rest are counted, so the process rows that fit never depend on the device count and a changing rate never changes which rows fit",
+      "scope": "PX-055/apps/srtop src/disks.rs target, listed_prefix, row_charge, DISKS_RESERVE_BYTES; src/refresh.rs bound_to_publishable_collection; disks unit tests the_widest_section_fits_its_reserve, a_large_device_set_is_listed_up_to_its_share_and_the_rest_are_counted; tests/disks_test.rs devices_past_the_read_bound_are_counted_and_the_total_is_not_partial",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX055-005",
+      "feature": "On the wire the section changes only by model inserts, deletes and updates on its model and scalar SET_PROPERTY of its lines; an unchanged sample publishes nothing; a staying device keeps its item ID wherever it moves and a recreated device is a new row; a failed scan keeps the section and a paused view publishes none",
+      "scope": "PX-055/apps/srtop src/disks.rs DiskView plan, publish; src/refresh.rs apply, publish_disks; disks unit tests generated_device_sets_converge_and_keep_identities; tests/disks_test.rs hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX055-006",
+      "feature": "On a real Linux kernel, bounded and fsync'd temporary-file activity by an unprivileged user moves the counted disks' write counters by at least its size and yields a measured host total; every device the kernel lists is read with its sysfs stacking; no test writes a device",
+      "scope": "PX-055/apps/srtop tests/disks_test.rs live::bounded_temporary_file_activity_moves_the_live_counters",
+      "source_refs": [
+        "K3",
+        "K4"
+      ],
+      "owner": "PX-055",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-055.md"
+      ]
+    }
+  ]
+}

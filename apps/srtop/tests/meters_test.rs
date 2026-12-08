@@ -121,6 +121,7 @@ fn system(step: u64, cpus: Option<u32>) -> SystemSample {
         }),
         // The memory detail (PX-054) is not a meter; this source states none.
         memory_detail: Err(FigureGap::NotProvided.into()),
+        disks: Err(FigureGap::NotProvided.into()),
         huge_pages: Err(FigureGap::NotProvided),
     }
 }
@@ -501,7 +502,7 @@ fn unavailable_and_stale_figures_never_become_zero_in_any_presentation() {
     for system in states {
         for text_only in [false, true] {
             let session = Session::mint();
-            let mut source = Fixed(system);
+            let mut source = Fixed(system.clone());
             let (mut view, _) = start_from_source(&session, &mut source).unwrap();
             if text_only {
                 let mut layout = view.meter_layout().clone();
@@ -570,7 +571,7 @@ impl ProcessSource for Fixed {
 
     fn snapshot(&mut self) -> ProcessSnapshot {
         let mut snapshot = Moving::new(3, None).snapshot();
-        snapshot.system = self.0;
+        snapshot.system = self.0.clone();
         snapshot
     }
 }

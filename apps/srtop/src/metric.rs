@@ -446,6 +446,238 @@ pub const HUGE_PAGES: MetricDefinition = MetricDefinition {
                      Transparent huge pages are not pool pages and are not counted here.",
 };
 
+/// Where every disk figure comes from (PX-055).
+const DISKSTATS: &str = "Linux /proc/diskstats, read through the scanned root, one line per \
+                         block device (Documentation/admin-guide/iostats.rst)";
+
+/// A block device's kernel name (PX-055).
+pub const DISK_DEVICE: MetricDefinition = MetricDefinition {
+    id: "disk.device",
+    label: "Device",
+    unit: "text",
+    source: "Linux /proc/diskstats field 3, the kernel's name for the device",
+    interpretation: "The name the kernel lists the device under, printable ASCII; a line with \
+                     any other name refuses the read. A name is not an identity: the same name \
+                     under another major:minor or disk sequence number is a new device.",
+};
+
+/// What a block device is and what is beneath it (PX-055).
+pub const DISK_KIND: MetricDefinition = MetricDefinition {
+    id: "disk.kind",
+    label: "Kind",
+    unit: "text",
+    source: "Linux /sys/class/block/<name>: partition, dm/, dm/name, md/, loop/ (or major 7), \
+             comp_algorithm (zram), major 1 (RAM disk), slaves/, hidden, size, nsid, \
+             queue/iostats, the device link and its subsystem (bus)",
+    interpretation: "Disk, partition of its disk, device-mapper, md RAID, loop, zram, RAM disk, \
+                     other stacked device, NVMe multipath path of its head (found through the \
+                     subsystem's controller links and nsid), NVMe multipath head accounting \
+                     no I/O, network block device (on the rbd bus), disk with no medium \
+                     (size 0) or virtual disk (no device link: a ZFS volume, a network or \
+                     userspace block device), and the devices directly beneath it. Read from \
+                     sysfs and never guessed from the name; an entry that cannot be read is \
+                     unknown.",
+};
+
+/// Whether a block device is in the host total (PX-055).
+pub const DISK_COUNTED: MetricDefinition = MetricDefinition {
+    id: "disk.counted",
+    label: "In host total",
+    unit: "text",
+    source: "The device's kind (disk.kind)",
+    interpretation: "Added for a whole disk with a local device behind it (a device link not \
+                     on a network block bus), nothing listed beneath it and a queue that \
+                     accounts its I/O, and for the hidden paths of an NVMe multipath head that \
+                     accounts none (every NVMe head before Linux 6.2, and any whose \
+                     queue/iostats is turned off); not added, with the reason, for a \
+                     partition (counted on its disk), a stacked device (counted on the devices \
+                     beneath it), a loop device (counted where its backing file is stored), \
+                     zram or a RAM disk (memory), a multipath path whose head accounts I/O \
+                     (counted as its head), a multipath head that accounts none (its paths \
+                     are added), a network block device such as Ceph RBD and a virtual disk \
+                     (either may sit on disks of this host), and a disk with no medium (size \
+                     0); unknown where the stacking could not be read, a path no head claims, \
+                     or a disk whose queue accounts no I/O.",
+};
+
+/// Bytes read per second (PX-055).
+pub const DISK_READ_RATE: MetricDefinition = MetricDefinition {
+    id: "disk.read_rate",
+    label: "Read/s",
+    unit: "bytes per second",
+    source: DISKSTATS,
+    interpretation: "Field 3 (sectors read, 512 bytes each) of two consecutive reads of the \
+                     same device, over the monotonic time between them. A first read, a new or \
+                     recreated device, a counter that went back and an interval of zero start \
+                     a new baseline and read Warming up, never zero. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
+};
+
+/// Bytes written per second (PX-055).
+pub const DISK_WRITE_RATE: MetricDefinition = MetricDefinition {
+    id: "disk.write_rate",
+    label: "Written/s",
+    unit: "bytes per second",
+    source: DISKSTATS,
+    interpretation: "Field 7 (sectors written, 512 bytes each) between two reads, as for the \
+                     read rate.",
+};
+
+/// Reads completed per second (PX-055).
+pub const DISK_READ_OPERATIONS: MetricDefinition = MetricDefinition {
+    id: "disk.read_operations",
+    label: "Reads/s",
+    unit: "operations per second",
+    source: DISKSTATS,
+    interpretation: "Field 1 (reads completed) between two reads, to a tenth, as for the read \
+                     rate.",
+};
+
+/// Writes completed per second (PX-055).
+pub const DISK_WRITE_OPERATIONS: MetricDefinition = MetricDefinition {
+    id: "disk.write_operations",
+    label: "Writes/s",
+    unit: "operations per second",
+    source: DISKSTATS,
+    interpretation: "Field 5 (writes completed) between two reads, to a tenth, as for the read \
+                     rate.",
+};
+
+/// The share of the interval with I/O in progress (PX-055).
+pub const DISK_BUSY: MetricDefinition = MetricDefinition {
+    id: "disk.busy",
+    label: "Busy",
+    unit: "tenths of a percent of the interval",
+    source: DISKSTATS,
+    interpretation: "Field 10 (milliseconds during which I/O was in progress) between two \
+                     reads, as a share of the interval. The kernel counts it in jiffies, so a \
+                     device busy throughout can read slightly above 100%; it is never clamped. \
+                     It is not a capacity: a device that serves requests in parallel can be \
+                     100% busy and far from saturated.",
+};
+
+/// I/Os in progress (PX-055).
+pub const DISK_IN_FLIGHT: MetricDefinition = MetricDefinition {
+    id: "disk.in_flight",
+    label: "In flight",
+    unit: "requests",
+    source: DISKSTATS,
+    interpretation: "Field 9: the I/Os in progress at the read. A level, not a counter, so it \
+                     needs no baseline. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
+};
+
+/// Bytes discarded per second (PX-055).
+pub const DISK_DISCARD_RATE: MetricDefinition = MetricDefinition {
+    id: "disk.discard_rate",
+    label: "Discarded/s",
+    unit: "bytes per second",
+    source: DISKSTATS,
+    interpretation: "Field 14 (sectors discarded, 512 bytes each) between two reads, as for the \
+                     read rate. A kernel before 4.18 does not write it: Not reported, never zero.",
+};
+
+/// Flush requests per second (PX-055).
+pub const DISK_FLUSH_OPERATIONS: MetricDefinition = MetricDefinition {
+    id: "disk.flush_operations",
+    label: "Flushes/s",
+    unit: "operations per second",
+    source: DISKSTATS,
+    interpretation: "Field 16 (flush requests completed) between two reads, to a tenth. A \
+                     kernel before 5.5 does not write it (Not reported), and the kernel does \
+                     not track it for partitions (Not tracked): never zero.",
+};
+
+/// Bytes read since the counters began (PX-055).
+pub const DISK_READ_TOTAL: MetricDefinition = MetricDefinition {
+    id: "disk.read_total",
+    label: "Read total",
+    unit: "bytes",
+    source: DISKSTATS,
+    interpretation: "Field 3 (sectors read, 512 bytes each) as read: everything since boot, \
+                     the device's attachment or its last counter reset, said to be too large \
+                     rather than wrapped where the bytes pass 64 bits. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
+};
+
+/// Bytes written since the counters began (PX-055).
+pub const DISK_WRITTEN_TOTAL: MetricDefinition = MetricDefinition {
+    id: "disk.written_total",
+    label: "Written total",
+    unit: "bytes",
+    source: DISKSTATS,
+    interpretation: "Field 7 (sectors written, 512 bytes each) as read, as for the read total, \
+                     Unaccounted on a queue that accounts no I/O included.",
+};
+
+/// What a device's rates are measured from (PX-055).
+pub const DISK_RATE_BASELINE: MetricDefinition = MetricDefinition {
+    id: "disk.rate_baseline",
+    label: "Rate baseline",
+    unit: "text",
+    source: "The device's previous read by the same collector (PX-055 baseline rules)",
+    interpretation: "Measured over the interval between two reads, or why this read is a new \
+                     baseline: the first read, a device that appeared, a device recreated \
+                     under its name, a counter that went back, or no time between the reads.",
+};
+
+/// How a block device is identified (PX-055).
+pub const DISK_IDENTITY: MetricDefinition = MetricDefinition {
+    id: "disk.identity",
+    label: "Identity",
+    unit: "text",
+    source: "Linux /proc/diskstats fields 1 and 2 (major:minor); /sys/class/block/<name>/diskseq, \
+             dm/uuid, wwid and device/wwid",
+    interpretation: "major:minor, the disk sequence number (a new one for every disk the kernel \
+                     creates, Linux 5.15+), and a device-mapper UUID or WWID where sysfs states \
+                     one. Only the UUID and WWID survive a reboot.",
+};
+
+/// Host disk total: bytes read per second (PX-055).
+pub const SYSTEM_DISK_READ_RATE: MetricDefinition = MetricDefinition {
+    id: "system.disk_read_rate",
+    label: "Host disk read",
+    unit: "bytes per second",
+    source: DISKSTATS,
+    interpretation: "The sum of disk.read_rate over the devices added to the host total (each \
+                     disk with hardware behind it and nothing beneath it, once). Unavailable where a device was \
+                     not read or its stacking is not known; warming up while any added disk \
+                     is. Physical I/O: a mirrored write counts once per mirror.",
+};
+
+/// Host disk total: bytes written per second (PX-055).
+pub const SYSTEM_DISK_WRITE_RATE: MetricDefinition = MetricDefinition {
+    id: "system.disk_write_rate",
+    label: "Host disk written",
+    unit: "bytes per second",
+    source: DISKSTATS,
+    interpretation: "The sum of disk.write_rate over the devices added to the host total, as \
+                     for the host read rate.",
+};
+
+/// Host disk total: reads per second (PX-055).
+pub const SYSTEM_DISK_READ_OPERATIONS: MetricDefinition = MetricDefinition {
+    id: "system.disk_read_operations",
+    label: "Host disk reads",
+    unit: "operations per second",
+    source: DISKSTATS,
+    interpretation: "The sum of disk.read_operations over the devices added to the host total, \
+                     as for the host read rate.",
+};
+
+/// Host disk total: writes per second (PX-055).
+pub const SYSTEM_DISK_WRITE_OPERATIONS: MetricDefinition = MetricDefinition {
+    id: "system.disk_write_operations",
+    label: "Host disk writes",
+    unit: "operations per second",
+    source: DISKSTATS,
+    interpretation: "The sum of disk.write_operations over the devices added to the host \
+                     total, as for the host read rate.",
+};
+
 /// Time since the host booted (PX-007).
 pub const UPTIME: MetricDefinition = MetricDefinition {
     id: "system.uptime",

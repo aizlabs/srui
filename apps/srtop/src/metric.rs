@@ -467,14 +467,16 @@ pub const DISK_KIND: MetricDefinition = MetricDefinition {
     label: "Kind",
     unit: "text",
     source: "Linux /sys/class/block/<name>: partition, dm/, dm/name, md/, loop/ (or major 7), \
-             comp_algorithm (zram), major 1 (RAM disk), slaves/, hidden, size and the device \
-             link",
+             comp_algorithm (zram), major 1 (RAM disk), slaves/, hidden, size, nsid, \
+             queue/iostats, the device link and its subsystem (bus)",
     interpretation: "Disk, partition of its disk, device-mapper, md RAID, loop, zram, RAM disk, \
-                     other stacked device, NVMe multipath path, disk with no medium (size \
-                     0) or virtual disk (no device link to hardware: a ZFS volume, a network \
-                     or userspace block device), and the devices directly \
-                     beneath it. Read from sysfs and never guessed from the name; an entry that \
-                     cannot be read is unknown.",
+                     other stacked device, NVMe multipath path of its head (found through the \
+                     subsystem's controller links and nsid), NVMe multipath head accounting \
+                     no I/O, network block device (on the rbd bus), disk with no medium \
+                     (size 0) or virtual disk (no device link: a ZFS volume, a network or \
+                     userspace block device), and the devices directly beneath it. Read from \
+                     sysfs and never guessed from the name; an entry that cannot be read is \
+                     unknown.",
 };
 
 /// Whether a block device is in the host total (PX-055).
@@ -483,15 +485,18 @@ pub const DISK_COUNTED: MetricDefinition = MetricDefinition {
     label: "In host total",
     unit: "text",
     source: "The device's kind (disk.kind)",
-    interpretation: "Added for a whole disk with hardware behind it (a device link) and \
-                     nothing listed beneath it; not added, with the \
-                     reason, for a partition (counted on its disk), a stacked device (counted \
-                     on the devices beneath it), a loop device (counted where its backing file \
-                     is stored), zram or a RAM disk (memory) and a multipath path (counted as \
-                     its device), a disk with no medium (size 0, which can do no I/O) and a \
-                     virtual disk with no hardware behind it (it may sit on other disks \
-                     without listing them, as a ZFS volume sits on its pool's disks); unknown \
-                     where the stacking could not be read.",
+    interpretation: "Added for a whole disk with a local device behind it (a device link not \
+                     on a network block bus), nothing listed beneath it and a queue that \
+                     accounts its I/O, and for the hidden paths of an NVMe multipath head that \
+                     accounts none (Linux 5.15 to 6.1); not added, with the reason, for a \
+                     partition (counted on its disk), a stacked device (counted on the devices \
+                     beneath it), a loop device (counted where its backing file is stored), \
+                     zram or a RAM disk (memory), a multipath path whose head accounts I/O \
+                     (counted as its head), a multipath head that accounts none (its paths \
+                     are added), a network block device such as Ceph RBD and a virtual disk \
+                     (either may sit on disks of this host), and a disk with no medium (size \
+                     0); unknown where the stacking could not be read, a path no head claims, \
+                     or a disk whose queue accounts no I/O.",
 };
 
 /// Bytes read per second (PX-055).

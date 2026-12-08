@@ -92,7 +92,7 @@ pub const DEVICE_COLUMNS: [MetricDefinition; 15] = [
 /// count at most twenty digits; the baseline at most
 /// [`diskio::baseline_text`]'s longest. `every_cell_fits_its_column`
 /// checks them at the extremes.
-pub const CELL_BYTES: [usize; 15] = [64, 160, 64, 12, 12, 24, 24, 24, 20, 12, 24, 12, 12, 56, 160];
+pub const CELL_BYTES: [usize; 15] = [64, 160, 96, 12, 12, 24, 24, 24, 20, 12, 24, 12, 12, 56, 160];
 
 /// The columns whose cells change only with the device itself (its name,
 /// kind, host-total status and identity): a row is charged these as they
@@ -920,6 +920,7 @@ mod tests {
                 lower_omitted: usize::MAX,
                 diskseq: Some(u64::MAX),
                 stable_id: Some(format!("wwid {}", "w".repeat(97))),
+                iostats: None,
             }),
             rate,
         }
@@ -1040,6 +1041,7 @@ mod tests {
                     lower_omitted: 0,
                     diskseq: Some(u64::from(index)),
                     stable_id: Some(format!("wwid {}", "w".repeat(96))),
+                    iostats: None,
                 }),
                 rate: DiskRate::Measured(DiskInterval {
                     elapsed: Duration::from_secs(1),
@@ -1201,6 +1203,47 @@ mod tests {
             wide - empty,
             view.rows().len()
         );
+    }
+
+    /// Every reason a device is or is not in the host total fits its column
+    /// whole, so no reason is ever cut.
+    #[test]
+    fn every_host_total_reason_fits_its_column() {
+        use crate::diskio::{counted, counted_text};
+        use crate::source::{DiskTopology, TopologyGap};
+        let kinds = [
+            DiskKind::Disk,
+            DiskKind::Partition { parent: "p".into() },
+            DiskKind::DeviceMapper { name: None },
+            DiskKind::Md,
+            DiskKind::Loop,
+            DiskKind::Zram,
+            DiskKind::RamDisk,
+            DiskKind::Stacked,
+            DiskKind::HiddenPath { head: None },
+            DiskKind::HiddenPath {
+                head: Some("h".into()),
+            },
+            DiskKind::MultipathPath { head: "h".into() },
+            DiskKind::MultipathHead,
+            DiskKind::NetworkBlock { bus: "rbd".into() },
+            DiskKind::NoMedium,
+            DiskKind::Virtual,
+        ];
+        for kind in kinds {
+            for iostats in [None, Some(true), Some(false)] {
+                let topology: Result<DiskTopology, TopologyGap> = Ok(DiskTopology {
+                    kind: kind.clone(),
+                    lower: Vec::new(),
+                    lower_omitted: 0,
+                    diskseq: None,
+                    stable_id: None,
+                    iostats,
+                });
+                let text = counted_text(&counted(&topology));
+                assert!(text.len() <= CELL_BYTES[2], "{kind:?}: {text}");
+            }
+        }
     }
 
     #[test]

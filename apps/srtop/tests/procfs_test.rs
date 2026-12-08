@@ -1233,8 +1233,24 @@ fn a_record_whose_stat_reads_but_whose_statm_is_missing_is_published_unread() {
     );
 }
 
+/// Every test of this binary that starts a process takes this first, so no
+/// two run at once (PX-055 verification round 2, G3). A live test that tags
+/// the test process and its descendants sees only its own workers then,
+/// never another test's workers ending beside them, and the tags status's
+/// three newest historical tags are this test's own. Poisoning is ignored:
+/// a failed test must not fail the others.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`ONE_AT_A_TIME`] for the rest of the calling test.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Makes a FIFO at `path` with the system's `mkfifo`, which `std` lacks.
 fn mkfifo(path: &std::path::Path) {
+    let _one_at_a_time = one_at_a_time();
     let output = std::process::Command::new("mkfifo")
         .arg(path)
         .output()
@@ -3680,6 +3696,7 @@ mod live {
 
     #[test]
     fn live_snapshot_locates_the_test_owned_sleeping_worker() {
+        let _one_at_a_time = one_at_a_time();
         let mut worker = Worker::start();
         let pid = worker.pid();
         let snapshot = ProcFsSource::live().snapshot();
@@ -3755,6 +3772,7 @@ mod live {
 
     #[test]
     fn a_degraded_live_scan_explains_itself_and_still_publishes_rows() {
+        let _one_at_a_time = one_at_a_time();
         let worker = Worker::start();
         let session = Session::mint();
         let snapshot = initialize_from_source(&session, &mut ProcFsSource::live()).unwrap();
@@ -3836,6 +3854,7 @@ mod live {
     /// through the refresh path, not a fresh publication.
     #[test]
     fn a_test_owned_worker_appears_and_exits_within_two_sampling_intervals() {
+        let _one_at_a_time = one_at_a_time();
         let interval = DEFAULT_REFRESH_INTERVAL;
         let session = Session::mint();
         let mut source = ProcFsSource::live();
@@ -3910,6 +3929,7 @@ mod live {
     /// polls the live process filesystem throughout.
     #[test]
     fn a_paused_view_keeps_its_rows_while_test_owned_workers_start_and_end() {
+        let _one_at_a_time = one_at_a_time();
         use srui_process_explorer::install_sampling_handlers;
         use srui_process_explorer::refresh::{lock_view, poll, ProcessView};
         use std::sync::{Arc, Mutex};
@@ -4029,6 +4049,7 @@ mod live {
     /// must agree *within* it.
     #[test]
     fn a_test_owned_allocation_moves_the_published_resident_memory() {
+        let _one_at_a_time = one_at_a_time();
         /// Bytes this test allocates and touches, then frees.
         const TOUCHED: u64 = 64 * 1024 * 1024;
         /// Slack allowed between what was touched and the growth observed.
@@ -4110,6 +4131,7 @@ mod live {
     /// point it truncates, whatever share the burner was given.
     #[test]
     fn a_test_owned_busy_worker_reads_about_one_cpu_and_a_sleeping_one_about_none() {
+        let _one_at_a_time = one_at_a_time();
         const INTERVAL: Duration = Duration::from_secs(2);
         /// srtop publishes tenths of a point, truncated.
         const TRUNCATION: f64 = 0.1;
@@ -4251,6 +4273,7 @@ mod live {
     /// reads around a scan disagree, the bracket is taken again with a new scan.
     #[test]
     fn the_live_system_summary_agrees_with_the_kernels_own_files() {
+        let _one_at_a_time = one_at_a_time();
         let mut source = ProcFsSource::live();
         let mut attempts = 0;
         let (snapshot, kernel, window) = loop {
@@ -4381,6 +4404,7 @@ mod live {
     /// the collector publishes as unavailable, so another interval is measured.
     #[test]
     fn a_test_owned_busy_worker_shows_in_the_hosts_overall_cpu() {
+        let _one_at_a_time = one_at_a_time();
         const INTERVAL: Duration = Duration::from_secs(2);
         let burner = Worker::burn();
         let mut source = ProcFsSource::live();
@@ -4490,6 +4514,7 @@ mod live {
     /// worker, never on the publishing path.
     #[test]
     fn a_test_owned_worker_is_filtered_by_its_real_owner_and_by_pid() {
+        let _one_at_a_time = one_at_a_time();
         use srui_process_explorer::owner::{AccountName, OwnerChoice};
         let worker = Worker::start();
         let pid = worker.pid();
@@ -4576,6 +4601,7 @@ mod live {
     /// Once the worker has ended, the same key reads as ended.
     #[test]
     fn a_test_owned_workers_parent_state_and_start_time_are_read_for_its_key() {
+        let _one_at_a_time = one_at_a_time();
         use std::time::SystemTime;
         let before = SystemTime::now();
         let worker = Worker::start();
@@ -4668,6 +4694,7 @@ mod live {
     /// as inert lines; and once the worker ends, its key reads as ended.
     #[test]
     fn a_test_owned_workers_tricky_argv_is_read_exactly_and_shown_inert() {
+        let _one_at_a_time = one_at_a_time();
         let worker = Worker::with_arguments(&TRICKY);
         let pid = worker.pid();
         let mut source = ProcFsSource::live();
@@ -4810,6 +4837,7 @@ mod live {
     /// captured; neither holds any part of the secret.
     #[test]
     fn live_inspection_of_a_secret_argument_logs_nothing() {
+        let _one_at_a_time = one_at_a_time();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -5025,6 +5053,7 @@ mod live {
     /// every link of the whole host's tree holds against the scan it came from.
     #[test]
     fn a_test_owned_child_is_shown_under_its_parent_then_under_its_new_parent_once_orphaned() {
+        let _one_at_a_time = one_at_a_time();
         let (parent, child) = Worker::family();
         let parent_pid = parent.pid();
         assert_eq!(kernel_parent(child), Some(parent_pid));
@@ -5133,6 +5162,7 @@ mod live {
     /// because a tag follows the process instance and not its place.
     #[test]
     fn a_live_tagged_family_keeps_its_frozen_membership_and_an_ended_worker_turns_historical() {
+        let _one_at_a_time = one_at_a_time();
         use srui_process_explorer::refresh::TagRequest;
         let (parent, child) = Worker::family();
         let parent_pid = parent.pid();
@@ -5230,6 +5260,7 @@ mod live {
     /// scan, is a distinct live item.
     #[test]
     fn a_live_worker_that_exits_leaves_a_tombstone_and_a_degraded_scan_claims_no_exit() {
+        let _one_at_a_time = one_at_a_time();
         use srui_process_explorer::lastseen::{Departure, Exit, Unobserved};
         use srui_process_explorer::source::SkippedRecords;
         let worker = Worker::start();

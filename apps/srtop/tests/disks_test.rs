@@ -187,6 +187,41 @@ impl Host {
         self.line(major, minor, name, 1)
     }
 
+    /// Makes `path` a native NVMe multipath path of `head`, as the kernel's
+    /// sysfs shows it (drivers/nvme/host/core.c and multipath.c): the path's
+    /// parent device is its controller, the head's parent device is the
+    /// subsystem, which links each of its controllers, and both state the
+    /// same `nsid`. `path` is `hidden`. No holder link joins them.
+    fn claim_path(&self, head: &str, path: &str, nsid: &str) -> &Self {
+        let controller = self
+            .root
+            .join("sys/devices/pci0000:00")
+            .join(format!("ctrl-{path}"));
+        fs::create_dir_all(&controller).unwrap();
+        let entry = |name: &str| fs::canonicalize(self.block_root().join(name)).unwrap();
+        let (head_entry, path_entry) = (entry(head), entry(path));
+        let _ = fs::remove_dir_all(path_entry.join("device"));
+        std::os::unix::fs::symlink(&controller, path_entry.join("device")).unwrap();
+        fs::create_dir_all(head_entry.join("device")).unwrap();
+        std::os::unix::fs::symlink(
+            &controller,
+            head_entry.join("device").join(format!("nvme-{path}")),
+        )
+        .unwrap();
+        fs::write(path_entry.join("hidden"), "1\n").unwrap();
+        fs::write(path_entry.join("nsid"), format!("{nsid}\n")).unwrap();
+        fs::write(head_entry.join("nsid"), format!("{nsid}\n")).unwrap();
+        self
+    }
+
+    /// Sets `name`'s `queue/iostats`.
+    fn iostats(&self, name: &str, value: &str) -> &Self {
+        let entry = fs::canonicalize(self.block_root().join(name)).unwrap();
+        fs::create_dir_all(entry.join("queue")).unwrap();
+        fs::write(entry.join("queue/iostats"), value).unwrap();
+        self
+    }
+
     /// The stacked host most tests use: sda with two partitions and LVM on
     /// the second, an md RAID 1 of sdb and sdc, an NVMe namespace with a
     /// partition and a hidden multipath path, a loop device, zram and an
@@ -212,6 +247,7 @@ impl Host {
             .virtual_device("loop0", 7, 0, &[], &[("loop/backing_file", "/var/img\n")])
             .virtual_device("zram0", 252, 0, &[], &[("comp_algorithm", "[lz4]\n")])
             .virtual_device("sr0", 11, 0, &[], &[("size", "0\n")]);
+        host.claim_path("nvme0n1", "nvme0c0n1", "1");
         host.publish_stats();
         host
     }
@@ -422,7 +458,13 @@ fn partitions_and_stacked_devices_are_listed_and_only_bottom_disks_are_added() {
             ("sdc".into(), DiskKind::Disk, vec![]),
             ("nvme0n1".into(), DiskKind::Disk, vec![]),
             ("nvme0n1p1".into(), partition("nvme0n1"), vec![]),
-            ("nvme0c0n1".into(), DiskKind::HiddenPath, vec![]),
+            (
+                "nvme0c0n1".into(),
+                DiskKind::HiddenPath {
+                    head: Some("nvme0n1".into())
+                },
+                vec![]
+            ),
             (
                 "dm-0".into(),
                 DiskKind::DeviceMapper {
@@ -555,7 +597,10 @@ fn hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire(
     assert_eq!(sda1[10], NOT_TRACKED_FOR_PARTITIONS);
     assert_eq!(row(&rows, "dm-0").1[1], "device-mapper vg-root on sda2");
     assert_eq!(row(&rows, "md0").1[1], "md RAID on sdb, sdc");
-    assert_eq!(row(&rows, "nvme0c0n1").1[1], "NVMe multipath path");
+    assert_eq!(
+        row(&rows, "nvme0c0n1").1[1],
+        "NVMe multipath path of nvme0n1"
+    );
     assert_eq!(
         row(&rows, "loop0").1[2],
         "Not added (loop: counted where its backing file is stored)"
@@ -953,10 +998,10 @@ fn unavailable_denied_and_unknown_figures_are_words_and_the_total_is_never_parti
     assert_eq!(
         lines.total.text,
         "Host disk total: Unavailable (the stacking of sdc is not known (no sysfs entry by its \
-         name), so whether it is a disk is not known; nor is that of 1 other device)"
+         name), so whether it is a disk is not known; nor is that of 2 other devices)"
     );
     assert!(
-        lines.devices.text.ends_with(" · 2 of unknown stacking"),
+        lines.devices.text.ends_with(" · 3 of unknown stacking"),
         "{}",
         lines.devices.text
     );
@@ -1359,11 +1404,241 @@ fn a_zfs_volume_and_other_virtual_disks_are_not_added_twice() {
     assert_eq!(cells[1], Value::from("virtual disk (no hardware device)"));
     assert_eq!(
         cells[2],
-        Value::from(
-            "Not added (virtual block device: it may sit on other disks, so it is not added)"
-        )
+        Value::from("Not added (virtual block device: it may sit on other disks)")
     );
     // Its own rates are still shown.
+    assert_eq!(cells[4], Value::from("100.0 MiB/s"));
+}
+
+/// Verification round 2, G1 (probe p06b): an NVMe multipath head before
+/// Linux 6.2 accounts no I/O (`queue/iostats` 0) while its hidden paths do,
+/// so the paths are added in its place; from 6.2 the head accounts and the
+/// paths are not added. A path no head claims, or an unreadable or unusable
+/// `queue/iostats`, makes the total unavailable, never 0, and a plain disk
+/// accounting no I/O does too.
+#[test]
+fn an_nvme_multipath_head_that_accounts_no_io_is_replaced_by_its_paths() {
+    let clock = Arc::new(ManualClock::default());
+    let mib50 = 50 * 1024 * 1024 / 512;
+    // v5.15 to v6.1: the head's counters never move; each path writes 50 MiB.
+    let shaped = |head_iostats: &str| {
+        let mut host = Host::new();
+        host.disk("nvme0n1", 259, 0, 1)
+            .virtual_device("nvme0c0n1", 259, 1, &[], &[])
+            .virtual_device("nvme0c1n1", 259, 2, &[], &[]);
+        host.claim_path("nvme0n1", "nvme0c0n1", "1")
+            .claim_path("nvme0n1", "nvme0c1n1", "1")
+            .iostats("nvme0n1", head_iostats)
+            .iostats("nvme0c0n1", "1")
+            .iostats("nvme0c1n1", "1");
+        host.publish_stats();
+        host
+    };
+    let two_reads = |host: &mut Host, head_moves: bool| {
+        let mut source = host.source(&clock);
+        source.snapshot();
+        let mut path = fields(1);
+        path[6] += mib50;
+        for name in ["nvme0c0n1", "nvme0c1n1"] {
+            host.set_fields(name, path);
+        }
+        if head_moves {
+            let mut head = fields(1);
+            head[6] += 2 * mib50;
+            host.set_fields("nvme0n1", head);
+        }
+        clock.advance(Duration::from_secs(1));
+        source.snapshot().system
+    };
+    let mut old = shaped("0\n");
+    let system = two_reads(&mut old, false);
+    let disks = activity(&system);
+    let kind = |disks: &DiskActivity, name: &str| {
+        find(disks, name).topology.as_ref().unwrap().kind.clone()
+    };
+    assert_eq!(kind(disks, "nvme0n1"), DiskKind::MultipathHead);
+    assert_eq!(
+        kind(disks, "nvme0c0n1"),
+        DiskKind::MultipathPath {
+            head: "nvme0n1".into()
+        }
+    );
+    let diskio::Total::Measured { disks: added, sum } = diskio::total(disks) else {
+        panic!("{:?}", diskio::total(disks));
+    };
+    assert_eq!(added, ["nvme0c0n1", "nvme0c1n1"]);
+    assert_eq!(sum.sectors_written, 2 * mib50);
+    let head_cells = diskio::cells(find(disks, "nvme0n1"));
+    assert_eq!(
+        head_cells[1],
+        Value::from("NVMe multipath head accounting no I/O on nvme0c0n1, nvme0c1n1")
+    );
+    assert_eq!(
+        head_cells[2],
+        Value::from("Not added (multipath head that accounts no I/O: its paths are added)")
+    );
+    // Its still counters are not a rate of 0.
+    for column in [3, 4, 5, 6, 7, 9, 10] {
+        assert_eq!(
+            head_cells[column],
+            Value::from(diskio::UNACCOUNTED),
+            "{column}"
+        );
+    }
+    let path_cells = diskio::cells(find(disks, "nvme0c0n1"));
+    assert_eq!(
+        path_cells[1],
+        Value::from("NVMe multipath path of nvme0n1, which accounts no I/O")
+    );
+    assert_eq!(path_cells[2], Value::from("Added"));
+    assert_eq!(path_cells[4], Value::from("50.0 MiB/s"));
+    assert!(diskio::describe(&system.disks, 0)
+        .total
+        .text
+        .contains("(2 disks: nvme0c0n1, nvme0c1n1)"));
+
+    // v6.2 and later: the head accounts, and stands for its paths.
+    let mut new = shaped("1\n");
+    let system = two_reads(&mut new, true);
+    let disks = activity(&system);
+    assert_eq!(kind(disks, "nvme0n1"), DiskKind::Disk);
+    assert_eq!(
+        kind(disks, "nvme0c1n1"),
+        DiskKind::HiddenPath {
+            head: Some("nvme0n1".into())
+        }
+    );
+    let diskio::Total::Measured { disks: added, sum } = diskio::total(disks) else {
+        panic!("{:?}", diskio::total(disks));
+    };
+    assert_eq!(added, ["nvme0n1"]);
+    assert_eq!(sum.sectors_written, 2 * mib50);
+    assert_eq!(
+        diskio::cells(find(disks, "nvme0c1n1"))[2],
+        Value::from("Not added (multipath path: counted as its head)")
+    );
+
+    // A hidden path no head claims: unknown, and the total says so.
+    let mut orphan = Host::new();
+    orphan.disk("nvme0n1", 259, 0, 1).virtual_device(
+        "nvme0c0n1",
+        259,
+        1,
+        &[],
+        &[("hidden", "1\n")],
+    );
+    orphan.publish_stats();
+    let system = orphan.source(&clock).snapshot().system;
+    assert_eq!(
+        find(activity(&system), "nvme0c0n1").topology,
+        Err(TopologyGap::NoMultipathHead)
+    );
+    assert_eq!(
+        diskio::describe(&system.disks, 0).total.text,
+        "Host disk total: Unavailable (the stacking of nvme0c0n1 is not known (it is a hidden \
+         multipath path and no head among the devices read claims it), so whether it is a disk \
+         is not known)"
+    );
+
+    // An unusable or unreadable queue/iostats: unknown, never a guess.
+    let old = shaped("2\n");
+    let system = old.source(&clock).snapshot().system;
+    assert_eq!(
+        find(activity(&system), "nvme0n1").topology,
+        Err(TopologyGap::UnusableIostats)
+    );
+    let old = shaped("0\n");
+    let iostats = fs::canonicalize(old.block_root().join("nvme0n1"))
+        .unwrap()
+        .join("queue/iostats");
+    fs::set_permissions(&iostats, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&iostats).is_err() {
+        let system = old.source(&clock).snapshot().system;
+        assert_eq!(
+            find(activity(&system), "nvme0n1").topology,
+            Err(TopologyGap::Unread(MissingReason::Denied))
+        );
+        let total = diskio::describe(&system.disks, 0).total.text;
+        assert!(
+            total.starts_with("Host disk total: Unavailable (the stacking of nvme0n1"),
+            "{total}"
+        );
+    }
+    fs::set_permissions(&iostats, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A plain disk that accounts no I/O would leave its I/O out: unavailable.
+    let mut plain = Host::new();
+    plain.disk("sda", 8, 0, 1).disk("sdb", 8, 16, 2);
+    plain.iostats("sda", "0\n");
+    plain.publish_stats();
+    let mut source = plain.source(&clock);
+    source.snapshot();
+    plain.step(2);
+    clock.advance(Duration::from_secs(1));
+    let system = source.snapshot().system;
+    let lines = diskio::describe(&system.disks, 0);
+    assert_eq!(
+        lines.total.text,
+        "Host disk total: Unavailable (sda accounts no I/O (its queue/iostats is 0), so a total \
+         would leave its I/O out)"
+    );
+    assert!(
+        lines.devices.text.ends_with(" · 1 accounting no I/O"),
+        "{}",
+        lines.devices.text
+    );
+    assert_eq!(lines.total.role, TextRole::Warning);
+    let cells = diskio::cells(find(activity(&system), "sda"));
+    assert_eq!(cells[2], Value::from("Unknown (its queue accounts no I/O)"));
+    assert_eq!(cells[3], Value::from(diskio::UNACCOUNTED));
+}
+
+/// Verification round 2, G2 (probe p06c): Ceph RBD registers its disk with
+/// a parent device on the `rbd` bus, so it has a `device` link; it is a
+/// network block device, read from that bus and never from its name, and
+/// is not added, so a hyperconverged host does not count an OSD write
+/// twice. A disk on another bus (virtio) is added.
+#[test]
+fn an_rbd_disk_is_a_network_block_device_and_is_not_added() {
+    let mut host = Host::new();
+    let clock = Arc::new(ManualClock::default());
+    host.disk("sda", 8, 0, 1)
+        .disk("rbd0", 251, 0, 2)
+        .disk("vda", 254, 0, 3);
+    let bus = |name: &str, bus: &str| {
+        let bus_dir = host.root.join("sys/bus").join(bus);
+        fs::create_dir_all(&bus_dir).unwrap();
+        let entry = fs::canonicalize(host.block_root().join(name)).unwrap();
+        std::os::unix::fs::symlink(&bus_dir, entry.join("device/subsystem")).unwrap();
+    };
+    bus("rbd0", "rbd");
+    bus("vda", "virtio");
+    host.publish_stats();
+    let mut source = host.source(&clock);
+    source.snapshot();
+    let mib100 = 100 * 1024 * 1024 / 512;
+    let mut written = fields(1);
+    written[6] += mib100;
+    host.set_fields("sda", written);
+    host.set_fields("rbd0", written);
+    clock.advance(Duration::from_secs(1));
+    let system = source.snapshot().system;
+    let disks = activity(&system);
+    assert_eq!(
+        find(disks, "rbd0").topology.as_ref().unwrap().kind,
+        DiskKind::NetworkBlock { bus: "rbd".into() }
+    );
+    let diskio::Total::Measured { disks: added, sum } = diskio::total(disks) else {
+        panic!("{:?}", diskio::total(disks));
+    };
+    assert_eq!(added, ["sda", "vda"]);
+    assert_eq!(sum.sectors_written, mib100);
+    let cells = diskio::cells(find(disks, "rbd0"));
+    assert_eq!(cells[1], Value::from("network block device (rbd bus)"));
+    assert_eq!(
+        cells[2],
+        Value::from("Not added (network block device: it may sit on disks of this host)")
+    );
     assert_eq!(cells[4], Value::from("100.0 MiB/s"));
 }
 

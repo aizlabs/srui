@@ -450,9 +450,23 @@ pub enum DiskKind {
     RamDisk,
     /// Any other device with lower devices (`slaves/`): bcache, for one.
     Stacked,
-    /// A path of a native NVMe multipath device (`hidden` is 1): its I/O is
-    /// the visible device's.
-    HiddenPath,
+    /// A hidden path of a native NVMe multipath device (`hidden` is 1),
+    /// with the head that claims it once the read has found it (the head's
+    /// parent device, the NVMe subsystem, links the path's controller, and
+    /// both state the same `nsid`): its I/O is the head's where the head
+    /// accounts I/O.
+    HiddenPath { head: Option<String> },
+    /// A hidden multipath path whose head does not account I/O
+    /// (`queue/iostats` 0, NVMe heads before Linux 6.2): the path carries
+    /// the I/O in its own counters and is added in the head's place.
+    MultipathPath { head: String },
+    /// A multipath head that does not account I/O (`queue/iostats` 0): not
+    /// added; its paths are, and are its lower devices here.
+    MultipathHead,
+    /// A whole disk whose `device` link is on a network block bus (`rbd`):
+    /// its I/O may be served by disks of this very host (a hyperconverged
+    /// Ceph OSD), so it is not added.
+    NetworkBlock { bus: String },
     /// A whole disk with no medium (`size` is 0): an empty optical drive or
     /// card reader, an unconnected network block device. It can do no I/O.
     NoMedium,
@@ -478,6 +492,11 @@ pub struct DiskTopology {
     /// A stable identifier where sysfs states one: a device-mapper UUID, or
     /// the disk's `wwid`. Sanitized.
     pub stable_id: Option<String>,
+    /// Whether the device's queue accounts I/O (`queue/iostats`), read for
+    /// whole disks and multipath paths; `None` where the attribute is
+    /// absent, which a kernel's sysfs never is and a fixture may be, taken
+    /// as the kernel's default of accounting.
+    pub iostats: Option<bool>,
 }
 
 /// Why a device's stacking is not known (PX-055). Never guessed from its
@@ -500,6 +519,10 @@ pub enum TopologyGap {
     ParentNoDevAttribute,
     /// The device is a partition whose disk's `dev` is not a `major:minor`.
     ParentUnusableDev,
+    /// A hidden multipath path that no head among the devices read claims.
+    NoMultipathHead,
+    /// The entry's `queue/iostats` is not `0` or `1`.
+    UnusableIostats,
 }
 
 /// What is wrong with one `diskstats` line no kernel writes (PX-055).

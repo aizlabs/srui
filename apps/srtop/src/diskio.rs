@@ -164,6 +164,9 @@ pub enum Counted {
     NotAdded(&'static str),
     /// Its stacking is not known, so neither is whether it is a disk.
     Unknown(TopologyGap),
+    /// It would stand for its I/O, and its queue accounts none
+    /// (`queue/iostats` 0): no total can include that I/O.
+    Unaccounted,
 }
 
 /// Whether `topology`'s device is added to the host total (the module's
@@ -173,18 +176,32 @@ pub fn counted(topology: &Result<DiskTopology, TopologyGap>) -> Counted {
         Ok(topology) => topology,
         Err(gap) => return Counted::Unknown(*gap),
     };
+    let accounting = |added: Counted| {
+        if topology.iostats == Some(false) {
+            Counted::Unaccounted
+        } else {
+            added
+        }
+    };
     match topology.kind {
-        DiskKind::Disk => Counted::Yes,
+        DiskKind::Disk | DiskKind::MultipathPath { .. } => accounting(Counted::Yes),
         DiskKind::Partition { .. } => Counted::NotAdded("partition: counted on its disk"),
         DiskKind::DeviceMapper { .. } | DiskKind::Md | DiskKind::Stacked => {
             Counted::NotAdded("stacked: counted on the devices beneath it")
         }
         DiskKind::Loop => Counted::NotAdded("loop: counted where its backing file is stored"),
         DiskKind::Zram | DiskKind::RamDisk => Counted::NotAdded("memory, not storage"),
-        DiskKind::HiddenPath => Counted::NotAdded("multipath path: counted as its device"),
+        DiskKind::HiddenPath { head: Some(_) } => {
+            Counted::NotAdded("multipath path: counted as its head")
+        }
+        DiskKind::HiddenPath { head: None } => Counted::Unknown(TopologyGap::NoMultipathHead),
+        DiskKind::MultipathHead => {
+            Counted::NotAdded("multipath head that accounts no I/O: its paths are added")
+        }
         DiskKind::NoMedium => Counted::NotAdded("no medium: size 0"),
-        DiskKind::Virtual => {
-            Counted::NotAdded("virtual block device: it may sit on other disks, so it is not added")
+        DiskKind::Virtual => Counted::NotAdded("virtual block device: it may sit on other disks"),
+        DiskKind::NetworkBlock { .. } => {
+            Counted::NotAdded("network block device: it may sit on disks of this host")
         }
     }
 }
@@ -224,6 +241,8 @@ pub enum TotalGap {
         gap: TopologyGap,
         others: usize,
     },
+    /// A device that would stand for its I/O accounts none.
+    Unaccounted { device: String, others: usize },
     /// A sum passes 64 bits.
     TooLarge,
     /// Two counted disks were measured over different intervals, which one
@@ -252,6 +271,16 @@ pub fn total(activity: &DiskActivity) -> Total {
             device: device.clone(),
             gap,
             others: unknown.count(),
+        });
+    }
+    let mut unaccounted = activity
+        .devices
+        .iter()
+        .filter(|device| counted(&device.topology) == Counted::Unaccounted);
+    if let Some(device) = unaccounted.next() {
+        return Total::Unavailable(TotalGap::Unaccounted {
+            device: device.counters.name.clone(),
+            others: unaccounted.count(),
         });
     }
     let disks: Vec<&DiskDevice> = activity
@@ -342,6 +371,9 @@ pub const NOT_REPORTED: &str = "Not reported";
 /// What the flush rate of a partition says: the kernel does not track it
 /// (iostats.rst, field 16).
 pub const NOT_TRACKED_FOR_PARTITIONS: &str = "Not tracked";
+/// What a rate of a device whose queue accounts no I/O (`queue/iostats` 0)
+/// says: its counters stand still whatever it does.
+pub const UNACCOUNTED: &str = "Unaccounted";
 
 /// Bytes per second of `sectors` over `elapsed`: `1.5 MiB/s`.
 pub fn bytes_rate_text(sectors: u64, elapsed: Duration) -> String {
@@ -402,13 +434,12 @@ pub fn baseline_text(why: NewBaseline) -> &'static str {
 /// The heading of the scope line, and its fixed text: what the figures are
 /// and which devices the host total adds.
 pub const SCOPE_TEXT: &str =
-    "Disk activity, from the sample the freshness line above names: rates \
-     are per second between two reads of diskstats; a reset, wrapped or recreated device \
-     warms up again. The host total adds once each disk with hardware behind it and nothing \
-     beneath it; partitions, stacked devices (device-mapper, md RAID and others), loop, \
-     zram, RAM disks, multipath paths, disks with no medium and virtual disks (ZFS volumes, \
-     network block devices) are listed and not added: their I/O is counted elsewhere, is \
-     memory, or may be.";
+    "Disk activity, from the sample the freshness line above names: per-second rates \
+     between two reads of diskstats; a reset, wrapped or recreated device warms up again. \
+     The host total adds once each disk with a local device behind it and nothing beneath \
+     it (a multipath head's paths where the head accounts no I/O); partitions, stacked \
+     devices, loop, zram, RAM disks, empty drives, virtual disks and network block devices \
+     (ZFS volumes, nbd, rbd) are listed, not added.";
 
 const TOTAL_PREFIX: &str = "Host disk total";
 const DEVICES_PREFIX: &str = "Devices";
@@ -604,6 +635,20 @@ fn total_gap(gap: &TotalGap) -> String {
             }
             text
         }
+        TotalGap::Unaccounted { device, others } => {
+            let mut text = format!(
+                "{device} accounts no I/O (its queue/iostats is 0), so a total would leave its \
+                 I/O out"
+            );
+            if *others > 0 {
+                text.push_str(&format!(
+                    "; nor {} {others} other {}",
+                    if *others == 1 { "does" } else { "do" },
+                    if *others == 1 { "device" } else { "devices" }
+                ));
+            }
+            text
+        }
         TotalGap::TooLarge => "a sum passes 64 bits".to_string(),
         TotalGap::IntervalsDiffer => "the disks were measured over different intervals".to_string(),
     }
@@ -631,6 +676,12 @@ pub fn topology_gap_text(gap: TopologyGap) -> String {
         TopologyGap::ParentUnusableDev => {
             "it is a partition and its disk's sysfs dev attribute is not a major:minor".to_string()
         }
+        TopologyGap::NoMultipathHead => {
+            "it is a hidden multipath path and no head among the devices read claims it".to_string()
+        }
+        TopologyGap::UnusableIostats => {
+            "its sysfs queue/iostats attribute is not 0 or 1".to_string()
+        }
     }
 }
 
@@ -646,13 +697,21 @@ fn devices_line(activity: &DiskActivity, unlisted: usize) -> Line {
         .iter()
         .filter(|device| matches!(counted(&device.topology), Counted::Unknown(_)))
         .count();
+    let unaccounted = activity
+        .devices
+        .iter()
+        .filter(|device| counted(&device.topology) == Counted::Unaccounted)
+        .count();
     let mut text = format!(
         "{DEVICES_PREFIX}: {read} read · {added} added to the host total · {} listed and not \
          added",
-        read - added - unknown
+        read - added - unknown - unaccounted
     );
     if unknown > 0 {
         text.push_str(&format!(" · {unknown} of unknown stacking"));
+    }
+    if unaccounted > 0 {
+        text.push_str(&format!(" · {unaccounted} accounting no I/O"));
     }
     if unlisted > 0 {
         text.push_str(&format!(
@@ -669,7 +728,7 @@ fn devices_line(activity: &DiskActivity, unlisted: usize) -> Line {
         ));
         role = TextRole::Warning;
     }
-    if unknown > 0 {
+    if unknown > 0 || unaccounted > 0 {
         role = TextRole::Warning;
     }
     Line::new(text, role)
@@ -690,12 +749,25 @@ pub fn cells(device: &DiskDevice) -> Vec<Value> {
         DiskRate::Measured(interval) => Some(interval),
         DiskRate::WarmingUp(_) => None,
     };
+    // A queue that accounts no I/O leaves its counters still: no rate of it
+    // is a measurement, and none reads as one.
+    let unaccounted = matches!(
+        device.topology,
+        Ok(DiskTopology {
+            iostats: Some(false),
+            ..
+        })
+    );
     let rated = |text: &dyn Fn(&DiskInterval) -> String| {
+        if unaccounted {
+            return UNACCOUNTED.to_string();
+        }
         measured
             .as_ref()
             .map_or_else(|| WARMING_UP.to_string(), text)
     };
     let discarded = match (counters.discards, &measured) {
+        _ if unaccounted => UNACCOUNTED.to_string(),
         (None, _) => NOT_REPORTED.to_string(),
         (Some(_), None) => WARMING_UP.to_string(),
         (Some(_), Some(interval)) => match interval.discard_sectors {
@@ -704,6 +776,7 @@ pub fn cells(device: &DiskDevice) -> Vec<Value> {
         },
     };
     let flushes = match (counters.flushes, &measured) {
+        _ if unaccounted => UNACCOUNTED.to_string(),
         (None, _) => NOT_REPORTED.to_string(),
         (Some(_), _) if partition => NOT_TRACKED_FOR_PARTITIONS.to_string(),
         (Some(_), None) => WARMING_UP.to_string(),
@@ -762,7 +835,13 @@ pub fn kind_text(topology: &Result<DiskTopology, TopologyGap>) -> String {
         DiskKind::Zram => "zram".to_string(),
         DiskKind::RamDisk => "RAM disk".to_string(),
         DiskKind::Stacked => "stacked".to_string(),
-        DiskKind::HiddenPath => "NVMe multipath path".to_string(),
+        DiskKind::HiddenPath { head: Some(head) } => format!("NVMe multipath path of {head}"),
+        DiskKind::HiddenPath { head: None } => "NVMe multipath path".to_string(),
+        DiskKind::MultipathPath { head } => {
+            format!("NVMe multipath path of {head}, which accounts no I/O")
+        }
+        DiskKind::MultipathHead => "NVMe multipath head accounting no I/O".to_string(),
+        DiskKind::NetworkBlock { bus } => format!("network block device ({bus} bus)"),
         DiskKind::NoMedium => "disk with no medium".to_string(),
         DiskKind::Virtual => "virtual disk (no hardware device)".to_string(),
     };
@@ -782,6 +861,7 @@ pub fn counted_text(counted: &Counted) -> String {
         Counted::Yes => "Added".to_string(),
         Counted::NotAdded(why) => format!("Not added ({why})"),
         Counted::Unknown(_) => "Unknown".to_string(),
+        Counted::Unaccounted => "Unknown (its queue accounts no I/O)".to_string(),
     }
 }
 
@@ -834,6 +914,7 @@ mod tests {
             lower_omitted: 0,
             diskseq: Some(1),
             stable_id: None,
+            iostats: None,
         })
     }
 
@@ -1101,7 +1182,15 @@ mod tests {
             stacked("zram0", DiskKind::Zram, 100),
             stacked("ram0", DiskKind::RamDisk, 100),
             stacked("bcache0", DiskKind::Stacked, 100),
-            stacked("nvme0c0n1", DiskKind::HiddenPath, 100),
+            stacked(
+                "nvme0c0n1",
+                DiskKind::HiddenPath {
+                    head: Some("nvme0n1".into()),
+                },
+                100,
+            ),
+            stacked("rbd0", DiskKind::NetworkBlock { bus: "rbd".into() }, 100),
+            stacked("nvme1n1", DiskKind::MultipathHead, 100),
             stacked("sr0", DiskKind::NoMedium, 100),
             stacked("zd0", DiskKind::Virtual, 100),
             stacked("nvme0n1", DiskKind::Disk, 4),
@@ -1147,14 +1236,20 @@ mod tests {
             ),
             (
                 "nvme0c0n1",
-                Counted::NotAdded("multipath path: counted as its device"),
+                Counted::NotAdded("multipath path: counted as its head"),
+            ),
+            (
+                "rbd0",
+                Counted::NotAdded("network block device: it may sit on disks of this host"),
+            ),
+            (
+                "nvme1n1",
+                Counted::NotAdded("multipath head that accounts no I/O: its paths are added"),
             ),
             ("sr0", Counted::NotAdded("no medium: size 0")),
             (
                 "zd0",
-                Counted::NotAdded(
-                    "virtual block device: it may sit on other disks, so it is not added",
-                ),
+                Counted::NotAdded("virtual block device: it may sit on other disks"),
             ),
         ] {
             let device = host
@@ -1188,7 +1283,11 @@ mod tests {
             DiskKind::Zram,
             DiskKind::RamDisk,
             DiskKind::Stacked,
-            DiskKind::HiddenPath,
+            DiskKind::HiddenPath {
+                head: Some("h".into()),
+            },
+            DiskKind::MultipathHead,
+            DiskKind::NetworkBlock { bus: "rbd".into() },
             DiskKind::NoMedium,
             DiskKind::Virtual,
         ];

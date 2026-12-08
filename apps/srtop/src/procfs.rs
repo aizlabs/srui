@@ -103,9 +103,10 @@
 //! each device's stacking from its sysfs entry under the block root
 //! (`/sys/class/block/<name>` for the live source; a fixture names one with
 //! [`ProcFsSource::with_block_root`]): `dev`, `partition`, `slaves/`, the
-//! `dm/`, `md/`, `loop/` and `comp_algorithm` markers, `hidden`, `size` and
-//! the `device` link to the hardware behind it, which decide what the device
-//! is, and `diskseq`, `dm/name`, `dm/uuid` and `wwid`,
+//! `dm/`, `md/`, `loop/` and `comp_algorithm` markers, `hidden`, `size`, the
+//! `device` link and its bus, and `queue/iostats`, which decide what the
+//! device is (a hidden NVMe multipath path's head is found through the NVMe
+//! subsystem's controller links and `nsid`, [`resolve_multipath`]), and `diskseq`, `dm/name`, `dm/uuid` and `wwid`,
 //! which only identify it. Every read is bounded and read-only; no device
 //! node is opened. The collector keeps one counter baseline per device of
 //! its last successful read, measured on the same monotonic clock as CPU,
@@ -1625,7 +1626,7 @@ impl ProcFsSource {
             .iter()
             .map(|device| ((device.major, device.minor), device.name.as_str()))
             .collect();
-        let topologies: Vec<Result<DiskTopology, TopologyGap>> = parsed
+        let mut topologies: Vec<Result<DiskTopology, TopologyGap>> = parsed
             .devices
             .iter()
             .map(|device| match &self.block_root {
@@ -1633,6 +1634,9 @@ impl ProcFsSource {
                 None => Err(TopologyGap::NotProvided),
             })
             .collect();
+        if let Some(root) = &self.block_root {
+            resolve_multipath(root, &parsed.devices, &mut topologies);
+        }
         let keyed: Vec<(&DiskCounters, Option<u64>)> = parsed
             .devices
             .iter()
@@ -1892,6 +1896,7 @@ fn read_disk_topology(
             diskseq: identifying_attribute(&parent.join("diskseq"))
                 .and_then(|text| text.parse().ok()),
             stable_id: None,
+            iostats: None,
         });
     }
     let (lower, lower_omitted) = read_lower_devices(&entry.join("slaves")).map_err(unread)?;
@@ -1916,7 +1921,8 @@ fn read_disk_topology(
         .as_deref()
         == Some("1")
     {
-        DiskKind::HiddenPath
+        // Its head is found once every device is read (`resolve_multipath`).
+        DiskKind::HiddenPath { head: None }
     } else if sysfs_attribute(&entry.join("size"))
         .map_err(unread)?
         .as_deref()
@@ -1927,6 +1933,8 @@ fn read_disk_topology(
         // No hardware behind it: a ZFS volume, a network or userspace block
         // device, which may sit on other disks without listing them.
         DiskKind::Virtual
+    } else if let Some(bus) = network_block_bus(&entry).map_err(unread)? {
+        DiskKind::NetworkBlock { bus }
     } else {
         DiskKind::Disk
     };
@@ -1939,13 +1947,171 @@ fn read_disk_topology(
             .and_then(|wwid| printable_identifier(&wwid))
             .map(|wwid| format!("wwid {wwid}")),
     };
+    // Whether its counters account its I/O decides whether it can stand for
+    // that I/O in the host total: read for the devices that could.
+    let iostats = match kind {
+        DiskKind::Disk | DiskKind::HiddenPath { .. } => {
+            match sysfs_attribute(&entry.join("queue").join("iostats")).map_err(unread)? {
+                None => None,
+                Some(value) if value == "1" => Some(true),
+                Some(value) if value == "0" => Some(false),
+                Some(_) => return Err(TopologyGap::UnusableIostats),
+            }
+        }
+        _ => None,
+    };
     Ok(DiskTopology {
         kind,
         lower,
         lower_omitted,
         diskseq: identifying_attribute(&entry.join("diskseq")).and_then(|text| text.parse().ok()),
         stable_id,
+        iostats,
     })
+}
+
+/// The buses of block devices whose storage is served over the network
+/// and that register their disk with a parent device (PX-055, verification
+/// round 2): Ceph RBD (`device_add_disk(&rbd_dev->dev, …)` on the `rbd`
+/// bus, drivers/block/rbd.c). nbd, rnbd, AoE and DRBD register with no
+/// parent device and are virtual disks.
+const NETWORK_BLOCK_BUSES: [&str; 1] = ["rbd"];
+
+/// The bus of the device behind `entry` (`device/subsystem`), where it is
+/// a network block bus: the bus's name, never the device's.
+fn network_block_bus(entry: &Path) -> io::Result<Option<String>> {
+    let subsystem = match std::fs::read_link(entry.join("device").join("subsystem")) {
+        Ok(subsystem) => subsystem,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(subsystem
+        .file_name()
+        .and_then(|bus| bus.to_str())
+        .filter(|bus| NETWORK_BLOCK_BUSES.contains(bus))
+        .map(str::to_string))
+}
+
+/// The most entries of an NVMe subsystem directory examined while looking
+/// for a path's controller (PX-055): its controllers, namespaces and
+/// attributes, a few dozen at most.
+const MAX_SUBSYSTEM_ENTRIES: usize = 4096;
+
+/// Finds each hidden multipath path's head among the devices read, and
+/// settles who stands for the I/O (PX-055, verification round 2).
+///
+/// A path's head is the whole disk read here whose parent device (the NVMe
+/// subsystem, `device_add_disk(&head->subsys->dev, …)` in
+/// drivers/nvme/host/multipath.c) links the path's own parent device (its
+/// controller: the subsystem links each controller,
+/// `sysfs_create_link(&subsys->dev.kobj, &ctrl->device->kobj, …)` in
+/// core.c), compared by inode, and that states the same `nsid`. No name
+/// is parsed: the kernel creates no holder link between them.
+///
+/// A head whose queue does not account I/O (`queue/iostats` 0: every NVMe
+/// head before Linux 6.2) becomes [`DiskKind::MultipathHead`] with its
+/// paths as lower devices, and each path a [`DiskKind::MultipathPath`],
+/// added in its place. A path no head claims is of unknown stacking.
+fn resolve_multipath(
+    root: &Path,
+    devices: &[DiskCounters],
+    topologies: &mut [Result<DiskTopology, TopologyGap>],
+) {
+    let paths: Vec<usize> = topologies
+        .iter()
+        .enumerate()
+        .filter(|(_, topology)| {
+            matches!(
+                topology,
+                Ok(DiskTopology {
+                    kind: DiskKind::HiddenPath { head: None },
+                    ..
+                })
+            )
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let entry = |index: usize| root.join(devices[index].name.replace('/', "!"));
+    let nsid = |index: usize| identifying_attribute(&entry(index).join("nsid"));
+    // The whole disks that state an `nsid`: the candidate heads.
+    let candidates: Vec<(usize, String)> = topologies
+        .iter()
+        .enumerate()
+        .filter(|(_, topology)| {
+            matches!(
+                topology,
+                Ok(DiskTopology {
+                    kind: DiskKind::Disk,
+                    ..
+                })
+            )
+        })
+        .filter_map(|(index, _)| nsid(index).map(|nsid| (index, nsid)))
+        .collect();
+    let mut heads: HashMap<usize, Vec<usize>> = HashMap::new();
+    for path in paths {
+        let found = (|| {
+            let path_nsid = nsid(path)?;
+            let controller = std::fs::metadata(entry(path).join("device")).ok()?;
+            candidates
+                .iter()
+                .filter(|(_, nsid)| *nsid == path_nsid)
+                .find(|(head, _)| {
+                    std::fs::read_dir(entry(*head).join("device"))
+                        .map(|links| {
+                            links.take(MAX_SUBSYSTEM_ENTRIES).flatten().any(|link| {
+                                std::fs::metadata(link.path()).is_ok_and(|linked| {
+                                    linked.is_dir()
+                                        && linked.dev() == controller.dev()
+                                        && linked.ino() == controller.ino()
+                                })
+                            })
+                        })
+                        .unwrap_or(false)
+                })
+                .map(|(head, _)| *head)
+        })();
+        match found {
+            Some(head) => heads.entry(head).or_default().push(path),
+            None => topologies[path] = Err(TopologyGap::NoMultipathHead),
+        }
+    }
+    for (head, paths) in heads {
+        let head_name = devices[head].name.clone();
+        let accounts = topologies[head]
+            .as_ref()
+            .map(|topology| topology.iostats != Some(false))
+            .unwrap_or(true);
+        for path in &paths {
+            if let Ok(topology) = &mut topologies[*path] {
+                topology.kind = if accounts {
+                    DiskKind::HiddenPath {
+                        head: Some(head_name.clone()),
+                    }
+                } else {
+                    DiskKind::MultipathPath {
+                        head: head_name.clone(),
+                    }
+                };
+            }
+        }
+        if !accounts {
+            if let Ok(topology) = &mut topologies[head] {
+                topology.kind = DiskKind::MultipathHead;
+                let mut lower: Vec<String> = paths
+                    .iter()
+                    .map(|path| devices[*path].name.clone())
+                    .collect();
+                lower.sort();
+                topology.lower_omitted = lower.len().saturating_sub(MAX_LOWER_DEVICES);
+                lower.truncate(MAX_LOWER_DEVICES);
+                topology.lower = lower;
+            }
+        }
+    }
 }
 
 /// The names in a `slaves` directory, sorted, at most

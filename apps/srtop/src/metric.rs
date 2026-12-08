@@ -488,7 +488,8 @@ pub const DISK_COUNTED: MetricDefinition = MetricDefinition {
     interpretation: "Added for a whole disk with a local device behind it (a device link not \
                      on a network block bus), nothing listed beneath it and a queue that \
                      accounts its I/O, and for the hidden paths of an NVMe multipath head that \
-                     accounts none (Linux 5.15 to 6.1); not added, with the reason, for a \
+                     accounts none (every NVMe head before Linux 6.2, and any whose \
+                     queue/iostats is turned off); not added, with the reason, for a \
                      partition (counted on its disk), a stacked device (counted on the devices \
                      beneath it), a loop device (counted where its backing file is stored), \
                      zram or a RAM disk (memory), a multipath path whose head accounts I/O \

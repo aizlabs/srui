@@ -457,7 +457,8 @@ pub enum DiskKind {
     /// accounts I/O.
     HiddenPath { head: Option<String> },
     /// A hidden multipath path whose head does not account I/O
-    /// (`queue/iostats` 0, NVMe heads before Linux 6.2): the path carries
+    /// (`queue/iostats` 0: every NVMe head before Linux 6.2, or one whose
+    /// accounting was turned off): the path carries
     /// the I/O in its own counters and is added in the head's place.
     MultipathPath { head: String },
     /// A multipath head that does not account I/O (`queue/iostats` 0): not
@@ -493,7 +494,8 @@ pub struct DiskTopology {
     /// the disk's `wwid`. Sanitized.
     pub stable_id: Option<String>,
     /// Whether the device's queue accounts I/O (`queue/iostats`), read for
-    /// whole disks and multipath paths; `None` where the attribute is
+    /// whole disks and multipath paths, and for a partition from its disk,
+    /// whose queue it shares; `None` where the attribute is
     /// absent, which a kernel's sysfs never is and a fixture may be, taken
     /// as the kernel's default of accounting.
     pub iostats: Option<bool>,
@@ -519,7 +521,9 @@ pub enum TopologyGap {
     ParentNoDevAttribute,
     /// The device is a partition whose disk's `dev` is not a `major:minor`.
     ParentUnusableDev,
-    /// A hidden multipath path that no head among the devices read claims.
+    /// A hidden device that no visible device among those read claims as
+    /// its multipath path: a path whose head was not read, or a namespace
+    /// the kernel hid for another reason (an unsupported command set).
     NoMultipathHead,
     /// The entry's `queue/iostats` is not `0` or `1`.
     UnusableIostats,

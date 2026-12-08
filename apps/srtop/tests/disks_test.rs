@@ -1536,8 +1536,8 @@ fn an_nvme_multipath_head_that_accounts_no_io_is_replaced_by_its_paths() {
     assert_eq!(
         diskio::describe(&system.disks, 0).total.text,
         "Host disk total: Unavailable (the stacking of nvme0c0n1 is not known (it is a hidden \
-         multipath path and no head among the devices read claims it), so whether it is a disk \
-         is not known)"
+         device and no visible device among those read claims it), so whether it is a disk is \
+         not known)"
     );
 
     // An unusable or unreadable queue/iostats: unknown, never a guess.
@@ -1588,9 +1588,26 @@ fn an_nvme_multipath_head_that_accounts_no_io_is_replaced_by_its_paths() {
         lines.devices.text
     );
     assert_eq!(lines.total.role, TextRole::Warning);
+    // Accounting off alone turns the devices line to a warning (round 3).
+    assert_eq!(lines.devices.role, TextRole::Warning);
     let cells = diskio::cells(find(activity(&system), "sda"));
     assert_eq!(cells[2], Value::from("Unknown (its queue accounts no I/O)"));
-    assert_eq!(cells[3], Value::from(diskio::UNACCOUNTED));
+    // Every figure of a still queue is a word: rates, in flight, totals.
+    for column in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        assert_eq!(cells[column], Value::from(diskio::UNACCOUNTED), "{column}");
+    }
+
+    // Two disks accounting no I/O: the reason names one and counts the other.
+    let mut both = Host::new();
+    both.disk("sda", 8, 0, 1).disk("sdb", 8, 16, 2);
+    both.iostats("sda", "0\n").iostats("sdb", "0\n");
+    both.publish_stats();
+    let system = both.source(&clock).snapshot().system;
+    assert_eq!(
+        diskio::describe(&system.disks, 0).total.text,
+        "Host disk total: Unavailable (sda accounts no I/O (its queue/iostats is 0), so a total \
+         would leave its I/O out; nor does 1 other device)"
+    );
 }
 
 /// Verification round 2, G2 (probe p06c): Ceph RBD registers its disk with

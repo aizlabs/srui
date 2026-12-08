@@ -677,7 +677,7 @@ pub fn topology_gap_text(gap: TopologyGap) -> String {
             "it is a partition and its disk's sysfs dev attribute is not a major:minor".to_string()
         }
         TopologyGap::NoMultipathHead => {
-            "it is a hidden multipath path and no head among the devices read claims it".to_string()
+            "it is a hidden device and no visible device among those read claims it".to_string()
         }
         TopologyGap::UnusableIostats => {
             "its sysfs queue/iostats attribute is not 0 or 1".to_string()
@@ -800,11 +800,26 @@ pub fn cells(device: &DiskDevice) -> Vec<Value> {
         rated(&|interval| operations_rate_text(interval.reads, interval.elapsed)),
         rated(&|interval| operations_rate_text(interval.writes, interval.elapsed)),
         rated(&|interval| busy_text(interval.io_ms, interval.elapsed)),
-        counters.in_flight.to_string(),
+        // A queue that accounts no I/O counts none in flight and adds
+        // nothing to the totals either (blk-mq accounts a request only when
+        // its queue's iostats is on): they are words too.
+        if unaccounted {
+            UNACCOUNTED.to_string()
+        } else {
+            counters.in_flight.to_string()
+        },
         discarded,
         flushes,
-        bytes_total_text(counters.sectors_read),
-        bytes_total_text(counters.sectors_written),
+        if unaccounted {
+            UNACCOUNTED.to_string()
+        } else {
+            bytes_total_text(counters.sectors_read)
+        },
+        if unaccounted {
+            UNACCOUNTED.to_string()
+        } else {
+            bytes_total_text(counters.sectors_written)
+        },
         baseline,
         identity_text(device),
     ]

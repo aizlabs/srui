@@ -1896,7 +1896,9 @@ fn read_disk_topology(
             diskseq: identifying_attribute(&parent.join("diskseq"))
                 .and_then(|text| text.parse().ok()),
             stable_id: None,
-            iostats: None,
+            // A partition shares its disk's queue: if that queue accounts
+            // no I/O, the partition's counters stand still too (round 3).
+            iostats: read_iostats(&parent)?,
         });
     }
     let (lower, lower_omitted) = read_lower_devices(&entry.join("slaves")).map_err(unread)?;
@@ -1950,14 +1952,7 @@ fn read_disk_topology(
     // Whether its counters account its I/O decides whether it can stand for
     // that I/O in the host total: read for the devices that could.
     let iostats = match kind {
-        DiskKind::Disk | DiskKind::HiddenPath { .. } => {
-            match sysfs_attribute(&entry.join("queue").join("iostats")).map_err(unread)? {
-                None => None,
-                Some(value) if value == "1" => Some(true),
-                Some(value) if value == "0" => Some(false),
-                Some(_) => return Err(TopologyGap::UnusableIostats),
-            }
-        }
+        DiskKind::Disk | DiskKind::HiddenPath { .. } => read_iostats(&entry)?,
         _ => None,
     };
     Ok(DiskTopology {
@@ -1968,6 +1963,19 @@ fn read_disk_topology(
         stable_id,
         iostats,
     })
+}
+
+/// Whether the queue of the disk at `entry` accounts I/O
+/// (`queue/iostats`): `None` where the attribute is absent, which a
+/// kernel's sysfs never is and a fixture may be.
+fn read_iostats(entry: &Path) -> Result<Option<bool>, TopologyGap> {
+    match sysfs_attribute(&entry.join("queue").join("iostats")) {
+        Ok(None) => Ok(None),
+        Ok(Some(value)) if value == "1" => Ok(Some(true)),
+        Ok(Some(value)) if value == "0" => Ok(Some(false)),
+        Ok(Some(_)) => Err(TopologyGap::UnusableIostats),
+        Err(error) => Err(TopologyGap::Unread(reason_for(&error))),
+    }
 }
 
 /// The buses of block devices whose storage is served over the network
@@ -1997,26 +2005,53 @@ fn network_block_bus(entry: &Path) -> io::Result<Option<String>> {
 /// attributes, a few dozen at most.
 const MAX_SUBSYSTEM_ENTRIES: usize = 4096;
 
+/// What one resolution of the multipath stacking read (PX-055,
+/// verification round 3): the distinct parent-device directories it listed
+/// and the links among their entries it followed. Each directory is listed
+/// once per sample however many heads share it, so both grow linearly with
+/// the devices read, never with heads times paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MultipathCost {
+    pub(crate) directories: usize,
+    pub(crate) links: usize,
+}
+
+/// A directory's identity: the device and inode a path resolves to.
+type DirectoryIdentity = (u64, u64);
+
+fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
 /// Finds each hidden multipath path's head among the devices read, and
-/// settles who stands for the I/O (PX-055, verification round 2).
+/// settles who stands for the I/O (PX-055, verification rounds 2 and 3).
 ///
 /// A path's head is the whole disk read here whose parent device (the NVMe
 /// subsystem, `device_add_disk(&head->subsys->dev, …)` in
 /// drivers/nvme/host/multipath.c) links the path's own parent device (its
 /// controller: the subsystem links each controller,
 /// `sysfs_create_link(&subsys->dev.kobj, &ctrl->device->kobj, …)` in
-/// core.c), compared by inode, and that states the same `nsid`. No name
-/// is parsed: the kernel creates no holder link between them.
+/// core.c), compared by device and inode, and that states the same `nsid`.
+/// No name is parsed: the kernel creates no holder link between them.
 ///
-/// A head whose queue does not account I/O (`queue/iostats` 0: every NVMe
-/// head before Linux 6.2) becomes [`DiskKind::MultipathHead`] with its
-/// paths as lower devices, and each path a [`DiskKind::MultipathPath`],
-/// added in its place. A path no head claims is of unknown stacking.
+/// Each distinct parent directory of a candidate head is listed once, and
+/// every head claims each controller it links under its own `nsid`; a path
+/// then looks its `(controller, nsid)` up. A key two heads claim is
+/// ambiguous and claims nothing. Cost: [`MultipathCost`].
+///
+/// A head whose queue does not account I/O (`queue/iostats` 0) becomes
+/// [`DiskKind::MultipathHead`] with its paths as lower devices, and each
+/// path a [`DiskKind::MultipathPath`], added in its place. A hidden device
+/// no head claims is of unknown stacking.
 fn resolve_multipath(
     root: &Path,
     devices: &[DiskCounters],
     topologies: &mut [Result<DiskTopology, TopologyGap>],
-) {
+) -> MultipathCost {
+    let mut cost = MultipathCost::default();
     let paths: Vec<usize> = topologies
         .iter()
         .enumerate()
@@ -2032,48 +2067,67 @@ fn resolve_multipath(
         .map(|(index, _)| index)
         .collect();
     if paths.is_empty() {
-        return;
+        return cost;
     }
     let entry = |index: usize| root.join(devices[index].name.replace('/', "!"));
     let nsid = |index: usize| identifying_attribute(&entry(index).join("nsid"));
-    // The whole disks that state an `nsid`: the candidate heads.
-    let candidates: Vec<(usize, String)> = topologies
-        .iter()
-        .enumerate()
-        .filter(|(_, topology)| {
-            matches!(
-                topology,
-                Ok(DiskTopology {
-                    kind: DiskKind::Disk,
-                    ..
+    // Each candidate head's parent directory, listed once: the directories
+    // its links lead to.
+    let mut parents: HashMap<DirectoryIdentity, Vec<DirectoryIdentity>> = HashMap::new();
+    // (controller, nsid) to the one head that claims it.
+    let mut claims: HashMap<(DirectoryIdentity, String), Option<usize>> = HashMap::new();
+    for (head, topology) in topologies.iter().enumerate() {
+        if !matches!(
+            topology,
+            Ok(DiskTopology {
+                kind: DiskKind::Disk,
+                ..
+            })
+        ) {
+            continue;
+        }
+        let Some(head_nsid) = nsid(head) else {
+            continue;
+        };
+        let parent_directory = entry(head).join("device");
+        let Some(parent) = directory_identity(&parent_directory) else {
+            continue;
+        };
+        let linked = parents.entry(parent).or_insert_with(|| {
+            cost.directories += 1;
+            let mut linked = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&parent_directory) {
+                for link in entries.take(MAX_SUBSYSTEM_ENTRIES).flatten() {
+                    // A controller is a link; a namespace or an attribute
+                    // is not, and is not followed.
+                    if !link.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                        continue;
+                    }
+                    cost.links += 1;
+                    if let Some(target) = directory_identity(&link.path()) {
+                        linked.push(target);
+                    }
+                }
+            }
+            linked
+        });
+        for controller in linked.iter() {
+            claims
+                .entry((*controller, head_nsid.clone()))
+                .and_modify(|claimed| {
+                    if *claimed != Some(head) {
+                        *claimed = None;
+                    }
                 })
-            )
-        })
-        .filter_map(|(index, _)| nsid(index).map(|nsid| (index, nsid)))
-        .collect();
+                .or_insert(Some(head));
+        }
+    }
     let mut heads: HashMap<usize, Vec<usize>> = HashMap::new();
     for path in paths {
-        let found = (|| {
-            let path_nsid = nsid(path)?;
-            let controller = std::fs::metadata(entry(path).join("device")).ok()?;
-            candidates
-                .iter()
-                .filter(|(_, nsid)| *nsid == path_nsid)
-                .find(|(head, _)| {
-                    std::fs::read_dir(entry(*head).join("device"))
-                        .map(|links| {
-                            links.take(MAX_SUBSYSTEM_ENTRIES).flatten().any(|link| {
-                                std::fs::metadata(link.path()).is_ok_and(|linked| {
-                                    linked.is_dir()
-                                        && linked.dev() == controller.dev()
-                                        && linked.ino() == controller.ino()
-                                })
-                            })
-                        })
-                        .unwrap_or(false)
-                })
-                .map(|(head, _)| *head)
-        })();
+        let found = nsid(path).and_then(|path_nsid| {
+            let controller = directory_identity(&entry(path).join("device"))?;
+            claims.get(&(controller, path_nsid)).copied().flatten()
+        });
         match found {
             Some(head) => heads.entry(head).or_default().push(path),
             None => topologies[path] = Err(TopologyGap::NoMultipathHead),
@@ -2112,6 +2166,7 @@ fn resolve_multipath(
             }
         }
     }
+    cost
 }
 
 /// The names in a `slaves` directory, sorted, at most
@@ -4639,5 +4694,187 @@ mod memory_detail_tests {
                 String::from_utf8_lossy(name)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod multipath_cost_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A scratch sysfs of `subsystems` NVMe subsystems, each with
+    /// `namespaces` heads (`queue/iostats` 0) and `controllers` paths per
+    /// head, and the read's devices and first-pass topologies.
+    struct Tree {
+        root: PathBuf,
+        devices: Vec<DiskCounters>,
+        topologies: Vec<Result<DiskTopology, TopologyGap>>,
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn counters(name: &str, minor: u32) -> DiskCounters {
+        DiskCounters {
+            major: 259,
+            minor,
+            name: name.to_string(),
+            reads: 0,
+            sectors_read: 0,
+            writes: 0,
+            sectors_written: 0,
+            in_flight: 0,
+            io_ms: 0,
+            discards: None,
+            flushes: None,
+        }
+    }
+
+    fn topology(kind: DiskKind) -> Result<DiskTopology, TopologyGap> {
+        Ok(DiskTopology {
+            kind,
+            lower: Vec::new(),
+            lower_omitted: 0,
+            diskseq: None,
+            stable_id: None,
+            iostats: Some(false),
+        })
+    }
+
+    fn tree(subsystems: usize, namespaces: usize, controllers: usize) -> Tree {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "srtop-multipath-cost-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let block = root.join("class/block");
+        std::fs::create_dir_all(&block).unwrap();
+        let mut tree = Tree {
+            root,
+            devices: Vec::new(),
+            topologies: Vec::new(),
+        };
+        let add = |tree: &mut Tree, name: String, directory: &Path, nsid: usize, kind| {
+            std::fs::write(directory.join("nsid"), format!("{nsid}\n")).unwrap();
+            symlink(directory, block.join(&name)).unwrap();
+            let minor = tree.devices.len() as u32;
+            tree.devices.push(counters(&name, minor));
+            tree.topologies.push(topology(kind));
+        };
+        for subsystem in 0..subsystems {
+            let subsystem_directory = tree.root.join(format!("devices/subsys{subsystem}"));
+            std::fs::create_dir_all(&subsystem_directory).unwrap();
+            let controller_directories: Vec<PathBuf> = (0..controllers)
+                .map(|controller| {
+                    let directory = tree
+                        .root
+                        .join(format!("devices/ctrl{subsystem}-{controller}"));
+                    std::fs::create_dir_all(&directory).unwrap();
+                    symlink(
+                        &directory,
+                        subsystem_directory.join(format!("nvme{subsystem}-{controller}")),
+                    )
+                    .unwrap();
+                    directory
+                })
+                .collect();
+            for namespace in 1..=namespaces {
+                let head = subsystem_directory.join(format!("nvme{subsystem}n{namespace}"));
+                std::fs::create_dir_all(&head).unwrap();
+                symlink(&subsystem_directory, head.join("device")).unwrap();
+                add(
+                    &mut tree,
+                    format!("nvme{subsystem}n{namespace}"),
+                    &head,
+                    namespace,
+                    DiskKind::Disk,
+                );
+                for (index, controller) in controller_directories.iter().enumerate() {
+                    let name = format!("nvme{subsystem}c{index}n{namespace}");
+                    let path = controller.join(&name);
+                    std::fs::create_dir_all(&path).unwrap();
+                    symlink(controller, path.join("device")).unwrap();
+                    add(
+                        &mut tree,
+                        name,
+                        &path,
+                        namespace,
+                        DiskKind::HiddenPath { head: None },
+                    );
+                }
+            }
+        }
+        tree
+    }
+
+    /// Verification round 3, H2: resolution lists each parent directory
+    /// once and follows each of its links once, however many heads share
+    /// it and however many subsystems use the same nsid: linear in the
+    /// devices read, never heads times paths. 200 subsystems of 4 paths
+    /// (1,000 devices, the read bound) list 200 directories and follow 800
+    /// links; one subsystem of 200 namespaces lists one and follows 4.
+    #[test]
+    fn resolution_reads_each_parent_directory_once() {
+        for (subsystems, namespaces, controllers, directories, links) in [
+            (200, 1, 4, 200, 800),
+            (100, 1, 4, 100, 400),
+            (1, 200, 4, 1, 4),
+            (50, 4, 4, 50, 200),
+        ] {
+            let mut tree = tree(subsystems, namespaces, controllers);
+            let devices = tree.devices.clone();
+            let cost = resolve_multipath(
+                &tree.root.join("class/block"),
+                &devices,
+                &mut tree.topologies,
+            );
+            assert_eq!(
+                cost,
+                MultipathCost { directories, links },
+                "{subsystems}x{namespaces}x{controllers}"
+            );
+            // Every path found its own head, every head turned head.
+            for (device, topology) in devices.iter().zip(&tree.topologies) {
+                let kind = &topology.as_ref().unwrap().kind;
+                if device.name.contains('c') {
+                    let expected = device.name.split('c').next().unwrap().to_string()
+                        + "n"
+                        + device.name.rsplit('n').next().unwrap();
+                    assert_eq!(kind, &DiskKind::MultipathPath { head: expected });
+                } else {
+                    assert_eq!(kind, &DiskKind::MultipathHead, "{}", device.name);
+                }
+            }
+        }
+    }
+
+    /// Two heads that claim the same controller under the same nsid (which
+    /// no kernel writes) claim nothing: the path stays unknown, never
+    /// assigned to either.
+    #[test]
+    fn a_controller_two_heads_claim_claims_for_neither() {
+        let mut tree = tree(2, 1, 1);
+        // Link subsystem 0's controller from subsystem 1 too.
+        symlink(
+            tree.root.join("devices/ctrl0-0"),
+            tree.root.join("devices/subsys1/also-ctrl0-0"),
+        )
+        .unwrap();
+        let devices = tree.devices.clone();
+        resolve_multipath(
+            &tree.root.join("class/block"),
+            &devices,
+            &mut tree.topologies,
+        );
+        let path = devices
+            .iter()
+            .position(|device| device.name == "nvme0c0n1")
+            .unwrap();
+        assert_eq!(tree.topologies[path], Err(TopologyGap::NoMultipathHead));
     }
 }

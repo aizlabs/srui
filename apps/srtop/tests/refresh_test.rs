@@ -864,8 +864,9 @@ fn a_refresh_beyond_the_frame_bound_commits_as_frames_a_client_accepts() {
     // rows alone fill the row budget, which every fixed shell reserve
     // (PX-014's command line among them) keeps below a frame, so there must be
     // more deletion bytes than all the reserves together. PX-055's disk
-    // activity reserve (128 KiB) raised this from 8,000.
-    let vanishing = 21_000;
+    // activity reserve (128 KiB) raised this from 8,000: 19,500 no longer
+    // carries the plan past a frame, 20,000 does.
+    let vanishing = 20_000;
     let (mut view, _) = start_from_source(
         &session,
         &mut Widest {

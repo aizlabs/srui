@@ -299,9 +299,16 @@ extension ProcessExplorerShellTests {
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
 
+            // The shell holds two standard tables (PX-055): the process table, node 5, labelled
+            // "Processes", and the disk activity table, node 143, labelled "Block devices". The
+            // process table is located by its identity, never by its place in tree order.
             let tables = inspector.findAll(role: .table)
-            try #require(tables.count == 1, "one table: \(tables.map(\.id))")
-            let table = tables[0]
+            #expect(tables.count == 2, "two tables: \(tables.map(\.id))")
+            #expect(tables.contains { $0.id == NodeId(143) && $0.label == "Block devices" }, "the disk table: \(tables.map(\.id))")
+            let processTables = tables.filter { $0.label == "Processes" }
+            try #require(processTables.count == 1, "one process table: \(tables.map(\.id))")
+            let table = processTables[0]
+            try #require(table.id == NodeId(5), "the process table is node 5: \(table.id)")
             #expect(table.supportedEventTypes.contains(.EVENT_SELECTION_CHANGED))
             // The rows the table binds, from the semantic replica (never from the native table).
             let rows = try client.semanticRows(of: table.id)
@@ -325,7 +332,8 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "A inspected") {
                 inspectorLines().first == "Selected process: PID 4101 · worker"
             }
-            let fresh = try #require(inspector.findAll(role: .table).first)
+            let fresh = try #require(inspector.findAll(role: .table, label: "Processes").first)
+            try #require(fresh.id == NodeId(5), "the process table is node 5: \(fresh.id)")
             let selected = try await fresh.select(workerB.itemID)
             let expectedB = [
                 "Selected process: PID 4102 · worker",

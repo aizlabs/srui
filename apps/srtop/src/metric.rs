@@ -509,7 +509,9 @@ pub const DISK_READ_RATE: MetricDefinition = MetricDefinition {
     interpretation: "Field 3 (sectors read, 512 bytes each) of two consecutive reads of the \
                      same device, over the monotonic time between them. A first read, a new or \
                      recreated device, a counter that went back and an interval of zero start \
-                     a new baseline and read Warming up, never zero.",
+                     a new baseline and read Warming up, never zero. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
 };
 
 /// Bytes written per second (PX-055).
@@ -562,7 +564,9 @@ pub const DISK_IN_FLIGHT: MetricDefinition = MetricDefinition {
     unit: "requests",
     source: DISKSTATS,
     interpretation: "Field 9: the I/Os in progress at the read. A level, not a counter, so it \
-                     needs no baseline.",
+                     needs no baseline. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
 };
 
 /// Bytes discarded per second (PX-055).
@@ -594,7 +598,9 @@ pub const DISK_READ_TOTAL: MetricDefinition = MetricDefinition {
     source: DISKSTATS,
     interpretation: "Field 3 (sectors read, 512 bytes each) as read: everything since boot, \
                      the device's attachment or its last counter reset, said to be too large \
-                     rather than wrapped where the bytes pass 64 bits.",
+                     rather than wrapped where the bytes pass 64 bits. \
+                     On a queue that accounts no I/O (its queue/iostats is 0; a partition of a \
+                     whole disk takes its disk's) it reads Unaccounted, never zero.",
 };
 
 /// Bytes written since the counters began (PX-055).
@@ -603,7 +609,8 @@ pub const DISK_WRITTEN_TOTAL: MetricDefinition = MetricDefinition {
     label: "Written total",
     unit: "bytes",
     source: DISKSTATS,
-    interpretation: "Field 7 (sectors written, 512 bytes each) as read, as for the read total.",
+    interpretation: "Field 7 (sectors written, 512 bytes each) as read, as for the read total, \
+                     Unaccounted on a queue that accounts no I/O included.",
 };
 
 /// What a device's rates are measured from (PX-055).

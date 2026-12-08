@@ -1635,6 +1635,7 @@ impl ProcFsSource {
             })
             .collect();
         if let Some(root) = &self.block_root {
+            inherit_partition_iostats(root, &parsed.devices, &mut topologies);
             resolve_multipath(root, &parsed.devices, &mut topologies);
         }
         let keyed: Vec<(&DiskCounters, Option<u64>)> = parsed
@@ -1896,9 +1897,9 @@ fn read_disk_topology(
             diskseq: identifying_attribute(&parent.join("diskseq"))
                 .and_then(|text| text.parse().ok()),
             stable_id: None,
-            // A partition shares its disk's queue: if that queue accounts
-            // no I/O, the partition's counters stand still too (round 3).
-            iostats: read_iostats(&parent)?,
+            // Taken from its disk, where the disk's flag means what it says,
+            // once every device is read (`inherit_partition_iostats`).
+            iostats: None,
         });
     }
     let (lower, lower_omitted) = read_lower_devices(&entry.join("slaves")).map_err(unread)?;
@@ -2004,6 +2005,71 @@ fn network_block_bus(entry: &Path) -> io::Result<Option<String>> {
 /// for a path's controller (PX-055): its controllers, namespaces and
 /// attributes, a few dozen at most.
 const MAX_SUBSYSTEM_ENTRIES: usize = 4096;
+
+/// Gives each partition its disk's `queue/iostats` where that flag means
+/// whether the disk accounts I/O (PX-055, verification rounds 3 and 4).
+///
+/// A partition shares its disk's queue, and blk-mq accounts a request only
+/// when that queue's `iostats` is on (block/blk-mq.c), as does an NVMe
+/// multipath head: so a partition of a whole disk, as first classified here
+/// (an NVMe head is one until [`resolve_multipath`]), takes the disk's
+/// flag. A bio-based stacked parent accounts whatever its flag says (md
+/// before Linux 5.14, bcache), so a partition of md, device-mapper, bcache
+/// or any other kind keeps `None` and stays measured. A partition of a disk
+/// whose `queue/iostats` cannot be read or is not `0` or `1` is unknown too,
+/// and its reason names its disk's attribute.
+fn inherit_partition_iostats(
+    root: &Path,
+    devices: &[DiskCounters],
+    topologies: &mut [Result<DiskTopology, TopologyGap>],
+) {
+    let index: HashMap<&str, usize> = devices
+        .iter()
+        .enumerate()
+        .map(|(at, device)| (device.name.as_str(), at))
+        .collect();
+    for partition in 0..topologies.len() {
+        let parent = match &topologies[partition] {
+            Ok(DiskTopology {
+                kind: DiskKind::Partition { parent },
+                ..
+            }) => match index.get(parent.as_str()) {
+                Some(parent) => *parent,
+                None => continue,
+            },
+            _ => continue,
+        };
+        let inherited = match &topologies[parent] {
+            Ok(DiskTopology {
+                kind: DiskKind::Disk,
+                iostats,
+                ..
+            }) => Ok(*iostats),
+            Ok(_) => Ok(None),
+            Err(TopologyGap::UnusableIostats) => Err(TopologyGap::ParentUnusableIostats),
+            // The disk's entry could not be read: whether it was its
+            // accounting flag is told by reading that flag alone.
+            Err(TopologyGap::Unread(_)) => {
+                let entry = root.join(devices[parent].name.replace('/', "!"));
+                match read_iostats(&entry) {
+                    Err(TopologyGap::Unread(reason)) => {
+                        Err(TopologyGap::ParentIostatsUnread(reason))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            Err(_) => Ok(None),
+        };
+        match inherited {
+            Ok(iostats) => {
+                if let Ok(topology) = &mut topologies[partition] {
+                    topology.iostats = iostats;
+                }
+            }
+            Err(gap) => topologies[partition] = Err(gap),
+        }
+    }
+}
 
 /// What one resolution of the multipath stacking read (PX-055,
 /// verification round 3): the distinct parent-device directories it listed

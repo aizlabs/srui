@@ -527,6 +527,12 @@ pub enum TopologyGap {
     NoMultipathHead,
     /// The entry's `queue/iostats` is not `0` or `1`.
     UnusableIostats,
+    /// The device is a partition whose disk's `queue/iostats` is not `0`
+    /// or `1`: whether the partition's counters move is not known.
+    ParentUnusableIostats,
+    /// The device is a partition whose disk's `queue/iostats` could not be
+    /// read, or reading it was refused.
+    ParentIostatsUnread(MissingReason),
 }
 
 /// What is wrong with one `diskstats` line no kernel writes (PX-055).

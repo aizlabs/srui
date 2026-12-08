@@ -667,3 +667,121 @@ fn rbd_in_its_kernel_layout_is_not_added() {
     );
     assert_eq!(cells(&sys, "rbd0")[1], "network block device (rbd bus)");
 }
+
+/// Verification round 4, I1 (probe q08): a bio-based stacked parent that
+/// accounts I/O whatever its `queue/iostats` says (md before Linux 5.14,
+/// bcache on every kernel) does not pass that flag to its partition: the
+/// partition stays measured, and so does the stacked device itself.
+#[test]
+fn a_partition_of_md_or_bcache_stays_measured_whatever_its_parents_flag() {
+    for (tag, name, marker) in [("md-5.10", "md0", "md"), ("bcache", "bcache0", "bcache")] {
+        let mut h = Host::new(tag);
+        h.device("pci0000:00/host0/target0:0:0/0:0:0:0", "bus/scsi");
+        h.device("pci0000:00/host0/target0:0:1/0:0:1:0", "bus/scsi");
+        h.disk(
+            "sda",
+            "pci0000:00/host0/target0:0:0/0:0:0:0/block/sda",
+            Some("pci0000:00/host0/target0:0:0/0:0:0:0"),
+            8,
+            0,
+            &[],
+        );
+        h.disk(
+            "sdb",
+            "pci0000:00/host0/target0:0:1/0:0:1:0/block/sdb",
+            Some("pci0000:00/host0/target0:0:1/0:0:1:0"),
+            8,
+            16,
+            &[],
+        );
+        let dir = h.disk(
+            name,
+            &format!("virtual/block/{name}"),
+            None,
+            9,
+            0,
+            &[("queue/iostats", "0")],
+        );
+        fs::create_dir_all(dir.join(marker)).unwrap();
+        for lower in ["sda", "sdb"] {
+            h.rel_link(
+                &format!("class/block/{lower}"),
+                &dir.join("slaves").join(lower),
+            );
+        }
+        let part = format!("{name}p1");
+        h.partition(&part, &format!("virtual/block/{name}"), 259, 0);
+        let sys = h.two_reads(&[
+            ("sda", 10 * MIB),
+            ("sdb", 10 * MIB),
+            (name, 10 * MIB),
+            (&part, 10 * MIB),
+        ]);
+        report(tag, &sys);
+        assert_eq!(total_sum(&sys).unwrap().1, 20 * MIB, "{tag}");
+        assert_eq!(cells(&sys, name)[4], "10.0 MiB/s", "{tag}");
+        let partition = cells(&sys, &part);
+        assert_eq!(partition[4], "10.0 MiB/s", "{tag}");
+        assert_eq!(partition[8], "3", "{tag}: in flight is a level");
+        assert_ne!(partition[12], diskio::UNACCOUNTED, "{tag}");
+    }
+}
+
+/// Verification round 4, X5: a partition of a whole disk whose
+/// `queue/iostats` is not `0` or `1`, or cannot be read, is unknown too,
+/// and its reason names its disk's attribute, never its own.
+#[test]
+fn a_partition_of_a_disk_with_an_unusable_flag_is_unknown_and_blames_the_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    for (tag, value, mode, gap, wording) in [
+        (
+            "unusable",
+            "2",
+            0o644,
+            TopologyGap::ParentUnusableIostats,
+            "Unavailable: it is a partition and its disk's sysfs queue/iostats attribute is not 0 \
+             or 1",
+        ),
+        (
+            "denied",
+            "1",
+            0o000,
+            TopologyGap::ParentIostatsUnread(MissingReason::Denied),
+            "Denied: it is a partition and reading its disk's sysfs queue/iostats was refused",
+        ),
+    ] {
+        let mut h = Host::new(tag);
+        h.device("pci0000:00/host0/target0:0:0/0:0:0:0", "bus/scsi");
+        let dir = h.disk(
+            "sda",
+            "pci0000:00/host0/target0:0:0/0:0:0:0/block/sda",
+            Some("pci0000:00/host0/target0:0:0/0:0:0:0"),
+            8,
+            0,
+            &[("queue/iostats", value)],
+        );
+        h.partition(
+            "sda1",
+            "pci0000:00/host0/target0:0:0/0:0:0:0/block/sda",
+            8,
+            1,
+        );
+        let iostats = dir.join("queue/iostats");
+        fs::set_permissions(&iostats, fs::Permissions::from_mode(mode)).unwrap();
+        if mode == 0 && fs::read(&iostats).is_ok() {
+            // A user mode 0 does not stop (root): not exercised.
+            continue;
+        }
+        let sys = h.two_reads(&[("sda", MIB), ("sda1", MIB)]);
+        report(tag, &sys);
+        let disks = sys.disks.as_ref().unwrap();
+        let sda1 = disks
+            .devices
+            .iter()
+            .find(|device| device.counters.name == "sda1")
+            .unwrap();
+        assert_eq!(sda1.topology, Err(gap), "{tag}");
+        assert_eq!(cells(&sys, "sda1")[1], wording, "{tag}");
+        fs::set_permissions(&iostats, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}

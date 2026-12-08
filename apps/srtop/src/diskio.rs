@@ -682,6 +682,16 @@ pub fn topology_gap_text(gap: TopologyGap) -> String {
         TopologyGap::UnusableIostats => {
             "its sysfs queue/iostats attribute is not 0 or 1".to_string()
         }
+        TopologyGap::ParentUnusableIostats => {
+            "it is a partition and its disk's sysfs queue/iostats attribute is not 0 or 1"
+                .to_string()
+        }
+        TopologyGap::ParentIostatsUnread(MissingReason::Denied) => {
+            "it is a partition and reading its disk's sysfs queue/iostats was refused".to_string()
+        }
+        TopologyGap::ParentIostatsUnread(MissingReason::Unavailable) => {
+            "it is a partition and its disk's sysfs queue/iostats could not be read".to_string()
+        }
     }
 }
 
@@ -834,7 +844,10 @@ pub fn kind_text(topology: &Result<DiskTopology, TopologyGap>) -> String {
         Ok(topology) => topology,
         Err(gap) => {
             let state = match gap {
-                TopologyGap::Unread(MissingReason::Denied) => missing(MissingReason::Denied),
+                TopologyGap::Unread(MissingReason::Denied)
+                | TopologyGap::ParentIostatsUnread(MissingReason::Denied) => {
+                    missing(MissingReason::Denied)
+                }
                 _ => missing(MissingReason::Unavailable),
             };
             return format!("{state}: {}", topology_gap_text(*gap));

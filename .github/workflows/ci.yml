@@ -333,11 +333,13 @@ jobs:
       # §22.6); NativeTextEditorAdapter in RendererAppKit is the only AppKit-touching half.
       # `Terminal` owns the VT parser and grid; TerminalView in RendererAppKit is the only
       # AppKit-touching half of the terminal island (§21). `Accessibility` inspects semantic
-      # snapshots and must not expose the native controls RendererAppKit builds (§22.9).
+      # snapshots and must not expose the native controls RendererAppKit builds (§22.9). `Metrics`
+      # validates and lays out the metrics profile (PX-073, metrics-profile.md 10.4); MetricsRendering
+      # in RendererAppKit is the only AppKit-touching half.
       - name: Verify toolkit-free targets do not import AppKit or Cocoa (§1, §21, §22.9)
         run: |
-          if grep -rnE "^[^/]*import (AppKit|Cocoa)" client-macos/SemanticModel client-macos/Text client-macos/Terminal client-macos/Accessibility; then
-            echo "Error: SemanticModel, Text, Terminal, and Accessibility must never import AppKit or Cocoa"
+          if grep -rnE "^[^/]*import (AppKit|Cocoa)" client-macos/SemanticModel client-macos/Text client-macos/Terminal client-macos/Accessibility client-macos/Metrics client-macos/Tests/MetricsTests client-macos/Tests/MetricsFixtureSupport; then
+            echo "Error: SemanticModel, Text, Terminal, Accessibility, and Metrics must never import AppKit or Cocoa"
             exit 1
           fi
       - name: Test portable LogicalChannelScheduling module
@@ -355,6 +357,12 @@ jobs:
       # are still in flight. The script documents the measurement.
       - name: Verify tests do not nest the main run loop
         run: scripts/check-test-main-runloop-nesting.sh
+      # Compile the test targets outside the wedge watchdog below. Its 300 s budget is for the
+      # tests; on a cold cache this build alone took 234 s, leaving about a minute for the whole
+      # suite, and the watchdog killed a run that was still progressing. `swift test` reuses this
+      # build: same package, same debug configuration, no extra flags.
+      - name: Build client-macos tests
+        run: swift build --build-tests --package-path client-macos
       # `swift test` alone cannot be trusted to mean "every test passed": it reports success when
       # the test host exits early, with no summary and no result for the tests still running. This
       # wrapper runs the same suite under the wedge watchdog and then fails if the run did not

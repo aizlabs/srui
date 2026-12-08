@@ -18,6 +18,7 @@ let package = Package(
         .library(name: "Terminal", targets: ["Terminal"]),
         .library(name: "Resources", targets: ["Resources"]),
         .library(name: "Accessibility", targets: ["Accessibility"]),
+        .library(name: "Metrics", targets: ["Metrics"]),
         .executable(name: "RendererDemoApp", targets: ["RendererDemoApp"]),
     ],
     dependencies: [
@@ -51,6 +52,15 @@ let package = Package(
             ],
             path: "Resources"
         ),
+        // The `io.github.aizlabs.srui.metrics/1` profile's AppKit-free half (PX-073): validation,
+        // formatting and presentation geometry. RendererAppKit draws; this target never imports AppKit.
+        .target(
+            name: "Metrics",
+            dependencies: [
+                "SemanticModel",
+            ],
+            path: "Metrics"
+        ),
         .target(
             name: "RendererAppKit",
             dependencies: [
@@ -59,6 +69,7 @@ let package = Package(
                 "Collections",
                 "Text",
                 "Terminal",
+                "Metrics",
             ],
             path: "RendererAppKit"
         ),
@@ -74,6 +85,7 @@ let package = Package(
                 "Collections",
                 "Text",
                 "Terminal",
+                "Metrics",
             ],
             path: "Session"
         ),
@@ -137,6 +149,24 @@ let package = Package(
             ],
             path: "Tests/SemanticModelTests"
         ),
+        // Test-only reader of the PX-071 golden-fixture notation, shared by three test targets.
+        .target(
+            name: "MetricsFixtureSupport",
+            dependencies: [
+                "Metrics",
+                "SemanticModel",
+            ],
+            path: "Tests/MetricsFixtureSupport"
+        ),
+        .testTarget(
+            name: "MetricsTests",
+            dependencies: [
+                "Metrics",
+                "MetricsFixtureSupport",
+                "SemanticModel",
+            ],
+            path: "Tests/MetricsTests"
+        ),
         .testTarget(
             name: "RendererAppKitTests",
             dependencies: [
@@ -146,6 +176,8 @@ let package = Package(
                 "Collections",
                 "Text",
                 "Terminal",
+                "Metrics",
+                "MetricsFixtureSupport",
             ],
             path: "Tests/RendererAppKitTests"
         ),
@@ -195,6 +227,8 @@ let package = Package(
                 "Terminal",
                 "Resources",
                 "Accessibility",
+                "Metrics",
+                "MetricsFixtureSupport",
             ],
             path: "Tests/SRUITests"
         ),

@@ -120,7 +120,13 @@ extension ProcessExplorerShellTests {
             try await activateSemantically(Self.automationResumeLabel, expecting: Self.automationPauseLabel)
             try await activateSemantically(Self.automationPauseLabel, expecting: Self.automationResumeLabel)
             try await clickNatively(expecting: Self.automationPauseLabel)
-            #expect(pauseButton.title == Self.automationPauseLabel, "the native button shows the server's label")
+            // The inspector reads the committed store, which advances before the controller renders
+            // that commit natively (commits are not render frames, §12.2), so on a loaded runner the
+            // button can still show the previous label here. Wait for the render; a renderer that
+            // never applies the label still fails after the timeout.
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native button shows the server's label") {
+                pauseButton.title == Self.automationPauseLabel
+            }
 
             let settled = try await client.waitForSettlement(of: 4)
             let events = settled.map(\.event)

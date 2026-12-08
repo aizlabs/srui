@@ -3,6 +3,7 @@ import SemanticModel
 import Resources
 import Text
 import Terminal
+import Metrics
 @_exported import Collections
 
 /// Public main-actor entry point for mounting committed semantic state and applying render deltas.
@@ -62,6 +63,14 @@ public final class AppKitRenderer {
 
     public func registerTerminalType(_ typeRef: TypeRef) throws {
         try controlFactory.registerExtension(typeRef: typeRef, kind: .terminal)
+    }
+
+    /// Registers `io.github.aizlabs.srui.metrics/1`'s `Gauge` and `SeriesGraph` as native kinds in
+    /// the session-assigned namespace (PX-073; spec 3.2 N2). Call only while the profile is
+    /// negotiated and mapped; otherwise the renderer mounts their Standard Widget fallbacks.
+    public func registerMetricsTypes(namespace: MetricsNamespace) throws {
+        try controlFactory.registerExtension(typeRef: namespace.gauge, kind: .metricsGauge)
+        try controlFactory.registerExtension(typeRef: namespace.seriesGraph, kind: .metricsSeriesGraph)
     }
 
     public func resetExtensionRegistry() {

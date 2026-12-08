@@ -4274,10 +4274,12 @@ mod live {
     #[test]
     fn the_live_system_summary_agrees_with_the_kernels_own_files() {
         let _one_at_a_time = one_at_a_time();
-        let mut source = ProcFsSource::live();
         let mut attempts = 0;
         let (snapshot, kernel, window) = loop {
             attempts += 1;
+            // A new collector for every attempt: a retried scan on the same source would be its
+            // second read, whose CPU figure is measured, and the check below is of a first read.
+            let mut source = ProcFsSource::live();
             let (wall, before) = (SystemTime::now(), KernelFigures::read());
             let snapshot = source.snapshot();
             let (after, wall_after) = (KernelFigures::read(), SystemTime::now());

@@ -33,6 +33,11 @@
 //   their own ordered lane, so a hostile update rate propagates backpressure through the
 //   transport's unacknowledged-byte gate instead of stalling control traffic; and every wire
 //   `event_id` this controller adopts is length-checked before it becomes a retained key.
+// - §11 / §15 Retained metrics profile (PX-073): the client offers
+//   `io.github.aizlabs.srui.metrics/1`; while it is negotiated and mapped, the renderer registers
+//   its `Gauge` and `SeriesGraph` as native kinds and the applier runs `MetricsStagingValidator`, so
+//   a rule break fails the transaction closed with `metrics_profile_violation:<rule>`; otherwise
+//   the client is a base client for it and mounts the Standard Widget fallbacks.
 // - §21 Terminal compatibility: `TerminalData` / `TerminalResyncRequired` update the local
 //   VT actor only. They never enter the semantic `ServerResyncRequired` path, discard
 //   pending text edits, mutate EventOutbox, reset revision, disable dispatch, or mark
@@ -50,6 +55,7 @@ import Resources
 import Collections
 import Text
 import Terminal
+import Metrics
 
 /// Reason a session stopped tracking the authoritative semantic stream (§4 inv. 13, §18).
 public enum SessionFailure: Error, Sendable, CustomStringConvertible {
@@ -710,7 +716,7 @@ public final class SessionController: @unchecked Sendable {
         /// survive replacement; the default constructs a fresh CAS per controller (§14, §18).
         resourceCache: ResourceCache = ResourceCache(),
         sessionId: String? = nil,
-        clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1],
+        clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1],
         requiredServerProfiles: CapabilitySet = [],
         continuityContext: SessionContinuityContext = SessionContinuityContext(),
         transactionRateLimits: TransactionRateLimits = .standard,
@@ -3421,7 +3427,8 @@ public final class SessionController: @unchecked Sendable {
                 negotiated: negotiated,
                 terminalRequired: serverRequired.contains(.terminalV1),
                 binding: connectionBinding,
-                sessionIncarnation: sessionIncarnation
+                sessionIncarnation: sessionIncarnation,
+                continuesSession: false
             )
         } catch {
             await reportFailure(.protocolViolation("\(error)"))
@@ -3588,7 +3595,8 @@ public final class SessionController: @unchecked Sendable {
                     negotiated: advertisement.negotiated,
                     terminalRequired: advertisement.terminalRequired,
                     binding: connectionBinding,
-                    sessionIncarnation: sessionIncarnation
+                    sessionIncarnation: sessionIncarnation,
+                    continuesSession: true
                 )
                 negotiated = advertisement.negotiated
             } else if let retained = withStateLock({ retainedCapabilities }) {
@@ -3929,7 +3937,8 @@ public final class SessionController: @unchecked Sendable {
                             negotiated: responseNegotiation.negotiated,
                             terminalRequired: responseNegotiation.terminalRequired,
                             binding: connectionBinding,
-                            sessionIncarnation: sessionIncarnation
+                            sessionIncarnation: sessionIncarnation,
+                            continuesSession: true
                         )
                     }
                     guard let preparation = try await outbox.prepareSameSessionResume(
@@ -4080,7 +4089,8 @@ public final class SessionController: @unchecked Sendable {
                         negotiated: replacementCapabilities,
                         terminalRequired: responseNegotiation.terminalRequired,
                         binding: connectionBinding,
-                        sessionIncarnation: replacementSessionIncarnation
+                        sessionIncarnation: replacementSessionIncarnation,
+                        continuesSession: false
                     )
                 } catch {
                     await reportFailure(
@@ -4138,7 +4148,8 @@ public final class SessionController: @unchecked Sendable {
                             negotiated: responseNegotiation.negotiated,
                             terminalRequired: responseNegotiation.terminalRequired,
                             binding: connectionBinding,
-                            sessionIncarnation: sessionIncarnation
+                            sessionIncarnation: sessionIncarnation,
+                            continuesSession: true
                         )
                     }
                     switch try await outbox.applyLiveSameSessionResync(
@@ -4238,7 +4249,8 @@ public final class SessionController: @unchecked Sendable {
                         negotiated: replacementCapabilities,
                         terminalRequired: responseNegotiation.terminalRequired,
                         binding: connectionBinding,
-                        sessionIncarnation: replacementSessionIncarnation
+                        sessionIncarnation: replacementSessionIncarnation,
+                        continuesSession: false
                     )
                 } catch {
                     await reportFailure(
@@ -4404,7 +4416,8 @@ public final class SessionController: @unchecked Sendable {
         negotiated: CapabilitySet,
         terminalRequired: Bool,
         binding: EventOutboxConnectionBinding,
-        sessionIncarnation: EventOutboxSessionIncarnation
+        sessionIncarnation: EventOutboxSessionIncarnation,
+        continuesSession: Bool
     ) async throws {
         var seenIDs = Set<UInt32>()
         var seenURIs = Set<String>()
@@ -4434,6 +4447,7 @@ public final class SessionController: @unchecked Sendable {
         let resolvedType = negotiated.contains(.terminalV1)
             ? mapping.map { terminalTypeRef(namespaceID: $0.namespaceID) }
             : nil
+        let metricsNamespace = try resolveMetricsNamespace(mappings, negotiated: negotiated)
         let published = try await continuityContext.publishNegotiationIfActive(
             binding: binding,
             sessionIncarnation: sessionIncarnation,
@@ -4445,6 +4459,29 @@ public final class SessionController: @unchecked Sendable {
                 if let resolvedType {
                     try renderer.registerTerminalType(resolvedType)
                 }
+                if let metricsNamespace {
+                    try renderer.registerMetricsTypes(namespace: metricsNamespace)
+                }
+            }
+            // The capable client checks the profile's apply-time rules on every staged
+            // transaction while, and only while, the profile is negotiated and mapped
+            // (metrics-profile.md 3.2 N2, 10.2). Resuming the same session in the same namespace
+            // keeps the validator and the D1/S4 history it observed; anything else starts a ledger
+            // from the replica held now (a fresh session's or replacement's first snapshot then
+            // replaces it).
+            let existing = self.applier.stagingValidator as? MetricsStagingValidator
+            if let metricsNamespace {
+                if continuesSession, let existing, existing.namespace == metricsNamespace {
+                    existing.continueSession()
+                } else {
+                    self.applier.stagingValidator = MetricsStagingValidator(
+                        namespace: metricsNamespace,
+                        seededFrom: self.applier.store,
+                        continuesSessionHistory: continuesSession
+                    )
+                }
+            } else {
+                self.applier.stagingValidator = nil
             }
         }
         guard published else {
@@ -4456,6 +4493,29 @@ public final class SessionController: @unchecked Sendable {
             retainedCapabilities = negotiated
             negotiatedTerminalTypeRef = resolvedType
         }
+    }
+
+    /// The session-assigned namespace of `io.github.aizlabs.srui.metrics/1` when this client
+    /// offered it and the server advertised it (spec 3.2 N2, §15 exact intersection), else `nil`:
+    /// the client is then a base client for the profile and mounts its fallbacks (N3). A negotiated
+    /// profile without a mapping, or mapped to namespace 0, fails the handshake as it does for
+    /// Terminal (fixture 06 `server-advertises-without-mapping`).
+    private func resolveMetricsNamespace(
+        _ mappings: [Srui_Protocol_ExtensionNamespaceMapping],
+        negotiated: CapabilitySet
+    ) throws -> MetricsNamespace? {
+        guard negotiated.contains(MetricsProfile.profileV1) else { return nil }
+        guard let mapping = mappings.first(where: { $0.extensionUri == MetricsProfile.uri }) else {
+            throw SessionFailure.protocolViolation(
+                "negotiated \(MetricsProfile.uri) but the server omitted its namespace mapping"
+            )
+        }
+        guard let namespace = MetricsNamespace(mapping.namespaceID) else {
+            throw SessionFailure.protocolViolation(
+                "\(MetricsProfile.uri) must use a nonzero session-assigned namespace"
+            )
+        }
+        return namespace
     }
 
     @discardableResult

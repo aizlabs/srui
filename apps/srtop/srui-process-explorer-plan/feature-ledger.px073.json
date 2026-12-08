@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Metrics-profile client (D1 §§4 inv. 13, 11, 11.1, 12.1, 12.2, 15, 22, 22.8, 26; D2 T16, T31-T34; MP 3.2, 4-6, 8.3, 9, 10.1-10.4, 13): the generic Swift client side of io.github.aizlabs.srui.metrics/1 — an AppKit-free Metrics target (validator in the section 10.3 order, formatter, presentation), an opt-in TransactionApplier staging-validator hook installed only while the profile is negotiated and mapped, native retained gauges and history graphs in RendererAppKit with A2 accessibility, and the eight golden fixtures as Swift tests; no registry, proto, generated, conformance, Rust or srtop change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "MP": "docs/process-explorer/design/metrics-profile.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073-001",
+      "feature": "The generic client offers io.github.aizlabs.srui.metrics/1 in ClientHello.profiles (and ClientResume.profiles) by default; exactly when it is negotiated (exact §15 intersection) and mapped to a non-zero session namespace, SessionController registers the profile's Gauge and SeriesGraph as native extension kinds in that namespace and installs MetricsStagingValidator on the TransactionApplier; a client that does not offer it, or offers only /2, is a base client that mounts the Standard Widget fallbacks and refuses nothing; a negotiated profile without a mapping, or mapped to namespace 0, fails the handshake; the namespace is never assumed (a session mapping it to 7 registers 7)",
+      "scope": "client-macos/Session/SessionController.swift resolveMetricsNamespace, applyExtensionNamespaces; client-macos/RendererAppKit/AppKitRenderer.swift registerMetricsTypes; ExtensionMountResolver.swift ExtensionControlKind",
+      "source_refs": ["D1", "MP"],
+      "owner": "PX-073",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073-002",
+      "feature": "An AppKit-free Swift validator (Metrics target, MetricsTransactionCheck) runs rules S, G, D, T and U on the staged replica in the section 10.3 order and reports metrics_profile_violation:<rule>: every PX-071 golden-fixture setup is accepted and all 74 cases reach the expected capable outcome (19 accept, 55 refusals with the Rust rule IDs), 888 fallback rows equal the Swift formatter's recomputation, and the 42 formatting, duration and Series-cell parity rows hold; a 6,000-case random multi-rule corpus run through the Rust SDK TransactionCheck and the Swift validator agrees on every outcome except 38 cases where the Swift generic store's pre-existing standard-property value-type check refuses at step 1.2 (fail-safe; 1 of them Rust accepts)",
+      "scope": "client-macos/Metrics/MetricsTransactionCheck.swift, MetricsFormat.swift, MetricsProfile.swift; client-macos/Tests/MetricsTests",
+      "source_refs": ["MP"],
+      "owner": "PX-073",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073-003",
+      "feature": "An opt-in, profile-neutral TransactionStagingValidator slot on TransactionApplier (nil by default, so an applier without one behaves exactly as before) is checked before staging on live, coalesced and resync-snapshot applies; a refusal is a whole-transaction TxnError.opFailed with no side effect, which SessionController handles through its existing fail-closed replicaDiverged path, and the validator's admission runs only after the transaction commits; MetricsStagingValidator replays a transaction that can affect the profile on one staging copy (a snapshot from an empty replica, resetting the ledger to its content) and skips only transactions of non-profile model operations and plain standard-property writes outside profile subtrees, which a 30,000-transaction random differential shows a full replay always accepts with the ledger unchanged; the D1/S4 ledger advances only for committed transactions",
+      "scope": "client-macos/SemanticModel/TransactionApplier.swift TransactionStagingValidator, TransactionStagingAdmission; client-macos/Metrics/MetricsStagingValidator.swift",
+      "source_refs": ["D1", "MP"],
+      "owner": "PX-073",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073-004",
+      "feature": "Native retained SeriesGraph and Gauge views (RendererAppKit MetricsRendering.swift, a fixed trusted renderer) draw locally from the replica: graphs with local axes and tick labels, series lines, compact numeric mode below 160x64 pt, segmented share gauges and numeric gauges; gaps are drawn as gap spans, never as zero and never bridged, a gauge without a figure draws no level, and the right edge is the newest sample offset; a new sample updates the same view in place (non-structural commit); resizing, redraw cadence, the crosshair, tooltips and the scroll animation send nothing, the animation follows the local cadence and becomes a jump under reduced motion; ten reads streamed at two sets of window sizes and cadences (30 and 120 Hz) give byte-identical server and client frames, with zero client frames after the mount",
+      "scope": "client-macos/RendererAppKit/MetricsRendering.swift, ControlFactory.swift, LayoutRenderer.swift refreshMetricsViews; client-macos/Metrics/MetricsPresentation.swift MetricsPlotLayout",
+      "source_refs": ["D1", "MP"],
+      "owner": "PX-073",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073-005",
+      "feature": "A2 accessibility in real NSWindows: a native graph is one focusable accessibility group labelled label with value value_description, holding one element per value axis (unit and share range) and one per series (series_label with subject_label where it adds information; newest value per section 8.3 with its denominator and sample time, or the gap word, never zero); the arrow keys move a local crosshair whose reading is announced and shown as a tooltip; a gauge is one element with label and value_description, including unavailable states; the unsupported-profile fallback (Table and Text) still mounts on a base client through the real ExtensionMountResolver for every fixture",
+      "scope": "client-macos/RendererAppKit/MetricsRendering.swift MetricsGraphView, MetricsGaugeView, MetricsAccessibilityElement; client-macos/Metrics/MetricsPresentation.swift MetricsAccessibility",
+      "source_refs": ["D1", "MP"],
+      "owner": "PX-073",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073.md"]
+    }
+  ]
+}

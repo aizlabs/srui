@@ -23,8 +23,12 @@
 //!   devices (their I/O reaches the devices beneath them), loop devices
 //!   (their I/O reaches the storage of their backing file), zram and RAM
 //!   disks (memory, not storage), hidden NVMe multipath paths (their I/O
-//!   is the visible device's) and disks with no medium (`size` 0: an empty
-//!   drive or an unconnected network block device, which can do no I/O). What a device is comes from its sysfs entry,
+//!   is the visible device's), disks with no medium (`size` 0: an empty
+//!   drive or an unconnected network block device, which can do no I/O) and
+//!   virtual disks: a whole disk with nothing listed beneath it and no
+//!   hardware behind it (no `device` link: a ZFS volume, a network or
+//!   userspace block device), which may sit on other disks without saying
+//!   so, as a ZFS volume sits on its pool's disks. What a device is comes from its sysfs entry,
 //!   never from its name. A device whose entry could not be read, or devices
 //!   listed past the read bound, make the total unavailable: either might be
 //!   a disk the sum would leave out. A counted disk that is warming up makes
@@ -34,8 +38,8 @@
 //!   are words, never digits.
 use crate::metric::{format_cpu_tenths, format_iec_bytes};
 use crate::source::{
-    DiskActivity, DiskCounters, DiskDevice, DiskInterval, DiskKind, DiskRate, DiskTopology, Figure,
-    MissingReason, NewBaseline, TopologyGap, MAX_DISK_DEVICES,
+    DiskActivity, DiskCounters, DiskDevice, DiskFigure, DiskInterval, DiskKind, DiskRate,
+    DiskTopology, LineFault, MissingReason, NewBaseline, TopologyGap, MAX_DISK_DEVICES,
 };
 use crate::summary::{self, Line};
 use srui_sdk::{TextRole, Value};
@@ -179,6 +183,9 @@ pub fn counted(topology: &Result<DiskTopology, TopologyGap>) -> Counted {
         DiskKind::Zram | DiskKind::RamDisk => Counted::NotAdded("memory, not storage"),
         DiskKind::HiddenPath => Counted::NotAdded("multipath path: counted as its device"),
         DiskKind::NoMedium => Counted::NotAdded("no medium: size 0"),
+        DiskKind::Virtual => {
+            Counted::NotAdded("virtual block device: it may sit on other disks, so it is not added")
+        }
     }
 }
 
@@ -199,7 +206,8 @@ pub enum Total {
         first: String,
         why: NewBaseline,
     },
-    /// No device read is a whole disk at the bottom of a stack.
+    /// No device read is a disk with hardware behind it and nothing beneath
+    /// it.
     NoDisks,
     /// No sum can be stated.
     Unavailable(TotalGap),
@@ -395,12 +403,12 @@ pub fn baseline_text(why: NewBaseline) -> &'static str {
 /// and which devices the host total adds.
 pub const SCOPE_TEXT: &str =
     "Disk activity, from the sample the freshness line above names: rates \
-     are per second between two reads of diskstats, and a device whose counters reset, \
-     wrapped or were recreated warms up again. The host total adds each whole disk at the \
-     bottom of a stack once; partitions, stacked devices (device-mapper, md RAID and \
-     others), loop devices, zram, RAM disks, multipath paths and disks with no medium are \
-     listed and not added: their I/O is counted on other devices, is memory, or cannot \
-     happen.";
+     are per second between two reads of diskstats; a reset, wrapped or recreated device \
+     warms up again. The host total adds once each disk with hardware behind it and nothing \
+     beneath it; partitions, stacked devices (device-mapper, md RAID and others), loop, \
+     zram, RAM disks, multipath paths, disks with no medium and virtual disks (ZFS volumes, \
+     network block devices) are listed and not added: their I/O is counted elsewhere, is \
+     memory, or may be.";
 
 const TOTAL_PREFIX: &str = "Host disk total";
 const DEVICES_PREFIX: &str = "Devices";
@@ -436,12 +444,22 @@ pub fn unsampled() -> Lines {
 
 /// The lines one sample's disk figure states, `unlisted` of its devices left
 /// out of the table.
-pub fn describe(disks: &Figure<DiskActivity>, unlisted: usize) -> Lines {
+pub fn describe(disks: &DiskFigure, unlisted: usize) -> Lines {
     let scope = Line::new(SCOPE_TEXT.to_string(), TextRole::Caption);
     let activity = match disks {
         Ok(activity) => activity,
         Err(gap) => {
-            let (text, role) = summary::gap(*gap, "diskstats", "device lines");
+            let (text, role) = match &gap.fault {
+                Some((line, fault)) => (
+                    format!(
+                        "{} (diskstats line {line} {})",
+                        missing(MissingReason::Unavailable),
+                        line_fault_text(fault)
+                    ),
+                    TextRole::Warning,
+                ),
+                None => summary::gap(gap.gap, "diskstats", "device lines"),
+            };
             return Lines {
                 scope,
                 total: Line::new(format!("{TOTAL_PREFIX}: {text}"), role),
@@ -507,7 +525,8 @@ fn total_line(total: &Total) -> Line {
         ),
         Total::NoDisks => Line::new(
             format!(
-                "{TOTAL_PREFIX}: none (no device read is a whole disk at the bottom of a stack)"
+                "{TOTAL_PREFIX}: none (no device read is a disk with hardware behind it and \
+                 nothing beneath it)"
             ),
             TextRole::Body,
         ),
@@ -526,21 +545,48 @@ fn missing(reason: MissingReason) -> &'static str {
     crate::metric::missing_text(reason)
 }
 
+/// What is wrong with a refused `diskstats` line, after `line N`.
+pub fn line_fault_text(fault: &LineFault) -> String {
+    match fault {
+        LineFault::TooLong => format!(
+            "is longer than {} bytes",
+            crate::procfs::MAX_DISKSTATS_LINE_BYTES
+        ),
+        LineFault::NoDeviceFields => "does not start with a major, a minor and a name".to_string(),
+        LineFault::BadName => format!(
+            "names a device in other than printable ASCII of at most {} bytes",
+            crate::source::MAX_DISK_NAME_BYTES
+        ),
+        LineFault::TooFewCounters(count) => format!("has {count} counters, fewer than 11"),
+        LineFault::TooManyCounters => format!(
+            "has more than {} counters",
+            crate::procfs::MAX_DISKSTATS_FIELDS
+        ),
+        LineFault::BadCounter => "has a counter that is not a decimal of 64 bits".to_string(),
+        LineFault::Duplicate(name) => format!("lists {name} again"),
+    }
+}
+
+/// `N device(s) listed past the bound … not read`, a lower bound where the
+/// read was cut. `not_read` is never 0 for a read that is not complete.
+fn past_bound(not_read: usize, truncated: bool) -> String {
+    format!(
+        "{}{not_read} {} listed past the bound of {MAX_DISK_DEVICES} {} not read",
+        if truncated { "at least " } else { "" },
+        if not_read == 1 { "device" } else { "devices" },
+        if not_read == 1 { "was" } else { "were" },
+    )
+}
+
 fn total_gap(gap: &TotalGap) -> String {
     match gap {
         TotalGap::NotEveryDeviceRead {
             not_read,
             truncated,
-        } => {
-            format!(
-            "{}{} {} listed past the bound of {MAX_DISK_DEVICES} {} not read, and any may be a \
-             disk",
-            if *truncated { "at least " } else { "" },
-            not_read,
-            if *not_read == 1 && !truncated { "device" } else { "devices" },
-            if *not_read == 1 && !truncated { "was" } else { "were" },
-        )
-        }
+        } => format!(
+            "{}, and any may be a disk",
+            past_bound(*not_read, *truncated)
+        ),
         TotalGap::StackingUnknown {
             device,
             gap,
@@ -563,14 +609,28 @@ fn total_gap(gap: &TotalGap) -> String {
     }
 }
 
-/// Why a device's stacking is not known, in a few words.
-pub fn topology_gap_text(gap: TopologyGap) -> &'static str {
+/// Why a device's stacking is not known, in a few words naming the fault.
+pub fn topology_gap_text(gap: TopologyGap) -> String {
     match gap {
-        TopologyGap::NotProvided => "this source reads no sysfs block directory",
-        TopologyGap::NotListed => "no sysfs entry by its name",
-        TopologyGap::Unread(MissingReason::Denied) => "reading its sysfs entry was refused",
-        TopologyGap::Unread(MissingReason::Unavailable) => "its sysfs entry could not be read",
-        TopologyGap::Mismatch => "its sysfs entry names another device",
+        TopologyGap::NotProvided => "this source reads no sysfs block directory".to_string(),
+        TopologyGap::NotListed => "no sysfs entry by its name".to_string(),
+        TopologyGap::Unread(MissingReason::Denied) => {
+            "reading its sysfs entry was refused".to_string()
+        }
+        TopologyGap::Unread(MissingReason::Unavailable) => {
+            "its sysfs entry could not be read".to_string()
+        }
+        TopologyGap::NoDevAttribute => "its sysfs entry has no dev attribute".to_string(),
+        TopologyGap::UnusableDev => "its sysfs dev attribute is not a major:minor".to_string(),
+        TopologyGap::Mismatch { major, minor } => {
+            format!("its sysfs dev attribute names {major}:{minor}, another device")
+        }
+        TopologyGap::ParentNoDevAttribute => {
+            "it is a partition and its disk's sysfs entry has no dev attribute".to_string()
+        }
+        TopologyGap::ParentUnusableDev => {
+            "it is a partition and its disk's sysfs dev attribute is not a major:minor".to_string()
+        }
     }
 }
 
@@ -704,6 +764,7 @@ pub fn kind_text(topology: &Result<DiskTopology, TopologyGap>) -> String {
         DiskKind::Stacked => "stacked".to_string(),
         DiskKind::HiddenPath => "NVMe multipath path".to_string(),
         DiskKind::NoMedium => "disk with no medium".to_string(),
+        DiskKind::Virtual => "virtual disk (no hardware device)".to_string(),
     };
     if !topology.lower.is_empty() {
         text.push_str(" on ");
@@ -1042,6 +1103,7 @@ mod tests {
             stacked("bcache0", DiskKind::Stacked, 100),
             stacked("nvme0c0n1", DiskKind::HiddenPath, 100),
             stacked("sr0", DiskKind::NoMedium, 100),
+            stacked("zd0", DiskKind::Virtual, 100),
             stacked("nvme0n1", DiskKind::Disk, 4),
         ]);
         let Total::Measured { disks, sum } = total(&host) else {
@@ -1088,6 +1150,12 @@ mod tests {
                 Counted::NotAdded("multipath path: counted as its device"),
             ),
             ("sr0", Counted::NotAdded("no medium: size 0")),
+            (
+                "zd0",
+                Counted::NotAdded(
+                    "virtual block device: it may sit on other disks, so it is not added",
+                ),
+            ),
         ] {
             let device = host
                 .devices
@@ -1122,6 +1190,7 @@ mod tests {
             DiskKind::Stacked,
             DiskKind::HiddenPath,
             DiskKind::NoMedium,
+            DiskKind::Virtual,
         ];
         for case in 0..20_000 {
             let count = 1 + next() % 12;
@@ -1374,6 +1443,28 @@ mod tests {
         cells(device)
     }
 
+    /// In flight is a level, not a counter (verification round 1, F5): it is
+    /// stated on the first read and on every new baseline, never warming up.
+    #[test]
+    fn in_flight_is_stated_on_every_read_whatever_the_rates_say() {
+        for rate in [
+            DiskRate::WarmingUp(NewBaseline::FirstRead),
+            DiskRate::WarmingUp(NewBaseline::NewDevice),
+            DiskRate::WarmingUp(NewBaseline::Recreated),
+            DiskRate::WarmingUp(NewBaseline::CountersWentBack),
+            DiskRate::WarmingUp(NewBaseline::NoInterval),
+            measured(1),
+        ] {
+            let mut sda = device(counters("sda", 8, 0, 1), DiskKind::Disk, rate);
+            sda.counters.in_flight = 7;
+            let cells = texts(cells(&sda));
+            assert_eq!(cells[8], "7", "{rate:?}");
+            if matches!(rate, DiskRate::WarmingUp(_)) {
+                assert_eq!(cells[3], WARMING_UP);
+            }
+        }
+    }
+
     #[test]
     fn the_lines_state_the_total_its_scope_and_every_gap() {
         let host = activity(vec![
@@ -1425,13 +1516,13 @@ mod tests {
                 "Unavailable (diskstats has no usable device lines)",
             ),
         ] {
-            let lines = describe(&Err(gap), 0);
+            let lines = describe(&Err(gap.into()), 0);
             assert_eq!(lines.total.text, format!("Host disk total: {word}"));
             assert_eq!(lines.devices.text, format!("Devices: {word}"));
             assert_eq!(lines.total.role, TextRole::Warning);
             assert!(!lines.total.text.chars().any(|c| c.is_ascii_digit()));
         }
-        let lines = describe(&Err(FigureGap::NotProvided), 0);
+        let lines = describe(&Err(FigureGap::NotProvided.into()), 0);
         assert_eq!(lines.total.role, TextRole::Body);
         // Warming up and unavailable totals carry no rate.
         let warming = activity(vec![device(

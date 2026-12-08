@@ -14,7 +14,9 @@ use srui_process_explorer::diskio::{self, NOT_REPORTED, NOT_TRACKED_FOR_PARTITIO
 use srui_process_explorer::disks::{
     self, DISKS, DISK_DEVICES, DISK_MODEL, DISK_SCOPE, DISK_TABLE, DISK_TOTAL,
 };
-use srui_process_explorer::procfs::{MonotonicClock, ProcFsSource, WallClock};
+use srui_process_explorer::procfs::{
+    MonotonicClock, ProcFsSource, WallClock, MAX_DISKSTATS_BYTES, MAX_DISKSTATS_LINE_BYTES,
+};
 use srui_process_explorer::refresh::ProcessView;
 use srui_process_explorer::source::*;
 use srui_process_explorer::start_from_source;
@@ -56,8 +58,12 @@ impl WallClock for FixedWallClock {
 /// One device's seventeen `diskstats` counters, in the kernel's order.
 type Fields = [u64; 17];
 
+/// Every fixture device's I/Os in flight.
+const IN_FLIGHT: u64 = 3;
+
 /// Counters that grow with `step`: reads, sectors read, writes, sectors
-/// written, I/O time, discards and flushes, with nothing in flight.
+/// written, I/O time, discards and flushes, with three I/Os in flight: a
+/// level, which every read states whether or not its rates are measured.
 fn fields(step: u64) -> Fields {
     [
         10 * step,
@@ -68,7 +74,7 @@ fn fields(step: u64) -> Fields {
         0,
         160 * step,
         7 * step,
-        0,
+        IN_FLIGHT,
         100 * step,
         12 * step,
         step,
@@ -499,6 +505,8 @@ fn hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire(
         for rate in &cells[3..8] {
             assert_eq!(rate, WARMING_UP);
         }
+        // In flight is a level: stated on the first read too.
+        assert_eq!(cells[8], IN_FLIGHT.to_string());
         assert_eq!(cells[13], "New baseline: first read");
     }
     assert_eq!(
@@ -533,7 +541,7 @@ fn hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire(
             "10.0/s",
             "5.0/s",
             "10.0%",
-            "0",
+            "3",
             "8.0 KiB/s",
             "2.0/s",
             "120.0 KiB",
@@ -570,6 +578,7 @@ fn hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire(
             assert_eq!(rate, WARMING_UP);
         }
         assert_eq!(cells[13], "New baseline: no time passed between reads");
+        assert_eq!(cells[8], IN_FLIGHT.to_string());
     }
     assert_no_figure(
         text(&session, DISK_TOTAL)
@@ -670,6 +679,11 @@ fn hotplug_recreation_reset_and_a_zero_interval_start_new_baselines_on_the_wire(
     assert_eq!(
         reset.1[13],
         "New baseline: a counter went back (reset or overflow)"
+    );
+    assert_eq!(
+        reset.1[8],
+        IN_FLIGHT.to_string(),
+        "a re-baselined device keeps its level"
     );
     for cell in &reset.1[3..8] {
         assert_eq!(cell, WARMING_UP);
@@ -786,34 +800,129 @@ fn unavailable_denied_and_unknown_figures_are_words_and_the_total_is_never_parti
         println!("PX-055: diskstats mode 0 is readable to this user; denial not exercised");
     }
 
-    // A line no kernel writes refuses the whole read.
-    for line in [
-        "   8       0 sda 1 2 3\n",
-        "   8       0 sda 1 2 3 4 5 6 7 8 9 10 x\n",
-        "   8       0 sda -1 2 3 4 5 6 7 8 9 10 11\n",
-        "   8       0 sé 1 2 3 4 5 6 7 8 9 10 11\n",
-        "  -8       0 sda 1 2 3 4 5 6 7 8 9 10 11\n",
-        "   8       0 sda 1 2 3 4 5 6 7 8 9 10 11\n   8 0 sda 1 2 3 4 5 6 7 8 9 10 11\n",
+    // A line no kernel writes refuses the whole read, and the reason names
+    // that line and what is wrong with it, among valid lines too
+    // (verification round 1, F2).
+    let valid = "   8       0 sda 1 2 3 4 5 6 7 8 9 10 11\n";
+    let counters = |count: usize| {
+        let counts: Vec<String> = (1..=count).map(|n| n.to_string()).collect();
+        format!("   8      16 sdb {}\n", counts.join(" "))
+    };
+    for (text, line, fault, wording) in [
+        (
+            "   8       0 sda 1 2 3\n".to_string(),
+            1,
+            LineFault::TooFewCounters(3),
+            "has 3 counters, fewer than 11",
+        ),
+        (
+            format!("{valid}{}", counters(10)),
+            2,
+            LineFault::TooFewCounters(10),
+            "has 10 counters, fewer than 11",
+        ),
+        (
+            format!("{valid}{}", counters(65)),
+            2,
+            LineFault::TooManyCounters,
+            "has more than 64 counters",
+        ),
+        (
+            format!("{valid}   8 16 sdb 1 2 3 4 5 6 7 8 9 10 x\n"),
+            2,
+            LineFault::BadCounter,
+            "has a counter that is not a decimal of 64 bits",
+        ),
+        (
+            "   8       0 sda -1 2 3 4 5 6 7 8 9 10 11\n".to_string(),
+            1,
+            LineFault::BadCounter,
+            "has a counter that is not a decimal of 64 bits",
+        ),
+        (
+            format!("{valid}   8 16 sdb 18446744073709551616 2 3 4 5 6 7 8 9 10 11\n"),
+            2,
+            LineFault::BadCounter,
+            "has a counter that is not a decimal of 64 bits",
+        ),
+        (
+            "   8       0 sé 1 2 3 4 5 6 7 8 9 10 11\n".to_string(),
+            1,
+            LineFault::BadName,
+            "names a device in other than printable ASCII of at most 64 bytes",
+        ),
+        (
+            format!(
+                "{valid}   8 16 {} 1 2 3 4 5 6 7 8 9 10 11\n",
+                "n".repeat(MAX_DISK_NAME_BYTES + 1)
+            ),
+            2,
+            LineFault::BadName,
+            "names a device in other than printable ASCII of at most 64 bytes",
+        ),
+        (
+            "  -8       0 sda 1 2 3 4 5 6 7 8 9 10 11\n".to_string(),
+            1,
+            LineFault::NoDeviceFields,
+            "does not start with a major, a minor and a name",
+        ),
+        (
+            "4294967296 0 sda 1 2 3 4 5 6 7 8 9 10 11\n".to_string(),
+            1,
+            LineFault::NoDeviceFields,
+            "does not start with a major, a minor and a name",
+        ),
+        (
+            format!("{valid}{valid}"),
+            2,
+            LineFault::Duplicate("sda".into()),
+            "lists sda again",
+        ),
+        (
+            format!("{valid}{}\n", "1".repeat(MAX_DISKSTATS_LINE_BYTES + 1)),
+            2,
+            LineFault::TooLong,
+            "is longer than 2048 bytes",
+        ),
     ] {
         let host = Host::new();
-        fs::write(host.proc().join("diskstats"), line).unwrap();
+        fs::write(host.proc().join("diskstats"), &text).unwrap();
         let system = host.source(&clock).snapshot().system;
-        assert_eq!(system.disks, Err(FigureGap::Unusable), "{line:?}");
+        assert_eq!(
+            system.disks,
+            Err(DiskstatsGap {
+                gap: FigureGap::Unusable,
+                fault: Some((line, fault))
+            }),
+            "{text:?}"
+        );
         let lines = diskio::describe(&system.disks, 0);
         assert_eq!(
             lines.total.text,
-            "Host disk total: Unavailable (diskstats has no usable device lines)"
+            format!("Host disk total: Unavailable (diskstats line {line} {wording})")
         );
+        assert_eq!(
+            lines.devices.text,
+            format!("Devices: Unavailable (diskstats line {line} {wording})")
+        );
+        assert_eq!(lines.total.role, TextRole::Warning);
     }
-    let long = format!(
-        "   8 0 {} 1 2 3 4 5 6 7 8 9 10 11\n",
-        "n".repeat(MAX_DISK_NAME_BYTES + 1)
-    );
+    // At the bounds: a 64-byte name and 64 counters are read.
     let host = Host::new();
-    fs::write(host.proc().join("diskstats"), long).unwrap();
+    fs::write(
+        host.proc().join("diskstats"),
+        format!(
+            "   8 0 {} 1 2 3 4 5 6 7 8 9 10 11\n{}",
+            "n".repeat(MAX_DISK_NAME_BYTES),
+            counters(64)
+        ),
+    )
+    .unwrap();
     assert_eq!(
-        host.source(&clock).snapshot().system.disks,
-        Err(FigureGap::Unusable)
+        activity(&host.source(&clock).snapshot().system)
+            .devices
+            .len(),
+        2
     );
 
     // A device with no sysfs entry, or whose entry is another device's: its
@@ -833,7 +942,13 @@ fn unavailable_denied_and_unknown_figures_are_words_and_the_total_is_never_parti
     let system = source.snapshot().system;
     let disks = activity(&system);
     assert_eq!(find(disks, "sdc").topology, Err(TopologyGap::NotListed));
-    assert_eq!(find(disks, "nvme0n1").topology, Err(TopologyGap::Mismatch));
+    assert_eq!(
+        find(disks, "nvme0n1").topology,
+        Err(TopologyGap::Mismatch {
+            major: 259,
+            minor: 9
+        })
+    );
     let lines = diskio::describe(&system.disks, 0);
     assert_eq!(
         lines.total.text,
@@ -970,10 +1085,286 @@ fn devices_past_the_read_bound_are_counted_and_the_total_is_not_partial() {
     let disks = activity(&system);
     assert!(disks.truncated);
     assert_eq!(disks.devices.len(), MAX_DISK_DEVICES);
-    assert!(diskio::describe(&system.disks, 0)
-        .total
-        .text
-        .contains("at least "));
+    assert!(disks.not_read >= 1);
+    let lines = diskio::describe(&system.disks, 0);
+    assert!(
+        lines.total.text.contains("at least "),
+        "{}",
+        lines.total.text
+    );
+    for text in [&lines.total.text, &lines.devices.text] {
+        assert!(!text.contains("at least 0 "), "{text}");
+    }
+}
+
+/// Verification round 1, F3 (probe p07): 1,024 lines of the longest
+/// accepted length, newlines included, fit the byte bound and are all read;
+/// a read cut past the device bound counts at least one device not read,
+/// never 0; a line within the device bound that the byte bound cuts is
+/// longer than any kernel line and refuses the read.
+#[test]
+fn every_line_within_the_device_bound_is_read_whole_and_a_cut_is_never_zero() {
+    let host = Host::new();
+    let clock = Arc::new(ManualClock::default());
+    let longest = |minor: u32| {
+        let mut line = format!("   7 {minor} loop{minor} 1 2 3 4 5 6 7 8 9 10");
+        while line.len() < MAX_DISKSTATS_LINE_BYTES - 3 {
+            line.push(' ');
+        }
+        line.push_str(" 11");
+        assert_eq!(line.len(), MAX_DISKSTATS_LINE_BYTES);
+        line + "\n"
+    };
+    let mut text: String = (0..MAX_DISK_DEVICES as u32).map(longest).collect();
+    fs::write(host.proc().join("diskstats"), &text).unwrap();
+    let system = host.source(&clock).snapshot().system;
+    let disks = activity(&system);
+    assert_eq!(disks.devices.len(), MAX_DISK_DEVICES);
+    assert_eq!((disks.not_read, disks.truncated), (0, false));
+    assert!(disks.complete());
+    // One more line past the device bound, cut by the byte bound.
+    while text.len() as u64 <= MAX_DISKSTATS_BYTES {
+        text.push_str(&longest(9999));
+    }
+    fs::write(host.proc().join("diskstats"), &text).unwrap();
+    let system = host.source(&clock).snapshot().system;
+    let disks = activity(&system);
+    assert!(disks.truncated);
+    assert!(disks.not_read >= 1, "{}", disks.not_read);
+    let lines = diskio::describe(&system.disks, 0);
+    assert!(
+        lines
+            .total
+            .text
+            .starts_with("Host disk total: Unavailable (at least "),
+        "{}",
+        lines.total.text
+    );
+    assert!(
+        !lines.total.text.contains("at least 0 "),
+        "{}",
+        lines.total.text
+    );
+    assert!(
+        !lines.devices.text.contains("at least 0 "),
+        "{}",
+        lines.devices.text
+    );
+    // The cut falls in the first line past the device bound, with no whole
+    // line after the 1,024th: still at least one device not read.
+    let mut text: String = (0..MAX_DISK_DEVICES as u32).map(longest).collect();
+    text.push_str(&"9".repeat(MAX_DISKSTATS_BYTES as usize - text.len() + 100));
+    fs::write(host.proc().join("diskstats"), &text).unwrap();
+    let system = host.source(&clock).snapshot().system;
+    let disks = activity(&system);
+    assert_eq!(
+        (disks.devices.len(), disks.not_read, disks.truncated),
+        (MAX_DISK_DEVICES, 1, true)
+    );
+    assert_eq!(
+        diskio::describe(&system.disks, 0).total.text,
+        "Host disk total: Unavailable (at least 1 device listed past the bound of 1024 was \
+         not read, and any may be a disk)"
+    );
+    // A single line longer than the whole byte bound: refused, named.
+    fs::write(
+        host.proc().join("diskstats"),
+        "1".repeat(MAX_DISKSTATS_BYTES as usize + 10),
+    )
+    .unwrap();
+    assert_eq!(
+        host.source(&clock).snapshot().system.disks,
+        Err(DiskstatsGap {
+            gap: FigureGap::Unusable,
+            fault: Some((1, LineFault::TooLong))
+        })
+    );
+}
+
+/// Verification round 1, F4 (probe p01 no-newline): the unterminated last
+/// line of a whole file is read like any other, never left unread and
+/// stated as no device; an empty file is truly no device.
+#[test]
+fn an_unterminated_last_line_is_read_and_never_stated_as_none() {
+    let host = Host::new();
+    let clock = Arc::new(ManualClock::default());
+    fs::write(
+        host.proc().join("diskstats"),
+        "   8 0 sda 1 0 0 0 0 0 0 0 0 0 0\n   8 16 sdb 1 0 0 0 0 0 0 0 4 0 0",
+    )
+    .unwrap();
+    let system = host.source(&clock).snapshot().system;
+    let disks = activity(&system);
+    assert_eq!(
+        disks
+            .devices
+            .iter()
+            .map(|device| (device.counters.name.as_str(), device.counters.in_flight))
+            .collect::<Vec<_>>(),
+        [("sda", 0), ("sdb", 4)]
+    );
+    assert!(disks.complete());
+    let lines = diskio::describe(&system.disks, 0);
+    assert!(
+        lines.devices.text.starts_with("Devices: 2 read"),
+        "{}",
+        lines.devices.text
+    );
+    // The unterminated line is checked like any other.
+    fs::write(
+        host.proc().join("diskstats"),
+        "   8 0 sda 1 0 0 0 0 0 0 0 0 0 0\n   8 0 sda 1 0 0 0 0 0 0 0 0 0 0",
+    )
+    .unwrap();
+    assert_eq!(
+        host.source(&clock).snapshot().system.disks,
+        Err(DiskstatsGap {
+            gap: FigureGap::Unusable,
+            fault: Some((2, LineFault::Duplicate("sda".into())))
+        })
+    );
+    // An empty file lists no device: that is what it says.
+    fs::write(host.proc().join("diskstats"), "").unwrap();
+    let system = host.source(&clock).snapshot().system;
+    assert!(activity(&system).devices.is_empty());
+    assert!(activity(&system).complete());
+}
+
+/// Verification round 1, F2 (probe p05): every reason a device's stacking
+/// is unknown names the actual fault, for the device itself or its disk.
+#[test]
+fn every_sysfs_fault_names_what_is_wrong() {
+    let mut host = Host::new();
+    let clock = Arc::new(ManualClock::default());
+    // sdf: an entry with no dev attribute.
+    host.disk("sdf", 8, 80, 1);
+    fs::remove_file(host.root.join("sys/devices/pci0000:00/sdf/dev")).unwrap();
+    // sdg1: a partition whose disk's directory has no dev attribute.
+    host.partition("nodev", "sdg1", 8, 97);
+    // sdh: a dev attribute that is not a major:minor.
+    host.disk("sdh", 8, 112, 2);
+    fs::write(
+        host.root.join("sys/devices/pci0000:00/sdh/dev"),
+        "garbage\n",
+    )
+    .unwrap();
+    // sdi1: a partition whose disk's dev is not a major:minor (so sdi's
+    // own is not either).
+    host.disk("sdi", 8, 128, 3);
+    host.partition("sdi", "sdi1", 8, 129);
+    fs::write(host.root.join("sys/devices/pci0000:00/sdi/dev"), "x:y\n").unwrap();
+    // sdj: another device's dev; sdk: no entry at all.
+    host.disk("sdj", 8, 144, 4);
+    fs::write(host.root.join("sys/devices/pci0000:00/sdj/dev"), "8:999\n").unwrap();
+    host.line(8, 160, "sdk", 1);
+    host.publish_stats();
+    let system = host.source(&clock).snapshot().system;
+    let disks = activity(&system);
+    for (name, gap, wording) in [
+        (
+            "sdf",
+            TopologyGap::NoDevAttribute,
+            "its sysfs entry has no dev attribute",
+        ),
+        (
+            "sdg1",
+            TopologyGap::ParentNoDevAttribute,
+            "it is a partition and its disk's sysfs entry has no dev attribute",
+        ),
+        (
+            "sdh",
+            TopologyGap::UnusableDev,
+            "its sysfs dev attribute is not a major:minor",
+        ),
+        (
+            "sdi1",
+            TopologyGap::ParentUnusableDev,
+            "it is a partition and its disk's sysfs dev attribute is not a major:minor",
+        ),
+        (
+            "sdj",
+            TopologyGap::Mismatch {
+                major: 8,
+                minor: 999,
+            },
+            "its sysfs dev attribute names 8:999, another device",
+        ),
+        ("sdk", TopologyGap::NotListed, "no sysfs entry by its name"),
+    ] {
+        let device = find(disks, name);
+        assert_eq!(device.topology, Err(gap), "{name}");
+        assert_eq!(
+            diskio::cells(device)[1],
+            Value::from(format!("Unavailable: {wording}")),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        diskio::describe(&system.disks, 0).total.text,
+        "Host disk total: Unavailable (the stacking of sdf is not known (its sysfs entry has no \
+         dev attribute), so whether it is a disk is not known; nor is that of 6 other devices)"
+    );
+}
+
+/// Verification round 1, F1 (probe p06): a whole disk with nothing listed
+/// beneath it and no hardware behind it (no `device` link) is a virtual
+/// disk and is not added: a ZFS volume on a pool whose disk is added would
+/// otherwise count every write twice. A disk with hardware behind it
+/// (virtio, SCSI, NVMe, Xen: each has a `device` link) is added.
+#[test]
+fn a_zfs_volume_and_other_virtual_disks_are_not_added_twice() {
+    let mut host = Host::new();
+    let clock = Arc::new(ManualClock::default());
+    // The pool's disk with its ZFS partition, a zvol on the pool, a
+    // connected network block device and a virtio disk elsewhere.
+    host.disk("sda", 8, 0, 1)
+        .partition("sda", "sda1", 8, 1)
+        .virtual_device(
+            "zd0",
+            230,
+            0,
+            &[],
+            &[("size", "20000\n"), ("holders/.keep", "")],
+        )
+        .virtual_device("nbd0", 43, 0, &[], &[("size", "4096\n")])
+        .disk("vda", 254, 0, 2);
+    host.publish_stats();
+    let mut source = host.source(&clock);
+    source.snapshot();
+    // A VM writes 100 MiB to zd0; ZFS writes the same 100 MiB to sda1 (sda).
+    let mib100 = 100 * 1024 * 1024 / 512;
+    let mut written = fields(1);
+    written[6] += mib100;
+    for name in ["sda", "sda1", "zd0"] {
+        host.set_fields(name, written);
+    }
+    clock.advance(Duration::from_secs(1));
+    let system = source.snapshot().system;
+    let disks = activity(&system);
+    let kind = |name: &str| find(disks, name).topology.as_ref().unwrap().kind.clone();
+    assert_eq!(kind("zd0"), DiskKind::Virtual);
+    assert_eq!(kind("nbd0"), DiskKind::Virtual);
+    assert_eq!(kind("vda"), DiskKind::Disk);
+    assert_eq!(kind("sda"), DiskKind::Disk);
+    let diskio::Total::Measured { disks: added, sum } = diskio::total(disks) else {
+        panic!("{:?}", diskio::total(disks));
+    };
+    assert_eq!(added, ["sda", "vda"]);
+    // sda's 100 MiB once (vda did nothing): never 200 MiB.
+    assert_eq!(sum.sectors_written, mib100);
+    let total = diskio::describe(&system.disks, 0).total.text;
+    assert!(total.contains("(2 disks: sda, vda)"), "{total}");
+    assert!(total.contains("written 100.0 MiB/s"), "{total}");
+    let cells = diskio::cells(find(disks, "zd0"));
+    assert_eq!(cells[1], Value::from("virtual disk (no hardware device)"));
+    assert_eq!(
+        cells[2],
+        Value::from(
+            "Not added (virtual block device: it may sit on other disks, so it is not added)"
+        )
+    );
+    // Its own rates are still shown.
+    assert_eq!(cells[4], Value::from("100.0 MiB/s"));
 }
 
 #[cfg(target_os = "linux")]
@@ -1016,6 +1407,20 @@ mod live {
                 .topology
                 .as_ref()
                 .unwrap_or_else(|gap| panic!("{}: {gap:?}", device.counters.name));
+            // Added exactly where hardware is behind a whole disk
+            // (verification round 1, F1).
+            let hardware =
+                fs::metadata(format!("/sys/class/block/{}/device", device.counters.name)).is_ok();
+            if diskio::counted(&device.topology) == diskio::Counted::Yes {
+                assert!(
+                    hardware,
+                    "{} is added with no device link",
+                    device.counters.name
+                );
+            }
+            if topology.kind == DiskKind::Virtual {
+                assert!(!hardware, "{} has a device link", device.counters.name);
+            }
             if fs::metadata(format!(
                 "/sys/class/block/{}/partition",
                 device.counters.name

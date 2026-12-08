@@ -866,6 +866,11 @@ fn a_refresh_beyond_the_frame_bound_commits_as_frames_a_client_accepts() {
     // more deletion bytes than all the reserves together. PX-055's disk
     // activity reserve (128 KiB) raised this from 8,000: 19,500 no longer
     // carries the plan past a frame, 20,000 does.
+    // lc-debt: deleting 20,000 rows by item ID is quadratic in the store
+    // (`Model::delete_items` shifts every cached index per ID), so this test
+    // takes about 3 minutes; upgrade path: a store delete that removes a
+    // batch of IDs in one pass (or a planner that deletes contiguous runs by
+    // range), after which the row count needs no change.
     let vanishing = 20_000;
     let (mut view, _) = start_from_source(
         &session,

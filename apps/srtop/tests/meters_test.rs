@@ -121,7 +121,7 @@ fn system(step: u64, cpus: Option<u32>) -> SystemSample {
         }),
         // The memory detail (PX-054) is not a meter; this source states none.
         memory_detail: Err(FigureGap::NotProvided.into()),
-        disks: Err(FigureGap::NotProvided),
+        disks: Err(FigureGap::NotProvided.into()),
         huge_pages: Err(FigureGap::NotProvided),
     }
 }

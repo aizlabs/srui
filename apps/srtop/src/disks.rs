@@ -27,7 +27,7 @@
 //! publishes nothing. [`crate::diskio`] holds the rules and the wording.
 use crate::diskio::{self, Lines};
 use crate::metric::{self, MetricDefinition};
-use crate::source::{DiskActivity, Figure, MAX_DISK_DEVICES};
+use crate::source::{DiskFigure, MAX_DISK_DEVICES};
 use crate::summary::{Line, MAX_SUMMARY_TEXT_BYTES};
 use crate::{bounded, COLUMN};
 use srui_sdk::{
@@ -179,7 +179,7 @@ pub fn unsampled() -> Target {
 /// not read has no rows: rows of an earlier read would be stale. Rows are
 /// listed in the kernel's order while their charges fit
 /// [`DISK_ROWS_BUDGET_BYTES`]; the devices line counts those left out.
-pub fn target(disks: &Figure<DiskActivity>) -> Target {
+pub fn target(disks: &DiskFigure) -> Target {
     let mut rows = Vec::new();
     let mut unlisted = 0;
     if let Ok(activity) = disks {
@@ -633,8 +633,8 @@ mod tests {
     use super::*;
     use crate::diskio::{TOO_LARGE, WARMING_UP};
     use crate::source::{
-        DiscardCounters, DiskCounters, DiskDevice, DiskInterval, DiskKind, DiskRate, DiskTopology,
-        FigureGap, NewBaseline,
+        DiscardCounters, DiskActivity, DiskCounters, DiskDevice, DiskInterval, DiskKind, DiskRate,
+        DiskTopology, FigureGap, NewBaseline,
     };
     use std::time::Duration;
 
@@ -766,7 +766,8 @@ mod tests {
             &session,
             target(&Err(FigureGap::Unread(
                 crate::source::MissingReason::Denied,
-            ))),
+            )
+            .into())),
         )
         .unwrap();
         assert!(model(&session).is_empty());

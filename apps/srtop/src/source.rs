@@ -456,6 +456,10 @@ pub enum DiskKind {
     /// A whole disk with no medium (`size` is 0): an empty optical drive or
     /// card reader, an unconnected network block device. It can do no I/O.
     NoMedium,
+    /// A whole disk with no lower device listed and no hardware behind it
+    /// (no `device` link): a ZFS volume, a network block device, a
+    /// userspace block device. It may sit on other disks without saying so.
+    Virtual,
 }
 
 /// A block device's place in the stacking (PX-055), from its sysfs entry.
@@ -486,9 +490,55 @@ pub enum TopologyGap {
     NotListed,
     /// The entry could not be read, or reading it was refused.
     Unread(MissingReason),
-    /// The entry's `dev` is another device's, or not a `major:minor`.
-    Mismatch,
+    /// The entry exists and has no `dev` attribute.
+    NoDevAttribute,
+    /// The entry's `dev` is not a `major:minor`.
+    UnusableDev,
+    /// The entry's `dev` is another device's `major:minor`.
+    Mismatch { major: u32, minor: u32 },
+    /// The device is a partition whose disk's entry has no `dev` attribute.
+    ParentNoDevAttribute,
+    /// The device is a partition whose disk's `dev` is not a `major:minor`.
+    ParentUnusableDev,
 }
+
+/// What is wrong with one `diskstats` line no kernel writes (PX-055).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LineFault {
+    /// Longer than the line bound, in bytes.
+    TooLong,
+    /// Not UTF-8, or no `major minor name` at its start.
+    NoDeviceFields,
+    /// The device name is not printable ASCII of at most
+    /// [`MAX_DISK_NAME_BYTES`].
+    BadName,
+    /// Fewer than eleven counters.
+    TooFewCounters(usize),
+    /// More counters than the field bound.
+    TooManyCounters,
+    /// A counter that is not a decimal fitting 64 bits.
+    BadCounter,
+    /// The device name a previous line already listed.
+    Duplicate(String),
+}
+
+/// Why no disk figure was stated (PX-055): the gap, and, for a `diskstats`
+/// that was read and refused, the first line at fault (counted from 1) and
+/// what is wrong with it, so the published reason names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskstatsGap {
+    pub gap: FigureGap,
+    pub fault: Option<(usize, LineFault)>,
+}
+
+impl From<FigureGap> for DiskstatsGap {
+    fn from(gap: FigureGap) -> Self {
+        Self { gap, fault: None }
+    }
+}
+
+/// The disk figure of one sample (PX-055).
+pub type DiskFigure = Result<DiskActivity, DiskstatsGap>;
 
 /// Why a device has no rate this sample (PX-055): every case is a new
 /// baseline, published as warming up and never as a zero rate.
@@ -577,7 +627,7 @@ pub struct SystemSample {
     /// The huge-page pools (PX-054).
     pub huge_pages: Figure<HugePages>,
     /// Block device activity (PX-055).
-    pub disks: Figure<DiskActivity>,
+    pub disks: DiskFigure,
 }
 
 impl SystemSample {
@@ -596,7 +646,7 @@ impl SystemSample {
             load: Err(gap),
             memory_detail: Err(gap.into()),
             huge_pages: Err(gap),
-            disks: Err(gap),
+            disks: Err(gap.into()),
         }
     }
 }
@@ -1567,7 +1617,7 @@ impl FakeProcessSource {
                 reclaimable_slab: Some(1 << 30),
                 swap_cached: Some(0),
             }),
-            disks: Err(FigureGap::NotProvided),
+            disks: Err(FigureGap::NotProvided.into()),
             huge_pages: Ok(HugePages::new(
                 vec![HugePagePool {
                     page_bytes: 2 << 20,
@@ -2301,7 +2351,7 @@ impl ScriptedFakeSource {
                 reclaimable_slab: Some(512 << 20),
                 swap_cached: Some(16 << 20),
             }),
-            disks: Err(FigureGap::NotProvided),
+            disks: Err(FigureGap::NotProvided.into()),
             huge_pages: Ok(HugePages::new(
                 vec![
                     HugePagePool {
@@ -2970,7 +3020,7 @@ impl SyntheticProcessSource {
                 swap_cached: Some(64 << 20),
             }),
             // This synthetic source states no huge-page pool at all.
-            disks: Err(FigureGap::NotProvided),
+            disks: Err(FigureGap::NotProvided.into()),
             huge_pages: Err(FigureGap::NotProvided),
         }
     }

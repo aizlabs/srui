@@ -1341,7 +1341,7 @@ mod tests {
                 reclaimable_slab: Some(1),
                 swap_cached: Some(u64::MAX),
             }),
-            disks: Err(crate::source::FigureGap::NotProvided),
+            disks: Err(crate::source::FigureGap::NotProvided.into()),
             huge_pages: Ok(crate::source::HugePages::new(
                 (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
                     .map(|size| crate::source::HugePagePool {

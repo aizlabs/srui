@@ -4,7 +4,7 @@
   "upstream": {
     "project": "SRUI",
     "version": "0.6",
-    "scope": "Host and per-device disk activity for srtop: bounded reads of /proc/diskstats and each block device's /sys/class/block entry, per-device transfer and activity rates with explicit rate baselines, a documented host total that adds each whole disk at the bottom of a stack once, and a standard read-only Table over its own model (virtualized by the generic client) with three standard Text lines in a Column under the memory detail; no metrics-profile gauge or graph, no protocol, registry, SDK, client or dependency change; per-process I/O, network (PX-056) and the dashboard (PX-073-G01) out of scope",
+    "scope": "Host and per-device disk activity for srtop: bounded reads of /proc/diskstats and each block device's /sys/class/block entry, per-device transfer and activity rates with explicit rate baselines, a documented host total that adds once each disk with hardware behind it and nothing beneath it, and a standard read-only Table over its own model (virtualized by the generic client) with three standard Text lines in a Column under the memory detail; no metrics-profile gauge or graph, no protocol, registry, SDK, client or dependency change; per-process I/O, network (PX-056) and the dashboard (PX-073-G01) out of scope",
     "references": {
       "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
       "D2": "../../../SRUI_Implementation_Plan.md",
@@ -16,7 +16,7 @@
   "entries": [
     {
       "feature_id": "SRUI-PX055-001",
-      "feature": "The host disk total adds each whole disk at the bottom of a stack once, decided from sysfs and never from a name: partitions, device-mapper and LVM, md RAID and other stacked devices, loop devices, zram and RAM disks and hidden NVMe multipath paths are listed and not added, each with its reason; devices past the read bound or of unknown stacking make the total unavailable, a counted disk warming up makes it warm up, and a sum past 64 bits is refused, so the total never covers part of the host",
+      "feature": "The host disk total adds once each whole disk with hardware behind it (a device link) and nothing listed beneath it, decided from sysfs and never from a name: partitions, device-mapper and LVM, md RAID and other stacked devices, loop devices, zram and RAM disks, hidden NVMe multipath paths, disks with no medium and virtual disks with no device link (ZFS volumes, network and userspace block devices, which may sit on added disks) are listed and not added, each with its reason; devices past the read bound or of unknown stacking make the total unavailable, a counted disk warming up makes it warm up, and a sum past 64 bits is refused, so the total never covers part of the host",
       "scope": "PX-055/apps/srtop src/diskio.rs counted, total, add; src/procfs.rs read_disk_topology; diskio unit tests over 20,000 generated stacks; tests/disks_test.rs partitions_and_stacked_devices_are_listed_and_only_bottom_disks_are_added, unavailable_denied_and_unknown_figures_are_words_and_the_total_is_never_partial",
       "source_refs": [
         "D1",
@@ -61,7 +61,7 @@
     },
     {
       "feature_id": "SRUI-PX055-004",
-      "feature": "Large device sets are a standard read-only Table over its own dense model, which the generic client virtualizes; reads are bounded (2 MiB of diskstats, 1024 devices, bounded sysfs attributes and slaves listings) with the rest counted, and the section is charged a fixed 128 KiB of every catch-up snapshot: rows are listed as a prefix while their stable charges fit and the rest are counted, so the process rows that fit never depend on the device count and a changing rate never changes which rows fit",
+      "feature": "Large device sets are a standard read-only Table over its own dense model, which the generic client virtualizes; reads are bounded (2.06 MiB of diskstats, which always holds 1,024 lines of the longest accepted length, 1024 devices, bounded sysfs attributes and slaves listings) with the rest counted, and the section is charged a fixed 128 KiB of every catch-up snapshot: rows are listed as a prefix while their stable charges fit and the rest are counted, so the process rows that fit never depend on the device count and a changing rate never changes which rows fit",
       "scope": "PX-055/apps/srtop src/disks.rs target, listed_prefix, row_charge, DISKS_RESERVE_BYTES; src/refresh.rs bound_to_publishable_collection; disks unit tests the_widest_section_fits_its_reserve, a_large_device_set_is_listed_up_to_its_share_and_the_rest_are_counted; tests/disks_test.rs devices_past_the_read_bound_are_counted_and_the_total_is_not_partial",
       "source_refs": [
         "D1"

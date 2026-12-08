@@ -706,7 +706,7 @@ mod tests {
 
     fn with_pools(pools: Vec<HugePagePool>, every_size: bool) -> SystemSample {
         SystemSample {
-            disks: Err(crate::source::FigureGap::NotProvided),
+            disks: Err(crate::source::FigureGap::NotProvided.into()),
             huge_pages: Ok(HugePages::new(pools, every_size)),
             ..SystemSample::not_provided()
         }

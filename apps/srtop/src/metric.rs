@@ -467,10 +467,12 @@ pub const DISK_KIND: MetricDefinition = MetricDefinition {
     label: "Kind",
     unit: "text",
     source: "Linux /sys/class/block/<name>: partition, dm/, dm/name, md/, loop/ (or major 7), \
-             comp_algorithm (zram), major 1 (RAM disk), slaves/, hidden and size",
+             comp_algorithm (zram), major 1 (RAM disk), slaves/, hidden, size and the device \
+             link",
     interpretation: "Disk, partition of its disk, device-mapper, md RAID, loop, zram, RAM disk, \
-                     other stacked device, NVMe multipath path or disk with no medium (size \
-                     0), and the devices directly \
+                     other stacked device, NVMe multipath path, disk with no medium (size \
+                     0) or virtual disk (no device link to hardware: a ZFS volume, a network \
+                     or userspace block device), and the devices directly \
                      beneath it. Read from sysfs and never guessed from the name; an entry that \
                      cannot be read is unknown.",
 };
@@ -481,12 +483,15 @@ pub const DISK_COUNTED: MetricDefinition = MetricDefinition {
     label: "In host total",
     unit: "text",
     source: "The device's kind (disk.kind)",
-    interpretation: "Added for a whole disk at the bottom of a stack; not added, with the \
+    interpretation: "Added for a whole disk with hardware behind it (a device link) and \
+                     nothing listed beneath it; not added, with the \
                      reason, for a partition (counted on its disk), a stacked device (counted \
                      on the devices beneath it), a loop device (counted where its backing file \
                      is stored), zram or a RAM disk (memory) and a multipath path (counted as \
-                     its device) and a disk with no medium (size 0, which can do no I/O); \
-                     unknown where the stacking could not be read.",
+                     its device), a disk with no medium (size 0, which can do no I/O) and a \
+                     virtual disk with no hardware behind it (it may sit on other disks \
+                     without listing them, as a ZFS volume sits on its pool's disks); unknown \
+                     where the stacking could not be read.",
 };
 
 /// Bytes read per second (PX-055).
@@ -625,7 +630,7 @@ pub const SYSTEM_DISK_READ_RATE: MetricDefinition = MetricDefinition {
     unit: "bytes per second",
     source: DISKSTATS,
     interpretation: "The sum of disk.read_rate over the devices added to the host total (each \
-                     whole disk at the bottom of a stack, once). Unavailable where a device was \
+                     disk with hardware behind it and nothing beneath it, once). Unavailable where a device was \
                      not read or its stacking is not known; warming up while any added disk \
                      is. Physical I/O: a mirrored write counts once per mirror.",
 };

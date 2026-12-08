@@ -103,8 +103,9 @@
 //! each device's stacking from its sysfs entry under the block root
 //! (`/sys/class/block/<name>` for the live source; a fixture names one with
 //! [`ProcFsSource::with_block_root`]): `dev`, `partition`, `slaves/`, the
-//! `dm/`, `md/`, `loop/` and `comp_algorithm` markers, `hidden` and `size`,
-//! which decide what the device is, and `diskseq`, `dm/name`, `dm/uuid` and `wwid`,
+//! `dm/`, `md/`, `loop/` and `comp_algorithm` markers, `hidden`, `size` and
+//! the `device` link to the hardware behind it, which decide what the device
+//! is, and `diskseq`, `dm/name`, `dm/uuid` and `wwid`,
 //! which only identify it. Every read is bounded and read-only; no device
 //! node is opened. The collector keeps one counter baseline per device of
 //! its last successful read, measured on the same monotonic clock as CPU,
@@ -116,13 +117,13 @@ use crate::inspector::{DetailRead, DetailSource, ProcessDetails, ProcessState, S
 use crate::owner::Accounts;
 use crate::source::{
     record_issue, BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken,
-    DiscardCounters, DiskActivity, DiskCounters, DiskDevice, DiskKind, DiskTopology, DisplayName,
-    EnumerationIssue, Figure, FigureGap, HostId, HugePagePool, HugePages, IssueScope, Lineage,
-    LoadAverages, MemoryDetail, MemoryDetailGap, MemoryFigures, MissingReason, Observed,
-    PidNamespaceId, ProcessKey, ProcessRecord, ProcessSnapshot, ProcessSource, SkippedRecords,
-    SnapshotTime, SourceId, SwapFigures, SystemCpu, SystemCpuInterval, SystemSample, TaskKind,
-    ThreadIdentity, ThreadRecords, ThreadScan, TopologyGap, MAX_DISK_DEVICES, MAX_DISK_NAME_BYTES,
-    MAX_LOWER_DEVICES, MAX_THREAD_RECORDS,
+    DiscardCounters, DiskActivity, DiskCounters, DiskDevice, DiskFigure, DiskKind, DiskTopology,
+    DiskstatsGap, DisplayName, EnumerationIssue, Figure, FigureGap, HostId, HugePagePool,
+    HugePages, IssueScope, LineFault, Lineage, LoadAverages, MemoryDetail, MemoryDetailGap,
+    MemoryFigures, MissingReason, Observed, PidNamespaceId, ProcessKey, ProcessRecord,
+    ProcessSnapshot, ProcessSource, SkippedRecords, SnapshotTime, SourceId, SwapFigures, SystemCpu,
+    SystemCpuInterval, SystemSample, TaskKind, ThreadIdentity, ThreadRecords, ThreadScan,
+    TopologyGap, MAX_DISK_DEVICES, MAX_DISK_NAME_BYTES, MAX_LOWER_DEVICES, MAX_THREAD_RECORDS,
 };
 use srui_semantic_tree::DEFAULT_MAX_CACHED_ITEMS_PER_MODEL;
 use std::collections::HashMap;
@@ -177,16 +178,19 @@ pub const MAX_HUGE_PAGE_ENTRIES: usize = 64;
 /// name, each a link to the device's sysfs directory (PX-055).
 pub const DEFAULT_BLOCK_ROOT: &str = "/sys/class/block";
 /// The most of `diskstats` one sample reads (PX-055): [`MAX_DISK_DEVICES`]
-/// lines at [`MAX_DISKSTATS_LINE_BYTES`] each fit with room to count the
-/// lines past them. A longer file is read this far and says so.
-pub const MAX_DISKSTATS_BYTES: u64 = 2 * 1024 * 1024;
+/// lines of [`MAX_DISKSTATS_LINE_BYTES`] each, with their newlines, fit,
+/// with room to count the lines past them. A longer file is read this far
+/// and says so.
+pub const MAX_DISKSTATS_BYTES: u64 = 2 * 1024 * 1024 + 64 * 1024;
 /// The longest `diskstats` line believed (PX-055): three fields and
 /// [`MAX_DISKSTATS_FIELDS`] counts of at most twenty digits fit well inside.
-const MAX_DISKSTATS_LINE_BYTES: usize = 2048;
+pub const MAX_DISKSTATS_LINE_BYTES: usize = 2048;
 /// The most counts one `diskstats` line may carry: seventeen today, and room
 /// for any a later kernel appends.
-const MAX_DISKSTATS_FIELDS: usize = 64;
-const _: () = assert!((MAX_DISK_DEVICES * MAX_DISKSTATS_LINE_BYTES) as u64 <= MAX_DISKSTATS_BYTES);
+pub const MAX_DISKSTATS_FIELDS: usize = 64;
+// Every line within the device bound, newline included, is read whole.
+const _: () =
+    assert!((MAX_DISK_DEVICES * (MAX_DISKSTATS_LINE_BYTES + 1)) as u64 <= MAX_DISKSTATS_BYTES);
 /// The most of one sysfs attribute read (PX-055): sysfs serves at most one
 /// page.
 const MAX_SYSFS_ATTRIBUTE_BYTES: u64 = 4096;
@@ -1594,18 +1598,24 @@ impl ProcFsSource {
     /// and each device's rate since the last successful read. A read that
     /// fails, or that holds a line no kernel writes, discards every baseline,
     /// so the next readable read warms up rather than averaging an outage.
-    fn disk_activity(&mut self) -> Figure<DiskActivity> {
+    fn disk_activity(&mut self) -> DiskFigure {
         let read = read_up_to(&self.root.join("diskstats"), MAX_DISKSTATS_BYTES);
         let parsed = match read {
             Ok((bytes, truncated)) => parse_diskstats(&bytes, truncated),
             Err(error) => {
                 self.disk_baselines = None;
-                return Err(FigureGap::Unread(reason_for(&error)));
+                return Err(FigureGap::Unread(reason_for(&error)).into());
             }
         };
-        let Some(parsed) = parsed else {
-            self.disk_baselines = None;
-            return Err(FigureGap::Unusable);
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(fault) => {
+                self.disk_baselines = None;
+                return Err(DiskstatsGap {
+                    gap: FigureGap::Unusable,
+                    fault: Some(fault),
+                });
+            }
         };
         // The instant the counters were read, for every device's interval:
         // the clock is read only for a read that has counters.
@@ -1673,31 +1683,46 @@ struct DiskstatsRead {
 }
 
 /// The first [`MAX_DISK_DEVICES`] lines of a `diskstats` read, and how
-/// many complete lines followed them. A read cut at its byte bound
-/// (`truncated`) ends in a part of a line, which is neither parsed nor
-/// counted. `None` when a line within the bound is not one a kernel writes
-/// (see [`parse_diskstats_line`]) or names a device twice: the whole read is
-/// refused rather than read in part.
-fn parse_diskstats(bytes: &[u8], truncated: bool) -> Option<DiskstatsRead> {
+/// many lines followed them. Refused, with the line (counted from 1) and
+/// what is wrong with it, when a line within the device bound is not one a
+/// kernel writes (see [`parse_diskstats_line`]) or names a device twice:
+/// the whole read is refused rather than read in part.
+///
+/// What follows the last newline is the unterminated last line of a whole
+/// file, read like any other, or, for a read cut at its byte bound
+/// (`truncated`), the part of a line the bound cut. The bound holds every
+/// line within the device bound whole, so a cut line within it is longer
+/// than any line a kernel writes and refuses the read; a cut line past it
+/// is one more device not read, so a truncated read always counts at least
+/// one.
+fn parse_diskstats(bytes: &[u8], truncated: bool) -> Result<DiskstatsRead, (usize, LineFault)> {
     let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    // What follows the last newline: nothing for a whole file, or the part of
-    // a line the byte bound cut.
-    lines.pop();
+    let tail = lines.pop().unwrap_or_default();
+    if !truncated && !tail.is_empty() {
+        lines.push(tail);
+    }
     let mut devices: Vec<DiskCounters> = Vec::new();
     let mut names = std::collections::HashSet::new();
     let mut not_read = 0;
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         if devices.len() == MAX_DISK_DEVICES {
             not_read += 1;
             continue;
         }
-        let device = parse_diskstats_line(line)?;
+        let number = index + 1;
+        let device = parse_diskstats_line(line).map_err(|fault| (number, fault))?;
         if !names.insert(device.name.clone()) {
-            return None;
+            return Err((number, LineFault::Duplicate(device.name)));
         }
         devices.push(device);
     }
-    Some(DiskstatsRead {
+    if truncated {
+        if devices.len() < MAX_DISK_DEVICES {
+            return Err((lines.len() + 1, LineFault::TooLong));
+        }
+        not_read += 1;
+    }
+    Ok(DiskstatsRead {
         devices,
         not_read,
         truncated,
@@ -1710,30 +1735,36 @@ fn parse_diskstats(bytes: &[u8], truncated: bool) -> Option<DiskstatsRead> {
 /// printable ASCII of at most [`crate::source::MAX_DISK_NAME_BYTES`]; every
 /// count must be a decimal that fits its type. Anything else is not a
 /// kernel's line.
-fn parse_diskstats_line(line: &[u8]) -> Option<DiskCounters> {
+fn parse_diskstats_line(line: &[u8]) -> Result<DiskCounters, LineFault> {
     if line.len() > MAX_DISKSTATS_LINE_BYTES {
-        return None;
+        return Err(LineFault::TooLong);
     }
-    let line = std::str::from_utf8(line).ok()?;
+    let line = std::str::from_utf8(line).map_err(|_| LineFault::NoDeviceFields)?;
     let mut fields = line.split_ascii_whitespace();
-    let major = fields.next()?.parse::<u32>().ok()?;
-    let minor = fields.next()?.parse::<u32>().ok()?;
-    let name = fields.next()?;
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|field| field.parse::<u32>().ok())
+            .ok_or(LineFault::NoDeviceFields)
+    };
+    let major = number()?;
+    let minor = number()?;
+    let name = fields.next().ok_or(LineFault::NoDeviceFields)?;
     if name.len() > MAX_DISK_NAME_BYTES || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return None;
+        return Err(LineFault::BadName);
     }
     let mut counts = Vec::with_capacity(MAX_DISKSTATS_FIELDS);
     for field in fields {
         if counts.len() == MAX_DISKSTATS_FIELDS {
-            return None;
+            return Err(LineFault::TooManyCounters);
         }
-        counts.push(field.parse::<u64>().ok()?);
+        counts.push(field.parse::<u64>().map_err(|_| LineFault::BadCounter)?);
     }
     if counts.len() < 11 {
-        return None;
+        return Err(LineFault::TooFewCounters(counts.len()));
     }
     // Field n of iostats.rst is counts[n - 1].
-    Some(DiskCounters {
+    Ok(DiskCounters {
         major,
         minor,
         name: name.to_string(),
@@ -1827,25 +1858,31 @@ fn read_disk_topology(
     let unread = |error: io::Error| TopologyGap::Unread(reason_for(&error));
     // sysfs spells a `/` in a device name `!`.
     let entry = root.join(device.name.replace('/', "!"));
+    if !present(&entry).map_err(unread)? {
+        return Err(TopologyGap::NotListed);
+    }
     let dev = match sysfs_attribute(&entry.join("dev")) {
         Ok(Some(dev)) => dev,
-        Ok(None) => return Err(TopologyGap::NotListed),
+        Ok(None) => return Err(TopologyGap::NoDevAttribute),
         Err(error) => return Err(unread(error)),
     };
-    if parse_dev(&dev) != Some((device.major, device.minor)) {
-        return Err(TopologyGap::Mismatch);
+    let (major, minor) = parse_dev(&dev).ok_or(TopologyGap::UnusableDev)?;
+    if (major, minor) != (device.major, device.minor) {
+        return Err(TopologyGap::Mismatch { major, minor });
     }
     if present(&entry.join("partition")).map_err(unread)? {
         // A partition's directory is inside its disk's.
         let parent = entry.join("..");
         let parent_dev = match sysfs_attribute(&parent.join("dev")) {
             Ok(Some(dev)) => dev,
-            Ok(None) => return Err(TopologyGap::NotListed),
+            Ok(None) => return Err(TopologyGap::ParentNoDevAttribute),
             Err(error) => return Err(unread(error)),
         };
-        let parent_name = parse_dev(&parent_dev)
-            .and_then(|key| listed.get(&key).map(|name| name.to_string()))
-            .unwrap_or_else(|| parent_dev.clone());
+        let parent_key = parse_dev(&parent_dev).ok_or(TopologyGap::ParentUnusableDev)?;
+        let parent_name = listed
+            .get(&parent_key)
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| format!("{}:{}", parent_key.0, parent_key.1));
         return Ok(DiskTopology {
             kind: DiskKind::Partition {
                 parent: parent_name,
@@ -1886,6 +1923,10 @@ fn read_disk_topology(
         == Some("0")
     {
         DiskKind::NoMedium
+    } else if !present(&entry.join("device")).map_err(unread)? {
+        // No hardware behind it: a ZFS volume, a network or userspace block
+        // device, which may sit on other disks without listing them.
+        DiskKind::Virtual
     } else {
         DiskKind::Disk
     };

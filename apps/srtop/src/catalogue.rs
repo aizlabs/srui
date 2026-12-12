@@ -82,6 +82,8 @@ pub enum Scope {
     System,
     /// One block device (PX-055): a row of the disk table.
     Device,
+    /// One network interface (PX-056): a row of the interface table.
+    Interface,
 }
 
 /// The unit of a stored value. Its [`Self::describe`] text is exactly the
@@ -111,6 +113,8 @@ pub enum Unit {
     TenthsOfInterval,
     /// Requests in progress (PX-055).
     Requests,
+    /// Packets per second (PX-056): a count of packets, never of bytes.
+    PacketsPerSecond,
 }
 
 impl Unit {
@@ -129,6 +133,7 @@ impl Unit {
             Self::OperationsPerSecond => "operations per second",
             Self::TenthsOfInterval => "tenths of a percent of the interval",
             Self::Requests => "requests",
+            Self::PacketsPerSecond => "packets per second",
         }
     }
 
@@ -160,6 +165,10 @@ impl Unit {
                     DiskIntervalRecord
                 )
                 | (Self::Requests, UnsignedInteger)
+                | (
+                    Self::BytesPerSecond | Self::PacketsPerSecond,
+                    NetIntervalRecord
+                )
         )
     }
 }
@@ -187,6 +196,10 @@ pub enum RawType {
     /// [`crate::source::DiskInterval`]: one device's counter differences and
     /// the monotonic time between its two reads (PX-055).
     DiskIntervalRecord,
+    /// [`crate::source::NetInterval`]: one interface's byte and packet
+    /// counter differences and the monotonic time between its two reads
+    /// (PX-056).
+    NetIntervalRecord,
 }
 
 /// The interface a field is read from. The definition's `source` text states
@@ -214,6 +227,10 @@ pub enum Origin {
     ProcDiskstats,
     /// `/sys/class/block/<name>`, one entry per block device (PX-055).
     SysClassBlock,
+    /// `/proc/net/dev` (PX-056).
+    ProcNetDev,
+    /// `/sys/class/net/<name>`, one entry per network interface (PX-056).
+    SysClassNet,
     /// The collecting server's own wall clock.
     ServerClock,
     /// A deterministic test source; never an OS claim.
@@ -273,6 +290,12 @@ pub enum Formatter {
     ShareOfInterval,
     /// A decimal count of requests.
     RequestCount,
+    /// [`crate::netio::bytes_rate_text`]: IEC multiples per second, truncated
+    /// (PX-056).
+    NetBytesPerSecond,
+    /// [`crate::netio::packets_rate_text`]: packets per second, to a tenth
+    /// (PX-056).
+    PacketsPerSecond,
 }
 
 impl Formatter {
@@ -294,6 +317,8 @@ impl Formatter {
             Self::OperationsPerSecond => (Unit::OperationsPerSecond, RawType::DiskIntervalRecord),
             Self::ShareOfInterval => (Unit::TenthsOfInterval, RawType::DiskIntervalRecord),
             Self::RequestCount => (Unit::Requests, RawType::UnsignedInteger),
+            Self::NetBytesPerSecond => (Unit::BytesPerSecond, RawType::NetIntervalRecord),
+            Self::PacketsPerSecond => (Unit::PacketsPerSecond, RawType::NetIntervalRecord),
         }
     }
 }
@@ -688,13 +713,75 @@ const fn device_rate(definition: MetricDefinition, unit: Unit, formatter: Format
     )
 }
 
+/// A column of the interface table (PX-056): one network interface's field,
+/// read with every sample, from `/proc/net/dev` or its sysfs entry.
+const fn interface_field(
+    definition: MetricDefinition,
+    unit: Unit,
+    raw: RawType,
+    origin: Origin,
+    aggregation: Aggregation,
+    formatter: Formatter,
+    sort: DefaultSort,
+) -> MetricSpec {
+    MetricSpec {
+        scope: Scope::Interface,
+        ..device_field(definition, unit, raw, origin, aggregation, formatter, sort)
+    }
+}
+
+/// A text column of the interface table (PX-056).
+const fn interface_text(definition: MetricDefinition, origin: Origin) -> MetricSpec {
+    interface_field(
+        definition,
+        Unit::Text,
+        RawType::String,
+        origin,
+        Aggregation::None,
+        Formatter::SanitizedText,
+        DefaultSort::new(SortKey::Lexical, SortDirection::Ascending),
+    )
+}
+
+/// A rate column of the interface table (PX-056): a difference of two reads
+/// of one interface. The host total sums it over the interfaces it adds.
+const fn interface_rate(
+    definition: MetricDefinition,
+    unit: Unit,
+    formatter: Formatter,
+) -> MetricSpec {
+    interface_field(
+        definition,
+        unit,
+        RawType::NetIntervalRecord,
+        Origin::ProcNetDev,
+        Aggregation::Sum,
+        formatter,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    )
+}
+
+/// A byte total column of the interface table (PX-056).
+const fn interface_total(definition: MetricDefinition) -> MetricSpec {
+    interface_field(
+        definition,
+        Unit::Bytes,
+        RawType::UnsignedInteger,
+        Origin::ProcNetDev,
+        Aggregation::Sum,
+        Formatter::IecBytes,
+        DefaultSort::new(SortKey::Numeric, SortDirection::Descending),
+    )
+}
+
 /// Every field srtop publishes today, each cheap and collected with every
 /// sample: the four process columns (PX-002, PX-005, PX-006), the seven
 /// system-summary figures (PX-007), the ten of the host memory detail
-/// (PX-054), and the fifteen columns of the disk table and four figures of
-/// the host disk total (PX-055), which are appended so that no earlier entry
-/// moves.
-pub const BUILTIN: [MetricSpec; 40] = [
+/// (PX-054), the fifteen columns of the disk table and four figures of the
+/// host disk total (PX-055), and the eleven columns of the interface table
+/// and four figures of the host network total (PX-056), which are appended
+/// so that no earlier entry moves.
+pub const BUILTIN: [MetricSpec; 55] = [
     process_field(
         metric::PROCESS_ID,
         Unit::ProcessId,
@@ -897,6 +984,63 @@ pub const BUILTIN: [MetricSpec; 40] = [
         RawType::DiskIntervalRecord,
         Origin::ProcDiskstats,
         Formatter::OperationsPerSecond,
+    ),
+    // PX-056: the interface table's columns, in table order.
+    interface_text(metric::NET_INTERFACE, Origin::ProcNetDev),
+    interface_text(metric::NET_KIND, Origin::SysClassNet),
+    interface_text(metric::NET_COUNTED, Origin::SysClassNet),
+    interface_rate(
+        metric::NET_RECEIVE_RATE,
+        Unit::BytesPerSecond,
+        Formatter::NetBytesPerSecond,
+    ),
+    interface_rate(
+        metric::NET_SEND_RATE,
+        Unit::BytesPerSecond,
+        Formatter::NetBytesPerSecond,
+    ),
+    interface_rate(
+        metric::NET_RECEIVE_PACKETS,
+        Unit::PacketsPerSecond,
+        Formatter::PacketsPerSecond,
+    ),
+    interface_rate(
+        metric::NET_SEND_PACKETS,
+        Unit::PacketsPerSecond,
+        Formatter::PacketsPerSecond,
+    ),
+    interface_total(metric::NET_RECEIVED_TOTAL),
+    interface_total(metric::NET_SENT_TOTAL),
+    interface_text(metric::NET_RATE_BASELINE, Origin::ProcNetDev),
+    interface_text(metric::NET_IDENTITY, Origin::SysClassNet),
+    // PX-056: the host network total.
+    system_field(
+        metric::SYSTEM_NET_RECEIVE_RATE,
+        Unit::BytesPerSecond,
+        RawType::NetIntervalRecord,
+        Origin::ProcNetDev,
+        Formatter::NetBytesPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_NET_SEND_RATE,
+        Unit::BytesPerSecond,
+        RawType::NetIntervalRecord,
+        Origin::ProcNetDev,
+        Formatter::NetBytesPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_NET_RECEIVE_PACKETS,
+        Unit::PacketsPerSecond,
+        RawType::NetIntervalRecord,
+        Origin::ProcNetDev,
+        Formatter::PacketsPerSecond,
+    ),
+    system_field(
+        metric::SYSTEM_NET_SEND_PACKETS,
+        Unit::PacketsPerSecond,
+        RawType::NetIntervalRecord,
+        Origin::ProcNetDev,
+        Formatter::PacketsPerSecond,
     ),
 ];
 
@@ -1315,6 +1459,23 @@ mod tests {
                 "system.disk_write_rate",
                 "system.disk_read_operations",
                 "system.disk_write_operations",
+                // PX-056: the interface table's columns and the host network
+                // total.
+                "net.interface",
+                "net.kind",
+                "net.counted",
+                "net.receive_rate",
+                "net.send_rate",
+                "net.receive_packets",
+                "net.send_packets",
+                "net.received_total",
+                "net.sent_total",
+                "net.rate_baseline",
+                "net.identity",
+                "system.net_receive_rate",
+                "system.net_send_rate",
+                "system.net_receive_packets",
+                "system.net_send_packets",
             ]
         );
         // Every field srtop publishes today is cheap and sampled every time;
@@ -1333,7 +1494,7 @@ mod tests {
             .map(|field| field.spec().key())
             .collect();
         assert_eq!(process, columns, "every cheap process field is a column");
-        assert_eq!(catalogue.every_sample(Scope::System).count(), 21);
+        assert_eq!(catalogue.every_sample(Scope::System).count(), 25);
         // PX-055: every device field is a column of the disk table, in order.
         let devices: Vec<MetricKey> = catalogue
             .every_sample(Scope::Device)
@@ -1344,6 +1505,20 @@ mod tests {
             .map(|definition| MetricKey::new(definition.id))
             .collect();
         assert_eq!(devices, disk_columns, "every device field is a disk column");
+        // PX-056: every interface field is a column of the interface table,
+        // in order.
+        let interfaces: Vec<MetricKey> = catalogue
+            .every_sample(Scope::Interface)
+            .map(MetricSpec::key)
+            .collect();
+        let interface_columns: Vec<MetricKey> = crate::network::INTERFACE_COLUMNS
+            .iter()
+            .map(|definition| MetricKey::new(definition.id))
+            .collect();
+        assert_eq!(
+            interfaces, interface_columns,
+            "every interface field is an interface column"
+        );
         assert_eq!(catalogue.get(MetricKey::new("process.unknown")), None);
     }
 

@@ -779,9 +779,11 @@ fn the_detail_is_standard_text_and_a_refresh_sets_only_the_lines_that_changed() 
         let children = store.children_of(COLUMN).unwrap();
         let at = children.iter().position(|id| *id == MEMORY_DETAIL).unwrap();
         assert_eq!(children[at - 1], SUMMARY, "right under the summary");
-        // PX-055: the disk activity section follows the memory detail.
+        // PX-055: the disk activity section follows the memory detail, and
+        // PX-056's network activity section the disk activity section.
         assert_eq!(children[at + 1], srui_process_explorer::disks::DISKS);
-        assert_eq!(children[at + 2], METER_CONTROLS_ROW);
+        assert_eq!(children[at + 2], srui_process_explorer::network::NETWORK);
+        assert_eq!(children[at + 3], METER_CONTROLS_ROW);
         let column = store.get_node(MEMORY_DETAIL).unwrap();
         assert_eq!(column.node_type, TypeRef::COLUMN);
         assert_eq!(

@@ -678,6 +678,198 @@ pub const SYSTEM_DISK_WRITE_OPERATIONS: MetricDefinition = MetricDefinition {
                      total, as for the host read rate.",
 };
 
+/// Where every network counter comes from (PX-056).
+const NET_DEV: &str = "Linux /proc/net/dev, read through the scanned root, one line per \
+                       interface of the reader's network namespace: the kernel's 64-bit link \
+                       statistics (rtnl_link_stats64)";
+
+/// A network interface's kernel name (PX-056).
+pub const NET_INTERFACE: MetricDefinition = MetricDefinition {
+    id: "net.interface",
+    label: "Interface",
+    unit: "text",
+    source: "Linux /proc/net/dev, the name before the colon",
+    interpretation: "The name the kernel lists the interface under, at most 15 bytes; a line \
+                     with any other name refuses the read. A name is not an identity: an \
+                     interface keeps its index across a rename, and the same name under \
+                     another index is a new interface.",
+};
+
+/// What a network interface is and what is beneath it (PX-056).
+pub const NET_KIND: MetricDefinition = MetricDefinition {
+    id: "net.kind",
+    label: "Kind",
+    unit: "text",
+    source: "Linux /sys/class/net/<name>: flags (IFF_LOOPBACK), type, the device link, its \
+             subsystem (bus) and physfn, lower_* links, iflink, phys_port_name, \
+             phys_switch_id, master, uevent (IFINDEX, DEVTYPE) and tun_flags; the parent \
+             device's net directory",
+    interpretation: "Loopback; hardware (a device link) with nothing beneath it; hardware \
+                     carried by another interface (iflink names another index); a switchdev \
+                     representor (a devlink PCI function port name, pfN, pfNvfM or pfNsfM, \
+                     with a phys_switch_id); a wireless monitor (type 801-803); an SR-IOV \
+                     virtual function (physfn) or auxiliary sub-function, and the added \
+                     interface of its parent device where one is read; stacked (any lower_* \
+                     link: a bond, team, bridge with ports, VLAN, macvlan, ipvlan, VXLAN bound \
+                     to a device), with the interfaces beneath it; or virtual (no device link \
+                     and nothing beneath: a veth, tun or tap, WireGuard, a tunnel, a dummy, an \
+                     empty bridge or bond); and the bond or bridge it is enslaved to. Read \
+                     from sysfs and never guessed from the name; an entry that cannot be read \
+                     is unknown.",
+};
+
+/// Whether a network interface is in the host total (PX-056).
+pub const NET_COUNTED: MetricDefinition = MetricDefinition {
+    id: "net.counted",
+    label: "In host total",
+    unit: "text",
+    source: "The interface's kind (net.kind)",
+    interpretation: "Added for an interface with hardware behind it, not loopback, with no \
+                     interface beneath it and its own index as its link: each once, a bond's \
+                     or bridge's hardware members included. Not added, with the reason, for \
+                     loopback (its traffic never leaves the host), a stacked interface \
+                     (counted on the interfaces beneath it), a virtual one (no hardware \
+                     behind it), hardware carried by another interface, a switchdev \
+                     representor (a switch port's view of a function, whose traffic an mlx5 \
+                     uplink counts and some other drivers' uplinks do not) and a \
+                     wireless monitor (copies of its radio's frames). An SR-IOV virtual \
+                     function or sub-function read beside an added interface of its parent \
+                     device is not summed and leaves no host total, since whether the \
+                     parent's counters include its traffic depends on the driver; one with no \
+                     such parent here is added. Unknown where its sysfs entry could not be \
+                     read.",
+};
+
+/// Bytes received per second (PX-056).
+pub const NET_RECEIVE_RATE: MetricDefinition = MetricDefinition {
+    id: "net.receive_rate",
+    label: "Received/s",
+    unit: "bytes per second",
+    source: NET_DEV,
+    interpretation: "Receive bytes of two consecutive reads of the same interface (same index \
+                     and sysfs directory; a rename keeps both), over the monotonic time \
+                     between them. A first read, a new or recreated interface, an index read \
+                     at only one of the reads, a counter that went back (a reset; a wrap is \
+                     never assumed) and an interval of zero start a new baseline and read \
+                     Warming up, never zero. Host and interface traffic, not per process.",
+};
+
+/// Bytes sent per second (PX-056).
+pub const NET_SEND_RATE: MetricDefinition = MetricDefinition {
+    id: "net.send_rate",
+    label: "Sent/s",
+    unit: "bytes per second",
+    source: NET_DEV,
+    interpretation: "Transmit bytes between two reads, as for the receive rate.",
+};
+
+/// Packets received per second (PX-056).
+pub const NET_RECEIVE_PACKETS: MetricDefinition = MetricDefinition {
+    id: "net.receive_packets",
+    label: "Packets in/s",
+    unit: "packets per second",
+    source: NET_DEV,
+    interpretation: "Receive packets between two reads, to a tenth, as for the receive rate. \
+                     A packet count, never a byte count.",
+};
+
+/// Packets sent per second (PX-056).
+pub const NET_SEND_PACKETS: MetricDefinition = MetricDefinition {
+    id: "net.send_packets",
+    label: "Packets out/s",
+    unit: "packets per second",
+    source: NET_DEV,
+    interpretation: "Transmit packets between two reads, to a tenth, as for the receive rate. \
+                     A packet count, never a byte count.",
+};
+
+/// Bytes received since the interface was created (PX-056).
+pub const NET_RECEIVED_TOTAL: MetricDefinition = MetricDefinition {
+    id: "net.received_total",
+    label: "Received total",
+    unit: "bytes",
+    source: NET_DEV,
+    interpretation: "Receive bytes as read: everything since the interface was created or its \
+                     driver last reset its statistics.",
+};
+
+/// Bytes sent since the interface was created (PX-056).
+pub const NET_SENT_TOTAL: MetricDefinition = MetricDefinition {
+    id: "net.sent_total",
+    label: "Sent total",
+    unit: "bytes",
+    source: NET_DEV,
+    interpretation: "Transmit bytes as read, as for the received total.",
+};
+
+/// What an interface's rates are measured from (PX-056).
+pub const NET_RATE_BASELINE: MetricDefinition = MetricDefinition {
+    id: "net.rate_baseline",
+    label: "Rate baseline",
+    unit: "text",
+    source: "The interface's previous read by the same collector (PX-056 baseline rules)",
+    interpretation: "Measured over the interval between two reads (and the name it had then, \
+                     where it was renamed), or why this read is a new baseline: the first \
+                     read, an interface that appeared, one recreated, an index read at only \
+                     one read, a counter that went back, or no time between the reads.",
+};
+
+/// How a network interface is identified (PX-056).
+pub const NET_IDENTITY: MetricDefinition = MetricDefinition {
+    id: "net.identity",
+    label: "Identity",
+    unit: "text",
+    source: "Linux /sys/class/net/<name>/uevent (IFINDEX) and iflink",
+    interpretation: "The interface index, kept across a rename, and the index it sends \
+                     through where that is another (a VLAN's lower interface, a veth's peer, \
+                     which may be in another network namespace). An index is reused only \
+                     when asked for; the sysfs directory tells such a recreation apart.",
+};
+
+/// Host network total: bytes received per second (PX-056).
+pub const SYSTEM_NET_RECEIVE_RATE: MetricDefinition = MetricDefinition {
+    id: "system.net_receive_rate",
+    label: "Host network received",
+    unit: "bytes per second",
+    source: NET_DEV,
+    interpretation: "The sum of net.receive_rate over the interfaces added to the host total \
+                     (each interface with hardware behind it and nothing beneath it, once). \
+                     None where no interface has hardware behind it (a container whose way \
+                     out is a veth); unavailable where an interface was not read, its kind is \
+                     not known, or sysfs lists other interfaces; warming up while any added \
+                     interface is. Host traffic through its hardware, not per process.",
+};
+
+/// Host network total: bytes sent per second (PX-056).
+pub const SYSTEM_NET_SEND_RATE: MetricDefinition = MetricDefinition {
+    id: "system.net_send_rate",
+    label: "Host network sent",
+    unit: "bytes per second",
+    source: NET_DEV,
+    interpretation: "The sum of net.send_rate over the interfaces added to the host total, as \
+                     for the host received rate.",
+};
+
+/// Host network total: packets received per second (PX-056).
+pub const SYSTEM_NET_RECEIVE_PACKETS: MetricDefinition = MetricDefinition {
+    id: "system.net_receive_packets",
+    label: "Host packets in",
+    unit: "packets per second",
+    source: NET_DEV,
+    interpretation: "The sum of net.receive_packets over the interfaces added to the host \
+                     total, as for the host received rate.",
+};
+
+/// Host network total: packets sent per second (PX-056).
+pub const SYSTEM_NET_SEND_PACKETS: MetricDefinition = MetricDefinition {
+    id: "system.net_send_packets",
+    label: "Host packets out",
+    unit: "packets per second",
+    source: NET_DEV,
+    interpretation: "The sum of net.send_packets over the interfaces added to the host total, \
+                     as for the host received rate.",
+};
+
 /// Time since the host booted (PX-007).
 pub const UPTIME: MetricDefinition = MetricDefinition {
     id: "system.uptime",

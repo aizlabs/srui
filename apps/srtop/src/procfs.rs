@@ -115,6 +115,7 @@
 use crate::command::{ArgumentsRead, CommandContext, Memoryless, PathRead};
 use crate::diskio;
 use crate::inspector::{DetailRead, DetailSource, ProcessDetails, ProcessState, StartTime};
+use crate::netio;
 use crate::owner::Accounts;
 use crate::source::{
     record_issue, BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken,
@@ -125,6 +126,11 @@ use crate::source::{
     ProcessSnapshot, ProcessSource, SkippedRecords, SnapshotTime, SourceId, SwapFigures, SystemCpu,
     SystemCpuInterval, SystemSample, TaskKind, ThreadIdentity, ThreadRecords, ThreadScan,
     TopologyGap, MAX_DISK_DEVICES, MAX_DISK_NAME_BYTES, MAX_LOWER_DEVICES, MAX_THREAD_RECORDS,
+};
+use crate::source::{
+    InterfaceGap, NetActivity, NetCounters, NetDevGap, NetFigure, NetInterface, NetKind,
+    NetLineFault, NetTopology, SysfsCheck, SysfsOnly, MAX_LOWER_INTERFACES, MAX_NET_INTERFACES,
+    MAX_NET_NAME_BYTES,
 };
 use srui_semantic_tree::DEFAULT_MAX_CACHED_ITEMS_PER_MODEL;
 use std::collections::HashMap;
@@ -192,6 +198,34 @@ pub const MAX_DISKSTATS_FIELDS: usize = 64;
 // Every line within the device bound, newline included, is read whole.
 const _: () =
     assert!((MAX_DISK_DEVICES * (MAX_DISKSTATS_LINE_BYTES + 1)) as u64 <= MAX_DISKSTATS_BYTES);
+/// Where a Linux kernel lists every network interface of the network
+/// namespace sysfs was mounted in, by name, each a link to the interface's
+/// sysfs directory (PX-056).
+pub const DEFAULT_NET_ROOT: &str = "/sys/class/net";
+/// The longest `/proc/net/dev` line believed (PX-056): a 15-byte name, the
+/// colon and sixteen 20-digit counters with their spaces fit in about 360.
+pub const MAX_NETDEV_LINE_BYTES: usize = 512;
+/// The most counters one `/proc/net/dev` line may carry: sixteen today.
+pub const MAX_NETDEV_FIELDS: usize = 64;
+/// The most of `/proc/net/dev` one sample reads (PX-056): its two header
+/// lines and [`MAX_NET_INTERFACES`] lines of [`MAX_NETDEV_LINE_BYTES`], with
+/// their newlines, fit, with room to count lines past them. A longer file is
+/// read this far and says so.
+pub const MAX_NETDEV_BYTES: u64 = 528 * 1024;
+const _: () =
+    assert!(((MAX_NET_INTERFACES + 2) * (MAX_NETDEV_LINE_BYTES + 1)) as u64 <= MAX_NETDEV_BYTES);
+/// The most entries of one interface's sysfs directory examined (PX-056):
+/// some forty attributes and one `lower_*` or `upper_*` link per adjacent
+/// interface, so a bridge with every interface read as its port fits.
+const MAX_NET_ENTRY_ENTRIES: usize = 2 * MAX_NET_INTERFACES + 256;
+/// The most entries of the sysfs network directory examined when checking
+/// that it lists the interfaces `/proc/net/dev` does (PX-056).
+const MAX_NET_ROOT_ENTRIES: usize = 2 * MAX_NET_INTERFACES + 64;
+/// `IFF_LOOPBACK` (include/uapi/linux/if.h).
+const IFF_LOOPBACK: u32 = 0x8;
+/// `IFF_TUN` and `IFF_TAP` of `tun_flags` (include/uapi/linux/if_tun.h).
+const IFF_TUN: u32 = 0x1;
+const IFF_TAP: u32 = 0x2;
 /// The most of one sysfs attribute read (PX-055): sysfs serves at most one
 /// page.
 const MAX_SYSFS_ATTRIBUTE_BYTES: u64 = 4096;
@@ -694,6 +728,14 @@ pub struct ProcFsSource {
     /// or the read after one that failed, warms up. Bounded by
     /// [`crate::source::MAX_DISK_DEVICES`] and rebuilt by every read.
     disk_baselines: Option<diskio::Baselines>,
+    /// The sysfs directory that lists every network interface by name
+    /// (PX-056): the kernel's own for the live source, and none for any
+    /// other tree, whose interfaces then have no known kind.
+    net_root: Option<PathBuf>,
+    /// One baseline per interface of the last successful read of
+    /// `/proc/net/dev` (PX-056), or `None` when there was none. Bounded by
+    /// [`MAX_NET_INTERFACES`] and rebuilt by every read.
+    net_baselines: Option<netio::Baselines>,
 }
 
 /// A thread instance, for its CPU baseline (PX-019): the process's PID and
@@ -711,6 +753,8 @@ impl ProcFsSource {
             huge_pages_root: Some(PathBuf::from(DEFAULT_HUGE_PAGES_ROOT)),
             // The live host's own block devices (PX-055).
             block_root: Some(PathBuf::from(DEFAULT_BLOCK_ROOT)),
+            // The live host's own network interfaces (PX-056).
+            net_root: Some(PathBuf::from(DEFAULT_NET_ROOT)),
             ..Self::rooted(
                 PathBuf::from(DEFAULT_PROC_ROOT),
                 LIVE_STATUS_TEXT.to_string(),
@@ -766,6 +810,8 @@ impl ProcFsSource {
                 huge_pages_root: None,
                 block_root: None,
                 disk_baselines: None,
+                net_root: None,
+                net_baselines: None,
             };
         };
         let status = format!(
@@ -798,7 +844,20 @@ impl ProcFsSource {
             huge_pages_root: None,
             block_root: None,
             disk_baselines: None,
+            net_root: None,
+            net_baselines: None,
         }
+    }
+
+    /// Reads each network interface's kind and identity from `root`, a
+    /// directory shaped like the kernel's `/sys/class/net` (PX-056): one
+    /// entry per interface name, each leading to the interface's sysfs
+    /// directory. Without one, no interface's kind is known, the host
+    /// network total is unavailable, and interfaces are known by name alone.
+    #[must_use]
+    pub fn with_net_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.net_root = Some(root.into());
+        self
     }
 
     /// Reads each block device's stacking from `root`, a directory shaped
@@ -835,8 +894,10 @@ impl ProcFsSource {
     pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.clock = clock;
         self.cpu_baselines.clear();
-        // Disk rates are measured on the same clock (PX-055).
+        // Disk rates are measured on the same clock (PX-055), and so are
+        // network rates (PX-056).
         self.disk_baselines = None;
+        self.net_baselines = None;
         self
     }
 
@@ -1582,6 +1643,7 @@ impl ProcFsSource {
             .map_err(unread)
             .and_then(|bytes| parse_loadavg(&bytes).ok_or(FigureGap::Unusable));
         let disks = self.disk_activity();
+        let network = self.net_activity();
         SystemSample {
             cpu,
             memory,
@@ -1591,7 +1653,74 @@ impl ProcFsSource {
             memory_detail,
             huge_pages,
             disks,
+            network,
         }
+    }
+
+    /// Network interface activity (PX-056): the first [`MAX_NET_INTERFACES`]
+    /// interface lines of the root's `net/dev`, each interface's kind and
+    /// identity from the net root, whether that directory lists the same
+    /// interfaces, and each interface's rate since the last successful
+    /// read. Passive: files are read, nothing is written, no socket is
+    /// opened and no packet is captured or sent. A read that fails, or that
+    /// holds a line no kernel writes, discards every baseline, so the next
+    /// readable read warms up rather than averaging an outage.
+    fn net_activity(&mut self) -> NetFigure {
+        let read = read_up_to(&self.root.join("net").join("dev"), MAX_NETDEV_BYTES);
+        let parsed = match read {
+            Ok((bytes, truncated)) => parse_netdev(&bytes, truncated),
+            Err(error) => {
+                self.net_baselines = None;
+                return Err(FigureGap::Unread(reason_for(&error)).into());
+            }
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(fault) => {
+                self.net_baselines = None;
+                return Err(NetDevGap {
+                    gap: FigureGap::Unusable,
+                    fault: Some(fault),
+                });
+            }
+        };
+        // The instant the counters were read, for every interface's interval.
+        let now = self.clock.now();
+        let (topologies, _) = read_net_topologies(self.net_root.as_deref(), &parsed.interfaces);
+        let sysfs = match &self.net_root {
+            // Interfaces past the read bound are in sysfs too: only a
+            // complete read can be compared with it.
+            Some(_) if parsed.not_read > 0 || parsed.truncated => SysfsCheck::Unchecked,
+            Some(root) => check_net_root(root, &parsed.interfaces),
+            None => SysfsCheck::NotProvided,
+        };
+        let keyed: Vec<netio::Keyed<'_>> = parsed
+            .interfaces
+            .iter()
+            .zip(&topologies)
+            .map(|(counters, topology)| match topology {
+                Ok(topology) => (counters, Some(topology.ifindex), topology.instance),
+                Err(_) => (counters, None, None),
+            })
+            .collect();
+        let (rates, baselines) = netio::rates_since(self.net_baselines.as_ref(), now, &keyed);
+        self.net_baselines = Some(baselines);
+        Ok(NetActivity {
+            interfaces: parsed
+                .interfaces
+                .into_iter()
+                .zip(topologies)
+                .zip(rates)
+                .map(|((counters, topology), rate)| NetInterface {
+                    counters,
+                    topology,
+                    rate,
+                })
+                .collect(),
+            not_read: parsed.not_read,
+            truncated: parsed.truncated,
+            sysfs,
+        })
     }
 
     /// Block device activity (PX-055): the first [`MAX_DISK_DEVICES`] lines
@@ -2264,6 +2393,684 @@ fn read_lower_devices(slaves: &Path) -> io::Result<(Vec<String>, usize)> {
     let omitted = names.len().saturating_sub(MAX_LOWER_DEVICES);
     names.truncate(MAX_LOWER_DEVICES);
     Ok((names, omitted))
+}
+
+/// The interfaces of one read of `/proc/net/dev` (PX-056).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetDevRead {
+    interfaces: Vec<NetCounters>,
+    not_read: usize,
+    truncated: bool,
+}
+
+/// The first [`MAX_NET_INTERFACES`] interface lines of a `/proc/net/dev`
+/// read, and how many lines followed them (PX-056). Refused, with the line
+/// (counted from 1) and what is wrong with it, when the two header lines do
+/// not name bytes and then packets first under Receive and under Transmit
+/// (every position read depends on them), or a line within the interface
+/// bound is not one a kernel writes or names an interface twice: the whole
+/// read is refused rather than read in part.
+///
+/// What follows the last newline is the unterminated last line of a whole
+/// file, read like any other, or, for a read cut at its byte bound
+/// (`truncated`), the part of a line the bound cut, handled as
+/// `parse_diskstats` handles it: a cut line within the interface bound is
+/// longer than any a kernel writes, and one past it is one more interface
+/// not read.
+fn parse_netdev(bytes: &[u8], truncated: bool) -> Result<NetDevRead, (usize, NetLineFault)> {
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    let tail = lines.pop().unwrap_or_default();
+    if !truncated && !tail.is_empty() {
+        lines.push(tail);
+    }
+    let (receive, transmit) = match (lines.first(), lines.get(1)) {
+        (Some(first), Some(second)) => parse_netdev_header(first, second).ok_or((
+            if is_netdev_title(first) { 2 } else { 1 },
+            NetLineFault::Header,
+        ))?,
+        (Some(first), None) if !is_netdev_title(first) => return Err((1, NetLineFault::Header)),
+        _ if truncated => return Err((1, NetLineFault::TooLong)),
+        (Some(_), None) => return Err((2, NetLineFault::Header)),
+        (None, _) => return Err((1, NetLineFault::Header)),
+    };
+    let mut interfaces: Vec<NetCounters> = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut not_read = 0;
+    for (index, line) in lines.iter().enumerate().skip(2) {
+        if interfaces.len() == MAX_NET_INTERFACES {
+            not_read += 1;
+            continue;
+        }
+        let number = index + 1;
+        let interface =
+            parse_netdev_line(line, receive, transmit).map_err(|fault| (number, fault))?;
+        if !names.insert(interface.name.clone()) {
+            return Err((number, NetLineFault::Duplicate(interface.name)));
+        }
+        interfaces.push(interface);
+    }
+    if truncated {
+        if interfaces.len() < MAX_NET_INTERFACES {
+            return Err((lines.len() + 1, NetLineFault::TooLong));
+        }
+        not_read += 1;
+    }
+    Ok(NetDevRead {
+        interfaces,
+        not_read,
+        truncated,
+    })
+}
+
+/// Whether `line` is the first header line: `Inter-|   Receive  … |  Transmit`.
+fn is_netdev_title(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+    parts.len() == 3 && parts[1] == "Receive" && parts[2] == "Transmit"
+}
+
+/// The number of Receive and of Transmit counters the header lines name,
+/// where the first is the title and the second names `bytes` and then
+/// `packets` first in each group (`dev_seq_printf_stats`, net/core/net-procfs.c).
+fn parse_netdev_header(first: &[u8], second: &[u8]) -> Option<(usize, usize)> {
+    if !is_netdev_title(first) || second.len() > MAX_NETDEV_LINE_BYTES {
+        return None;
+    }
+    let second = std::str::from_utf8(second).ok()?;
+    let parts: Vec<&str> = second.split('|').collect();
+    if parts.len() != 3 || parts[0].trim() != "face" {
+        return None;
+    }
+    let group = |part: &str| {
+        let names: Vec<&str> = part.split_ascii_whitespace().collect();
+        (names.len() >= 2 && names[0] == "bytes" && names[1] == "packets").then_some(names.len())
+    };
+    let (receive, transmit) = (group(parts[1])?, group(parts[2])?);
+    (receive + transmit <= MAX_NETDEV_FIELDS).then_some((receive, transmit))
+}
+
+/// One interface line of `/proc/net/dev`: `name:` (right-aligned in six
+/// columns) and exactly the counters the header names, Receive's then
+/// Transmit's. A name must be what the kernel allows (`dev_valid_name`: 1 to
+/// 15 bytes, not `.` or `..`, no `/`, `:` or white space), and UTF-8 with no
+/// control, bidirectional or invisible character, so it is shown as it is;
+/// every counter a decimal that fits 64 bits.
+fn parse_netdev_line(
+    line: &[u8],
+    receive: usize,
+    transmit: usize,
+) -> Result<NetCounters, NetLineFault> {
+    if line.len() > MAX_NETDEV_LINE_BYTES {
+        return Err(NetLineFault::TooLong);
+    }
+    // A name never holds a colon, so the first one ends it.
+    let colon = line
+        .iter()
+        .position(|byte| *byte == b':')
+        .ok_or(NetLineFault::NoName)?;
+    let (name, counts) = (&line[..colon], &line[colon + 1..]);
+    let name = &name[name.iter().take_while(|byte| **byte == b' ').count()..];
+    let name = std::str::from_utf8(name).map_err(|_| NetLineFault::BadName)?;
+    if name.is_empty()
+        || name.len() > MAX_NET_NAME_BYTES
+        || name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || DisplayName::is_unsafe(c))
+    {
+        return Err(NetLineFault::BadName);
+    }
+    let counts = std::str::from_utf8(counts).map_err(|_| NetLineFault::BadCounter)?;
+    let mut counters = Vec::with_capacity(receive + transmit);
+    for field in counts.split_ascii_whitespace() {
+        if counters.len() == MAX_NETDEV_FIELDS {
+            return Err(NetLineFault::CounterCount {
+                found: MAX_NETDEV_FIELDS + 1,
+                expected: receive + transmit,
+            });
+        }
+        counters.push(field.parse::<u64>().map_err(|_| NetLineFault::BadCounter)?);
+    }
+    if counters.len() != receive + transmit {
+        return Err(NetLineFault::CounterCount {
+            found: counters.len(),
+            expected: receive + transmit,
+        });
+    }
+    Ok(NetCounters {
+        name: name.to_string(),
+        rx_bytes: counters[0],
+        rx_packets: counters[1],
+        tx_bytes: counters[receive],
+        tx_packets: counters[receive + 1],
+    })
+}
+
+/// An attribute that decides an interface's kind or identity, read
+/// strictly: absent, unreadable and refused are each its own gap, naming
+/// the attribute.
+fn net_attribute(entry: &Path, attribute: &'static str) -> Result<String, InterfaceGap> {
+    match sysfs_attribute(&entry.join(attribute)) {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => Err(InterfaceGap::Missing(attribute)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(InterfaceGap::Unusable(attribute))
+        }
+        Err(error) => Err(InterfaceGap::Unread {
+            attribute,
+            reason: reason_for(&error),
+        }),
+    }
+}
+
+/// A sysfs number in hexadecimal with its `0x` (`flags`, `tun_flags`).
+fn parse_hex_flags(text: &str) -> Option<u32> {
+    u32::from_str_radix(text.strip_prefix("0x")?, 16).ok()
+}
+
+/// The last component of a sysfs link (`master`, `device/subsystem`),
+/// shown only: one that cannot be read is absent.
+fn link_name(path: &Path) -> Option<String> {
+    std::fs::read_link(path)
+        .ok()?
+        .file_name()
+        .and_then(|name| printable_identifier(&name.to_string_lossy()))
+}
+
+/// The kind and identity of the interface `name` from its entry under
+/// `root` (PX-056): what decides the kind (`flags`, the `device` link, the
+/// `lower_*` links, `iflink`) and the identity (`uevent`'s `IFINDEX`, the
+/// directory's inode) is read strictly, and an entry or attribute that
+/// cannot be read makes the kind unknown, naming it, never a guess. What
+/// only describes the interface (`DEVTYPE`, `tun_flags`, the bus, `master`)
+/// is shown where readable. Nothing is written; per interface this is one
+/// `stat`, one directory listing, four small reads (`uevent`, `iflink`,
+/// `flags`, `type`) and, for hardware, a `phys_port_name` read and a
+/// `device/physfn` `stat` (verification round 1), plus a few link reads
+/// where present.
+fn read_net_topology(
+    root: &Path,
+    name: &str,
+    listings: &mut ParentListings,
+) -> Result<NetTopology, InterfaceGap> {
+    let entry = root.join(name);
+    let instance = match std::fs::metadata(&entry) {
+        Ok(metadata) => metadata.ino(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(InterfaceGap::NotListed)
+        }
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "entry",
+                reason: reason_for(&error),
+            })
+        }
+    };
+    // `uevent` names the interface and its index in one read, so an entry
+    // renamed since `/proc/net/dev` was read is caught here.
+    let uevent = net_attribute(&entry, "uevent")?;
+    let field = |key: &str| {
+        uevent
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+    };
+    let sysfs_name = field("INTERFACE").ok_or(InterfaceGap::Missing("INTERFACE of uevent"))?;
+    if sysfs_name != name {
+        return Err(InterfaceGap::Renamed {
+            sysfs: printable_identifier(sysfs_name).unwrap_or_else(|| REPLACEMENT_NAME.into()),
+        });
+    }
+    let ifindex = field("IFINDEX")
+        .ok_or(InterfaceGap::Missing("IFINDEX of uevent"))?
+        .parse::<u32>()
+        .map_err(|_| InterfaceGap::Unusable("IFINDEX of uevent"))?;
+    let devtype = field("DEVTYPE").and_then(printable_identifier);
+    let iflink = net_attribute(&entry, "iflink")?
+        .parse::<u32>()
+        .map_err(|_| InterfaceGap::Unusable("iflink"))?;
+    let flags =
+        parse_hex_flags(&net_attribute(&entry, "flags")?).ok_or(InterfaceGap::Unusable("flags"))?;
+    let link_type = net_attribute(&entry, "type")?
+        .parse::<u32>()
+        .map_err(|_| InterfaceGap::Unusable("type"))?;
+    // One listing gives the device link, the lower links, master and
+    // tun_flags, from the directory entries alone.
+    let listing = std::fs::read_dir(&entry).map_err(|error| InterfaceGap::Unread {
+        attribute: "directory listing",
+        reason: reason_for(&error),
+    })?;
+    let (mut device, mut master, mut tun) = (false, false, false);
+    let mut lower = Vec::new();
+    for (count, item) in listing.enumerate() {
+        if count == MAX_NET_ENTRY_ENTRIES {
+            return Err(InterfaceGap::Unusable("directory listing"));
+        }
+        let item = item.map_err(|error| InterfaceGap::Unread {
+            attribute: "directory listing",
+            reason: reason_for(&error),
+        })?;
+        let file_name = item.file_name();
+        let file_name = file_name.to_string_lossy();
+        match file_name.as_ref() {
+            "device" => device = true,
+            "master" => master = true,
+            "tun_flags" => tun = true,
+            other => {
+                if let Some(beneath) = other.strip_prefix("lower_") {
+                    lower.push(
+                        printable_identifier(beneath)
+                            .unwrap_or_else(|| REPLACEMENT_NAME.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    lower.sort();
+    let lower_omitted = lower.len().saturating_sub(MAX_LOWER_INTERFACES);
+    let stacked = !lower.is_empty();
+    lower.truncate(MAX_LOWER_INTERFACES);
+    let kind = if flags & IFF_LOOPBACK != 0 {
+        NetKind::Loopback
+    } else if stacked {
+        NetKind::Stacked { devtype }
+    } else if ARPHRD_WIRELESS_MONITOR.contains(&link_type) {
+        NetKind::Monitor
+    } else if device {
+        let bus = link_name(&entry.join("device").join("subsystem"));
+        if let Some(port) = switchdev_representor(&entry)? {
+            NetKind::Representor { port }
+        } else if iflink != ifindex {
+            NetKind::Carried { bus, by: iflink }
+        } else {
+            match parent_function(&entry, bus.as_deref(), listings)? {
+                Some((sr_iov, parent)) => NetKind::Function {
+                    bus,
+                    sr_iov,
+                    parent,
+                    of: None,
+                },
+                None => NetKind::Hardware { bus },
+            }
+        }
+    } else {
+        let tun_kind = tun
+            .then(|| identifying_attribute(&entry.join("tun_flags")))
+            .flatten()
+            .and_then(|text| parse_hex_flags(&text))
+            .and_then(|flags| {
+                if flags & IFF_TAP != 0 {
+                    Some("tap".to_string())
+                } else if flags & IFF_TUN != 0 {
+                    Some("tun".to_string())
+                } else {
+                    None
+                }
+            });
+        NetKind::Virtual {
+            devtype: devtype.or(tun_kind),
+        }
+    };
+    Ok(NetTopology {
+        kind,
+        ifindex,
+        iflink,
+        instance: Some(instance),
+        lower,
+        lower_omitted,
+        master: master.then(|| link_name(&entry.join("master"))).flatten(),
+    })
+}
+
+/// `ARPHRD_IEEE80211`, `ARPHRD_IEEE80211_PRISM` and
+/// `ARPHRD_IEEE80211_RADIOTAP` (include/uapi/linux/if_arp.h): the link
+/// types of a wireless monitor interface (verification round 1, F2).
+const ARPHRD_WIRELESS_MONITOR: [u32; 3] = [801, 802, 803];
+
+/// The most entries of a parent device's `net/` directory examined
+/// (verification round 1, F1): its own interface and its representors.
+const MAX_PARENT_NET_ENTRIES: usize = 4096;
+
+/// Whether a sysfs read failed because the driver does not implement the
+/// attribute (`EOPNOTSUPP`, as `phys_port_name` and `phys_switch_id` read
+/// on most interfaces).
+fn unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(95)
+}
+
+/// An attribute that may be absent or unsupported (`None`), read strictly
+/// otherwise.
+fn optional_net_attribute(
+    entry: &Path,
+    attribute: &'static str,
+) -> Result<Option<String>, InterfaceGap> {
+    match sysfs_attribute(&entry.join(attribute)) {
+        Ok(text) => Ok(text.filter(|text| !text.is_empty())),
+        Err(error) if unsupported(&error) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(InterfaceGap::Unusable(attribute))
+        }
+        Err(error) => Err(InterfaceGap::Unread {
+            attribute,
+            reason: reason_for(&error),
+        }),
+    }
+}
+
+/// Whether `name` is a devlink PCI function port name, as the kernel
+/// generates it for a switchdev representor (`__devlink_port_phys_port_name_get`,
+/// net/devlink/port.c): an optional controller `c<n>`, then `pf<n>`, then
+/// optionally `vf<n>` or `sf<n>`. A physical port's name (`p<n>`, `p<n>s<m>`)
+/// is not one.
+fn is_function_port_name(name: &str) -> bool {
+    let digits = |text: &str| -> usize { text.bytes().take_while(u8::is_ascii_digit).count() };
+    let mut rest = name;
+    if let Some(after) = rest.strip_prefix('c') {
+        let count = digits(after);
+        if count == 0 {
+            return false;
+        }
+        rest = &after[count..];
+    }
+    let Some(after) = rest.strip_prefix("pf") else {
+        return false;
+    };
+    let count = digits(after);
+    if count == 0 {
+        return false;
+    }
+    rest = &after[count..];
+    if rest.is_empty() {
+        return true;
+    }
+    match rest.strip_prefix("vf").or_else(|| rest.strip_prefix("sf")) {
+        Some(after) => !after.is_empty() && digits(after) == after.len(),
+        None => false,
+    }
+}
+
+/// The port a switchdev representor represents (verification round 1,
+/// F1): its `phys_port_name` where that is a PCI function port name and
+/// the interface states a `phys_switch_id`. A function port name with no
+/// switch identifier is no layout the kernel writes, and the kind is
+/// unknown rather than guessed.
+fn switchdev_representor(entry: &Path) -> Result<Option<String>, InterfaceGap> {
+    let Some(port) = optional_net_attribute(entry, "phys_port_name")? else {
+        return Ok(None);
+    };
+    if !is_function_port_name(&port) {
+        return Ok(None);
+    }
+    match optional_net_attribute(entry, "phys_switch_id")? {
+        Some(_) => Ok(Some(port)),
+        None => Err(InterfaceGap::Missing(
+            "phys_switch_id beside a representor's phys_port_name",
+        )),
+    }
+}
+
+/// The identity of a parent device's directory: its device and inode.
+type ParentKey = (u64, u64);
+
+/// Each parent device's `net/` listing, read at most once per sample
+/// (verification round 2, F1), whatever the number of its functions: so a
+/// sample lists `net/` directories in time linear in the interfaces read
+/// plus the entries of the distinct parents, never functions x entries.
+#[derive(Debug, Default)]
+struct ParentListings {
+    listed: HashMap<ParentKey, Result<Vec<String>, InterfaceGap>>,
+    /// Directories listed this sample, and the entries read from them.
+    cost: ParentCost,
+}
+
+/// What one sample spent on parent devices' `net/` directories
+/// (verification round 2, F1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParentCost {
+    /// `net/` directories listed: at most one per distinct parent.
+    pub listings: usize,
+    /// Entries read from them.
+    pub entries: usize,
+}
+
+/// The kind and identity of every interface of one read from the sysfs
+/// network directory `root` (or `NotProvided` without one), with duplicate
+/// indices refused and each function's added parent interface named, and
+/// what the parent listings cost.
+pub fn read_net_topologies(
+    root: Option<&Path>,
+    interfaces: &[NetCounters],
+) -> (Vec<Result<NetTopology, InterfaceGap>>, ParentCost) {
+    let mut listings = ParentListings::default();
+    let mut topologies: Vec<Result<NetTopology, InterfaceGap>> = interfaces
+        .iter()
+        .map(|counters| match root {
+            Some(root) => read_net_topology(root, &counters.name, &mut listings),
+            None => Err(InterfaceGap::NotProvided),
+        })
+        .collect();
+    refuse_duplicate_indices(&mut topologies);
+    resolve_functions(interfaces, &mut topologies, &listings);
+    (topologies, listings.cost)
+}
+
+/// Whether the hardware behind `entry` is a function of another device
+/// (verification round 1, F1): an SR-IOV virtual function (its `device`
+/// has a `physfn` link to its physical function) or an auxiliary-bus
+/// sub-function (its `device` sits inside its parent device). Returns
+/// whether it is SR-IOV and its parent directory's identity; the parent's
+/// `net/` directory is listed into `listings` the first time a function of
+/// it is read, and [`resolve_functions`] compares it with the read.
+fn parent_function(
+    entry: &Path,
+    bus: Option<&str>,
+    listings: &mut ParentListings,
+) -> Result<Option<(bool, ParentKey)>, InterfaceGap> {
+    // Paths are followed by the kernel, links first: `device/physfn` is the
+    // physical function's directory, and `device/..` the directory an
+    // auxiliary device sits in. Nothing is resolved or written here.
+    let device = entry.join("device");
+    let (sr_iov, parent) = match std::fs::metadata(device.join("physfn")) {
+        Ok(_) => (true, device.join("physfn")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if bus != Some("auxiliary") {
+                return Ok(None);
+            }
+            (false, device.join(".."))
+        }
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "device/physfn",
+                reason: reason_for(&error),
+            })
+        }
+    };
+    let key = match std::fs::metadata(&parent) {
+        Ok(metadata) => (metadata.dev(), metadata.ino()),
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "parent device",
+                reason: reason_for(&error),
+            })
+        }
+    };
+    if !listings.listed.contains_key(&key) {
+        listings.cost.listings += 1;
+        let listed = list_parent_net(&parent, &mut listings.cost.entries);
+        listings.listed.insert(key, listed);
+    }
+    match &listings.listed[&key] {
+        Ok(_) => Ok(Some((sr_iov, key))),
+        Err(gap) => Err(gap.clone()),
+    }
+}
+
+/// The interfaces a parent device's `net/` directory names, sorted, at most
+/// [`MAX_PARENT_NET_ENTRIES`]; `entries` counts what was read.
+fn list_parent_net(parent: &Path, entries: &mut usize) -> Result<Vec<String>, InterfaceGap> {
+    let mut names = Vec::new();
+    match std::fs::read_dir(parent.join("net")) {
+        Ok(listing) => {
+            for (count, item) in listing.enumerate() {
+                if count == MAX_PARENT_NET_ENTRIES {
+                    return Err(InterfaceGap::Unusable("parent device's net directory"));
+                }
+                *entries += 1;
+                let item = item.map_err(|error| InterfaceGap::Unread {
+                    attribute: "parent device's net directory",
+                    reason: reason_for(&error),
+                })?;
+                names.push(item.file_name().to_string_lossy().into_owned());
+            }
+        }
+        // A parent with no interface (bound to another driver, or its
+        // interface in another namespace): nothing here counts this one.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "parent device's net directory",
+                reason: reason_for(&error),
+            })
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Names, for each function read, the first interface of its parent device
+/// that this read adds as hardware (verification round 1, F1). Its
+/// counters may already include the function's traffic (an mlx5 uplink in
+/// switchdev mode counts its port, so every VF's traffic to the wire; a
+/// legacy-mode PF counts its own vport only): which, sysfs does not say, so
+/// the total names both instead of guessing.
+///
+/// Each distinct parent's listing is searched once (verification round 2):
+/// linear in its entries, however many functions it has.
+fn resolve_functions(
+    interfaces: &[NetCounters],
+    topologies: &mut [Result<NetTopology, InterfaceGap>],
+    listings: &ParentListings,
+) {
+    let hardware: std::collections::HashSet<&str> = interfaces
+        .iter()
+        .zip(topologies.iter())
+        .filter(|(_, topology)| {
+            matches!(
+                topology,
+                Ok(NetTopology {
+                    kind: NetKind::Hardware { .. },
+                    ..
+                })
+            )
+        })
+        .map(|(counters, _)| counters.name.as_str())
+        .collect();
+    let mut added_of: HashMap<ParentKey, Option<String>> = HashMap::new();
+    let mut found: Vec<Option<String>> = Vec::with_capacity(topologies.len());
+    for topology in topologies.iter() {
+        found.push(match topology {
+            Ok(NetTopology {
+                kind: NetKind::Function { parent, .. },
+                ..
+            }) => added_of
+                .entry(*parent)
+                .or_insert_with(|| match listings.listed.get(parent) {
+                    Some(Ok(names)) => names
+                        .iter()
+                        .find(|name| hardware.contains(name.as_str()))
+                        .cloned(),
+                    _ => None,
+                })
+                .clone(),
+            _ => None,
+        });
+    }
+    for (topology, parent) in topologies.iter_mut().zip(found) {
+        if let Ok(NetTopology {
+            kind: NetKind::Function { of, .. },
+            ..
+        }) = topology
+        {
+            *of = parent;
+        }
+    }
+}
+
+/// Makes unknown every interface whose index another interface of the same
+/// read states (PX-056): sysfs changed between the reads, and neither can
+/// be told apart by its index.
+fn refuse_duplicate_indices(topologies: &mut [Result<NetTopology, InterfaceGap>]) {
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    for topology in topologies.iter().flatten() {
+        *seen.entry(topology.ifindex).or_default() += 1;
+    }
+    for topology in topologies.iter_mut() {
+        if let Ok(read) = topology {
+            if seen.get(&read.ifindex).copied().unwrap_or(0) > 1 {
+                *topology = Err(InterfaceGap::DuplicateIndex(read.ifindex));
+            }
+        }
+    }
+}
+
+/// Whether the sysfs network directory lists exactly the interfaces of
+/// `/proc/net/dev` (PX-056). Interface entries are links (or directories);
+/// a plain file such as `bonding_masters` is not an interface. Bounded by
+/// [`MAX_NET_ROOT_ENTRIES`]: a longer listing says there may be more, or,
+/// where every entry within the bound matched, that it could not be listed
+/// whole.
+fn check_net_root(root: &Path, interfaces: &[NetCounters]) -> SysfsCheck {
+    let listed: std::collections::HashSet<&str> = interfaces
+        .iter()
+        .map(|interface| interface.name.as_str())
+        .collect();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => return SysfsCheck::Unlisted(reason_for(&error)),
+    };
+    let mut others: Option<SysfsOnly> = None;
+    for (count, entry) in entries.enumerate() {
+        if count == MAX_NET_ROOT_ENTRIES {
+            // Entries past the bound were not checked: with others found,
+            // there may be more; with none found, the check is incomplete.
+            return match others {
+                Some(others) => SysfsCheck::Others(SysfsOnly {
+                    at_least: true,
+                    ..others
+                }),
+                None => SysfsCheck::Unlisted(MissingReason::Unavailable),
+            };
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return SysfsCheck::Unlisted(reason_for(&error)),
+        };
+        let is_interface = entry
+            .file_type()
+            .map(|kind| kind.is_symlink() || kind.is_dir())
+            .unwrap_or(true);
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_interface || listed.contains(name.as_ref()) {
+            continue;
+        }
+        match &mut others {
+            Some(others) => others.count += 1,
+            None => {
+                others = Some(SysfsOnly {
+                    first: printable_identifier(&name).unwrap_or_else(|| REPLACEMENT_NAME.into()),
+                    count: 1,
+                    at_least: false,
+                })
+            }
+        }
+    }
+    match others {
+        Some(others) => SysfsCheck::Others(others),
+        None => SysfsCheck::Matches,
+    }
 }
 
 /// Reads the inspector's details of one instance this source listed (PX-013).

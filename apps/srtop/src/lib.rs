@@ -23,6 +23,7 @@
 pub mod actions;
 pub mod catalogue;
 pub mod command;
+pub mod devtable;
 pub mod diskio;
 pub mod disks;
 pub mod filter;
@@ -33,6 +34,8 @@ pub mod inspector;
 pub mod lastseen;
 pub mod meters;
 pub mod metric;
+pub mod netio;
+pub mod network;
 pub mod on_demand;
 pub mod owner;
 pub mod procfs;
@@ -329,7 +332,8 @@ const _: () = assert!(
 pub const SHELL_CONTIGUOUS_NODE_COUNT: usize = SHELL_NODE_COUNT
     - SHELL_METER_NODE_COUNT
     - summary::MEMORY_DETAIL_NODE_COUNT
-    - disks::NODE_COUNT;
+    - disks::NODE_COUNT
+    - network::NODE_COUNT;
 // The memory detail (PX-054) is numbered right after the meter layout
 // controls, 133 to 138, below the action panels' range.
 const _: () = assert!(
@@ -342,18 +346,24 @@ const _: () = assert!(
     disks::DISKS.get() == summary::MEMORY_DETAIL_HUGE_PAGES.get() + 1
         && disks::DISK_TABLE.get() < actions::PANEL_RANGE_START
 );
+// The network activity section (PX-056) is numbered right after the disk
+// activity section, 144 to 148, below the action panels' range.
+const _: () = assert!(
+    network::NETWORK.get() == disks::DISK_TABLE.get() + 1
+        && network::NETWORK_TABLE.get() < actions::PANEL_RANGE_START
+);
 /// The shell's meter nodes (PX-070), 104 to 132: the row of groups, the two
 /// group columns and the hidden meters' container of the summary, and the
 /// meter layout controls.
 pub const SHELL_METER_NODE_COUNT: usize = 4 + METER_CONTROLS_NODE_COUNT;
 /// Every shell node ID, in ascending order (PX-070): 1 to
 /// [`SHELL_CONTIGUOUS_NODE_COUNT`], then [`summary::METER_GROUPS`] to
-/// [`METERS_STATUS`], then the memory detail's (PX-054) and the disk
-/// activity section's (PX-055), which follow them without a gap, to
-/// [`disks::DISK_TABLE`].
+/// [`METERS_STATUS`], then the memory detail's (PX-054), the disk activity
+/// section's (PX-055) and the network activity section's (PX-056), which
+/// follow them without a gap, to [`network::NETWORK_TABLE`].
 pub fn shell_node_ids() -> impl Iterator<Item = NodeId> {
     (1..=SHELL_CONTIGUOUS_NODE_COUNT as u64)
-        .chain(summary::METER_GROUPS.get()..=disks::DISK_TABLE.get())
+        .chain(summary::METER_GROUPS.get()..=network::NETWORK_TABLE.get())
         .map(NodeId::new)
 }
 pub const VIEW_LABEL: &str = "Show process tree";
@@ -499,14 +509,16 @@ pub const STATUS_TEXT: &str = "Read-only · Process collection not started";
 /// the inspector (PX-013, PX-014), the six sampling controls (PX-015) and the
 /// three follow controls (PX-017), the view switch and tree (PX-018), the
 /// four thread controls (PX-019) and the five tag controls (PX-020), and the
-/// meter layout controls (PX-070), the six of the memory detail (PX-054)
-/// and the five of the disk activity section (PX-055). Rows are model items,
-/// never nodes. The summary's count is the default meter layout's, which
-/// shows every meter.
+/// meter layout controls (PX-070), the six of the memory detail (PX-054),
+/// the five of the disk activity section (PX-055) and the five of the
+/// network activity section (PX-056). Rows are model items, never nodes.
+/// The summary's count is the default meter layout's, which shows every
+/// meter.
 pub const SHELL_NODE_COUNT: usize = 5
     + summary::NODE_COUNT
     + summary::MEMORY_DETAIL_NODE_COUNT
     + disks::NODE_COUNT
+    + network::NODE_COUNT
     + METER_CONTROLS_NODE_COUNT
     + SAMPLING_NODE_COUNT
     + FILTER_NODE_COUNT
@@ -1006,8 +1018,10 @@ pub fn initialize(session: &Session) -> Result<(), SessionError> {
         &summary::properties(&summary::summarize(&summary::State::NotStarted)),
         &summary::Properties::new(),
     );
-    // No disk figure either (PX-055): the section says nothing was sampled.
+    // No disk or network figure either (PX-055, PX-056): the sections say
+    // nothing was sampled.
     let (_, disk_model, disk_nodes) = disks::DiskView::start(disks::unsampled(), 1);
+    let (_, network_model, network_nodes) = network::NetworkView::start(network::unsampled(), 1);
     initialize_rows(
         session,
         vec![],
@@ -1019,7 +1033,10 @@ pub fn initialize(session: &Session) -> Result<(), SessionError> {
         None,
         threads::UNCOLLECTED_STATUS,
         tags::UNCOLLECTED_STATUS,
-        (&disk_model, &disk_nodes),
+        (
+            &[disk_model, network_model].concat(),
+            &[disk_nodes, network_nodes].concat(),
+        ),
     )
 }
 
@@ -1214,9 +1231,10 @@ fn plural(count: usize) -> &'static str {
 /// `threads_status` is the threads status (PX-019) for `items`, and
 /// `tags_status` the tags status (PX-020).
 ///
-/// `disks` is what [`disks::DiskView::start`] returned (PX-055): the
-/// operations that create the device table's model with its rows, and those
-/// that create the disk activity section's nodes.
+/// `sections` are the operations [`disks::DiskView::start`] (PX-055) and
+/// [`network::NetworkView::start`] (PX-056) returned, in that order: those
+/// that create the device tables' models with their rows, and those that
+/// create the disk and network activity sections' nodes.
 // One commit's worth of shell state; each argument is a separate part of it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn initialize_rows(
@@ -1230,7 +1248,7 @@ pub(crate) fn initialize_rows(
     sampling: Option<&sampling::Sampling>,
     threads_status: &str,
     tags_status: &str,
-    disks: (&[Operation], &[Operation]),
+    sections: (&[Operation], &[Operation]),
 ) -> Result<(), SessionError> {
     let (sampling_view, interval_text) = match sampling {
         Some(sampling) => (sampling.view(), sampling.input().to_string()),
@@ -1256,8 +1274,8 @@ pub(crate) fn initialize_rows(
         // The process tree's model starts empty: the table shows the rows
         // until the view switch moves them (PX-018).
         ui.apply_op(&Operation::create_model(TREE_MODEL, TypeRef::TREE, 0))?;
-        // The device table's model and its rows (PX-055).
-        for operation in disks.0 {
+        // The device tables' models and their rows (PX-055, PX-056).
+        for operation in sections.0 {
             ui.apply_op(operation)?;
         }
         for (batch_index, chunk) in items.chunks(batch).enumerate() {
@@ -1290,13 +1308,13 @@ pub(crate) fn initialize_rows(
         // meter layout (PX-070), then the memory detail's Column of Text
         // lines (PX-054), and the meter layout controls under them.
         // `summary` is already that layout's properties, the detail's
-        // lines among them. The disk activity section (PX-055) follows the
-        // memory detail.
+        // lines among them. The disk activity section (PX-055) and the
+        // network activity section (PX-056) follow the memory detail.
         let meter_layout = meters::MeterLayout::default();
         for operation in meters::create_operations(&meter_layout, summary)
             .into_iter()
             .chain(summary::memory_detail_create_operations(summary))
-            .chain(disks.1.iter().cloned())
+            .chain(sections.1.iter().cloned())
             .chain(meters::create_control_operations(
                 &meter_layout,
                 sort_enabled,
@@ -1876,8 +1894,10 @@ mod tests {
             // PX-054: the memory detail's column and its five lines.
             // PX-055: the disk activity section's column, three lines and
             // device table.
-            assert_eq!(store.node_count(), 122);
-            assert_eq!(SHELL_NODE_COUNT, 122);
+            // PX-056: the network activity section's column, three lines
+            // and interface table.
+            assert_eq!(store.node_count(), 127);
+            assert_eq!(SHELL_NODE_COUNT, 127);
             assert_eq!(shell_node_ids().count(), SHELL_NODE_COUNT);
             assert!(shell_node_ids().all(|id| store.get_node(id).is_some()));
             // A shell that samples nothing has nothing to tag, and says so
@@ -1993,6 +2013,7 @@ mod tests {
                         summary::SUMMARY,
                         summary::MEMORY_DETAIL,
                         disks::DISKS,
+                        network::NETWORK,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,
@@ -2049,6 +2070,45 @@ mod tests {
                 Some(&Value::List(disks::headings()))
             );
             assert_eq!(store.get_model(disks::DISK_MODEL).unwrap().item_count, 0);
+            // PX-056: the network activity section likewise: three lines that
+            // state nothing and a read-only Table over its own empty model,
+            // headed by the catalogued interface columns.
+            assert_eq!(
+                store.children_of(network::NETWORK),
+                Some(
+                    [
+                        network::NETWORK_SCOPE,
+                        network::NETWORK_TOTAL,
+                        network::NETWORK_INTERFACES,
+                        network::NETWORK_TABLE
+                    ]
+                    .as_slice()
+                )
+            );
+            for line in [network::NETWORK_TOTAL, network::NETWORK_INTERFACES] {
+                let node = store.get_node(line).unwrap();
+                assert_eq!(node.node_type, TypeRef::TEXT);
+                let Some(Value::String(text)) = node.get_property(TEXT) else {
+                    panic!("network line {line:?} carries no text")
+                };
+                assert!(text.ends_with(": Not sampled"), "{text}");
+                assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
+            }
+            let network_table = store.get_node(network::NETWORK_TABLE).unwrap();
+            assert_eq!(network_table.node_type, TypeRef::TABLE);
+            assert_eq!(network_table.model_ref(), Some(network::NETWORK_MODEL));
+            assert_eq!(
+                network_table.get_property(READ_ONLY),
+                Some(&Value::Bool(true))
+            );
+            assert_eq!(
+                network_table.get_property(COLUMNS),
+                Some(&Value::List(network::headings()))
+            );
+            assert_eq!(
+                store.get_model(network::NETWORK_MODEL).unwrap().item_count,
+                0
+            );
             // PX-054: the memory detail is a Column of five Text lines, each
             // saying that nothing was sampled, and nothing else.
             assert_eq!(
@@ -2415,6 +2475,7 @@ mod tests {
                         summary::SUMMARY,
                         summary::MEMORY_DETAIL,
                         disks::DISKS,
+                        network::NETWORK,
                         crate::METER_CONTROLS_ROW,
                         SAMPLING_ROW,
                         FILTER_ROW,

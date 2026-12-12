@@ -21,21 +21,17 @@
 //! A row is keyed by its device's name, `major:minor` and disk sequence
 //! number: a device recreated under its name is a new row with a new item
 //! ID, and a device that stays keeps its item ID, so a client's selection
-//! stays on it. Every refresh that changes something is one transaction of
-//! model deletes, inserts and updates and the lines' scalar `SET_PROPERTY`s
-//! (the model operations are never coalesced, §12), and an unchanged sample
-//! publishes nothing. [`crate::diskio`] holds the rules and the wording.
-use crate::diskio::{self, Lines};
+//! stays on it. [`crate::devtable`] publishes the section (shared with the
+//! network activity section, PX-056): every refresh that changes something
+//! is one transaction of model deletes, inserts and updates and the lines'
+//! scalar `SET_PROPERTY`s (the model operations are never coalesced, §12),
+//! and an unchanged sample publishes nothing. [`crate::diskio`] holds the
+//! rules and the wording.
+use crate::devtable::{self, RowKey, Section};
+use crate::diskio;
 use crate::metric::{self, MetricDefinition};
 use crate::source::{DiskFigure, MAX_DISK_DEVICES};
-use crate::summary::{Line, MAX_SUMMARY_TEXT_BYTES};
-use crate::{bounded, COLUMN};
-use srui_sdk::{
-    EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, SpacingRole, Table, TypeRef, Value,
-};
-use srui_semantic_tree::ModelItem;
-use srui_sessiond::{Session, SessionError};
-use std::collections::HashMap;
+use srui_sdk::{ModelId, NodeId, Value};
 
 /// The section's own column, right under the memory detail.
 pub const DISKS: NodeId = NodeId::new(139);
@@ -51,7 +47,7 @@ pub const DISK_TABLE: NodeId = NodeId::new(143);
 pub const DISK_MODEL: ModelId = ModelId::new(3);
 
 /// The section's lines, in published order: the order of
-/// [`Lines::lines`].
+/// [`devtable::Lines::lines`].
 pub const DISK_LINES: [NodeId; 3] = [DISK_SCOPE, DISK_TOTAL, DISK_DEVICES];
 
 /// How many nodes the section adds to the shell: its column, its lines and
@@ -99,29 +95,14 @@ pub const CELL_BYTES: [usize; 15] = [64, 160, 96, 12, 12, 24, 24, 24, 20, 12, 24
 /// are, and every other cell at its bound.
 const STABLE_COLUMNS: [usize; 4] = [0, 1, 2, 14];
 
-/// A `ModelItem`'s framing and item ID, and its list value's framing.
-const ROW_FRAMING_BYTES: usize = 17 + 7;
-/// A cell's value framing.
-const CELL_FRAMING_BYTES: usize = 7;
-/// The cut mark `bounded` appends.
-const CUT_MARK_BYTES: usize = 3;
-
 /// The most one row can encode to inside a model operation: every cell at
 /// its bound with the cut mark.
-pub const MAX_DISK_ROW_BYTES: usize = {
-    let mut bytes = ROW_FRAMING_BYTES;
-    let mut column = 0;
-    while column < CELL_BYTES.len() {
-        bytes += CELL_FRAMING_BYTES + CELL_BYTES[column] + CUT_MARK_BYTES;
-        column += 1;
-    }
-    bytes
-};
+pub const MAX_DISK_ROW_BYTES: usize = devtable::max_row_bytes(&CELL_BYTES);
 
 /// What the section's nodes are charged in every catch-up snapshot: its
-/// column, three lines at [`MAX_SUMMARY_TEXT_BYTES`], the table with its
-/// headings, label and description, and the model's creation and the range
-/// operation its rows travel in.
+/// column, three lines at [`crate::summary::MAX_SUMMARY_TEXT_BYTES`], the
+/// table with its headings, label and description, and the model's creation
+/// and the range operation its rows travel in.
 pub const DISK_SECTION_BYTES: usize = 4 * 1024;
 
 /// What the device rows are charged in every catch-up snapshot, at most:
@@ -160,12 +141,29 @@ pub struct DeviceKey {
     pub diskseq: Option<u64>,
 }
 
-/// What the section should show: its lines and its rows, in table order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Target {
-    pub lines: Lines,
-    pub rows: Vec<(DeviceKey, Value)>,
+impl RowKey for DeviceKey {
+    const SECTION: Section = Section {
+        column: DISKS,
+        label: "Disk activity",
+        lines: DISK_LINES,
+        table: DISK_TABLE,
+        model: DISK_MODEL,
+        table_label: TABLE_LABEL,
+        table_description: TABLE_DESCRIPTION,
+        headings,
+    };
+
+    fn name(&self) -> &str {
+        &self.name
+    }
 }
+
+/// What the section should show: its lines and its rows, in table order.
+pub type Target = devtable::Target<DeviceKey>;
+
+/// The section as the client holds it, and the allocator of its rows' item
+/// IDs.
+pub type DiskView = devtable::SectionView<DeviceKey>;
 
 /// The section before any sample: no row.
 pub fn unsampled() -> Target {
@@ -212,430 +210,40 @@ pub fn target(disks: &DiskFigure) -> Target {
 }
 
 /// How many of the rows `charges` describe, in order, the table lists: at
-/// most [`MAX_DISK_ROWS`], while their charges add up to at most `budget`.
-/// The first row that does not fit ends the listing, so the listed rows are
-/// always a prefix in the kernel's order and a narrower row never jumps
-/// ahead of a wider one.
+/// most [`MAX_DISK_ROWS`], while their charges add up to at most `budget`
+/// ([`devtable::listed_prefix`]).
 fn listed_prefix(charges: &[usize], budget: usize) -> usize {
-    let mut spent = 0usize;
-    let mut listed = 0;
-    for charge in charges.iter().take(MAX_DISK_ROWS) {
-        match spent.checked_add(*charge) {
-            Some(total) if total <= budget => {
-                spent = total;
-                listed += 1;
-            }
-            _ => break,
-        }
-    }
-    listed
+    devtable::listed_prefix(charges, budget, MAX_DISK_ROWS)
 }
 
 /// A row's cells, each cut to its column's bound.
 fn bounded_cells(cells: Vec<Value>) -> Vec<Value> {
-    cells
-        .into_iter()
-        .zip(CELL_BYTES)
-        .map(|(cell, limit)| match cell {
-            Value::String(text) => Value::String(bounded(&text, limit)),
-            other => other,
-        })
-        .collect()
+    devtable::bounded_cells(cells, &CELL_BYTES)
 }
 
 /// What a row of `cells` is charged against [`DISK_ROWS_BUDGET_BYTES`]: its
 /// stable cells as they are and every other cell at its bound with the cut
 /// mark, each with its framing. Never less than the row encodes to.
 pub fn row_charge(cells: &[Value]) -> usize {
-    ROW_FRAMING_BYTES
-        + cells
-            .iter()
-            .enumerate()
-            .map(|(column, cell)| {
-                let text = match cell {
-                    Value::String(text) if STABLE_COLUMNS.contains(&column) => text.len(),
-                    _ => CELL_BYTES.get(column).copied().unwrap_or(0) + CUT_MARK_BYTES,
-                };
-                CELL_FRAMING_BYTES + text
-            })
-            .sum::<usize>()
-}
-
-/// One published row.
-#[derive(Debug, Clone, PartialEq)]
-struct PublishedRow {
-    key: DeviceKey,
-    item_id: ItemId,
-    value: Value,
-}
-
-impl PublishedRow {
-    fn item(&self) -> ModelItem {
-        ModelItem::with_value(self.item_id, self.value.clone())
-    }
-}
-
-/// One planned change, as it is applied to the view once its transaction
-/// commits.
-#[derive(Debug, Clone, PartialEq)]
-enum Change {
-    Delete(Vec<ItemId>),
-    Insert(usize, Vec<PublishedRow>),
-    Update(Vec<PublishedRow>),
-    Line(usize, Line),
-}
-
-impl Change {
-    fn operations(&self) -> Vec<Operation> {
-        match self {
-            Self::Delete(ids) => vec![Operation::model_delete_items(
-                DISK_MODEL,
-                ids.iter().copied(),
-            )],
-            Self::Insert(index, rows) => vec![Operation::model_insert(
-                DISK_MODEL,
-                *index as u64,
-                rows.iter().map(PublishedRow::item),
-            )],
-            Self::Update(rows) => vec![Operation::model_update(
-                DISK_MODEL,
-                None,
-                rows.iter().map(PublishedRow::item),
-            )],
-            Self::Line(index, line) => line_properties(line)
-                .into_iter()
-                .map(|(property, value)| {
-                    Operation::set_property(DISK_LINES[*index], property, value)
-                })
-                .collect(),
-        }
-    }
-}
-
-/// A line's published text and role.
-fn line_properties(line: &Line) -> [(PropertyRef, Value); 2] {
-    [
-        (
-            PropertyRef::TEXT,
-            Value::String(bounded(&line.text, MAX_SUMMARY_TEXT_BYTES)),
-        ),
-        (PropertyRef::ROLE, Value::from(EnumToken::from(line.role))),
-    ]
-}
-
-/// The section as the client holds it, and the allocator of its rows' item
-/// IDs.
-#[derive(Debug, Clone)]
-pub struct DiskView {
-    rows: Vec<PublishedRow>,
-    lines: Lines,
-    next_item: u64,
-}
-
-impl DiskView {
-    /// The view of `target` and the operations that create the section and
-    /// its model with `target`'s rows, in inserts of at most `batch` items:
-    /// first the model's (with the shell's other models), then the nodes'
-    /// (after the memory detail's).
-    pub fn start(target: Target, batch: usize) -> (Self, Vec<Operation>, Vec<Operation>) {
-        let mut view = Self {
-            rows: Vec::new(),
-            lines: target.lines.clone(),
-            next_item: 1,
-        };
-        view.rows = target
-            .rows
-            .into_iter()
-            .map(|(key, value)| view.row(key, value))
-            .collect();
-        let mut model = vec![Operation::create_model(DISK_MODEL, TypeRef::TABLE, 0)];
-        for (index, chunk) in view.rows.chunks(batch.max(1)).enumerate() {
-            model.push(Operation::model_insert(
-                DISK_MODEL,
-                (index * batch.max(1)) as u64,
-                chunk.iter().map(PublishedRow::item),
-            ));
-        }
-        let label = |text: &str| (PropertyRef::LABEL, Value::from(text));
-        let mut nodes = vec![Operation::create_node(
-            DISKS,
-            TypeRef::COLUMN,
-            Some(COLUMN),
-            None,
-            vec![
-                label("Disk activity"),
-                (
-                    PropertyRef::SPACING_ROLE,
-                    Value::from(EnumToken::from(SpacingRole::Tight)),
-                ),
-            ],
-        )];
-        for (node, line) in DISK_LINES.into_iter().zip(view.lines.lines()) {
-            nodes.push(Operation::create_node(
-                node,
-                TypeRef::TEXT,
-                Some(DISKS),
-                None,
-                line_properties(line).to_vec(),
-            ));
-        }
-        nodes.push(
-            Table::builder(DISK_TABLE)
-                .parent(DISKS)
-                .model_ref(DISK_MODEL)
-                .columns(headings())
-                .label(TABLE_LABEL)
-                .accessible_description(TABLE_DESCRIPTION)
-                .property(PropertyRef::READ_ONLY, true)
-                .into_operation(),
-        );
-        (view, model, nodes)
-    }
-
-    /// A published row for `key`, under a new item ID.
-    fn row(&mut self, key: DeviceKey, value: Value) -> PublishedRow {
-        let item_id = ItemId::new(self.next_item);
-        self.next_item += 1;
-        PublishedRow {
-            key,
-            item_id,
-            value,
-        }
-    }
-
-    /// The published lines.
-    pub fn lines(&self) -> &Lines {
-        &self.lines
-    }
-
-    /// The published rows' device names and item IDs, in table order.
-    pub fn rows(&self) -> Vec<(String, ItemId)> {
-        self.rows
-            .iter()
-            .map(|row| (row.key.name.clone(), row.item_id))
-            .collect()
-    }
-
-    /// The changes that turn what the client holds into `target`: deletes
-    /// of the rows that left or must move, inserts of the new and moved ones
-    /// at their places (a moved row keeps its item ID), updates of the rows
-    /// that stayed and changed, and the lines that changed. Applied in this
-    /// order, every prefix leaves the model valid.
-    fn plan(&mut self, target: Target, batch: usize) -> Vec<Change> {
-        let batch = batch.max(1);
-        let wanted: HashMap<&DeviceKey, usize> = target
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, (key, _))| (key, index))
-            .collect();
-        // The published rows that stay, with their target places, in
-        // published order; the longest run already in target order stays
-        // put, and the rest move.
-        let staying: Vec<(usize, usize)> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(at, row)| wanted.get(&row.key).map(|place| (at, *place)))
-            .collect();
-        let kept = longest_increasing(&staying.iter().map(|(_, place)| *place).collect::<Vec<_>>());
-        let kept: Vec<usize> = kept.into_iter().map(|index| staying[index].0).collect();
-        let kept_set: std::collections::HashSet<usize> = kept.iter().copied().collect();
-        let mut reused: HashMap<DeviceKey, ItemId> = HashMap::new();
-        let mut deleted = Vec::new();
-        for (at, row) in self.rows.iter().enumerate() {
-            if !kept_set.contains(&at) {
-                if wanted.contains_key(&row.key) {
-                    reused.insert(row.key.clone(), row.item_id);
-                }
-                deleted.push(row.item_id);
-            }
-        }
-        let old: HashMap<DeviceKey, PublishedRow> = kept
-            .iter()
-            .map(|at| (self.rows[*at].key.clone(), self.rows[*at].clone()))
-            .collect();
-        let mut changes = Vec::new();
-        for ids in deleted.chunks(batch) {
-            changes.push(Change::Delete(ids.to_vec()));
-        }
-        let mut run: Option<(usize, Vec<PublishedRow>)> = None;
-        let mut updated = Vec::new();
-        for (place, (key, value)) in target.rows.into_iter().enumerate() {
-            if let Some(row) = old.get(&key) {
-                if let Some((index, rows)) = run.take() {
-                    changes.push(Change::Insert(index, rows));
-                }
-                if row.value != value {
-                    updated.push(PublishedRow {
-                        value,
-                        ..row.clone()
-                    });
-                }
-                continue;
-            }
-            let row = match reused.remove(&key) {
-                Some(item_id) => PublishedRow {
-                    key,
-                    item_id,
-                    value,
-                },
-                None => self.row(key, value),
-            };
-            match &mut run {
-                Some((index, rows)) if rows.len() < batch && *index + rows.len() == place => {
-                    rows.push(row)
-                }
-                _ => {
-                    if let Some((index, rows)) = run.take() {
-                        changes.push(Change::Insert(index, rows));
-                    }
-                    run = Some((place, vec![row]));
-                }
-            }
-        }
-        if let Some((index, rows)) = run.take() {
-            changes.push(Change::Insert(index, rows));
-        }
-        for rows in updated.chunks(batch) {
-            changes.push(Change::Update(rows.to_vec()));
-        }
-        for (index, (now, next)) in self
-            .lines
-            .lines()
-            .into_iter()
-            .zip(target.lines.lines())
-            .enumerate()
-        {
-            if now != next {
-                changes.push(Change::Line(index, next.clone()));
-            }
-        }
-        changes
-    }
-
-    /// Records one committed change.
-    fn record(&mut self, change: Change) {
-        match change {
-            Change::Delete(ids) => self.rows.retain(|row| !ids.contains(&row.item_id)),
-            Change::Insert(index, rows) => {
-                self.rows.splice(index..index, rows);
-            }
-            Change::Update(rows) => {
-                for updated in rows {
-                    if let Some(row) = self
-                        .rows
-                        .iter_mut()
-                        .find(|row| row.item_id == updated.item_id)
-                    {
-                        *row = updated;
-                    }
-                }
-            }
-            Change::Line(0, line) => self.lines.scope = line,
-            Change::Line(1, line) => self.lines.total = line,
-            Change::Line(_, line) => self.lines.devices = line,
-        }
-    }
-
-    /// Publishes `target`: nothing when it is what the client holds, and
-    /// otherwise its changes in as few transactions as this store's
-    /// operation bound allows (one, under the default bounds). Returns the
-    /// transactions committed. A transaction that fails leaves the view
-    /// holding what did commit.
-    pub fn publish(&mut self, session: &Session, target: Target) -> Result<usize, SessionError> {
-        let (batch, max_ops) = session.with_store(|store| {
-            let limits = store.limits();
-            (
-                limits
-                    .max_items_per_model_operation
-                    .clamp(1, srui_semantic_tree::DEFAULT_MAX_ITEMS_PER_MODEL_OPERATION),
-                limits.max_transaction_operations.max(2),
-            )
-        });
-        self.publish_within(session, target, batch, max_ops)
-    }
-
-    /// [`Self::publish`] under explicit bounds: at most `batch` items per
-    /// model operation and `max_ops` operations per transaction.
-    fn publish_within(
-        &mut self,
-        session: &Session,
-        target: Target,
-        batch: usize,
-        max_ops: usize,
-    ) -> Result<usize, SessionError> {
-        let changes = self.plan(target, batch);
-        let mut transactions = 0;
-        let mut pending: Vec<Change> = Vec::new();
-        let mut operations = 0;
-        for change in changes {
-            let count = change.operations().len();
-            if operations + count > max_ops && !pending.is_empty() {
-                self.commit(session, std::mem::take(&mut pending))?;
-                transactions += 1;
-                operations = 0;
-            }
-            operations += count;
-            pending.push(change);
-        }
-        if !pending.is_empty() {
-            self.commit(session, pending)?;
-            transactions += 1;
-        }
-        Ok(transactions)
-    }
-
-    fn commit(&mut self, session: &Session, changes: Vec<Change>) -> Result<(), SessionError> {
-        session.transaction(|ui| {
-            for change in &changes {
-                for operation in change.operations() {
-                    ui.apply_op(&operation)?;
-                }
-            }
-            Ok(())
-        })?;
-        for change in changes {
-            self.record(change);
-        }
-        Ok(())
-    }
-}
-
-/// The indices of one longest strictly increasing subsequence of `values`,
-/// in order: O(n log n).
-fn longest_increasing(values: &[usize]) -> Vec<usize> {
-    // tails[k]: the index of the smallest last value of an increasing run of
-    // length k + 1; previous[i]: the index before i in its run.
-    let mut tails: Vec<usize> = Vec::new();
-    let mut previous: Vec<Option<usize>> = vec![None; values.len()];
-    for (index, value) in values.iter().enumerate() {
-        let length = tails.partition_point(|&tail| values[tail] < *value);
-        previous[index] = length.checked_sub(1).map(|before| tails[before]);
-        if length == tails.len() {
-            tails.push(index);
-        } else {
-            tails[length] = index;
-        }
-    }
-    let mut run = Vec::with_capacity(tails.len());
-    let mut at = tails.last().copied();
-    while let Some(index) = at {
-        run.push(index);
-        at = previous[index];
-    }
-    run.reverse();
-    run
+    devtable::row_charge(cells, &CELL_BYTES, &STABLE_COLUMNS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounded;
+    use crate::devtable::Lines;
+    use crate::devtable::{longest_increasing, Change};
     use crate::diskio::{TOO_LARGE, WARMING_UP};
     use crate::source::{
         DiscardCounters, DiskActivity, DiskCounters, DiskDevice, DiskInterval, DiskKind, DiskRate,
         DiskTopology, FigureGap, NewBaseline,
     };
+    use crate::summary::{Line, MAX_SUMMARY_TEXT_BYTES};
+    use srui_sdk::{ItemId, Operation};
+    use srui_semantic_tree::ModelItem;
+    use srui_sessiond::Session;
+    use std::collections::HashMap;
     use std::time::Duration;
 
     fn key(name: &str, diskseq: u64) -> DeviceKey {

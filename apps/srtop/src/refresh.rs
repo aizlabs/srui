@@ -540,6 +540,9 @@ pub struct Refreshed {
     /// Transactions that published the disk activity section (PX-055),
     /// counted in `transactions` too.
     pub disks: usize,
+    /// Transactions that published the network activity section (PX-056),
+    /// counted in `transactions` too.
+    pub network: usize,
     /// Sort-button labels a sort request set (PX-009), filter controls
     /// (PX-010), and the table headings and chooser buttons a column layout
     /// change set (PX-068).
@@ -725,10 +728,13 @@ pub struct ProcessView {
     observation_wake: Arc<tokio::sync::Notify>,
     /// The disk activity section as the client holds it (PX-055).
     disks: crate::disks::DiskView,
+    /// The network activity section as the client holds it (PX-056).
+    network: crate::network::NetworkView,
     /// Whether the last applied scan was a successful sample whose disk
-    /// figures are not yet published (PX-055): set where the summary
-    /// accepts a sample, so the section shows the same sample as the
-    /// summary, and a failed or rejected scan keeps it as it is.
+    /// and network figures are not yet published (PX-055, PX-056): set
+    /// where the summary accepts a sample, so the sections show the same
+    /// sample as the summary, and a failed or rejected scan keeps them as
+    /// they are.
     disks_due: bool,
 }
 
@@ -919,6 +925,13 @@ impl ProcessView {
         });
         let (disks, disk_model, disk_nodes) =
             crate::disks::DiskView::start(disk_target, disk_batch);
+        // The network activity section (PX-056) likewise.
+        let network_target = match &sample {
+            Some(sample) => crate::network::target(&sample.system.network),
+            None => crate::network::unsampled(),
+        };
+        let (network, network_model, network_nodes) =
+            crate::network::NetworkView::start(network_target, disk_batch);
         // The shell starts in the default meter layout (PX-070); a saved view
         // may change it once the first snapshot is published.
         let meters = MeterLayout::default();
@@ -956,7 +969,10 @@ impl ProcessView {
             Some(&sampling),
             &threads_published.status,
             &tags_published.status,
-            (&disk_model, &disk_nodes),
+            (
+                &[disk_model, network_model].concat(),
+                &[disk_nodes, network_nodes].concat(),
+            ),
         )?;
         let sampling_published = sampling.view();
         ids.retain(&unfiltered_rows);
@@ -1028,6 +1044,7 @@ impl ProcessView {
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
                 disks,
+                network,
                 disks_due: false,
             },
             snapshot,
@@ -1259,17 +1276,23 @@ impl ProcessView {
         snapshot: &ProcessSnapshot,
     ) -> Result<Refreshed, SessionError> {
         let applied = self.apply_sample(session, source_status, snapshot);
-        // The disk activity section (PX-055) follows the sample the summary
-        // accepted, in its own transaction after the rows and the summary.
+        // The disk activity section (PX-055) and the network activity
+        // section (PX-056) follow the sample the summary accepted, each in
+        // its own transaction after the rows and the summary.
         let applied = match (applied, std::mem::take(&mut self.disks_due)) {
-            (Ok(mut refreshed), true) => match self.publish_disks(session) {
-                Ok(transactions) => {
-                    refreshed.disks = transactions;
-                    refreshed.transactions += transactions;
-                    Ok(refreshed)
+            (Ok(mut refreshed), true) => {
+                match self.publish_disks(session).and_then(|disks| {
+                    refreshed.disks = disks;
+                    self.publish_network(session)
+                }) {
+                    Ok(network) => {
+                        refreshed.network = network;
+                        refreshed.transactions += refreshed.disks + network;
+                        Ok(refreshed)
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            },
+            }
             (applied, _) => applied,
         };
         self.debug_check_tag_accounting();
@@ -2005,7 +2028,8 @@ impl ProcessView {
             match Sample::of(snapshot) {
                 Ok(sample) => {
                     self.sample = Some(sample);
-                    // Its disk figures are published with it (PX-055).
+                    // Its disk and network figures are published with it
+                    // (PX-055, PX-056).
                     self.disks_due = true;
                     None
                 }
@@ -2044,6 +2068,22 @@ impl ProcessView {
     /// The disk activity section as the client holds it (PX-055).
     pub fn disks(&self) -> &crate::disks::DiskView {
         &self.disks
+    }
+
+    /// Publishes the last successful sample's network figures (PX-056) and
+    /// says how many transactions that committed: none when the client
+    /// already holds them.
+    fn publish_network(&mut self, session: &Session) -> Result<usize, SessionError> {
+        let Some(sample) = &self.sample else {
+            return Ok(0);
+        };
+        let target = crate::network::target(&sample.system.network);
+        self.network.publish(session, target)
+    }
+
+    /// The network activity section as the client holds it (PX-056).
+    pub fn network(&self) -> &crate::network::NetworkView {
+        &self.network
     }
 
     /// The published meter layout (PX-070).
@@ -5348,7 +5388,8 @@ fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
             + SAVED_VIEWS_RESERVE_BYTES
             + METERS_RESERVE_BYTES
             + MEMORY_DETAIL_RESERVE_BYTES
-            + crate::disks::DISKS_RESERVE_BYTES,
+            + crate::disks::DISKS_RESERVE_BYTES
+            + crate::network::NETWORK_RESERVE_BYTES,
     );
     let mut spent = 0usize;
     let mut kept = 0usize;
@@ -7439,6 +7480,7 @@ mod tests {
                 swap_cached: Some(u64::MAX),
             }),
             disks: Err(crate::source::FigureGap::NotProvided.into()),
+            network: Err(crate::source::FigureGap::NotProvided.into()),
             huge_pages: Ok(crate::source::HugePages::new(
                 (0..=crate::source::MAX_HUGE_PAGE_SIZES as u64)
                     .map(|size| crate::source::HugePagePool {
@@ -7471,7 +7513,8 @@ mod tests {
                 + SAVED_VIEWS_RESERVE_BYTES
                 + METERS_RESERVE_BYTES
                 + MEMORY_DETAIL_RESERVE_BYTES
-                + crate::disks::DISKS_RESERVE_BYTES);
+                + crate::disks::DISKS_RESERVE_BYTES
+                + crate::network::NETWORK_RESERVE_BYTES);
         let mut published = Vec::new();
         for system in [
             SystemSample::not_provided(),
@@ -7804,11 +7847,20 @@ mod tests {
                 &"\u{20000}".repeat(crate::tags::MAX_TAGS_STATUS_BYTES),
                 crate::tags::MAX_TAGS_STATUS_BYTES,
             ),
-            // PX-055: the disk section's own reserve is measured on its
-            // widest table by `disks::tests`; here it is created empty.
+            // PX-055, PX-056: the disk and network sections' own reserves
+            // are measured on their widest tables by `disks::tests` and
+            // `network::tests`; here they are created empty.
             (
-                &crate::disks::DiskView::start(crate::disks::unsampled(), 1).1,
-                &crate::disks::DiskView::start(crate::disks::unsampled(), 1).2,
+                &[
+                    crate::disks::DiskView::start(crate::disks::unsampled(), 1).1,
+                    crate::network::NetworkView::start(crate::network::unsampled(), 1).1,
+                ]
+                .concat(),
+                &[
+                    crate::disks::DiskView::start(crate::disks::unsampled(), 1).2,
+                    crate::network::NetworkView::start(crate::network::unsampled(), 1).2,
+                ]
+                .concat(),
             ),
         )
         .unwrap();
@@ -8270,6 +8322,7 @@ mod tests {
                     + METERS_RESERVE_BYTES
                     + MEMORY_DETAIL_RESERVE_BYTES
                     + crate::disks::DISKS_RESERVE_BYTES
+                    + crate::network::NETWORK_RESERVE_BYTES
                     + TRANSACTION_ENVELOPE_BYTES,
             "a snapshot with no row is {frame} bytes, above the allowances the row budget \
              leaves for it"
@@ -8292,6 +8345,7 @@ mod tests {
                 + METERS_RESERVE_BYTES
                 + MEMORY_DETAIL_RESERVE_BYTES
                 + crate::disks::DISKS_RESERVE_BYTES
+                + crate::network::NETWORK_RESERVE_BYTES
         );
         println!(
             "PX-018 view switch and tree at their widest: encoded={view} reserve={VIEW_RESERVE_BYTES}"

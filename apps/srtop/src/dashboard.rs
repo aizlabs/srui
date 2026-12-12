@@ -678,6 +678,10 @@ struct Drill {
     graph: SeriesGraph,
     shown: Option<Shown>,
     summary: String,
+    /// The `(series, deadline)` pairs the timer already marked stale in the
+    /// graph before the history saw that outage's next read: not due again
+    /// (at most the two shown series).
+    marked: Vec<(SeriesId, u64)>,
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -1043,6 +1047,7 @@ impl Dashboard {
             graph,
             shown: None,
             summary,
+            marked: Vec::new(),
         });
         Ok(())
     }
@@ -1133,7 +1138,20 @@ impl Dashboard {
             ui.apply_op(&Column::op_set_visibility_for(ids.body, visibility(next)))?;
             ui.set(ids.toggle, LABEL, panel.toggle_label(next))?;
             profile.transaction(ui, |m| match next {
-                Presentation::Expanded => staged.expand(m, panel),
+                Presentation::Expanded => {
+                    staged.expand(m, panel)?;
+                    // The summary says the panel is expanded and not read
+                    // yet, never the compact text (audit, Codex review of
+                    // PR #139).
+                    let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
+                    let state = &mut staged.panels[panel.index()];
+                    let summary = panel_summary(state, epoch, interval_ms);
+                    if summary != state.summary {
+                        m.set_value_description(&state.graph, summary.clone())?;
+                        state.summary = summary;
+                    }
+                    Ok(())
+                }
                 Presentation::Compact => staged.compact(m, panel),
             })?;
             Ok(next)
@@ -1558,6 +1576,7 @@ impl Dashboard {
                     });
                 let cpu = m.add_series(&drill.graph, cpu)?;
                 let resident = m.add_series(&drill.graph, resident)?;
+                drill.marked.clear();
                 drill.shown = Some(Shown {
                     key: target.key.clone(),
                     subject_label,
@@ -1591,7 +1610,9 @@ impl Dashboard {
         }
         let summary = match (&drill.shown, recorded) {
             (Some(shown), Some((_, entry))) => {
-                drill_summary(history, &shown.subject_label, entry, interval_ms)
+                let figures = [ProcessSeries::CpuShare, ProcessSeries::Resident]
+                    .map(|series| entry.series(series).last().map(|(_, reading)| reading));
+                drill_summary(history, &shown.subject_label, entry, figures, interval_ms)
             }
             _ => drill_idle_summary(history),
         };
@@ -1607,6 +1628,13 @@ impl Dashboard {
     /// refresh loop's own deadline timer waits for (dashboard.md §5, the
     /// PX-031 pattern). `None` while nothing can go stale.
     pub fn stale_due(&self, now: Duration, history: Option<&History>) -> Option<Duration> {
+        self.stale_due_at(history)
+            .map(|due| due.saturating_sub(now))
+    }
+
+    /// The monotonic instant of the earliest `stale` deadline of any series
+    /// the dashboard shows, or `None` while nothing can go stale.
+    pub fn stale_due_at(&self, history: Option<&History>) -> Option<Duration> {
         let host = self
             .panels
             .iter()
@@ -1621,7 +1649,7 @@ impl Dashboard {
                     history.recording().started_mono() + Duration::from_millis(deadline)
                 })
             });
-        host.chain(drill).min().map(|due| due.saturating_sub(now))
+        host.chain(drill).min()
     }
 
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
@@ -1644,6 +1672,7 @@ impl Dashboard {
                 .stale_deadline(series, self.interval_ms)
                 .map(|deadline| (id, deadline))
         })
+        .filter(|due| !drill.marked.contains(due))
         .collect()
     }
 
@@ -1693,7 +1722,8 @@ impl Dashboard {
                         }
                     }
                 }
-                if let (Some(drill), Some(history)) = (&staged.drill, history) {
+                if let (Some(drill), Some(history)) = (&mut staged.drill, history) {
+                    let before = marked;
                     for (id, deadline) in &drill_due {
                         let last_success = drill
                             .shown
@@ -1709,6 +1739,36 @@ impl Dashboard {
                             });
                         if m.mark_stale_if_due_after(&drill.graph, *id, *deadline, last_success)? {
                             marked += 1;
+                        }
+                        // Marked now, or found already marked: not due again
+                        // until the history's next read moves the deadline.
+                        drill.marked.retain(|(series, _)| series != id);
+                        drill.marked.push((*id, *deadline));
+                    }
+                    // The graph's summary follows the stale gaps it now
+                    // holds, as the host panels' do (Codex review of PR #139).
+                    if marked > before {
+                        if let Some((shown, entry)) = drill
+                            .shown
+                            .as_ref()
+                            .and_then(|shown| history.get(&shown.key).map(|entry| (shown, entry)))
+                        {
+                            let newest = |id| {
+                                held(m.store(), &drill.graph, id)
+                                    .map(|items| items.last().map(|(_, reading)| *reading))
+                            };
+                            let figures = [newest(shown.cpu)?, newest(shown.resident)?];
+                            let summary = drill_summary(
+                                history,
+                                &shown.subject_label,
+                                entry,
+                                figures,
+                                interval_ms,
+                            );
+                            if summary != drill.summary {
+                                m.set_value_description(&drill.graph, summary.clone())?;
+                                drill.summary = summary;
+                            }
                         }
                     }
                 }
@@ -2108,27 +2168,32 @@ fn drill_idle_summary(history: &History) -> String {
     )
 }
 
+/// The drill-down's summary: `figures` are the newest CPU and resident items
+/// the graph shows (the history's, or a stale gap the timer wrote), and the
+/// time is the newest real read of the history, never a gap the server wrote.
 fn drill_summary(
     history: &History,
     subject: &str,
     entry: &crate::history::ProcessHistory,
+    figures: [Option<Reading>; 2],
     interval_ms: u64,
 ) -> String {
     let epoch = history.recording().epoch_unix_ms().unwrap_or(0);
-    let figure = |series: ProcessSeries| match entry.series(series).last() {
-        Some((_, reading)) => reading_text(series.unit(), reading),
+    let figure = |series: ProcessSeries| match figures[series.index()] {
+        Some(reading) => reading_text(series.unit(), reading),
         None => "not sampled yet".to_string(),
     };
-    let sampled =
-        entry
-            .series(ProcessSeries::CpuShare)
-            .last()
-            .map_or_else(String::new, |(offset, _)| {
-                format!(
-                    ", sampled {} UTC",
-                    format_clock(epoch.saturating_add(offset), 0)
-                )
-            });
+    let sampled = entry
+        .series(ProcessSeries::CpuShare)
+        .iter()
+        .rev()
+        .find(|(_, reading)| !matches!(reading, Reading::Gap(GapReason::Stale | GapReason::Paused)))
+        .map_or_else(String::new, |(offset, _)| {
+            format!(
+                ", sampled {} UTC",
+                format_clock(epoch.saturating_add(offset), 0)
+            )
+        });
     let ended = if entry.ended().is_some() {
         "; exited: read-only, no action applies to it"
     } else {

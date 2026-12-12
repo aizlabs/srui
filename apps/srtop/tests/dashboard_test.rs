@@ -364,6 +364,22 @@ impl Harness {
 
     /// Every series of `graph` (its node), as `(series label, items)`.
     fn series(&self, graph: NodeId) -> Vec<(String, Vec<(u64, Reading)>)> {
+        series_in(&self.session, graph)
+    }
+}
+
+/// Every series of `graph` (its node) in `session`, as `(series label, items)`.
+fn series_in(session: &Session, graph: NodeId) -> Vec<(String, Vec<(u64, Reading)>)> {
+    let this = SeriesReader { session };
+    this.read(graph)
+}
+
+struct SeriesReader<'a> {
+    session: &'a Session,
+}
+
+impl SeriesReader<'_> {
+    fn read(&self, graph: NodeId) -> Vec<(String, Vec<(u64, Reading)>)> {
         let first =
             FIRST_MODEL + (graph.get() - Panel::Cpu.ids().graph.get()) / 6 * MODELS_PER_GRAPH;
         let first = if graph == DRILL_GRAPH {
@@ -409,7 +425,9 @@ impl Harness {
                 .collect()
         })
     }
+}
 
+impl Harness {
     /// A descriptor property of the graph's series, by series label.
     fn descriptor(&self, graph: NodeId, label: &str, local: u32) -> Option<Value> {
         let first = if graph == DRILL_GRAPH {
@@ -920,29 +938,26 @@ fn staleness_is_marked_by_the_timer_at_the_deadline_and_never_while_warming_up()
     );
     assert_eq!(h.view.dashboard_stale_due(), None, "stale once per outage");
     assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
-    // The refresh loop's timer: a firing that marks nothing quiets it until
-    // the next sample, so it can never spin.
-    let mut quiet = Harness::new(vec![steady(0)], steady, false);
-    quiet.refresh_at(SECOND);
-    quiet.at(2 * SECOND);
-    assert!(quiet.view.dashboard_stale_due().is_some());
-    quiet.view.dashboard_timer_fired(&quiet.session);
+    // The refresh loop's timer wakes at least every second, so it may fire
+    // before the deadline: an early firing changes nothing and leaves the
+    // timer armed for the deadline (Codex review of PR #139), and the
+    // firing at the deadline marks it.
+    let mut early = Harness::new(vec![steady(0)], steady, false);
+    early.refresh_at(SECOND);
+    for (now, left) in [(2 * SECOND, 2 * SECOND), (3 * SECOND, SECOND)] {
+        early.at(now);
+        early.view.dashboard_timer_fired(&early.session);
+        assert_eq!(
+            early.view.dashboard_stale_due(),
+            Some(Duration::from_millis(left)),
+            "still armed after an early recheck at {now} ms"
+        );
+    }
+    early.at(4 * SECOND);
+    early.view.dashboard_timer_fired(&early.session);
     assert_eq!(
-        quiet.view.dashboard_stale_due(),
-        None,
-        "quiet after an empty firing"
-    );
-    quiet.refresh_at(3 * SECOND);
-    assert_eq!(
-        quiet.view.dashboard_stale_due(),
-        Some(Duration::from_secs(3)),
-        "armed again by a sample"
-    );
-    quiet.at(6 * SECOND);
-    quiet.view.dashboard_timer_fired(&quiet.session);
-    assert_eq!(
-        *quiet.series(Panel::Cpu.ids().graph)[0].1.last().unwrap(),
-        (6 * SECOND, gap(GapReason::Stale)),
+        *early.series(Panel::Cpu.ids().graph)[0].1.last().unwrap(),
+        (4 * SECOND, gap(GapReason::Stale)),
         "a firing at the deadline marks it"
     );
     // The next read ends the gap.
@@ -1031,6 +1046,137 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
         h.view.mark_dashboard_stale(&h.session).unwrap(),
         3,
         "CPU, memory and swap: no success since"
+    );
+}
+
+/// Codex review of PR #139: through the real refresh loop, a scan that
+/// stalls for several of the timer's one-second rechecks before the stale
+/// deadline still gets its `stale` gap at the deadline, while the scan is
+/// still in flight: an early recheck never disarms the timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_scan_is_marked_stale_at_its_deadline_by_the_loop_timer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Stalling(Arc<AtomicUsize>);
+    impl ProcessSource for Stalling {
+        fn status_text(&self) -> &str {
+            "Read-only \u{b7} Stalling fixture"
+        }
+        fn snapshot(&mut self) -> ProcessSnapshot {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 2 {
+                // The second scan of the loop stalls well past the deadline.
+                std::thread::sleep(Duration::from_millis(6500));
+            }
+            let step = steady(n as u64);
+            ProcessSnapshot {
+                source: SourceId(SOURCE.into()),
+                sampled_at: SnapshotTime(UNIX_EPOCH + Duration::from_secs(EPOCH + n as u64)),
+                records: step.records,
+                vanished: 0,
+                capped: CappedRecords::none(),
+                completeness: step.completeness,
+                system: step.system,
+                threads: ThreadScan::NotProvided,
+            }
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session = Arc::new(Session::mint());
+    let mut source = Stalling(Arc::clone(&calls));
+    let (mut view, _) = ProcessView::start(&session, &mut source).unwrap();
+    view.install_dashboard(&session).unwrap();
+    let view = Arc::new(Mutex::new(view));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(srui_process_explorer::refresh::poll(
+        Arc::clone(&view),
+        source,
+        Arc::clone(&session),
+        Duration::from_secs(1),
+        shutdown.clone(),
+    ));
+    // One sample at about 1 s; the scan at about 2 s stalls until about
+    // 8.5 s. The deadline is three intervals after that sample.
+    tokio::time::sleep(Duration::from_millis(6200)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the stalled scan is still in flight"
+    );
+    let cpu = series_in(&session, Panel::Cpu.ids().graph).remove(0).1;
+    let shutdown_and_wait = async {
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("the loop ends once the stalled scan returns")
+            .unwrap();
+    };
+    let sampled = match cpu.first() {
+        Some((offset, Reading::Sample(_))) => *offset,
+        other => {
+            shutdown_and_wait.await;
+            panic!("one sample before the stall: {cpu:?} ({other:?})")
+        }
+    };
+    let marked = cpu.get(1).copied();
+    shutdown_and_wait.await;
+    assert_eq!(
+        marked,
+        Some((sampled + 3 * SECOND, gap(GapReason::Stale))),
+        "stale at the deadline, while the scan was in flight: {cpu:?}"
+    );
+}
+
+/// Codex review of PR #139: when the timer marks the drill-down's series
+/// stale, the graph's summary (its accessibility value) says so in the same
+/// commit, with the time of the last real read; the drill-down's deadline is
+/// not due again; and the next read brings both back to numbers.
+#[test]
+fn the_drill_down_summary_follows_the_stale_gaps_the_timer_writes() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    assert!(h.description(DRILL_GRAPH).contains("CPU 25.0% of one CPU"));
+    let revision = h.session.current_revision();
+    h.at(5500);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() >= 2);
+    let drill = h.series(DRILL_GRAPH);
+    assert_eq!(
+        drill[0].1.last(),
+        Some(&(5 * SECOND, gap(GapReason::Stale)))
+    );
+    let summary = h.description(DRILL_GRAPH);
+    let epoch = h
+        .view
+        .history()
+        .unwrap()
+        .recording()
+        .epoch_unix_ms()
+        .unwrap();
+    assert!(
+        summary.starts_with(&format!(
+            "PID 300 \u{b7} worker: CPU stale of one CPU, resident stale, sampled {} UTC",
+            srui_sdk::metrics::format_clock(epoch + 2 * SECOND, 0)
+        )),
+        "{summary}"
+    );
+    // In the same commit as the gaps.
+    assert_eq!(h.session.current_revision(), revision + 1);
+    assert_eq!(h.view.dashboard_stale_due(), None, "not due again");
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
+    h.refresh_at(6 * SECOND);
+    assert!(h.description(DRILL_GRAPH).contains("CPU 25.0% of one CPU"));
+    let worker = key(300, "w");
+    assert_eq!(
+        h.series(DRILL_GRAPH)[0].1,
+        h.view
+            .history()
+            .unwrap()
+            .get(&worker)
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings(),
+        "the history's own stale gap at the same deadline: still the same items"
     );
 }
 
@@ -1248,6 +1394,13 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
         Err(DeviceRefusal::PanelCompact)
     );
     h.toggle(Panel::Disk);
+    // The expanded panel's summary says it is expanded and not read yet,
+    // in the expanding commit: never the compact text.
+    let summary = h.description(Panel::Disk.ids().graph);
+    assert!(
+        summary.starts_with("Disk: Disk read not sampled yet, Disk write not sampled yet"),
+        "{summary}"
+    );
     let revision = h.session.current_revision();
     for index in 0..MAX_EXPANDED_DEVICES as u32 {
         assert_eq!(

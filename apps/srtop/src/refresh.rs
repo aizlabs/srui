@@ -756,9 +756,11 @@ pub struct ProcessView {
     /// Whether the last applied scan still has to reach the dashboard, and
     /// whether it was a successful sample (`false`: a collector error).
     dashboard_due: Option<bool>,
-    /// Set when the stale timer fired and marked nothing: the timer waits
-    /// for the next sample, so it can never spin (PX-073-G01).
-    dashboard_quiet: bool,
+    /// The deadline (monotonic instant) at or past which the stale timer
+    /// fired and marked nothing: that deadline alone no longer arms the
+    /// timer, so it can never spin, while any other deadline does
+    /// (PX-073-G01, Codex review of PR #139).
+    dashboard_quiet: Option<Duration>,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1072,7 +1074,7 @@ impl ProcessView {
                 history: None,
                 dashboard: None,
                 dashboard_due: None,
-                dashboard_quiet: false,
+                dashboard_quiet: None,
             },
             snapshot,
         ))
@@ -4488,22 +4490,38 @@ impl ProcessView {
     /// monotonic clock (PX-073-G01): what the refresh loop's own deadline
     /// timer waits for. `None` while nothing can go stale.
     pub fn dashboard_stale_due(&self) -> Option<Duration> {
-        if self.dashboard_quiet {
+        let dashboard = self.dashboard.as_ref()?;
+        let due = dashboard.stale_due_at(self.history.as_ref())?;
+        if self.dashboard_quiet == Some(due) {
             return None;
         }
-        let dashboard = self.dashboard.as_ref()?;
-        dashboard.stale_due(self.clock.now(), self.history.as_ref())
+        Some(due.saturating_sub(self.clock.now()))
     }
 
-    /// The refresh loop's stale timer fired (PX-073-G01). A firing that marks
-    /// nothing (or fails) quiets the timer until the next sample, so it can
-    /// never spin.
+    /// The refresh loop's stale timer fired (PX-073-G01). The timer wakes at
+    /// least every [`OBSERVATION_RECHECK`], so it may fire before the
+    /// earliest deadline: that early recheck changes nothing and the timer
+    /// stays armed for the deadline (Codex review of PR #139). Only a firing
+    /// at or past the deadline that marks nothing (or fails) quiets the
+    /// timer, for that deadline alone: any other deadline (a sample, a
+    /// selection, an interval change) arms it again, so it can never spin
+    /// and never stays disarmed while another deadline is pending.
     pub fn dashboard_timer_fired(&mut self, session: &Session) {
+        let Some(due) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| dashboard.stale_due_at(self.history.as_ref()))
+        else {
+            return;
+        };
+        if due > self.clock.now() {
+            return;
+        }
         match self.mark_dashboard_stale(session) {
-            Ok(0) => self.dashboard_quiet = true,
+            Ok(0) => self.dashboard_quiet = Some(due),
             Ok(_) => {}
             Err(error) => {
-                self.dashboard_quiet = true;
+                self.dashboard_quiet = Some(due);
                 eprintln!("srtop: stale dashboard series not published: {error}");
             }
         }
@@ -4535,7 +4553,6 @@ impl ProcessView {
         session: &Session,
         success: bool,
     ) -> Result<(), SessionError> {
-        self.dashboard_quiet = false;
         let target = self.drill_subject();
         let now = self.clock.now();
         let interval = self.sampling.interval();

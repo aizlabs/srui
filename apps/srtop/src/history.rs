@@ -469,6 +469,12 @@ impl Series {
             }
             if let (Reading::Gap(ongoing), Reading::Gap(next)) = (previous, reading) {
                 if ongoing == next {
+                    // A repeated `warming up` baseline writes no item but is
+                    // still a successful read, so staleness counts from it.
+                    if next == GapReason::WarmingUp {
+                        self.last_success = Some(offset);
+                        self.stale_marked = false;
+                    }
                     return Pushed::Suppressed;
                 }
             }
@@ -2116,6 +2122,64 @@ mod tests {
                 (12_000, Reading::Gap(GapReason::Denied)),
                 (14_000, Reading::Gap(GapReason::Stale)),
                 (15_000, Reading::Gap(GapReason::Denied)),
+            ]
+        );
+    }
+
+    /// Repeated `warming up` baselines are one item, and each is a successful
+    /// read: a process (or host) warming up for longer than three intervals
+    /// is never stale.
+    #[test]
+    fn repeated_warming_up_baselines_are_never_stale() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        let warming_host = [Reading::Gap(GapReason::WarmingUp), Reading::Sample(1024.0)];
+        for second in 0..=6 {
+            history.record(
+                at(second),
+                SECOND,
+                warming_host,
+                &[observed(
+                    &worker,
+                    Observation::Read {
+                        cpu: Reading::Gap(GapReason::WarmingUp),
+                        resident: Reading::Sample(1.0),
+                    },
+                )],
+            );
+        }
+        assert_eq!(
+            cpu(&history, &worker),
+            vec![(0, Reading::Gap(GapReason::WarmingUp))]
+        );
+        assert_eq!(
+            history.host(HostSeries::CpuBusy).readings(),
+            vec![(0, Reading::Gap(GapReason::WarmingUp))]
+        );
+        assert_eq!(
+            history.get(&worker).unwrap().gap_reasons(),
+            vec![GapReason::WarmingUp]
+        );
+        // The outage after it is stale three intervals after the last
+        // baseline (6 s), not after the first (0 s).
+        for second in 7..=10 {
+            history.record(
+                at(second),
+                SECOND,
+                FAILED_HOST_READINGS,
+                &[observed(
+                    &worker,
+                    Observation::Missing(GapReason::CollectorError),
+                )],
+            );
+        }
+        assert_eq!(
+            cpu(&history, &worker),
+            vec![
+                (0, Reading::Gap(GapReason::WarmingUp)),
+                (7000, Reading::Gap(GapReason::CollectorError)),
+                (9000, Reading::Gap(GapReason::Stale)),
+                (10_000, Reading::Gap(GapReason::CollectorError)),
             ]
         );
     }

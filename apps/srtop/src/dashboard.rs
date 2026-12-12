@@ -622,6 +622,23 @@ impl Tracked {
         }
     }
 
+    /// The offset a read taken at `offset` is recorded at, or `None` when it
+    /// cannot be (a read not after the last real read). A read in the
+    /// millisecond of a gap the server wrote (a pause moved 1 ms after the
+    /// sample it shares a millisecond with, or a stale gap at its deadline)
+    /// goes 1 ms after that gap, so neither the gap nor the read is lost.
+    fn read_offset(&self, offset: u64) -> Option<u64> {
+        if self.last_read.is_some_and(|read| offset <= read) {
+            return None;
+        }
+        match self.last {
+            Some((last, _)) if offset > last => Some(offset),
+            Some((last, Reading::Gap(GapReason::Paused | GapReason::Stale))) => Some(last + 1),
+            Some(_) => None,
+            None => Some(offset),
+        }
+    }
+
     /// Where a `stale` gap is due: three intervals after the last successful
     /// read, after the newest item, unless the ongoing item is already
     /// stale or paused.
@@ -1303,7 +1320,7 @@ impl Dashboard {
                 }
             }
             for tracked in &mut state.series {
-                if tracked.last.is_some_and(|(last, _)| offset <= last) {
+                if tracked.read_offset(offset).is_none() {
                     continue;
                 }
                 let (reading, name) = match (system, &tracked.source) {
@@ -1337,12 +1354,12 @@ impl Dashboard {
                     }
                 }
                 mark_due_stale(m, &state.graph, tracked, offset)?;
-                if tracked.last.is_some_and(|(last, _)| offset <= last) {
+                let Some(at) = tracked.read_offset(offset) else {
                     continue;
-                }
-                m.record(&state.graph, tracked.id, offset, reading)?;
-                tracked.wrote(offset, reading);
-                tracked.last_read = Some(offset);
+                };
+                m.record(&state.graph, tracked.id, at, reading)?;
+                tracked.wrote(at, reading);
+                tracked.last_read = Some(at);
             }
             let summary = panel_summary(state, epoch, interval_ms);
             if summary != state.summary {
@@ -1383,6 +1400,41 @@ impl Dashboard {
         Ok(())
     }
 
+    /// Adopts a new sampling interval at once (Codex review of PR #139):
+    /// every descriptor's `interval_ms` (D3), the panel and drill-down
+    /// summaries, and so every stale deadline, follow the interval the
+    /// refresh loop now samples at, not the next sample. Commits nothing
+    /// when the interval is unchanged.
+    pub fn adopt_interval(
+        &mut self,
+        session: &Session,
+        interval: Duration,
+        history: Option<&History>,
+        target: Option<DrillTarget<'_>>,
+    ) -> Result<(), SessionError> {
+        if interval_ms(interval) == self.interval_ms {
+            return Ok(());
+        }
+        let mut staged = self.clone();
+        let profile = Arc::clone(&self.profile);
+        session.transaction(|ui| {
+            profile.transaction(ui, |m| {
+                staged.retime(m, interval_ms(interval))?;
+                let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
+                for state in &mut staged.panels {
+                    let summary = panel_summary(state, epoch, interval_ms);
+                    if summary != state.summary {
+                        m.set_value_description(&state.graph, summary.clone())?;
+                        state.summary = summary;
+                    }
+                }
+                staged.sync_drill(m, interval, history, target)
+            })
+        })?;
+        *self = staged;
+        Ok(())
+    }
+
     /// The view paused at `now` (PX-015): every series that records gets a
     /// `paused` gap, and the next read of a rate is a new baseline. The
     /// drill-down takes the history's own pause gaps.
@@ -1402,12 +1454,18 @@ impl Dashboard {
                 let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
                 for state in &mut staged.panels {
                     for tracked in &mut state.series {
-                        if tracked.last.is_some_and(|(last, _)| offset <= last) {
-                            continue;
-                        }
+                        // Strictly after the newest item, as the history's
+                        // pause is: a pause in the millisecond of a sample
+                        // goes 1 ms after it, never dropped (Codex review of
+                        // PR #139). An ongoing pause is not paused again.
+                        let at = match tracked.last {
+                            Some((_, Reading::Gap(GapReason::Paused))) => continue,
+                            Some((last, _)) => offset.max(last + 1),
+                            None => offset,
+                        };
                         let paused = Reading::Gap(GapReason::Paused);
-                        m.record(&state.graph, tracked.id, offset, paused)?;
-                        tracked.wrote(offset, paused);
+                        m.record(&state.graph, tracked.id, at, paused)?;
+                        tracked.wrote(at, paused);
                     }
                     let summary = panel_summary(state, epoch, interval_ms);
                     if summary != state.summary && state.presentation == Presentation::Expanded {

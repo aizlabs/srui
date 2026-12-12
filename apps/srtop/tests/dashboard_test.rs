@@ -1034,6 +1034,84 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
     );
 }
 
+/// Codex review of PR #139: an accepted interval reaches the dashboard at
+/// once (descriptors, summaries, stale deadlines, the drill-down too), not
+/// at the next sample, so a longer interval never earns false stale gaps.
+#[test]
+fn an_accepted_interval_retimes_the_dashboard_at_once() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.at(2500);
+    h.view.set_interval_input(&h.session, "60000").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_secs(60))
+    );
+    let interval = srui_sdk::metrics::props::INTERVAL_MS;
+    assert_eq!(
+        h.descriptor(Panel::Cpu.ids().graph, "CPU busy", interval),
+        Some(Value::UnsignedInt(60_000))
+    );
+    assert_eq!(
+        h.descriptor(DRILL_GRAPH, "CPU", interval),
+        Some(Value::UnsignedInt(60_000))
+    );
+    assert!(h.description(Panel::Cpu.ids().graph).contains("every 60 s"));
+    assert!(h.description(DRILL_GRAPH).contains("every 60 s"));
+    // Past the old 3 s deadline, before the new 180 s one: nothing is stale.
+    h.at(5500);
+    assert_eq!(
+        h.view.dashboard_stale_due(),
+        Some(Duration::from_millis(176_500))
+    );
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
+    for (_, items) in h
+        .series(Panel::Cpu.ids().graph)
+        .into_iter()
+        .chain(h.series(DRILL_GRAPH))
+    {
+        assert!(
+            items
+                .iter()
+                .all(|(_, reading)| *reading != gap(GapReason::Stale)),
+            "{items:?}"
+        );
+    }
+}
+
+/// Codex review of PR #139: a pause in the millisecond of the newest sample
+/// is kept 1 ms after it, as the history's pause is, never dropped; and a
+/// read in the millisecond of a gap the server wrote goes 1 ms after it.
+#[test]
+fn a_pause_in_the_millisecond_of_a_sample_is_kept() {
+    let mut h = Harness::new(vec![steady(0)], steady, false);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.view.pause_view(&h.session).unwrap();
+    let cpu = h.series(Panel::Cpu.ids().graph).remove(0).1;
+    assert_eq!(cpu.last(), Some(&(2001, gap(GapReason::Paused))));
+    assert!(h
+        .description(Panel::Cpu.ids().graph)
+        .starts_with("CPU: CPU busy paused"));
+    // Paused, so never stale, however long.
+    h.at(30 * SECOND);
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
+    // Resumed and read in the pause's own millisecond: the read follows it.
+    h.at(2001);
+    h.view.resume_view(&h.session).unwrap();
+    h.refresh_at(2001);
+    let cpu = h.series(Panel::Cpu.ids().graph).remove(0).1;
+    assert_eq!(
+        cpu[cpu.len() - 2..],
+        [
+            (2001, gap(GapReason::Paused)),
+            (2002, gap(GapReason::WarmingUp))
+        ]
+    );
+}
+
 /// Codex review of PR #139: a failed or incomplete disk or network listing
 /// is not a device leaving. The shown device keeps its series, records the
 /// gap its panel's aggregate records, and the next good listing continues

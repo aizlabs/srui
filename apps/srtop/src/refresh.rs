@@ -4285,6 +4285,9 @@ impl ProcessView {
         let outcome = self.sampling.apply_input();
         let plan = self.sampling_effects();
         self.publish_controls(session, plan)?;
+        // The dashboard's descriptors, summaries and stale deadlines follow
+        // the accepted interval now, not at the next sample (PX-073-G01).
+        self.adopt_dashboard_interval(session);
         Ok(outcome)
     }
 
@@ -4307,7 +4310,30 @@ impl ProcessView {
         if input_value(session, INTERVAL_INPUT) != kept {
             plan.push(Planned::new(Effect::SamplingValue(kept)));
         }
-        self.publish_controls(session, plan)
+        let published = self.publish_controls(session, plan);
+        self.adopt_dashboard_interval(session);
+        published
+    }
+
+    /// Has the dashboard adopt the interval the view samples at now
+    /// (PX-073-G01, Codex review of PR #139). A failure is logged; the next
+    /// sample retimes it.
+    fn adopt_dashboard_interval(&mut self, session: &Session) {
+        let target = self.drill_subject();
+        let interval = self.sampling.interval();
+        if let Some(dashboard) = &mut self.dashboard {
+            let adopted = dashboard.adopt_interval(
+                session,
+                interval,
+                self.history.as_ref(),
+                target
+                    .as_ref()
+                    .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
+            );
+            if let Err(error) = adopted {
+                eprintln!("srtop: dashboard interval not published: {error}");
+            }
+        }
     }
 
     /// Publishes `snapshot`, sampled under `epoch`, if that is still this

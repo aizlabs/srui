@@ -150,6 +150,11 @@ const DEVICE_TABLE_HEIGHT: f64 = 150.0;
 /// The height the process table and tree keep in the scrolling process
 /// pane, at least, in points: a layout hint (§10).
 const PROCESS_TABLE_MIN_HEIGHT: f64 = 280.0;
+/// The lowest the process pane goes when the divider is dragged, in
+/// points: the split keeps it on the pane (PX-070-G02's generic `Split`
+/// child `minimum_size`), so a drag or a short window never collapses the
+/// process list to nothing; it scrolls instead (§10, §22.4).
+const PROCESS_PANE_MIN_HEIGHT: f64 = 160.0;
 /// The host panels' window: the profile's 15 minutes.
 pub const HOST_WINDOW_MS: u64 = MAX_WINDOW_MS;
 /// The longest device name a series label carries before its cut mark.
@@ -958,6 +963,10 @@ impl Dashboard {
                 srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
             ))?;
         }
+        ui.apply_op(&Column::op_set_minimum_size_for(
+            PROCESS_PANE,
+            srui_sdk::Size::new(0.0, PROCESS_PANE_MIN_HEIGHT),
+        ))?;
         // The device tables keep a bounded height inside the scrolling panel pane.
         for table in [crate::disks::DISK_TABLE, crate::network::NETWORK_TABLE] {
             ui.apply_op(&Column::op_set_minimum_size_for(

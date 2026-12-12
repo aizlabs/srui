@@ -551,6 +551,11 @@ fn the_panels_and_the_process_region_are_two_panes_of_one_stacked_split() {
         // keeps rows to show in it.
         let pane = store.get_node(PROCESS_PANE).unwrap();
         assert_eq!(pane.node_type, TypeRef::SCROLL);
+        // A divider drag never collapses it: the split keeps its minimum.
+        assert_eq!(
+            pane.get_property(PropertyRef::MINIMUM_SIZE),
+            Some(&Value::Size(srui_sdk::Size::new(0.0, 160.0)))
+        );
         assert_eq!(
             store.children_of(PROCESS_PANE).unwrap(),
             [srui_process_explorer::dashboard::PROCESS_COLUMN].as_slice()

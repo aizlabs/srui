@@ -483,10 +483,9 @@ extension ProcessExplorerShellTests {
         let inspector = client.controller.makeSemanticInspector()
         client.inspector = inspector
         let window = try #require(client.renderer.registry.allHandles.compactMap(\.window).first)
-        window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1100), display: true)
-
         // One stacked split; native graphs because the client offers the profile.
         let split = try #require(client.renderer.registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+        Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
         #expect(split.isVertical == false, "stacked: one horizontal divider")
         #expect(split.arrangedSubviews.count == 2)
         for graph in [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID] {
@@ -537,7 +536,9 @@ extension ProcessExplorerShellTests {
             step += 1
             let width = 900 + CGFloat(step % 5) * 120, height = 700 + CGFloat(step % 4) * 100
             window.setFrame(NSRect(x: 0, y: 0, width: width, height: height), display: true)
-            split.setPosition(CGFloat(150 + (step % 6) * 60), ofDividerAt: 0)
+            // Relative to the split's actual height: the screen may clamp the window.
+            split.layoutSubtreeIfNeeded()
+            split.setPosition(split.bounds.height * (0.25 + CGFloat(step % 6) * 0.1), ofDividerAt: 0)
             split.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -550,10 +551,29 @@ extension ProcessExplorerShellTests {
             + "\(client.tap.events.count - settledEvents); server transactions per second quiet=\(Double(quiet.count) / 3) "
             + "(\(Int(rate(quiet, 3))) B/s) resizing=\(Double(resizing.count) / 3) (\(Int(rate(resizing, 3))) B/s)")
 
-        window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1250), display: true)
-        split.setPosition(620, ofDividerAt: 0)
-        try await Task.sleep(for: .seconds(2))
-        try Self.expectReachableInProcessPane(client, split: split, window: window, when: "divider at 620")
+        // A dragged divider and a divider dragged to the very bottom, in a tall window (which a
+        // small screen clamps; the CI runner's does) and in a short one (650 pt, what the CI
+        // runner's screen allowed): positions are relative to the split's actual height, never
+        // absolute, so the geometry checked always exists. The process pane never collapses:
+        // srtop gives it a minimum height (160 pt) that the split keeps.
+        for height in [CGFloat(650), 1250] {
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: height))
+            let leaving: CGFloat = 260
+            let dragged = max(split.bounds.height * 0.3, split.bounds.height - leaving - split.dividerThickness)
+            split.setPosition(split.bounds.height, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(500))
+            let bottom = try #require(split.arrangedSubviews.last).frame.height
+            #expect(bottom >= 160 - 0.5, "window \(height) pt: a divider dragged to the bottom leaves the process pane \(bottom) pt")
+            try Self.expectReachableInProcessPane(client, split: split, window: window, when: "window \(Int(height)) pt, divider at the bottom")
+            split.setPosition(dragged, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(500))
+            try Self.expectReachableInProcessPane(
+                client, split: split, window: window,
+                when: "window \(Int(height)) pt, divider at \(Int(dragged)) (about \(Int(leaving)) pt left)")
+        }
+        try await Task.sleep(for: .seconds(1))
         if let note = try DashboardEvidence.capture(window, name: evidence) {
             print("PX-073-G01 window image (\(evidence)): \(note)")
         }
@@ -591,6 +611,19 @@ extension ProcessExplorerShellTests {
             .map { "#\($0.value) \(tree.node($0)?.label ?? "?"): \(tree.node($0)?.valueDescription ?? "?")" }
         try DashboardEvidence.write(summaries.joined(separator: "\n") + "\n\(grouping)\n", name: "\(evidence)-summaries")
         print("PX-073-G01 panel summaries (\(evidence)):\n" + summaries.joined(separator: "\n"))
+    }
+
+    /// Asks for a window size and prints what the window and the split actually got: a screen
+    /// smaller than the request clamps the window, and the checks that follow use the actual
+    /// geometry rather than the requested one.
+    @MainActor
+    fileprivate static func resizeDashboardWindow(_ window: NSWindow, split: SemanticSplitView, to size: NSSize) {
+        window.setFrame(NSRect(origin: .zero, size: size), display: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let got = window.frame.size
+        let clamped = got.width < size.width - 0.5 || got.height < size.height - 0.5
+        print("PX-073-G01 window: requested \(size), got \(got)\(clamped ? " (clamped by the screen)" : ""); "
+            + "screen \(window.screen?.visibleFrame.size ?? .zero); split \(split.bounds.size)")
     }
 
     /// The process table (node 5), the inspector's history line (149) and the drill-down graph

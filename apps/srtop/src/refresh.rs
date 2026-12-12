@@ -915,7 +915,7 @@ impl ProcessView {
             .filter(|row| threads::admits(threads, row))
             .cloned()
             .collect();
-        let truncated = bound_to_publishable_collection(&mut rows, published_limit);
+        let truncated = bound_to_publishable_collection(&mut rows, published_limit, 0);
         let status_counts = RefreshCounts {
             truncated,
             ..RefreshCounts::default()
@@ -2461,7 +2461,11 @@ impl ProcessView {
         let (rows, truncated, forest) = match mode {
             ViewMode::Table => {
                 let mut rows = kept;
-                let truncated = bound_to_publishable_collection(&mut rows, self.published_limit);
+                let truncated = bound_to_publishable_collection(
+                    &mut rows,
+                    self.published_limit,
+                    self.dashboard_reserve(),
+                );
                 (rows, truncated, None)
             }
             ViewMode::Tree => {
@@ -2471,7 +2475,11 @@ impl ProcessView {
                     gaps,
                 };
                 let mut rows = tree::arrange(kept, &generation, &self.columns, self.tree_levels);
-                let truncated = bound_to_publishable_collection(&mut rows, self.published_limit);
+                let truncated = bound_to_publishable_collection(
+                    &mut rows,
+                    self.published_limit,
+                    self.dashboard_reserve(),
+                );
                 // The arrangement never exceeds the depth limit, so the SDK
                 // refuses nothing here; a refusal would be this app's defect,
                 // and it publishes the rows flat rather than a refused shape.
@@ -4382,6 +4390,19 @@ impl ProcessView {
         Ok(())
     }
 
+    /// What the dashboard and its drill-down are charged in the row ceiling
+    /// (PX-073-G01): [`crate::dashboard::DASHBOARD_RESERVE_BYTES`] and
+    /// [`crate::dashboard::HISTORY_RESERVE_BYTES`] once the dashboard is
+    /// installed, nothing without it, so an instance started without
+    /// `--dashboard` keeps the row ceiling it always had.
+    fn dashboard_reserve(&self) -> usize {
+        if self.dashboard.is_some() {
+            crate::dashboard::DASHBOARD_RESERVE_BYTES + crate::dashboard::HISTORY_RESERVE_BYTES
+        } else {
+            0
+        }
+    }
+
     /// The host dashboard, once installed (PX-073-G01).
     pub fn dashboard(&self) -> Option<&crate::dashboard::Dashboard> {
         self.dashboard.as_ref()
@@ -5748,7 +5769,11 @@ fn rows_word(count: usize) -> &'static str {
 /// the active order alone. An unchanged host keeps exactly the rows it kept
 /// last tick: no row churns in and out, and an identical tick still publishes
 /// nothing.
-fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
+fn bound_to_publishable_collection(
+    rows: &mut Vec<Row>,
+    limit: usize,
+    dashboard_reserve: usize,
+) -> usize {
     let budget = MAX_TRANSACTION_PAYLOAD_BYTES.saturating_sub(
         SNAPSHOT_SHELL_BYTES
             + STATUS_RESERVE_BYTES
@@ -5770,8 +5795,7 @@ fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
             + MEMORY_DETAIL_RESERVE_BYTES
             + crate::disks::DISKS_RESERVE_BYTES
             + crate::network::NETWORK_RESERVE_BYTES
-            + crate::dashboard::DASHBOARD_RESERVE_BYTES
-            + crate::dashboard::HISTORY_RESERVE_BYTES,
+            + dashboard_reserve,
     );
     let mut spent = 0usize;
     let mut kept = 0usize;
@@ -7909,9 +7933,7 @@ mod tests {
                 + METERS_RESERVE_BYTES
                 + MEMORY_DETAIL_RESERVE_BYTES
                 + crate::disks::DISKS_RESERVE_BYTES
-                + crate::network::NETWORK_RESERVE_BYTES
-                + crate::dashboard::DASHBOARD_RESERVE_BYTES
-                + crate::dashboard::HISTORY_RESERVE_BYTES);
+                + crate::network::NETWORK_RESERVE_BYTES);
         let mut published = Vec::new();
         for system in [
             SystemSample::not_provided(),

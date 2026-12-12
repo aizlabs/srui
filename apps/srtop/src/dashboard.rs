@@ -75,7 +75,8 @@ pub const SPLIT: NodeId = NodeId::new(150);
 pub const PANEL_PANE: NodeId = NodeId::new(151);
 /// The panel pane's content column.
 pub const PANELS: NodeId = NodeId::new(152);
-/// The process pane.
+/// The process pane: a `Scroll`, so at any divider position every control,
+/// the process table, the inspector and the drill-down stay reachable.
 pub const PROCESS_PANE: NodeId = NodeId::new(153);
 /// The first panel group: CPU and memory.
 pub const PANEL_GROUP_1: NodeId = NodeId::new(154);
@@ -97,12 +98,17 @@ pub const DRILL_GRAPH: NodeId = NodeId::new(180);
 /// The drill-down graph's fallback table.
 pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
 /// Every node the dashboard adds, numbered consecutively from [`SPLIT`].
-pub const NODE_COUNT: usize = 32;
+pub const NODE_COUNT: usize = 33;
+/// The process pane's content column: the process controls, the table (at
+/// least [`PROCESS_TABLE_MIN_HEIGHT`] tall), the tree, the inspector and the
+/// action and saved-view controls, each as wide as the column.
+pub const PROCESS_COLUMN: NodeId = NodeId::new(182);
 const _: () = assert!(
     PANEL_BASE + 4 * NODES_PER_PANEL == DRILL_GRAPH.get()
-        && DRILL_FALLBACK.get() - SPLIT.get() + 1 == NODE_COUNT as u64
+        && PROCESS_COLUMN.get() == DRILL_FALLBACK.get() + 1
+        && PROCESS_COLUMN.get() - SPLIT.get() + 1 == NODE_COUNT as u64
         && SPLIT.get() == crate::INSPECTOR_HISTORY.get() + 1
-        && DRILL_FALLBACK.get() < crate::actions::PANEL_RANGE_START
+        && PROCESS_COLUMN.get() < crate::actions::PANEL_RANGE_START
 );
 
 /// The first model the dashboard's graphs use; each graph takes
@@ -141,6 +147,9 @@ pub const HISTORY_RESERVE_BYTES: usize = 458_752;
 const PANEL_MIN_WIDTH: f64 = 440.0;
 /// The height a device table keeps in the panel pane, in points: a hint.
 const DEVICE_TABLE_HEIGHT: f64 = 150.0;
+/// The height the process table and tree keep in the scrolling process
+/// pane, at least, in points: a layout hint (§10).
+const PROCESS_TABLE_MIN_HEIGHT: f64 = 280.0;
 /// The host panels' window: the profile's 15 minutes.
 pub const HOST_WINDOW_MS: u64 = MAX_WINDOW_MS;
 /// The longest device name a series label carries before its cut mark.
@@ -519,6 +528,10 @@ struct Tracked {
     /// as PX-090's history does, so a failure that persists is stale once
     /// and then keeps its own reason.
     stale_marked: bool,
+    /// The offset of the newest read of this series, recorded or suppressed
+    /// (a state that continues is still read at every sample): the time the
+    /// panel summary states, so it never freezes while the panel is read.
+    last_read: Option<u64>,
 }
 
 /// Whether a read succeeded for staleness: it stated the figure (a sample),
@@ -545,6 +558,7 @@ impl Tracked {
             last: None,
             last_success: None,
             stale_marked: false,
+            last_read: None,
         }
     }
 
@@ -634,8 +648,8 @@ pub struct Dashboard {
 /// The node the process region's controls are created under: the process
 /// pane once the dashboard is installed, the shell's column otherwise.
 pub fn process_parent(session: &Session) -> NodeId {
-    if session.with_store(|store| store.get_node(PROCESS_PANE).is_some()) {
-        PROCESS_PANE
+    if session.with_store(|store| store.get_node(PROCESS_COLUMN).is_some()) {
+        PROCESS_COLUMN
     } else {
         crate::COLUMN
     }
@@ -689,6 +703,12 @@ impl Dashboard {
         session.transaction(|ui| staged.create(ui, history))?;
         dashboard = staged;
         Ok(dashboard)
+    }
+
+    /// The wall-clock instant (Unix ms) of offset 0 of every host panel's
+    /// timeline.
+    pub fn epoch_unix_ms(&self) -> u64 {
+        self.epoch_unix_ms
     }
 
     /// The profile namespace the session assigned.
@@ -793,12 +813,17 @@ impl Dashboard {
             .spacing_role(SpacingRole::Normal)
             .create(ui)?;
         ui.set(PANELS, LABEL, "Host activity panels")?;
-        Column::builder(PROCESS_PANE)
+        Scroll::builder(PROCESS_PANE)
             .parent(SPLIT)
-            .spacing_role(SpacingRole::Normal)
             .grow(1.0)
             .create(ui)?;
         ui.set(PROCESS_PANE, LABEL, "Processes")?;
+        Column::builder(PROCESS_COLUMN)
+            .parent(PROCESS_PANE)
+            .spacing_role(SpacingRole::Normal)
+            .horizontal_alignment(srui_sdk::HorizontalAlignment::Fill)
+            .create(ui)?;
+        ui.set(PROCESS_COLUMN, LABEL, "Process list and inspector")?;
         ui.apply_op(&Operation::move_node(
             crate::SAMPLING_ROW,
             Some(PANELS),
@@ -860,6 +885,14 @@ impl Dashboard {
         for section in Panel::ALL.iter().filter_map(|panel| panel.section()) {
             ui.apply_op(&Operation::move_node(section, Some(PANELS), None))?;
         }
+        // The process table and tree keep rows to show inside the scrolling
+        // process pane.
+        for collection in [crate::TABLE, crate::TREE] {
+            ui.apply_op(&Column::op_set_minimum_size_for(
+                collection,
+                srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
+            ))?;
+        }
         // The device tables keep a bounded height inside the scrolling panel pane.
         for table in [crate::disks::DISK_TABLE, crate::network::NETWORK_TABLE] {
             ui.apply_op(&Column::op_set_minimum_size_for(
@@ -882,7 +915,7 @@ impl Dashboard {
                     .all(|panel| panel.section() != Some(**node))
             })
         {
-            ui.apply_op(&Operation::move_node(*node, Some(PROCESS_PANE), None))?;
+            ui.apply_op(&Operation::move_node(*node, Some(PROCESS_COLUMN), None))?;
         }
         let profile = Arc::clone(&self.profile);
         profile.transaction(ui, |m| {
@@ -1263,6 +1296,7 @@ impl Dashboard {
                 }
                 m.record(&state.graph, tracked.id, offset, reading)?;
                 tracked.wrote(offset, reading);
+                tracked.last_read = Some(offset);
             }
             let summary = panel_summary(state, epoch, interval_ms);
             if summary != state.summary {
@@ -1914,7 +1948,7 @@ fn panel_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> St
         };
         match tracked.last {
             Some((offset, reading)) => {
-                newest = newest.max(Some(offset));
+                newest = newest.max(Some(tracked.last_read.unwrap_or(offset).max(offset)));
                 figures.push(format!(
                     "{} {}",
                     aggregate.label(),
@@ -1926,7 +1960,7 @@ fn panel_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> St
     }
     let time = newest.map_or_else(String::new, |offset| {
         format!(
-            ", sampled {} UTC",
+            ", last read {} UTC",
             format_clock(epoch_unix_ms.saturating_add(offset), 0)
         )
     });

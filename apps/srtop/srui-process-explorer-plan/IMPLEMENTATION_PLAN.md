@@ -2643,6 +2643,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 Package a later dashboard release using the existing install/update path. Demonstrate the four core panels, searchable process table, sampled-history inspector, configurable panels, and isolated host windows. Show host/account/incarnation and freshness.
 Run PX-070-G01 evaluation tasks against the pinned btop version with matched fields, sampling, hardware, workload, and transport. Record collection overhead, memory/queue caps, payload versus transport bytes, local input/remote-result latency, and task-completion evidence. State specific observations rather than blanket superiority.
 Exercise 0/100/300/600 ms RTT, constrained bandwidth, disconnect/resume, server replacement, and two-host isolation. Recheck keyboard/VoiceOver, compact windows, numeric fallback, and clean installation. Document optional GPU/per-CPU availability separately.
+Decide whether srtop's dashboard becomes its default presentation: since PX-073-G01 it is installed only with the opt-in `--dashboard` option (user decision 2026-12-12), so the R1 package is unchanged. Until this ticket decides, the dashboard release's installation and launcher pass `--dashboard` to srtop explicitly, and the R1 package does not.
 
 ##### Out of scope
 

@@ -529,6 +529,22 @@ fn the_panels_and_the_process_region_are_two_panes_of_one_stacked_split() {
             store.children_of(SPLIT).unwrap(),
             [PANEL_PANE, PROCESS_PANE].as_slice()
         );
+        // The process pane scrolls one column that fills its width; the table
+        // keeps rows to show in it.
+        let pane = store.get_node(PROCESS_PANE).unwrap();
+        assert_eq!(pane.node_type, TypeRef::SCROLL);
+        assert_eq!(
+            store.children_of(PROCESS_PANE).unwrap(),
+            [srui_process_explorer::dashboard::PROCESS_COLUMN].as_slice()
+        );
+        assert_eq!(
+            store.get_node(TABLE).unwrap().parent_id,
+            Some(srui_process_explorer::dashboard::PROCESS_COLUMN)
+        );
+        assert!(matches!(
+            store.get_node(TABLE).unwrap().get_property(PropertyRef::MINIMUM_SIZE),
+            Some(Value::Size(size)) if size.height >= 200.0
+        ));
     });
     // The meters, the memory detail and the meter controls are the compact
     // CPU and memory presentation, in the panel pane; the disk and network
@@ -767,8 +783,32 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
     assert!(summary.contains("UTC, every 1 s; last 15 min"), "{summary}");
     let summary = h.description(Panel::Disk.ids().graph);
     assert_eq!(
-        summary.split(", sampled").next().unwrap(),
+        summary.split(", last read").next().unwrap(),
         "Disk: Disk read denied, Disk write denied"
+    );
+    // A state that continues (the disks denied at 2 s and again at 4 s, the
+    // repeat suppressed) is still read at every sample: the summary states
+    // the newest read, never the time the state began.
+    let epoch = h.view.dashboard().unwrap().epoch_unix_ms();
+    let at = |ms: u64| {
+        format!(
+            ", last read {} UTC",
+            srui_sdk::metrics::format_clock(epoch + ms, 0)
+        )
+    };
+    assert!(summary.contains(&at(4 * SECOND)), "{summary}");
+    h.refresh_at(5 * SECOND);
+    let summary = h.description(Panel::Disk.ids().graph);
+    assert!(summary.contains(&at(5 * SECOND)), "{summary}");
+    assert_eq!(
+        h.series(Panel::Disk.ids().graph)[0].1.last(),
+        Some(&(4 * SECOND, gap(GapReason::Denied))),
+        "the repeat is one item"
+    );
+    let summary = h.description(Panel::Memory.ids().graph);
+    assert!(
+        summary.contains(&at(5 * SECOND)),
+        "no swap stays current: {summary}"
     );
     // Units and intervals are on every descriptor, and an interval change
     // reaches them (D3), so staleness and the words follow it.

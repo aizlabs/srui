@@ -519,6 +519,10 @@ extension ProcessExplorerShellTests {
                 (client.renderer.registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
             }
         }
+        // At the split's default proportions, the process table, the inspector's history line and
+        // the drill-down are reachable in the process pane: inside its visible rect, or after
+        // scrolling the pane to them (verification round 1, B1).
+        try Self.expectReachableInProcessPane(client, split: split, window: window, when: "default divider")
         let settledEvents = client.tap.events.count
         try await Task.sleep(for: .seconds(2))
         let before = client.tap.inboundTransactions
@@ -549,6 +553,7 @@ extension ProcessExplorerShellTests {
         window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1250), display: true)
         split.setPosition(620, ofDividerAt: 0)
         try await Task.sleep(for: .seconds(2))
+        try Self.expectReachableInProcessPane(client, split: split, window: window, when: "divider at 620")
         if let note = try DashboardEvidence.capture(window, name: evidence) {
             print("PX-073-G01 window image (\(evidence)): \(note)")
         }
@@ -586,6 +591,33 @@ extension ProcessExplorerShellTests {
             .map { "#\($0.value) \(tree.node($0)?.label ?? "?"): \(tree.node($0)?.valueDescription ?? "?")" }
         try DashboardEvidence.write(summaries.joined(separator: "\n") + "\n\(grouping)\n", name: "\(evidence)-summaries")
         print("PX-073-G01 panel summaries (\(evidence)):\n" + summaries.joined(separator: "\n"))
+    }
+
+    /// The process table (node 5), the inspector's history line (149) and the drill-down graph
+    /// (180) each lie inside the process pane's visible rect, or do after the pane is scrolled to
+    /// them: the pane (a `Scroll`, node 153) never hides them for good.
+    @MainActor
+    fileprivate static func expectReachableInProcessPane(
+        _ client: AutomationClient, split: SemanticSplitView, window: NSWindow, when: String
+    ) throws {
+        let pane = try #require(client.renderer.registry.view(for: NodeId(153)) as? NSScrollView)
+        let paneSlot = try #require(split.arrangedSubviews.last)
+        var report: [String] = []
+        for (name, id) in [("process table", NodeId(5)), ("history line", Self.automationHistoryID), ("drill-down", Self.dashboardDrillGraphID)] {
+            let view = try #require(client.renderer.registry.view(for: id), "\(name) is mounted")
+            view.scrollToVisible(view.bounds)
+            window.contentView?.layoutSubtreeIfNeeded()
+            let visible = pane.contentView.convert(pane.contentView.bounds, to: nil)
+                .intersection(paneSlot.convert(paneSlot.bounds, to: nil))
+            let frame = view.convert(view.bounds, to: nil)
+            let shown = visible.intersection(frame)
+            report.append("\(name) \(frame) shown \(shown.height) pt")
+            #expect(
+                !shown.isNull && shown.height >= min(20, frame.height) && shown.width >= min(20, frame.width),
+                "\(when): the \(name) at \(frame) is not reachable in the process pane \(visible)"
+            )
+        }
+        print("PX-073-G01 process pane (\(when)): pane \(paneSlot.frame.size); " + report.joined(separator: "; "))
     }
 
     /// Starts srtop over SSH, a generic client with a wire tap and its own outbox, runs `body`,

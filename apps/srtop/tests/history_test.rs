@@ -483,7 +483,7 @@ fn pauses_failures_missed_samples_and_unread_figures_are_gaps_never_zeros() {
     assert_eq!(
         h.line(),
         format!(
-            "{HEADER} · PID 300 · worker: recorded since 2027-01-15 08:00:01 UTC; gaps kept: warming up, permission denied, collector error, missed samples, paused"
+            "{HEADER} · PID 300 · worker: recorded since 2027-01-15 08:00:01 UTC; gaps kept: warming up, permission denied, collector error, stale, paused"
         )
     );
 }
@@ -684,7 +684,8 @@ fn the_history_stays_bounded_at_ten_thousand_rows() {
 }
 
 /// Age is time, not samples: what grew older than the window while the view
-/// was paused is gone as soon as it resumes, before any new sample.
+/// was paused is gone as soon as it resumes, before any new sample; the pause
+/// itself, which lasts into the window, stays.
 #[test]
 fn what_aged_out_while_paused_is_gone_at_resume() {
     let worker = key(300, "w");
@@ -712,10 +713,15 @@ fn what_aged_out_while_paused_is_gone_at_resume() {
     assert_eq!(h.series(&worker, ProcessSeries::CpuShare).len(), 3);
     h.at(200 * SECOND);
     h.view.resume_view(&h.session).unwrap();
-    assert!(h.series(&worker, ProcessSeries::CpuShare).is_empty());
-    assert!(h.history().host(HostSeries::CpuBusy).is_empty());
+    // Every sample aged out; the pause, still the ongoing state, is kept at
+    // the window's edge (140 s), marked as begun before the window.
+    let paused = vec![(140 * SECOND, gap(GapReason::Paused))];
+    assert_eq!(h.series(&worker, ProcessSeries::CpuShare), paused);
+    assert_eq!(h.history().host(HostSeries::CpuBusy).readings(), paused);
     assert!(
-        h.line().contains("evicted"),
+        h.line().ends_with(
+            "gaps kept: paused (the oldest began before the window); samples older than 1 min or past 900 per series evicted"
+        ),
         "the line says samples aged out: {}",
         h.line()
     );
@@ -769,5 +775,58 @@ fn the_followed_process_is_recorded_when_nothing_is_selected() {
     assert_eq!(
         h.line(),
         format!("{HEADER} · select a process to see what was recorded for it; 1 other watched process is being recorded")
+    );
+}
+
+/// Verification round 1, F1, at the view: a collector error lasting three
+/// windows never publishes "no gaps", never empties the selected process's
+/// series or the host summary, and the line settles instead of changing every
+/// window.
+#[test]
+fn a_collector_outage_longer_than_the_window_never_reads_no_gaps() {
+    let worker = key(300, "w");
+    let mut steps = vec![
+        complete(0, vec![record(300, "w", "worker")]),
+        complete(1, vec![record(300, "w", "worker")]),
+    ];
+    steps.extend((2..=200).map(unreadable_root));
+    let mut h = Harness::new(steps, false);
+    h.view
+        .enable_history_with(
+            &h.session,
+            History::new(
+                HistoryConfig::new(Duration::from_secs(60)).unwrap(),
+                recording(0xa001),
+            ),
+        )
+        .unwrap();
+    h.select(300);
+    let mut changes = Vec::new();
+    let mut last = String::new();
+    for second in 1..=200u64 {
+        h.refresh_at(second * SECOND);
+        let line = h.line();
+        assert!(
+            second == 1 || !line.contains("no gaps"),
+            "{second} s: {line}"
+        );
+        assert!(!h.series(&worker, ProcessSeries::CpuShare).is_empty());
+        assert!(!h.history().host(HostSeries::CpuBusy).is_empty());
+        if line != last {
+            changes.push(second);
+            last = line;
+        }
+    }
+    assert!(
+        changes.iter().all(|second| *second <= 66),
+        "the line changed at {changes:?}"
+    );
+    assert_eq!(
+        h.series(&worker, ProcessSeries::CpuShare),
+        vec![(140 * SECOND, gap(GapReason::CollectorError))]
+    );
+    assert!(
+        last.ends_with("gaps kept: collector error (the oldest began before the window); samples older than 1 min or past 900 per series evicted"),
+        "{last}"
     );
 }

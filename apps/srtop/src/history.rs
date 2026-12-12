@@ -29,10 +29,15 @@
 //!   so the PX-073-G01 drill-down can hand a series to
 //!   `MetricsTxn::replace_series` unchanged. A figure the read could not
 //!   state is a gap with its reason — warming up, unavailable, denied, not
-//!   provided, collector error — never a zero; a pause is a `paused` gap; a
-//!   read that should have happened and did not (more than
-//!   `STALE_AFTER_INTERVALS` intervals without one) is a `stale` gap. A gap
-//!   lasts until the next item, and a repeated gap reason is not repeated.
+//!   provided, collector error — never a zero; a pause is a `paused` gap; no
+//!   successful read (a sample or a `warming up` baseline) for
+//!   `STALE_AFTER_INTERVALS` intervals is a `stale` gap at that deadline,
+//!   PX-072's `mark_stale_if_due` rule, written when the next read arrives
+//!   (srtop has no timer for it), once per outage. A gap lasts until the
+//!   next item, and a repeated gap reason is not repeated. A gap that lasts
+//!   into the window is never aged out: it is kept at the window's edge,
+//!   marked as having begun before it, so no series empties and no line
+//!   claims "no gaps" during an outage longer than the window.
 //!   An exit appends nothing: the history ends, at the sample that
 //!   established it. Detach is not a gap: srtop's detach policy is
 //!   `continue` (§20.5), the refresh loop and this store keep running with no
@@ -351,6 +356,17 @@ enum Pushed {
 pub struct Series {
     items: VecDeque<(u64, Reading)>,
     evicted: u64,
+    /// Whether the oldest item is a gap that began before the window and was
+    /// re-anchored at the window's edge (see [`Series::expire`]).
+    clipped: bool,
+    /// Where the stale deadline counts from (profile §5.2 code 7): the
+    /// offset of the newest successful read (a sample or a `warming up`
+    /// baseline), or of the first item while none succeeded. Kept when its
+    /// item ages out, so a window shorter than three intervals cannot keep
+    /// moving the deadline.
+    last_success: Option<u64>,
+    /// Whether a `stale` gap was recorded since that read.
+    stale_marked: bool,
 }
 
 impl Series {
@@ -358,6 +374,9 @@ impl Series {
         Self {
             items: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             evicted: 0,
+            clipped: false,
+            last_success: None,
+            stale_marked: false,
         }
     }
 
@@ -388,9 +407,16 @@ impl Series {
         self.items.front().copied()
     }
 
-    /// Items evicted by age or by the sample bound, ever.
+    /// Items evicted by age or by the sample bound, ever; a gap cut at the
+    /// window's edge counts once.
     pub fn evicted(&self) -> u64 {
         self.evicted
+    }
+
+    /// Whether the oldest item is a gap that began before the window: kept,
+    /// re-anchored at the window's edge, because it lasts into the window.
+    pub fn began_before_window(&self) -> bool {
+        self.clipped
     }
 
     /// The allocation this series owns: preallocated at the sample bound.
@@ -402,14 +428,32 @@ impl Series {
         self.items.capacity() * SAMPLE_BYTES
     }
 
-    /// Drops every item older than `cutoff`, oldest first.
-    fn expire(&mut self, cutoff: u64) {
-        while let Some(&(offset, _)) = self.items.front() {
+    /// Drops every item older than `cutoff`, oldest first — except a gap
+    /// that lasts into the window: one whose next item, or the series' `end`
+    /// when it is the last (`None` while the series still records, so an
+    /// ongoing gap), is after `cutoff`. Dropping it would leave the window
+    /// claiming nothing was missing where a gap still stands, or empty a
+    /// series during an outage longer than the window. It is kept,
+    /// re-anchored at `cutoff` — the earliest instant the window states —
+    /// and marked as having begun before the window. No item is ever older
+    /// than the window, so a series is always within PX-072's T6.
+    fn expire(&mut self, cutoff: u64, end: Option<u64>) {
+        while let Some(&(offset, reading)) = self.items.front() {
             if offset >= cutoff {
+                break;
+            }
+            let until = self.items.get(1).map(|(next, _)| *next).or(end);
+            if matches!(reading, Reading::Gap(_)) && until.is_none_or(|until| until > cutoff) {
+                self.items[0].0 = cutoff;
+                if !self.clipped {
+                    self.clipped = true;
+                    self.evicted += 1;
+                }
                 break;
             }
             self.items.pop_front();
             self.evicted += 1;
+            self.clipped = false;
         }
     }
 
@@ -429,13 +473,44 @@ impl Series {
                 }
             }
         }
-        self.expire(offset.saturating_sub(window_ms));
+        self.expire(offset.saturating_sub(window_ms), None);
         if self.items.len() >= MAX_HISTORY_SAMPLES {
             self.items.pop_front();
             self.evicted += 1;
+            self.clipped = false;
         }
         self.items.push_back((offset, reading));
+        match reading {
+            Reading::Sample(_) | Reading::Gap(GapReason::WarmingUp) => {
+                self.last_success = Some(offset);
+                self.stale_marked = false;
+            }
+            Reading::Gap(GapReason::Stale) => self.stale_marked = true,
+            Reading::Gap(_) => {
+                self.last_success.get_or_insert(offset);
+            }
+        }
         Pushed::Appended
+    }
+
+    /// Before a read at `now`: where a `stale` gap is due, by PX-072's
+    /// `mark_stale_if_due` rule — no successful read (a sample or a `warming
+    /// up` baseline; the first item when none succeeded) for `stale_after`
+    /// ms, and the ongoing item is neither `stale` nor `paused` — at that
+    /// deadline, or 1 ms after a read taken exactly at it. PX-072 falls back
+    /// to its oldest held item once the successful read has aged out; this
+    /// store still knows when it was, and counts from it. srtop has no timer, so it is written when the next read arrives,
+    /// once per outage: a failed read after it keeps its own reason, and the
+    /// next is due only after a successful read.
+    fn stale_due(&self, now: u64, stale_after: u64) -> Option<u64> {
+        let (last, ongoing) = self.last()?;
+        if self.stale_marked
+            || matches!(ongoing, Reading::Gap(GapReason::Stale | GapReason::Paused))
+        {
+            return None;
+        }
+        let at = self.last_success?.saturating_add(stale_after).max(last + 1);
+        (at < now).then_some(at)
     }
 
     /// Whether `reason` is among the kept items.
@@ -473,11 +548,13 @@ impl Track {
         self.series.iter().map(Series::evicted).max().unwrap_or(0)
     }
 
-    /// Appends one read at `now`. A read more than `STALE_AFTER_INTERVALS`
-    /// intervals after the previous one first records, at that deadline, the
-    /// `stale` gap of the reads that did not happen — unless a pause or an
-    /// earlier `stale` gap already explains them. Returns false for a read
-    /// that is not after the previous one, which records nothing.
+    /// Appends one read at `now`: exactly one item per series, or, for a
+    /// read that is not after the previous read or the newest item (a pause
+    /// recorded 1 ms after a sample in its millisecond), nothing at all, and
+    /// returns false so the caller counts it. First, a series with no
+    /// successful read for `STALE_AFTER_INTERVALS` intervals (the longer of
+    /// the interval in force at the previous read and now) records its
+    /// `stale` gap ([`Series::stale_due`]).
     fn record(
         &mut self,
         now: u64,
@@ -485,22 +562,20 @@ impl Track {
         readings: [Reading; 2],
         window_ms: u64,
     ) -> bool {
-        if let Some(last) = self.last_read {
-            if now <= last {
-                return false;
-            }
-            let stale_after =
-                STALE_AFTER_INTERVALS.saturating_mul(interval_ms.max(self.last_interval_ms).max(1));
-            if now - last > stale_after {
-                let at = last + stale_after;
-                for series in &mut self.series {
-                    if !matches!(
-                        series.last(),
-                        Some((_, Reading::Gap(GapReason::Stale | GapReason::Paused)))
-                    ) {
-                        series.push(at, Reading::Gap(GapReason::Stale), window_ms);
-                    }
-                }
+        let newest = self
+            .series
+            .iter()
+            .filter_map(|series| series.last().map(|(offset, _)| offset))
+            .chain(self.last_read)
+            .max();
+        if newest.is_some_and(|newest| now <= newest) {
+            return false;
+        }
+        let stale_after =
+            STALE_AFTER_INTERVALS.saturating_mul(interval_ms.max(self.last_interval_ms).max(1));
+        for series in &mut self.series {
+            if let Some(at) = series.stale_due(now, stale_after) {
+                series.push(at, Reading::Gap(GapReason::Stale), window_ms);
             }
         }
         self.last_read = Some(now);
@@ -520,9 +595,10 @@ impl Track {
         }
     }
 
-    fn expire(&mut self, now: u64, window_ms: u64) {
+    /// Age eviction at `now`; `end` is when the history ended, if it did.
+    fn expire(&mut self, now: u64, window_ms: u64, end: Option<u64>) {
         for series in &mut self.series {
-            series.expire(now.saturating_sub(window_ms));
+            series.expire(now.saturating_sub(window_ms), end);
         }
     }
 }
@@ -614,6 +690,12 @@ impl ProcessHistory {
     /// The most items any of its series evicted.
     pub fn evicted(&self) -> u64 {
         self.track.evicted()
+    }
+
+    /// Whether a series' oldest kept item is a gap that began before the
+    /// window (re-anchored at its edge).
+    pub fn gap_began_before_window(&self) -> bool {
+        self.track.series.iter().any(Series::began_before_window)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -756,9 +838,10 @@ impl History {
                     }
                 }
             }
-            entry.track.expire(now, window_ms);
+            let end = entry.ended.map(|(at, _)| at);
+            entry.track.expire(now, window_ms, end);
         }
-        self.host.expire(now, window_ms);
+        self.host.expire(now, window_ms, None);
     }
 
     /// The view paused at `now` (PX-015): every series that is still
@@ -774,13 +857,15 @@ impl History {
         }
     }
 
-    /// Drops what is older than the window at `now`, without a sample.
+    /// Drops what is older than the window at `now`, without a sample; a gap
+    /// that lasts into the window is kept at its edge ([`Series::expire`]).
     pub fn expire(&mut self, now: Duration) {
         let now = self.recording.offset_ms(now);
         let window_ms = self.window_ms();
-        self.host.expire(now, window_ms);
+        self.host.expire(now, window_ms, None);
         for entry in &mut self.processes {
-            entry.track.expire(now, window_ms);
+            let end = entry.ended.map(|(at, _)| at);
+            entry.track.expire(now, window_ms, end);
         }
     }
 
@@ -946,7 +1031,7 @@ fn gap_phrase(reason: GapReason) -> &'static str {
         GapReason::NotProvided => "not provided",
         GapReason::NoneConfigured => "none configured",
         GapReason::CollectorError => "collector error",
-        GapReason::Stale => "missed samples",
+        GapReason::Stale => "stale",
         GapReason::Paused => "paused",
     }
 }
@@ -1020,6 +1105,9 @@ pub fn line(history: Option<&History>, target: Option<LineTarget<'_>>, paused: b
                         .collect::<Vec<_>>()
                         .join(", "),
                 );
+                if entry.gap_began_before_window() {
+                    text.push_str(" (the oldest began before the window)");
+                }
             }
             if entry.evicted() > 0 {
                 text.push_str(&format!(
@@ -1336,13 +1424,20 @@ mod tests {
                 (0, Reading::Gap(GapReason::WarmingUp)),
                 (1000, Reading::Sample(3.0)),
                 (2000, Reading::Gap(GapReason::CollectorError)),
+                // No successful read since 1 s: stale at its deadline, 4 s,
+                // although reads (failed ones) went on (PX-072).
+                (4000, Reading::Gap(GapReason::Stale)),
                 (5000, Reading::Sample(3.0)),
                 (6000, Reading::Sample(3.0)),
             ]
         );
         assert_eq!(
             history.get(&worker).unwrap().gap_reasons(),
-            vec![GapReason::WarmingUp, GapReason::CollectorError]
+            vec![
+                GapReason::WarmingUp,
+                GapReason::CollectorError,
+                GapReason::Stale
+            ]
         );
     }
 
@@ -1792,6 +1887,278 @@ mod tests {
         assert_eq!(
             cpu(&history, &worker),
             vec![(0, Reading::Sample(1.0)), (5000, Reading::Sample(1.0))]
+        );
+    }
+
+    /// Verification round 1, F1: an outage longer than the window never
+    /// empties a series, never loses its gap, and never lets the line say
+    /// "no gaps", for a process and for the host summary.
+    #[test]
+    fn an_ongoing_gap_longer_than_the_window_is_kept_at_the_windows_edge() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        history.record(at(0), SECOND, HOST, &[read(&worker, 5.0, 4096.0)]);
+        let target = LineTarget {
+            key: &worker,
+            subject: "PID 300 · worker",
+            departed: None,
+        };
+        let mut lines = Vec::new();
+        let mut last_change = 0;
+        for second in 1..=200 {
+            history.record(
+                at(second),
+                SECOND,
+                FAILED_HOST_READINGS,
+                &[observed(
+                    &worker,
+                    Observation::Missing(GapReason::Unavailable),
+                )],
+            );
+            let entry = history.get(&worker).unwrap();
+            for series in ProcessSeries::ALL
+                .map(|series| entry.series(series))
+                .into_iter()
+                .chain(HostSeries::ALL.map(|series| history.host(series)))
+            {
+                assert!(!series.is_empty(), "a series emptied at {second} s");
+                assert!(
+                    series
+                        .iter()
+                        .all(|(offset, _)| offset + 60_000 >= second * 1000),
+                    "an item older than the window at {second} s"
+                );
+            }
+            let text = line(Some(&history), Some(target), false);
+            assert!(!text.contains("no gaps"), "{second} s: {text}");
+            if lines.last() != Some(&text) {
+                lines.push(text);
+                last_change = second;
+            }
+        }
+        let cpu = cpu(&history, &worker);
+        assert_eq!(cpu, vec![(140_000, Reading::Gap(GapReason::Unavailable))]);
+        assert_eq!(
+            history.host(HostSeries::CpuBusy).readings(),
+            vec![(140_000, Reading::Gap(GapReason::CollectorError))]
+        );
+        assert!(history.get(&worker).unwrap().gap_began_before_window());
+        // The line changes as the gap begins, turns stale and its start
+        // leaves the window, then never again: not a transaction per window.
+        assert!(
+            last_change <= 65 && lines.len() <= 8,
+            "{last_change}: {lines:#?}"
+        );
+        assert!(lines.last().unwrap().ends_with("gaps kept: unavailable (the oldest began before the window); samples older than 1 min or past 900 per series evicted"), "{}", lines[2]);
+        // The next sample ends the gap; the gap stays at the edge until it
+        // no longer reaches into the window.
+        history.record(at(201), SECOND, HOST, &[read(&worker, 6.0, 4096.0)]);
+        assert_eq!(
+            cpu_of(&history, &worker),
+            vec![
+                (141_000, Reading::Gap(GapReason::Unavailable)),
+                (201_000, Reading::Sample(6.0))
+            ]
+        );
+        // (A 60 s interval, so the minute without reads is not stale.)
+        history.record(
+            at(261),
+            Duration::from_secs(60),
+            HOST,
+            &[read(&worker, 6.0, 4096.0)],
+        );
+        assert_eq!(
+            cpu_of(&history, &worker),
+            vec![
+                (201_000, Reading::Sample(6.0)),
+                (261_000, Reading::Sample(6.0))
+            ]
+        );
+        assert!(!history.get(&worker).unwrap().gap_began_before_window());
+        // An ended history's last gap lasts only until its end.
+        let mut history = super::tests::history(60);
+        history.record(at(0), SECOND, HOST, &[read(&worker, 5.0, 4096.0)]);
+        history.record(
+            at(1),
+            SECOND,
+            HOST,
+            &[observed(&worker, Observation::Missing(GapReason::Denied))],
+        );
+        let left = observed(
+            &worker,
+            Observation::Left(Departure::Exited(Exit::Unlisted)),
+        );
+        history.record(at(30), SECOND, HOST, std::slice::from_ref(&left));
+        history.record(at(80), SECOND, HOST, std::slice::from_ref(&left));
+        assert_eq!(
+            cpu_of(&history, &worker),
+            vec![(20_000, Reading::Gap(GapReason::Denied))],
+            "the gap lasted until the exit at 30 s, inside the window"
+        );
+        history.record(at(91), SECOND, HOST, &[left]);
+        assert!(cpu_of(&history, &worker).is_empty());
+        // The same without a sample: `expire` alone ends it there too.
+        let mut history = super::tests::history(60);
+        history.record(at(0), SECOND, HOST, &[read(&worker, 5.0, 4096.0)]);
+        history.record(
+            at(1),
+            SECOND,
+            HOST,
+            &[observed(&worker, Observation::Missing(GapReason::Denied))],
+        );
+        let left = observed(
+            &worker,
+            Observation::Left(Departure::Exited(Exit::Unlisted)),
+        );
+        history.record(at(30), SECOND, HOST, std::slice::from_ref(&left));
+        history.expire(at(80));
+        assert_eq!(
+            cpu_of(&history, &worker),
+            vec![(20_000, Reading::Gap(GapReason::Denied))]
+        );
+        history.expire(at(91));
+        assert!(cpu_of(&history, &worker).is_empty());
+        // A gap cut at the edge is counted as evicted even when nothing else
+        // was: a pause that outlasts the window.
+        let mut history = super::tests::history(60);
+        history.pause(at(0));
+        history.expire(at(100));
+        let host = history.host(HostSeries::CpuBusy);
+        assert_eq!(
+            host.readings(),
+            vec![(40_000, Reading::Gap(GapReason::Paused))]
+        );
+        assert_eq!(host.evicted(), 1);
+        assert!(host.began_before_window());
+    }
+
+    fn cpu_of(history: &History, key: &ProcessKey) -> Vec<(u64, Reading)> {
+        cpu(history, key)
+    }
+
+    /// Verification round 1, F2: staleness is PX-072's — no successful read
+    /// for three intervals, failed reads included — at the deadline, once per
+    /// outage, for a process and for the host summary.
+    #[test]
+    fn staleness_counts_from_the_last_successful_read_as_px072_does() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        history.record(at(0), SECOND, HOST, &[read(&worker, 5.0, 4096.0)]);
+        for second in 1..=10 {
+            history.record(
+                at(second),
+                SECOND,
+                FAILED_HOST_READINGS,
+                &[observed(
+                    &worker,
+                    Observation::Missing(GapReason::CollectorError),
+                )],
+            );
+        }
+        let expected = |first: Reading| {
+            vec![
+                (0, first),
+                (1000, Reading::Gap(GapReason::CollectorError)),
+                // Read at exactly 3 s still failed: the gap is at the deadline,
+                // written by the next read.
+                (3000, Reading::Gap(GapReason::Stale)),
+                (4000, Reading::Gap(GapReason::CollectorError)),
+            ]
+        };
+        assert_eq!(cpu(&history, &worker), expected(Reading::Sample(5.0)));
+        assert_eq!(
+            history.host(HostSeries::CpuBusy).readings(),
+            expected(Reading::Sample(10.0))
+        );
+        // A warming-up baseline is a successful read; after one, the next
+        // outage is stale again at its own deadline.
+        history.record(
+            at(11),
+            SECOND,
+            HOST,
+            &[observed(
+                &worker,
+                Observation::Read {
+                    cpu: Reading::Gap(GapReason::WarmingUp),
+                    resident: Reading::Sample(1.0),
+                },
+            )],
+        );
+        for second in 12..=16 {
+            history.record(
+                at(second),
+                SECOND,
+                HOST,
+                &[observed(&worker, Observation::Missing(GapReason::Denied))],
+            );
+        }
+        assert_eq!(
+            cpu(&history, &worker)[4..],
+            [
+                (11_000, Reading::Gap(GapReason::WarmingUp)),
+                (12_000, Reading::Gap(GapReason::Denied)),
+                (14_000, Reading::Gap(GapReason::Stale)),
+                (15_000, Reading::Gap(GapReason::Denied)),
+            ]
+        );
+    }
+
+    /// A window shorter than three intervals: the successful read ages out
+    /// before the deadline, and the deadline still counts from it.
+    #[test]
+    fn a_stale_deadline_outlives_the_successful_read_it_counts_from() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        let slow = Duration::from_secs(30);
+        history.record(at(0), slow, HOST, &[read(&worker, 5.0, 4096.0)]);
+        for second in [30, 60, 90, 120, 150] {
+            history.record(
+                at(second),
+                slow,
+                FAILED_HOST_READINGS,
+                &[observed(
+                    &worker,
+                    Observation::Missing(GapReason::CollectorError),
+                )],
+            );
+        }
+        assert_eq!(
+            cpu(&history, &worker),
+            vec![
+                (90_000, Reading::Gap(GapReason::Stale)),
+                (120_000, Reading::Gap(GapReason::CollectorError)),
+            ]
+        );
+    }
+
+    /// Verification round 1, F3: a read in the millisecond a pause was moved
+    /// to records nothing and is counted, never lost silently; the next read
+    /// records normally.
+    #[test]
+    fn a_read_at_the_offset_of_a_moved_pause_is_counted_not_lost() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        let fast = Duration::from_millis(50);
+        history.record(at_ms(1000), fast, HOST, &[read(&worker, 5.0, 1.0)]);
+        history.pause(at_ms(1000));
+        history.record(at_ms(1001), fast, HOST, &[read(&worker, 5.0, 1.0)]);
+        assert_eq!(
+            cpu(&history, &worker),
+            vec![
+                (1000, Reading::Sample(5.0)),
+                (1001, Reading::Gap(GapReason::Paused))
+            ]
+        );
+        // The host summary's read and the process's read, both counted.
+        assert_eq!(history.counters().not_after, 2);
+        history.record(at_ms(1002), fast, HOST, &[read(&worker, 6.0, 1.0)]);
+        assert_eq!(
+            cpu(&history, &worker).last(),
+            Some(&(1002, Reading::Sample(6.0)))
+        );
+        assert_eq!(
+            history.host(HostSeries::CpuBusy).last(),
+            Some((1002, Reading::Sample(10.0)))
         );
     }
 

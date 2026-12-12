@@ -6,7 +6,8 @@
 //! keyboard shortcuts, PX-017 follow selected process, PX-018 parent/child
 //! process tree, PX-019 threads, PX-020 tags, PX-021 last-observed records,
 //! PX-069 saved views, §§6.3, 26–27; PX-070 meter layout, §§7.4, 10–12;
-//! PX-054 host memory detail; PX-055 disk activity, §§6–8, 12, 22, 29).
+//! PX-054 host memory detail; PX-055 disk activity, §§6–8, 12, 22, 29;
+//! PX-090 opt-in history of the watched processes, §§17–18, 20.4–20.5, 26).
 //! No process
 //! is ever opened for control: the only client-input handlers are the sort
 //! buttons', the filter input's, the column chooser buttons', the search
@@ -29,6 +30,7 @@ pub mod disks;
 pub mod filter;
 pub mod follow;
 pub mod handle;
+pub mod history;
 pub mod hostmem;
 pub mod inspector;
 pub mod lastseen;
@@ -171,6 +173,14 @@ pub const INSPECTOR_COMMAND_LABEL: &str = "Command line and executable";
 pub const INSPECTOR_COMMAND_DESCRIPTION: &str =
     "The selected process's arguments, one per line, then its executable and working directory, as the server reads them. Text only: nothing here is run, opened or resolved on this computer.";
 pub const INSPECTOR_NODE_COUNT: usize = 6;
+/// The selected process's recorded history (PX-090): one status `Text` under
+/// the metrics line, which names this instance's recording — its identifier,
+/// start and window — and what was recorded for the target, or that the
+/// history is off ([`history::OFF_LINE`]). It has no handler and no event:
+/// watching a process authorizes nothing. Numbered after the network activity
+/// section, below the action panels' range.
+pub const INSPECTOR_HISTORY: NodeId = NodeId::new(149);
+pub const INSPECTOR_HISTORY_NODE_COUNT: usize = 1;
 /// The sampling controls (PX-015): a Row under the system summary holding the
 /// Pause view/Resume view and Refresh now buttons, the interval field with its
 /// Apply interval button, and the sampling status, which states whether the
@@ -333,7 +343,8 @@ pub const SHELL_CONTIGUOUS_NODE_COUNT: usize = SHELL_NODE_COUNT
     - SHELL_METER_NODE_COUNT
     - summary::MEMORY_DETAIL_NODE_COUNT
     - disks::NODE_COUNT
-    - network::NODE_COUNT;
+    - network::NODE_COUNT
+    - INSPECTOR_HISTORY_NODE_COUNT;
 // The memory detail (PX-054) is numbered right after the meter layout
 // controls, 133 to 138, below the action panels' range.
 const _: () = assert!(
@@ -352,6 +363,12 @@ const _: () = assert!(
     network::NETWORK.get() == disks::DISK_TABLE.get() + 1
         && network::NETWORK_TABLE.get() < actions::PANEL_RANGE_START
 );
+// The inspector's history line (PX-090) is numbered right after the network
+// activity section, 149, below the action panels' range.
+const _: () = assert!(
+    INSPECTOR_HISTORY.get() == network::NETWORK_TABLE.get() + 1
+        && INSPECTOR_HISTORY.get() < actions::PANEL_RANGE_START
+);
 /// The shell's meter nodes (PX-070), 104 to 132: the row of groups, the two
 /// group columns and the hidden meters' container of the summary, and the
 /// meter layout controls.
@@ -359,11 +376,12 @@ pub const SHELL_METER_NODE_COUNT: usize = 4 + METER_CONTROLS_NODE_COUNT;
 /// Every shell node ID, in ascending order (PX-070): 1 to
 /// [`SHELL_CONTIGUOUS_NODE_COUNT`], then [`summary::METER_GROUPS`] to
 /// [`METERS_STATUS`], then the memory detail's (PX-054), the disk activity
-/// section's (PX-055) and the network activity section's (PX-056), which
-/// follow them without a gap, to [`network::NETWORK_TABLE`].
+/// section's (PX-055), the network activity section's (PX-056) and the
+/// inspector's history line (PX-090), which follow them without a gap, to
+/// [`INSPECTOR_HISTORY`].
 pub fn shell_node_ids() -> impl Iterator<Item = NodeId> {
     (1..=SHELL_CONTIGUOUS_NODE_COUNT as u64)
-        .chain(summary::METER_GROUPS.get()..=network::NETWORK_TABLE.get())
+        .chain(summary::METER_GROUPS.get()..=INSPECTOR_HISTORY.get())
         .map(NodeId::new)
 }
 pub const VIEW_LABEL: &str = "Show process tree";
@@ -510,8 +528,9 @@ pub const STATUS_TEXT: &str = "Read-only · Process collection not started";
 /// three follow controls (PX-017), the view switch and tree (PX-018), the
 /// four thread controls (PX-019) and the five tag controls (PX-020), and the
 /// meter layout controls (PX-070), the six of the memory detail (PX-054),
-/// the five of the disk activity section (PX-055) and the five of the
-/// network activity section (PX-056). Rows are model items, never nodes.
+/// the five of the disk activity section (PX-055), the five of the
+/// network activity section (PX-056) and the inspector's history line
+/// (PX-090). Rows are model items, never nodes.
 /// The summary's count is the default meter layout's, which shows every
 /// meter.
 pub const SHELL_NODE_COUNT: usize = 5
@@ -528,6 +547,7 @@ pub const SHELL_NODE_COUNT: usize = 5
     + SEARCH_NODE_COUNT
     + OWNER_NODE_COUNT
     + INSPECTOR_NODE_COUNT
+    + INSPECTOR_HISTORY_NODE_COUNT
     + FOLLOW_NODE_COUNT
     + VIEW_NODE_COUNT
     + THREADS_NODE_COUNT
@@ -1721,6 +1741,12 @@ pub(crate) fn initialize_rows(
                 })
                 .create(ui)?;
         }
+        // The recorded history (PX-090): off until the instance turns it on.
+        Text::builder(INSPECTOR_HISTORY)
+            .parent(INSPECTOR)
+            .text(history::OFF_LINE)
+            .role(TextRole::Caption)
+            .create(ui)?;
         // The command line (PX-014): the standard selectable text, read-only,
         // which the generic client renders as a non-editable, selectable
         // native text view (§22.4). Its text is plain: no annotation, link or
@@ -1896,8 +1922,9 @@ mod tests {
             // device table.
             // PX-056: the network activity section's column, three lines
             // and interface table.
-            assert_eq!(store.node_count(), 127);
-            assert_eq!(SHELL_NODE_COUNT, 127);
+            // PX-090: the inspector's history line.
+            assert_eq!(store.node_count(), 128);
+            assert_eq!(SHELL_NODE_COUNT, 128);
             assert_eq!(shell_node_ids().count(), SHELL_NODE_COUNT);
             assert!(shell_node_ids().all(|id| store.get_node(id).is_some()));
             // A shell that samples nothing has nothing to tag, and says so
@@ -1994,6 +2021,7 @@ mod tests {
                         INSPECTOR_PROCESS,
                         INSPECTOR_DETAILS,
                         INSPECTOR_METRICS,
+                        INSPECTOR_HISTORY,
                         INSPECTOR_COMMAND
                     ]
                     .as_slice()

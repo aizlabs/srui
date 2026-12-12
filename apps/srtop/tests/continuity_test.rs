@@ -23,6 +23,11 @@
 //!   default when the flag is absent, exactly N missed commits replay and
 //!   N + 1 resynchronize the same session.
 //! * A retention window that cannot retain anything is refused at start.
+//! * The opt-in process history (PX-090) is the instance's too: it keeps
+//!   recording while no client is attached (§§17, 20.5 `continue`), a
+//!   resumed client sees the same recording and the same history, a
+//!   restarted instance is visibly a new recording, and no secret reaches
+//!   its line or the instance's output.
 //!
 //! The client here is a minimal replica over the instance's private socket;
 //! the generic client's handling of the same decisions over SSH, with its
@@ -30,7 +35,10 @@
 
 use srui_process_explorer::summary::FRESHNESS_TEXT;
 use srui_process_explorer::tags::TAGGED_CELL;
-use srui_process_explorer::{INSPECTOR_STATUS, MODEL, TABLE, TAGS_STATUS, TAG_TOGGLE};
+use srui_process_explorer::{
+    shell_node_ids, INSPECTOR_COMMAND, INSPECTOR_HISTORY, INSPECTOR_STATUS, MODEL, TABLE,
+    TAGS_STATUS, TAG_TOGGLE,
+};
 use srui_protocol::{
     decode_framed, encode_framed, srui_message::Msg, ClientHello, ClientResume, EventAckStatus,
     SessionContinuity, SruiMessage,
@@ -94,14 +102,30 @@ struct Server(Child);
 
 impl Server {
     fn start(socket: &Path, options: &[&str]) -> Self {
+        Self::start_with_output(socket, options, Stdio::null(), Stdio::null())
+    }
+
+    /// [`Self::start`], with both of the instance's output streams written
+    /// to `log` (PX-090).
+    fn start_logged(socket: &Path, options: &[&str], log: &Path) -> Self {
+        let file = fs::File::create(log).unwrap();
+        Self::start_with_output(
+            socket,
+            options,
+            Stdio::from(file.try_clone().unwrap()),
+            Stdio::from(file),
+        )
+    }
+
+    fn start_with_output(socket: &Path, options: &[&str], stdout: Stdio, stderr: Stdio) -> Self {
         let mut server = Self(
             Command::new(env!("CARGO_BIN_EXE_srtop"))
                 .arg("--socket")
                 .arg(socket)
                 .args(options)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
                 .spawn()
                 .unwrap(),
         );
@@ -160,6 +184,9 @@ struct Client {
     next_seq: u64,
     /// Commits applied since the last attach, in order: `(base, new)`.
     applied: Vec<(u64, u64)>,
+    /// Every state of the inspector's history line this replica held, in
+    /// order (PX-090).
+    history_lines: Vec<String>,
 }
 
 impl Client {
@@ -186,6 +213,7 @@ impl Client {
             last_acked: 0,
             next_seq: 1,
             applied: Vec::new(),
+            history_lines: Vec::new(),
         };
         client.send(&SruiMessage {
             msg: Some(Msg::ClientHello(ClientHello {
@@ -288,6 +316,20 @@ impl Client {
         self.replica
             .replace_from_snapshot(&snapshot)
             .expect("the snapshot applies");
+        self.note_history();
+    }
+
+    /// Keeps the history line the replica now holds, if it changed.
+    fn note_history(&mut self) {
+        if let Some(Value::String(line)) = self
+            .replica
+            .get_node(INSPECTOR_HISTORY)
+            .and_then(|node| node.get_property(TEXT))
+        {
+            if self.history_lines.last() != Some(line) {
+                self.history_lines.push(line.clone());
+            }
+        }
     }
 
     fn revision(&self) -> u64 {
@@ -318,6 +360,7 @@ impl Client {
                 .apply_delivered_transaction(transaction.clone())
                 .unwrap_or_else(|error| panic!("commit {base} -> {new} did not apply: {error}"));
             self.applied.push((base, new));
+            self.note_history();
         }
         message
     }
@@ -760,6 +803,159 @@ fn a_reconnect_after_a_restart_is_replaced_and_inherits_no_selection_or_tag() {
         .all(|(_, _, tag)| tag.as_str() != TAGGED_CELL));
 }
 
+/// The recording part of a history line: everything before the target.
+fn recording_of(line: &str) -> String {
+    let (recording, _) = line
+        .split_once(" · ")
+        .unwrap_or_else(|| panic!("a history line names its recording: {line}"));
+    assert!(
+        recording.starts_with("Process history: recording "),
+        "the history is on: {line}"
+    );
+    recording.to_string()
+}
+
+/// PX-090: the process history belongs to the instance. It keeps recording
+/// while the only client is detached (srtop's detach policy is `continue`,
+/// §20.5: the refresh loop never stops for a lost transport, §17), so the
+/// resumed client finds the same recording and the same history of the
+/// selected process, not one restarted at the reattach. A restarted instance
+/// restores nothing (§17): its recording is a new one and no selection or
+/// history of the old one carries over.
+#[test]
+fn the_process_history_keeps_recording_while_detached_and_a_restart_is_a_new_recording() {
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let options = [
+        "--fake-sequence",
+        "--refresh-interval-ms",
+        INTERVAL_MS,
+        "--process-history",
+        "60",
+    ];
+    let server = Server::start(&socket, &options);
+    let mut client = Client::hello(&socket);
+    let first = client.text(INSPECTOR_HISTORY);
+    let recording = recording_of(&first);
+    assert!(
+        recording.ends_with("kept up to 1 min; nothing is kept across restarts"),
+        "{first}"
+    );
+    select_and_tag_steady_process(&mut client);
+    let target = format!("PID {STEADY_PID} · worker: recorded since ");
+    client.until("the steady process recorded", |client| {
+        client.text(INSPECTOR_HISTORY).contains(&target)
+    });
+    let line = client.text(INSPECTOR_HISTORY);
+    let since = &line[line.find(&target).unwrap()..];
+    let since = since.split(';').next().unwrap().to_string();
+
+    let detached_at = client.revision();
+    client.lose_transport();
+    let_the_session_advance(&socket, detached_at, 3);
+    assert_eq!(
+        client.resume(&socket),
+        Decision::ResumeOk {
+            replay_from: detached_at
+        }
+    );
+    client.until("the replay", |client| client.revision() >= detached_at + 3);
+    let resumed = client.text(INSPECTOR_HISTORY);
+    assert_eq!(recording_of(&resumed), recording, "the same recording");
+    assert!(
+        resumed.contains(&since),
+        "the same history, not one restarted at the reattach: {resumed} (was {since})"
+    );
+    assert!(
+        client
+            .history_lines
+            .iter()
+            .all(|line| line.starts_with(&recording)),
+        "{:?}",
+        client.history_lines
+    );
+
+    server.stop();
+    let _restarted = Server::start(&socket, &options);
+    assert_eq!(
+        client.resume(&socket),
+        Decision::Resync {
+            continuity: SessionContinuity::Replaced
+        }
+    );
+    let replaced = client.text(INSPECTOR_HISTORY);
+    assert_ne!(
+        recording_of(&replaced),
+        recording,
+        "a new daemon is a new recording"
+    );
+    assert!(
+        replaced.ends_with("select a process to see what was recorded for it"),
+        "no selection and no history carried over: {replaced}"
+    );
+}
+
+/// PX-090: no argument of a watched process reaches the history line, any
+/// other node, any row, or the instance's own output. The fake fixture's
+/// PID 4101 carries the secret in its arguments, which the command-line view
+/// shows where it belongs (the positive control).
+#[test]
+fn no_secret_reaches_the_history_line_any_other_node_or_the_instance_output() {
+    const SECRET: &str = "hunter2-SECRET";
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let log = directory.0.join("srtop.log");
+    let server = Server::start_logged(
+        &socket,
+        &[
+            "--fake-source",
+            "--refresh-interval-ms",
+            INTERVAL_MS,
+            "--process-history",
+            "60",
+        ],
+        &log,
+    );
+    let mut client = Client::hello(&socket);
+    client.until("worker 4101", |client| client.item_of(4101).is_some());
+    let item = client.item_of(4101).unwrap();
+    client.select(item);
+    client.until("its arguments", |client| {
+        client.text(INSPECTOR_COMMAND).contains(SECRET)
+    });
+    client.until("its history", |client| {
+        client
+            .text(INSPECTOR_HISTORY)
+            .contains("PID 4101 · worker: recorded since ")
+    });
+    assert!(
+        client.history_lines.len() >= 3,
+        "{:?}",
+        client.history_lines
+    );
+    for line in &client.history_lines {
+        assert!(!line.contains(SECRET), "a history line held the secret");
+    }
+    for id in shell_node_ids().filter(|id| *id != INSPECTOR_COMMAND) {
+        let node = client.replica.get_node(id).expect("a shell node");
+        assert!(
+            !format!("{:?}", node.properties).contains(SECRET),
+            "node {id:?} held the secret"
+        );
+    }
+    let model = client.replica.get_model(MODEL).expect("the process model");
+    assert!(
+        !format!("{:?}", model.items).contains(SECRET),
+        "a row held the secret"
+    );
+    server.stop();
+    let output = fs::read_to_string(&log).unwrap();
+    assert!(
+        !output.contains(SECRET),
+        "the instance's output held the secret"
+    );
+}
+
 /// The same three decisions over a live Linux process table (`--live-source`,
 /// reading `/proc`): the instance's own process keeps its item identity and
 /// the inspector stays on it through a replay and through a same-session
@@ -879,5 +1075,54 @@ fn an_unusable_journal_capacity_is_refused_without_publishing_a_socket() {
             .unwrap();
         assert!(!exit.success(), "{options:?} must be refused");
         assert!(!socket.exists(), "{options:?} published a socket");
+    }
+}
+
+/// PX-090: a history window outside 1 to 900 seconds is refused at start,
+/// never clamped, and so is the history without a process source; nothing
+/// is published. Exactly the bounds start.
+#[test]
+fn an_unusable_process_history_window_is_refused_without_publishing_a_socket() {
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    for options in [
+        vec!["--fake-source", "--process-history", "0"],
+        vec!["--fake-source", "--process-history", "901"],
+        vec!["--fake-source", "--process-history", "-1"],
+        vec!["--fake-source", "--process-history", "1.5"],
+        vec!["--fake-source", "--process-history", ""],
+        vec!["--fake-source", "--process-history"],
+        vec![
+            "--fake-source",
+            "--process-history",
+            "60",
+            "--process-history",
+            "60",
+        ],
+        vec!["--process-history", "60"],
+    ] {
+        let exit = Command::new(env!("CARGO_BIN_EXE_srtop"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(&options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!exit.success(), "{options:?} must be refused");
+        assert!(!socket.exists(), "{options:?} published a socket");
+    }
+    for window in ["1", "900"] {
+        let server = Server::start(&socket, &["--fake-source", "--process-history", window]);
+        let client = Client::hello(&socket);
+        let line = client.text(INSPECTOR_HISTORY);
+        let expected = if window == "1" { "1 s" } else { "15 min" };
+        assert!(
+            recording_of(&line).contains(&format!("kept up to {expected};")),
+            "{line}"
+        );
+        drop(client);
+        server.stop();
     }
 }

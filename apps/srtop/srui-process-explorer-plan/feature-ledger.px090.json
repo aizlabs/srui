@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-090",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Opt-in, bounded, server-side history for srtop: with --process-history SECONDS (1 to 900) the view records, at each accepted sample, the inspector's target and the followed process by their whole ProcessKey, and a limited host summary (host CPU busy share, memory used), as samples and reason-coded gaps in the PX-071/PX-072 metrics-profile vocabulary; per-series 900-sample and window bounds, at most 4 processes and 4 series each, a 256 KiB budget counted from real allocations; one recording per srtop instance with an identifier and start shown in one inspector status line (node 149); nothing persisted or restored across restart; never routed through the SRUI transaction journal; no argv, environment or command text kept; no metrics-profile graph (PX-073-G01), no protocol, registry, SDK, client product code or dependency change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "M1": "docs/process-explorer/design/metrics-profile.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX090-001",
+      "feature": "The process history is off unless srtop starts with --process-history SECONDS, a window from 1 to 900 seconds (15 minutes, the metrics profile's maximum window) refused, never clamped, outside that range, as a repeated option or without a process source, publishing no socket; when on, it is one recording per srtop instance, with an identifier (a randomly keyed hash) and a wall-clock start published in the inspector's history line, nothing written to disk and nothing restored, so a restarted daemon is visibly a new recording and a client that reconnects to it after REPLACED sees no selection or history of the old one",
+      "scope": "PX-090/apps/srtop src/history.rs HistoryConfig, RecordingId, Recording, line; src/main.rs --process-history, Features; src/refresh.rs enable_history, enable_history_with; tests/continuity_test.rs the_process_history_keeps_recording_while_detached_and_a_restart_is_a_new_recording, an_unusable_process_history_window_is_refused_without_publishing_a_socket; tests/history_test.rs the_history_is_off_unless_turned_on_and_each_view_is_a_new_recording; src/history.rs tests a_window_is_refused_outside_its_range_never_clamped, a_fresh_recording_id_differs_between_recordings",
+      "source_refs": [
+        "D1",
+        "M1"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX090-002",
+      "feature": "Only watched processes are recorded: the inspector's target and the followed process, in that priority, evaluated where each sample is applied, so a history starts at the first sample applied while its process is watched and is dropped at the first sample after it no longer is; a history is keyed by the whole ProcessKey (source, host, boot, PID namespace, PID, creation token, thread), so a PID reused by a newer process is a separate history and samples are never mixed; only an established exit ends a history, at the scan that established it, read-only from then on; a departure that is not an established exit is an unavailable gap; watching adds no handler, event or action path and the line of an ended history says no action applies to it",
+      "scope": "PX-090/apps/srtop src/history.rs History::record, rewatch, ProcessHistory, Observation; src/refresh.rs record_history, history_watched, history_subject; tests/history_test.rs a_selected_process_is_recorded_from_its_first_sample_and_an_exit_leaves_it_read_only, offsets_follow_the_monotonic_clock_not_the_scan_time; src/history.rs tests pid_reuse_starts_a_separate_history_and_an_exit_ends_the_old_one_read_only, every_identity_component_separates_histories; tests/procfs_test.rs live::a_live_worker_is_recorded_while_selected_and_its_exit_ends_its_history",
+      "source_refs": [
+        "D1",
+        "DB"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX090-003",
+      "feature": "Samples and gaps, never interpolation: one item per read actually taken at its offset on the recording's monotonic timeline; an unread figure is a gap with its reason (warming up, unavailable, permission denied, not provided, collector error for a scan that could not list the processes or that this app rejected), never a zero, and a known zero stays a zero; a pause is a paused gap; a read more than STALE_AFTER_INTERVALS intervals of the longer of the old and new interval after the previous one records a stale (missed samples) gap at that deadline unless a pause or an earlier stale gap explains the time; a continuing gap reason is recorded once; a read not after the previous one records nothing; a detached client is not a gap: srtop's detach policy is continue (D1 20.5), the history keeps recording with no client attached, and a resumed client sees the same recording and history",
+      "scope": "PX-090/apps/srtop src/history.rs Series::push, Track::record, Track::pause, cpu_reading, resident_reading, host_readings; src/refresh.rs apply_sample (record_history before publish_status_only and after departures), pause_view, resume_view; tests/history_test.rs pauses_failures_missed_samples_and_unread_figures_are_gaps_never_zeros; src/history.rs tests gaps_are_recorded_once_and_samples_are_never_interpolated, missed_samples_are_a_stale_gap_at_the_deadline_and_a_pause_is_not_missed, unknown_figures_are_gaps_and_never_zero_and_a_known_zero_stays_zero; tests/continuity_test.rs the_process_history_keeps_recording_while_detached_and_a_restart_is_a_new_recording",
+      "source_refs": [
+        "D1",
+        "M1"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX090-004",
+      "feature": "Bounds are semantics: per series at most 900 samples (the profile's per-series bound) and nothing older than now minus the window, checked at every sample, pause and resume; at most 4 processes with at most 4 series each; everything the store owns within 256 KiB, counted from its real allocation capacities and proven equal to a counting global allocator; eviction is oldest first (age, then the 901st sample), an unwatched history is dropped whole, and a newly watched process past the process limit or the byte budget is refused with its reason named in the inspector, never evicting a recorded one; series are preallocated at their bound so an append never reallocates and costs O(1) amortized; at 10,000 synthetic rows a refresh with the history on stays within PX-010-G01's step budget",
+      "scope": "PX-090/apps/srtop src/history.rs MAX_HISTORY_SAMPLES, MAX_HISTORY_WINDOW, MIN_HISTORY_WINDOW, MAX_HISTORY_PROCESSES, MAX_HISTORY_SERIES_PER_PROCESS, MAX_HISTORY_BYTES, History::bytes, Series::expire, Series::push, rewatch; tests/history_bytes_test.rs the_history_counts_exactly_the_bytes_it_allocates; src/history.rs tests retention_is_exact_by_age_at_and_past_the_window, a_series_never_keeps_more_than_900_samples_and_never_reallocates, at_most_four_processes_and_none_is_evicted_for_a_fifth, the_byte_budget_refuses_a_history_that_would_not_fit, four_ordinary_histories_and_the_host_summary_fit_the_budget; tests/history_test.rs the_history_stays_bounded_at_ten_thousand_rows",
+      "source_refs": [
+        "D1",
+        "M1",
+        "DB"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX090-005",
+      "feature": "The history's one wire presence is a standard status Text, node 149 under the inspector's metrics line, at most 512 bytes and inside the inspector's existing snapshot reserve: the recording's identifier, start and window, then what was recorded for the target (recording starts with the next sample, recorded since, gaps kept, evicted, ended and read-only, refused and why, not recorded while paused); it changes only with that state, never per sample, so an unchanging host stays an idle wire; no argument, environment or command text reaches the store, its line, any other node, any row or the instance's output, and the history is never routed through the SRUI transaction journal",
+      "scope": "PX-090/apps/srtop src/lib.rs INSPECTOR_HISTORY, shell_node_ids, SHELL_NODE_COUNT; src/inspector.rs InspectorView::history; src/refresh.rs inspector_effects, history_line, INSPECTOR_RESERVE_BYTES; src/history.rs line, OFF_LINE; tests/history_test.rs an_unchanging_host_stays_an_idle_wire_while_its_history_grows, no_argument_or_command_text_enters_the_history_or_its_wire_operations; tests/continuity_test.rs no_secret_reaches_the_history_line_any_other_node_or_the_instance_output; client-macos/Tests/SRUITests/ProcessExplorerAutomationTests.swift automationReadsTheSelectedProcessHistoryLine; src/history.rs tests the_line_names_the_recording_and_changes_only_with_its_state",
+      "source_refs": [
+        "D1",
+        "DB"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX090-006",
+      "feature": "A limited host summary is recorded beside the watched processes at every accepted sample while the history is on: host CPU busy share of all logical CPUs and memory used (MemTotal minus MemAvailable), from the same scan as the rows, with the same gaps and bounds (a new CPU baseline is warming up, an unreadable or unusable figure is a gap, a failed scan is a collector error)",
+      "scope": "PX-090/apps/srtop src/history.rs HostSeries, host_readings, FAILED_HOST_READINGS, History::host; tests/history_test.rs a_selected_process_is_recorded_from_its_first_sample_and_an_exit_leaves_it_read_only, pauses_failures_missed_samples_and_unread_figures_are_gaps_never_zeros",
+      "source_refs": [
+        "D1",
+        "DB"
+      ],
+      "owner": "PX-090",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-090.md"
+      ]
+    }
+  ]
+}

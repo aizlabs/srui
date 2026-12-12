@@ -39,6 +39,8 @@ extension ProcessExplorerShellTests {
     fileprivate static let automationPauseLabel = "Pause view"
     fileprivate static let automationResumeLabel = "Resume view"
     fileprivate static let automationRefreshLabel = "Refresh now"
+    /// The inspector's history line (PX-090).
+    fileprivate static let automationHistoryID = NodeId(149)
 
     /// PX-026 acceptance 1, 2 and 5: Pause view and Resume view located through T35 by role and
     /// label while the native button is hidden and untitled, so neither a view lookup nor a
@@ -376,6 +378,43 @@ extension ProcessExplorerShellTests {
             try SemanticInspectionReport.write(report, name: "px026-inspector-after-selection")
             print(report)
             print("PX-026 selection evidence: table #\(table.id.value) item A=\(workerA.itemID.value) (native) item B=\(workerB.itemID.value) (automation) seqs=\(settled.map(\.event.wire.eventSeq)) observed=\(settled.map(\.event.wire.observedRevision)) acks=\(settled.map { "\($0.ack.status)" }) inspector=\(inspectorLines())")
+        }
+    }
+
+    /// PX-090: with `--process-history`, the inspector's history line (node 149, a status text
+    /// right after the metrics line) names this instance's recording, then says the selected
+    /// process is being recorded. Read from the semantic replica over SSH like every other
+    /// inspector line; the line carries no samples and no control.
+    @Test(.timeLimit(.minutes(2)))
+    @MainActor
+    func automationReadsTheSelectedProcessHistoryLine() async throws {
+        try await Self.withAutomationExplorer(arguments: ["--fake-source", "--process-history", "60"]) { client in
+            try await client.waitUntilReady(NodeId(5))
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            @MainActor func historyLine() -> String? {
+                inspector.snapshot().node(Self.automationHistoryID)?.text
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the recording is named") {
+                historyLine()?.hasPrefix("Process history: recording ") == true
+                    && historyLine()?.hasSuffix("select a process to see what was recorded for it") == true
+            }
+            let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+            try #require(table.id == NodeId(5), "the process table is node 5: \(table.id)")
+            let rows = try client.semanticRows(of: table.id)
+            let workerB = try #require(rows.first { $0.cells.first == "4102" }, "PID 4102: \(rows)")
+            _ = try await table.select(workerB.itemID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "B recorded") {
+                historyLine()?.contains("PID 4102 · worker: recorded since ") == true
+            }
+            let tree = inspector.snapshot()
+            let line = try #require(tree.node(Self.automationHistoryID))
+            #expect(line.role == .text)
+            let parent = try #require(line.parentID.flatMap(tree.node))
+            let lines = parent.childIDs
+            let metrics = try #require(lines.firstIndex(of: NodeId(59)), "the metrics line: \(lines)")
+            #expect(lines.firstIndex(of: Self.automationHistoryID) == metrics + 1, "after the metrics line: \(lines)")
+            print("PX-090 history line evidence: \(line.text ?? "")")
         }
     }
 

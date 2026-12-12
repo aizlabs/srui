@@ -27,11 +27,18 @@
 //! `--no-settings` keeps none. The fixture sources keep none unless
 //! `--settings-path` is given, so no test run reads or writes the real
 //! user's settings. Without a settings file the view switcher is not created.
+//!
+//! `--process-history SECONDS` (PX-090, only with a process source) turns on
+//! the opt-in history of the selected and followed processes and a limited
+//! host summary, keeping at most SECONDS (1 to 900) of samples in memory. It
+//! is a new recording on every start: nothing is written or restored.
+//! Without the option nothing is recorded and the inspector says so.
 use srui_process_explorer::{
     actions::{
         ActionGate, ActionMode, DryRunExecutor, ProcessActions, DEFAULT_PROTECTED_PIDS,
         MAX_CONFIGURED_PROTECTED_PIDS,
     },
+    history::{HistoryConfig, HISTORY_OPTION},
     initialize, install_actions, install_column_handlers, install_filter_handlers,
     install_follow_handlers, install_inspector, install_meter_handlers, install_owner_handlers,
     install_sampling_handlers, install_saved_views, install_search_handlers, install_sort_handlers,
@@ -103,22 +110,40 @@ enum SettingsChoice {
     Disabled,
 }
 
+/// What an instance adds to its view beyond the rows: saved views (PX-069),
+/// action controls (PX-028) and the process history (PX-090).
+#[derive(Clone, Copy)]
+struct Features<'a> {
+    settings: Option<&'a std::path::Path>,
+    actions: Option<&'a Actions>,
+    history: Option<HistoryConfig>,
+}
+
 /// Publishes the first snapshot and starts the refresh loop for one source.
 fn collect<S>(
     session: &Arc<Session>,
     mut source: S,
     interval: Duration,
-    settings: Option<&std::path::Path>,
-    actions: Option<&Actions>,
+    features: &Features<'_>,
     shutdown: &CancellationToken,
     connections: &mut JoinSet<()>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     S: ProcessSource + Send + 'static,
 {
+    let Features {
+        settings,
+        actions,
+        history,
+    } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
-    let (view, snapshot) = ProcessView::start_with_interval(session, &mut source, interval)?;
+    let (mut view, snapshot) = ProcessView::start_with_interval(session, &mut source, interval)?;
+    // The opt-in history starts its recording before the socket is served
+    // (PX-090), so every client sees this instance's recording.
+    if let Some(config) = history {
+        view.enable_history(session, config)?;
+    }
     // The refresh loop and the sort buttons' handlers share the published view
     // (PX-009). The handlers are installed here, before the socket is served,
     // so a ready instance always answers a click.
@@ -190,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              | --fake-sequence \
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
-             [--settings-path PATH | --no-settings] \
+             [--settings-path PATH | --no-settings] [--process-history SECONDS] \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
     }
@@ -201,6 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut journal_capacity = None;
     let mut actions = None;
     let mut settings = SettingsChoice::Default;
+    let mut history = None;
     let mut protected: Vec<u32> = Vec::new();
     let mut args = args.peekable();
     while let Some(value) = args.next() {
@@ -264,6 +290,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--no-settings") if settings == SettingsChoice::Default => {
                 settings = SettingsChoice::Disabled;
             }
+            Some(HISTORY_OPTION) if history.is_none() => {
+                // A window past 15 minutes is refused, never clamped
+                // (PX-090).
+                let text = args.next().ok_or("missing --process-history SECONDS")?;
+                let config = text
+                    .to_str()
+                    .ok_or("--process-history SECONDS must be a number")
+                    .and_then(|text| {
+                        HistoryConfig::parse_seconds(text).map_err(|_| {
+                            "--process-history SECONDS must be whole seconds from 1 to 900"
+                        })
+                    })?;
+                history = Some(config);
+            }
             Some("--actions") if actions.is_none() => {
                 let mode = args
                     .next()
@@ -303,6 +343,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if matches!(settings, SettingsChoice::Path(_)) && collection == Collection::None {
         return Err("--settings-path needs a process source".into());
     }
+    if history.is_some() && collection == Collection::None {
+        return Err("--process-history needs a process source".into());
+    }
     // Only the live source uses this user's own settings file by default; a
     // fixture keeps none unless a path is named (PX-069).
     let settings: Option<PathBuf> = match settings {
@@ -324,6 +367,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         support: Arc::clone(&support),
     });
     let actions = actions.as_ref();
+    let features = Features {
+        settings,
+        actions,
+        history,
+    };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;
     // Install both handlers before publishing the socket so a ready instance
@@ -350,8 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             FakeProcessSource,
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -359,8 +406,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             RepeatedNamesSource,
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -368,8 +414,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             FollowSource::default(),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -377,8 +422,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             TreeSource::default(),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -386,8 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             ThreadsSource::default(),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -395,8 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             ScriptedFakeSource::default(),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -406,8 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             ProcFsSource::live(),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),
@@ -415,8 +456,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &session,
             SyntheticProcessSource::new(count),
             interval,
-            settings,
-            actions,
+            &features,
             &shutdown,
             &mut connections,
         ),

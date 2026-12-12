@@ -51,7 +51,11 @@
 //! whether the scan it left with established that it exited, or only that it
 //! is no longer observed. Tombstones are server-side knowledge, recorded when
 //! the sample is applied whatever its commits do, and every view of them is
-//! re-planned from them.
+//! re-planned from them. Since PX-090 an instance started with
+//! `--process-history` also records the inspector's target and the followed
+//! process, and a limited host summary, at each accepted sample
+//! ([`crate::history`]), in the same server-side way; the inspector's history
+//! line is re-planned with the other inspector lines.
 //!
 //! Four rules shape this module:
 //!
@@ -132,6 +136,9 @@
 use crate::catalogue::{ColumnLayout, LayoutError, ProcessField};
 use crate::filter::{FilterGeneration, FilterQuery, PendingFilter};
 use crate::follow::{Follow, FollowView};
+use crate::history::{
+    History, HistoryConfig, LineTarget, Observation, Recording, RecordingId, Watched,
+};
 use crate::inspector::{
     DetailRead, DetailReads, DetailReadsIdle, DetailRequest, DetailSource, HeldSelection,
     Inspector, InspectorView,
@@ -153,11 +160,12 @@ use crate::KERNEL_THREADS_TOGGLE;
 use crate::{
     bounded, initialize_rows, published_status_from, sort_button_of, ColumnAction, ScanReport,
     COLUMN_CHOOSER_BUTTONS, FILTER_INPUT, FILTER_STATUS, FOLLOW_STATUS, FOLLOW_TOGGLE,
-    INSPECTOR_COMMAND, INSPECTOR_DETAILS, INSPECTOR_METRICS, INSPECTOR_PROCESS, INSPECTOR_STATUS,
-    INTERVAL_INPUT, LIST_SHORTCUT, MAX_PUBLISHED_LABEL_BYTES, MODEL, OWNER_ALL, OWNER_INPUT,
-    OWNER_MINE, OWNER_STATUS, PID_GO, PID_INPUT, PID_SET_INPUT, SAMPLING_PAUSE, SAMPLING_REFRESH,
-    SAMPLING_STATUS, SEARCH_INPUT, SEARCH_NEXT, SEARCH_PREVIOUS, SEARCH_STATUS, STATUS, TABLE,
-    TAGS_STATUS, THREADS_STATUS, TREE, TREE_MODEL, USER_THREADS_TOGGLE, VIEW_STATUS, VIEW_TOGGLE,
+    INSPECTOR_COMMAND, INSPECTOR_DETAILS, INSPECTOR_HISTORY, INSPECTOR_METRICS, INSPECTOR_PROCESS,
+    INSPECTOR_STATUS, INTERVAL_INPUT, LIST_SHORTCUT, MAX_PUBLISHED_LABEL_BYTES, MODEL, OWNER_ALL,
+    OWNER_INPUT, OWNER_MINE, OWNER_STATUS, PID_GO, PID_INPUT, PID_SET_INPUT, SAMPLING_PAUSE,
+    SAMPLING_REFRESH, SAMPLING_STATUS, SEARCH_INPUT, SEARCH_NEXT, SEARCH_PREVIOUS, SEARCH_STATUS,
+    STATUS, TABLE, TAGS_STATUS, THREADS_STATUS, TREE, TREE_MODEL, USER_THREADS_TOGGLE, VIEW_STATUS,
+    VIEW_TOGGLE,
 };
 use srui_protocol::DEFAULT_MAX_FRAME_SIZE;
 use srui_sdk::{
@@ -313,7 +321,8 @@ pub const OWNER_RESERVE_BYTES: usize = 4096;
 
 /// Bytes reserved for the selected-process inspector in a catch-up snapshot
 /// (PX-013): its Column with its description, and four status `Text`s, each
-/// at [`crate::inspector::MAX_INSPECTOR_LINE_BYTES`] plus the cut mark.
+/// at [`crate::inspector::MAX_INSPECTOR_LINE_BYTES`] plus the cut mark, and
+/// the history line (PX-090) at [`crate::history::MAX_HISTORY_LINE_BYTES`].
 /// Charged at this fixed reserve, so a long name or a long line can never
 /// shrink the row budget;
 /// `the_shell_status_and_summary_fit_their_snapshot_allowances` measures it
@@ -736,6 +745,11 @@ pub struct ProcessView {
     /// sample as the summary, and a failed or rejected scan keeps them as
     /// they are.
     disks_due: bool,
+    /// The opt-in history of the watched processes and the host summary
+    /// (PX-090), or `None` while it is off. Server-side memory only, bounded
+    /// by [`crate::history`]; its one wire presence is the inspector's
+    /// history line.
+    history: Option<History>,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1046,6 +1060,7 @@ impl ProcessView {
                 disks,
                 network,
                 disks_due: false,
+                history: None,
             },
             snapshot,
         ))
@@ -1599,7 +1614,9 @@ impl ProcessView {
         // no eviction on this path to cost one.
         if confirmed_empty && retention.is_global() {
             // Every row is kept on this path, so nothing has left: no tag is
-            // retired and no tombstone recorded (PX-020, PX-021).
+            // retired and no tombstone recorded (PX-020, PX-021). The history
+            // records a collector error for every watched process (PX-090).
+            self.record_history(None);
             return self.publish_status_only(session, source_status, snapshot, rejected, summary);
         }
         // A watched process this generation no longer holds leaves a
@@ -1640,6 +1657,10 @@ impl ProcessView {
             .tags
             .departed(&self.unfiltered_rows, &unfiltered_target);
         let held_tags = held_retag.or_else(|| (!departed.is_empty()).then(|| self.tags.clone()));
+        // The history takes this sample now that every departure it may
+        // end a history on is recorded (PX-090), whatever the commits do: it
+        // is what the server observed, not what a client holds.
+        self.record_history(Some(snapshot));
         for (key, _) in &departed {
             // A sample that never committed put this tag back; its tombstone,
             // which the live tag kept watched, is historical again. Had a
@@ -3118,6 +3139,7 @@ impl ProcessView {
             (INSPECTOR_PROCESS, target.process, &published.process),
             (INSPECTOR_DETAILS, target.details, &published.details),
             (INSPECTOR_METRICS, target.metrics, &published.metrics),
+            (INSPECTOR_HISTORY, self.history_line(), &published.history),
             (INSPECTOR_COMMAND, target.command, &published.command),
         ]
         .into_iter()
@@ -4128,6 +4150,11 @@ impl ProcessView {
             paused_at: SystemTime::now(),
         });
         self.inspector.pause();
+        // Nothing is sampled while paused: the history says so (PX-090).
+        let now = self.clock.now();
+        if let Some(history) = &mut self.history {
+            history.pause(now);
+        }
         let published = self.publish_sampling(session);
         // Frozen rows are not the latest scan: no action may be prepared or
         // confirmed on them (PX-028).
@@ -4147,6 +4174,11 @@ impl ProcessView {
         }
         self.sampling.resume();
         self.inspector.resume();
+        // Age is time: what aged out while paused goes now (PX-090).
+        let now = self.clock.now();
+        if let Some(history) = &mut self.history {
+            history.expire(now);
+        }
         let published = self.publish_sampling(session);
         // Until the resume's sample is applied the rows are still the frozen
         // ones, so actions stay on hold (PX-028, Codex review round 1).
@@ -4256,6 +4288,124 @@ impl ProcessView {
     pub fn inspector_view(&self) -> &InspectorView {
         &self.inspector_published
     }
+
+    /// Turns the process history on (PX-090) under a new recording, started
+    /// now on this view's monotonic clock, and publishes the inspector's
+    /// history line. Call it after [`Self::with_clock`]: offsets count on
+    /// the clock in force here.
+    pub fn enable_history(
+        &mut self,
+        session: &Session,
+        config: HistoryConfig,
+    ) -> Result<Refreshed, SessionError> {
+        let started_at = SystemTime::now();
+        let recording =
+            Recording::new(RecordingId::fresh(started_at), started_at, self.clock.now());
+        self.enable_history_with(session, History::new(config, recording))
+    }
+
+    /// [`Self::enable_history`] with a recording the caller made, so a test
+    /// fixes its identifier and start.
+    pub fn enable_history_with(
+        &mut self,
+        session: &Session,
+        history: History,
+    ) -> Result<Refreshed, SessionError> {
+        self.history = Some(history);
+        let plan = self.inspector_effects(&self.rows, &self.unfiltered_rows, &self.unconfirmed);
+        self.publish_controls(session, plan)
+    }
+
+    /// The process history, while it is on (PX-090).
+    pub fn history(&self) -> Option<&History> {
+        self.history.as_ref()
+    }
+
+    /// The inspector's history line for the current target (PX-090).
+    fn history_line(&self) -> String {
+        let target = self.inspector.selected_row();
+        let subject = target.map(history_subject);
+        crate::history::line(
+            self.history.as_ref(),
+            target
+                .zip(subject.as_deref())
+                .map(|(row, subject)| LineTarget {
+                    key: &row.key,
+                    subject,
+                    departed: self.last_seen.get(&row.key).map(Tombstone::departure),
+                }),
+            self.sampling.frozen().is_some(),
+        )
+    }
+
+    /// Has the history, if it is on, take this sample (PX-090): `None` for a
+    /// scan this view could not use, a collector error for everything.
+    fn record_history(&mut self, snapshot: Option<&ProcessSnapshot>) {
+        if self.history.is_none() {
+            return;
+        }
+        let watched = self.history_watched(snapshot);
+        let host = snapshot.map_or(crate::history::FAILED_HOST_READINGS, |snapshot| {
+            crate::history::host_readings(&snapshot.system)
+        });
+        let now = self.clock.now();
+        let interval = self.sampling.interval();
+        if let Some(history) = &mut self.history {
+            history.record(now, interval, host, &watched);
+        }
+    }
+
+    /// The watched processes as this sample saw them, in watch priority:
+    /// the inspector's target, then the followed process (PX-090). Each is
+    /// found in the scan by its whole key, never by PID; one the scan does
+    /// not list ended only if a scan established its exit (PX-021).
+    fn history_watched(&self, snapshot: Option<&ProcessSnapshot>) -> Vec<Watched> {
+        let mut watched: Vec<Watched> = Vec::with_capacity(2);
+        for row in [self.inspector.selected_row(), self.follow.followed()]
+            .into_iter()
+            .flatten()
+        {
+            if watched.iter().any(|entry| entry.key == row.key) {
+                continue;
+            }
+            let observation = match snapshot {
+                None => Observation::Missing(srui_sdk::metrics::GapReason::CollectorError),
+                Some(snapshot) => match snapshot
+                    .records
+                    .iter()
+                    .chain(snapshot.threads.records())
+                    .find(|record| record.key == row.key)
+                {
+                    Some(record) => Observation::Read {
+                        cpu: crate::history::cpu_reading(&record.cpu),
+                        resident: crate::history::resident_reading(&record.resident),
+                    },
+                    None => match self.last_seen.get(&row.key) {
+                        Some(tombstone) if tombstone.departure().exited() => {
+                            Observation::Left(tombstone.departure())
+                        }
+                        _ => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
+                    },
+                },
+            };
+            watched.push(Watched {
+                key: row.key.clone(),
+                subject: history_subject(row),
+                observation,
+            });
+        }
+        watched
+    }
+}
+
+/// What the history calls a row (PX-090): its PID, or its TID and PID, and
+/// its sanitized name — never its command text.
+fn history_subject(row: &Row) -> String {
+    let subject = crate::threads::thread_subject(row).unwrap_or_else(|| match &row.key.pid {
+        crate::source::Observed::Known(pid) => format!("PID {pid}"),
+        crate::source::Observed::Missing(reason) => format!("PID {}", reason.describe()),
+    });
+    format!("{subject} · {}", row.display_name.as_str())
 }
 
 /// Dispatches one `SELECTION_CHANGED` on the table to the shared view
@@ -6009,6 +6159,8 @@ impl Effect {
                     &mut inspector.details
                 } else if *node == INSPECTOR_COMMAND {
                     &mut inspector.command
+                } else if *node == INSPECTOR_HISTORY {
+                    &mut inspector.history
                 } else {
                     &mut inspector.metrics
                 };
@@ -7908,6 +8060,12 @@ mod tests {
                 ] {
                     ui.set(node, TEXT, widest.as_str())?;
                 }
+                // PX-090: the history line at its widest, cut mark included.
+                ui.set(
+                    INSPECTOR_HISTORY,
+                    TEXT,
+                    "\u{20000}".repeat(crate::history::MAX_HISTORY_LINE_BYTES / 4),
+                )?;
                 // PX-014: the command-line view at its widest.
                 let widest_command = crate::bounded(
                     &"\u{20000}".repeat(crate::command::MAX_COMMAND_TEXT_BYTES / 4 + 1),
@@ -8076,6 +8234,7 @@ mod tests {
             INSPECTOR_PROCESS,
             INSPECTOR_DETAILS,
             INSPECTOR_METRICS,
+            INSPECTOR_HISTORY,
         ]);
         let command = encoded(&[INSPECTOR_COMMAND]);
         // PX-017: the follow group, and the table's `keep_visible` hint at

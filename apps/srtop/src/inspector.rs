@@ -488,6 +488,10 @@ pub struct InspectorView {
     /// The command-line view's text (PX-014), at most
     /// [`crate::command::MAX_COMMAND_TEXT_BYTES`].
     pub command: String,
+    /// The history line as published (PX-090). Planned by the view from
+    /// its history, not here: every view this module builds leaves it at
+    /// the shell's [`crate::history::OFF_LINE`].
+    pub history: String,
 }
 
 impl InspectorView {
@@ -507,6 +511,7 @@ impl InspectorView {
                 UNCOLLECTED_COMMAND
             }
             .to_string(),
+            history: crate::history::OFF_LINE.to_string(),
             ..Self::default()
         }
     }
@@ -525,6 +530,7 @@ impl InspectorView {
             details: cut(details),
             metrics: cut(metrics),
             command: crate::bounded(&command, crate::command::MAX_COMMAND_TEXT_BYTES),
+            history: crate::history::OFF_LINE.to_string(),
         }
     }
 }

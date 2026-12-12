@@ -5374,6 +5374,111 @@ mod live {
         );
     }
 
+    /// PX-090, on the real `/proc`: a test-owned burning worker selected with
+    /// the history on is recorded at each sample — measured CPU and resident
+    /// memory, never a zero standing in for an unread value — its
+    /// secret-bearing argument never enters the history or its line, and its
+    /// exit, once it is reaped, ends the history read-only at the scan that
+    /// established it.
+    #[test]
+    fn a_live_worker_is_recorded_while_selected_and_its_exit_ends_its_history() {
+        let _one_at_a_time = one_at_a_time();
+        use srui_process_explorer::history::{HistoryConfig, ProcessSeries};
+        use srui_process_explorer::lastseen::{Departure, Exit};
+        use srui_sdk::metrics::Reading;
+        const SECRET: &str = "px090-live-SECRET";
+        // libtest reads it as a `--skip=` value, which matches no test.
+        let argument = format!("--skip=--token={SECRET}");
+        let worker = Worker::spawn_with(WORKER_BURNS, &[argument.as_str()]);
+        let pid = worker.pid();
+        let session = Session::mint();
+        let mut source = ProcFsSource::live();
+        let (mut view, _) = start_from_source(&session, &mut source).unwrap();
+        view.enable_history(
+            &session,
+            HistoryConfig::new(Duration::from_secs(60)).unwrap(),
+        )
+        .unwrap();
+        let (item, _) = row_for(&session, pid).expect("the worker is shown");
+        view.select_item(&session, b"live-history-client", Some(item))
+            .unwrap();
+        let mut command_text = None;
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(200));
+            let snapshot = source.snapshot();
+            if let Some(record) = snapshot
+                .records
+                .iter()
+                .find(|record| record.key.pid == Observed::Known(pid))
+            {
+                command_text = record.display_name.command_text().map(str::to_string);
+            }
+            view.apply(&session, LIVE_STATUS_TEXT, &snapshot).unwrap();
+        }
+        let history = view.history().expect("the history is on");
+        let entry = history
+            .processes()
+            .iter()
+            .find(|entry| entry.key().pid == Observed::Known(pid))
+            .expect("the worker's history");
+        let key = entry.key().clone();
+        assert_eq!(entry.subject(), format!("PID {pid} · srtop-worker"));
+        let cpu = entry.series(ProcessSeries::CpuShare).readings();
+        let resident = entry.series(ProcessSeries::Resident).readings();
+        assert_eq!(cpu.len(), 4, "{cpu:?}");
+        assert!(
+            cpu.iter()
+                .any(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 10.0)),
+            "a burning worker is measured busy: {cpu:?}"
+        );
+        assert!(
+            resident
+                .iter()
+                .all(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 0.0)),
+            "{resident:?}"
+        );
+        // Where the source attaches the command text, it holds the secret;
+        // the history holds neither.
+        if let Some(text) = &command_text {
+            assert!(text.contains(SECRET), "positive control: {text:?}");
+        }
+        assert!(!format!("{history:?}").contains(SECRET));
+        let recording = view.inspector_view().history.clone();
+        assert!(
+            recording.contains(&format!("PID {pid} · srtop-worker: recorded since ")),
+            "{recording}"
+        );
+        assert!(!recording.contains(SECRET));
+
+        // The worker exits and is reaped: the next scan ends its history.
+        drop(worker);
+        let snapshot = source.snapshot();
+        view.apply(&session, LIVE_STATUS_TEXT, &snapshot).unwrap();
+        let snapshot = source.snapshot();
+        view.apply(&session, LIVE_STATUS_TEXT, &snapshot).unwrap();
+        let entry = view.history().unwrap().get(&key).expect("kept read-only");
+        assert!(matches!(
+            entry.ended(),
+            Some((_, Departure::Exited(Exit::Unlisted)))
+        ));
+        assert_eq!(
+            entry.series(ProcessSeries::CpuShare).len(),
+            4,
+            "no sample after the exit"
+        );
+        let ended = view.inspector_view().history.clone();
+        assert!(
+            ended.contains("found it exited")
+                && ended.ends_with("read-only: no action applies to it"),
+            "{ended}"
+        );
+        println!(
+            "PX-090 live evidence: worker={pid} cpu={cpu:?} resident={resident:?} command_text_attached={} recording={recording:?} ended={ended:?} bytes={}",
+            command_text.is_some(),
+            view.history().unwrap().bytes()
+        );
+    }
+
     fn row_for(session: &Session, pid: u32) -> Option<(ItemId, Value)> {
         session.with_store(|store| {
             store

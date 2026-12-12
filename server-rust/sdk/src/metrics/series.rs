@@ -880,6 +880,10 @@ impl MetricsTxn<'_> {
     /// (`last_success_ms`, a sample or a `warming_up` baseline, recorded or suppressed): the
     /// deadline counts from the later of it and the newest successful item held (PX-073-G01).
     /// A suppressed repeated baseline therefore refreshes the deadline as an appended one does.
+    /// A held failure never stands in for a success here, even when it is all the window holds:
+    /// a writer that tracks its own last success (every success it wrote is at or before it)
+    /// gets exactly the deadline `last_success_ms + 3 × interval_ms`, and the gap is written at
+    /// any `now_offset_ms` at or after it that follows the newest held item.
     pub fn mark_stale_if_due_after(
         &mut self,
         graph: &SeriesGraph,
@@ -910,6 +914,10 @@ impl MetricsTxn<'_> {
         ) {
             return Ok(false);
         }
+        // Only an item that is a success competes with the writer's own last success. The oldest
+        // held item stands in only when neither exists: after a pause longer than the window and
+        // failed reads, the window may hold nothing but a failure, whose offset is no success and
+        // must not move the writer's deadline (Codex review of PR #139).
         let held_success = held
             .iter()
             .rev()
@@ -919,9 +927,13 @@ impl MetricsTxn<'_> {
                     Some(Reading::Sample(_) | Reading::Gap(GapReason::WarmingUp))
                 )
             })
-            .unwrap_or(&held[0])
-            .0;
-        let last_success = last_success_ms.map_or(held_success, |ms| ms.max(held_success));
+            .map(|(offset, _)| *offset);
+        let last_success = match (last_success_ms, held_success) {
+            (Some(writer), Some(held)) => writer.max(held),
+            (Some(writer), None) => writer,
+            (None, Some(held)) => held,
+            (None, None) => held[0].0,
+        };
         let deadline = last_success.saturating_add(descriptor.interval_ms * STALE_AFTER_INTERVALS);
         if now_offset_ms < deadline || now_offset_ms <= *last_offset {
             return Ok(false);

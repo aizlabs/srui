@@ -1054,6 +1054,81 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
     );
 }
 
+/// Codex review of PR #139: a pause longer than the 15-minute window, then a
+/// resume into collector errors. The window then holds nothing but the
+/// failure, and the stale gap is still due where it is after a short pause:
+/// three intervals after the last successful read, so right after the
+/// first failure. It is written there by the timer, once per outage, on the
+/// host panels and on the drill-down.
+#[test]
+fn a_pause_past_the_window_then_errors_is_stale_once_at_its_deadline() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.at(2500);
+    h.view.pause_view(&h.session).unwrap();
+    let resumed = 1000 * SECOND;
+    h.at(resumed);
+    h.view.resume_view(&h.session).unwrap();
+    h.source.steps = vec![unreadable_root(); 8];
+    h.source.next = 0;
+    let first = resumed + SECOND;
+    h.refresh_at(first);
+    let cpu = h.series(Panel::Cpu.ids().graph);
+    assert_eq!(
+        cpu[0].1,
+        vec![(first, gap(GapReason::CollectorError))],
+        "the window holds only the failure"
+    );
+    // Due right after the failure: the last success was at 2 s.
+    assert_eq!(h.view.dashboard_stale_due(), Some(Duration::from_millis(1)));
+    h.at(first + 500);
+    h.view.dashboard_timer_fired(&h.session);
+    let stale = (first + 1, gap(GapReason::Stale));
+    assert_eq!(h.series(Panel::Cpu.ids().graph)[0].1.last(), Some(&stale));
+    // The drill-down too: the history kept the pause at its window's edge,
+    // the timer's gap evicts it, and its last success (2 s) sets the deadline.
+    let outage = vec![(first, gap(GapReason::CollectorError)), stale];
+    for (label, items) in h.series(DRILL_GRAPH) {
+        assert_eq!(items, outage, "{label}");
+    }
+    assert!(h
+        .description(Panel::Cpu.ids().graph)
+        .contains("CPU busy stale"));
+    // Repeated errors: never stale again in this outage, and nothing due.
+    for n in 2..=6 {
+        h.refresh_at(resumed + n * SECOND);
+        h.at(resumed + n * SECOND + 500);
+        h.view.dashboard_timer_fired(&h.session);
+    }
+    let cpu = &h.series(Panel::Cpu.ids().graph)[0].1;
+    assert_eq!(
+        cpu.iter()
+            .filter(|(_, reading)| *reading == gap(GapReason::Stale))
+            .count(),
+        1,
+        "stale once per outage: {cpu:?}"
+    );
+    assert_eq!(cpu.first(), Some(&(first, gap(GapReason::CollectorError))));
+    assert_eq!(cpu.get(1), Some(&stale));
+    for (label, items) in h.series(DRILL_GRAPH) {
+        assert_eq!(
+            items
+                .iter()
+                .filter(|(_, reading)| *reading == gap(GapReason::Stale))
+                .count(),
+            1,
+            "{label}: stale once per outage: {items:?}"
+        );
+    }
+    assert_eq!(
+        h.view.dashboard_stale_due(),
+        None,
+        "nothing due in this outage"
+    );
+}
+
 /// Codex review of PR #139: through the real refresh loop, a scan that
 /// stalls for several of the timer's one-second rechecks before the stale
 /// deadline still gets its `stale` gap at the deadline, while the scan is

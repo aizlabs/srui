@@ -1861,6 +1861,12 @@ fn mark_due_stale(
         return Ok(false);
     }
     let marked = m.mark_stale_if_due_after(graph, tracked.id, deadline, tracked.last_success)?;
+    // The SDK's deadline is this one by construction: `last_success` is at
+    // or after every success held (the writer wrote them all), the interval
+    // is the descriptor's (`retime` updates both), and `last` is the newest
+    // held item, so the SDK counts from the same success and accepts this
+    // offset (Codex review of PR #139). A refusal here is a divergence.
+    debug_assert!(marked, "the SDK refused a due stale gap at {deadline}");
     if marked {
         tracked.wrote(deadline, Reading::Gap(GapReason::Stale));
     }

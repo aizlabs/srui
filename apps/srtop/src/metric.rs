@@ -700,17 +700,22 @@ pub const NET_KIND: MetricDefinition = MetricDefinition {
     id: "net.kind",
     label: "Kind",
     unit: "text",
-    source: "Linux /sys/class/net/<name>: flags (IFF_LOOPBACK), the device link and its \
-             subsystem (bus), lower_* links, iflink, master, uevent (IFINDEX, DEVTYPE) and \
-             tun_flags",
+    source: "Linux /sys/class/net/<name>: flags (IFF_LOOPBACK), type, the device link, its \
+             subsystem (bus) and physfn, lower_* links, iflink, phys_port_name, \
+             phys_switch_id, master, uevent (IFINDEX, DEVTYPE) and tun_flags; the parent \
+             device's net directory",
     interpretation: "Loopback; hardware (a device link) with nothing beneath it; hardware \
-                     carried by another interface (iflink names another index); stacked (any \
-                     lower_* link: a bond, team, bridge with ports, VLAN, macvlan, ipvlan, \
-                     VXLAN bound to a device), with the interfaces beneath it; or virtual (no \
-                     device link and nothing beneath: a veth, tun or tap, WireGuard, a tunnel, \
-                     a dummy, an empty bridge or bond); and the bond or bridge it is enslaved \
-                     to. Read from sysfs and never guessed from the name; an entry that \
-                     cannot be read is unknown.",
+                     carried by another interface (iflink names another index); a switchdev \
+                     representor (a devlink PCI function port name, pfN, pfNvfM or pfNsfM, \
+                     with a phys_switch_id); a wireless monitor (type 801-803); an SR-IOV \
+                     virtual function (physfn) or auxiliary sub-function, and the added \
+                     interface of its parent device where one is read; stacked (any lower_* \
+                     link: a bond, team, bridge with ports, VLAN, macvlan, ipvlan, VXLAN bound \
+                     to a device), with the interfaces beneath it; or virtual (no device link \
+                     and nothing beneath: a veth, tun or tap, WireGuard, a tunnel, a dummy, an \
+                     empty bridge or bond); and the bond or bridge it is enslaved to. Read \
+                     from sysfs and never guessed from the name; an entry that cannot be read \
+                     is unknown.",
 };
 
 /// Whether a network interface is in the host total (PX-056).
@@ -724,8 +729,14 @@ pub const NET_COUNTED: MetricDefinition = MetricDefinition {
                      or bridge's hardware members included. Not added, with the reason, for \
                      loopback (its traffic never leaves the host), a stacked interface \
                      (counted on the interfaces beneath it), a virtual one (no hardware \
-                     behind it) and hardware carried by another interface; unknown where its \
-                     sysfs entry could not be read.",
+                     behind it), hardware carried by another interface, a switchdev \
+                     representor (its function's traffic is counted at the uplink port) and a \
+                     wireless monitor (copies of its radio's frames). An SR-IOV virtual \
+                     function or sub-function read beside an added interface of its parent \
+                     device is not summed and leaves no host total, since whether the \
+                     parent's counters include its traffic depends on the driver; one with no \
+                     such parent here is added. Unknown where its sysfs entry could not be \
+                     read.",
 };
 
 /// Bytes received per second (PX-056).

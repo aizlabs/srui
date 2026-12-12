@@ -1695,6 +1695,7 @@ impl ProcFsSource {
             })
             .collect();
         refuse_duplicate_indices(&mut topologies);
+        resolve_functions(&parsed.interfaces, &mut topologies);
         let sysfs = match &self.net_root {
             // Interfaces past the read bound are in sysfs too: only a
             // complete read can be compared with it.
@@ -2595,8 +2596,10 @@ fn link_name(path: &Path) -> Option<String> {
 /// cannot be read makes the kind unknown, naming it, never a guess. What
 /// only describes the interface (`DEVTYPE`, `tun_flags`, the bus, `master`)
 /// is shown where readable. Nothing is written; per interface this is one
-/// `stat`, one directory listing, three small reads and, where present, a
-/// few link reads.
+/// `stat`, one directory listing, four small reads (`uevent`, `iflink`,
+/// `flags`, `type`) and, for hardware, a `phys_port_name` read and a
+/// `device/physfn` `stat` (verification round 1), plus a few link reads
+/// where present.
 fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGap> {
     let entry = root.join(name);
     let instance = match std::fs::metadata(&entry) {
@@ -2635,6 +2638,9 @@ fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGa
         .map_err(|_| InterfaceGap::Unusable("iflink"))?;
     let flags =
         parse_hex_flags(&net_attribute(&entry, "flags")?).ok_or(InterfaceGap::Unusable("flags"))?;
+    let link_type = net_attribute(&entry, "type")?
+        .parse::<u32>()
+        .map_err(|_| InterfaceGap::Unusable("type"))?;
     // One listing gives the device link, the lower links, master and
     // tun_flags, from the directory entries alone.
     let listing = std::fs::read_dir(&entry).map_err(|error| InterfaceGap::Unread {
@@ -2675,12 +2681,24 @@ fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGa
         NetKind::Loopback
     } else if stacked {
         NetKind::Stacked { devtype }
+    } else if ARPHRD_WIRELESS_MONITOR.contains(&link_type) {
+        NetKind::Monitor
     } else if device {
         let bus = link_name(&entry.join("device").join("subsystem"));
-        if iflink == ifindex {
-            NetKind::Hardware { bus }
-        } else {
+        if let Some(port) = switchdev_representor(&entry)? {
+            NetKind::Representor { port }
+        } else if iflink != ifindex {
             NetKind::Carried { bus, by: iflink }
+        } else {
+            match parent_function(&entry, bus.as_deref())? {
+                Some((sr_iov, parents)) => NetKind::Function {
+                    bus,
+                    sr_iov,
+                    parents,
+                    of: None,
+                },
+                None => NetKind::Hardware { bus },
+            }
         }
     } else {
         let tun_kind = tun
@@ -2709,6 +2727,198 @@ fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGa
         lower_omitted,
         master: master.then(|| link_name(&entry.join("master"))).flatten(),
     })
+}
+
+/// `ARPHRD_IEEE80211`, `ARPHRD_IEEE80211_PRISM` and
+/// `ARPHRD_IEEE80211_RADIOTAP` (include/uapi/linux/if_arp.h): the link
+/// types of a wireless monitor interface (verification round 1, F2).
+const ARPHRD_WIRELESS_MONITOR: [u32; 3] = [801, 802, 803];
+
+/// The most entries of a parent device's `net/` directory examined
+/// (verification round 1, F1): its own interface and its representors.
+const MAX_PARENT_NET_ENTRIES: usize = 4096;
+
+/// Whether a sysfs read failed because the driver does not implement the
+/// attribute (`EOPNOTSUPP`, as `phys_port_name` and `phys_switch_id` read
+/// on most interfaces).
+fn unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(95)
+}
+
+/// An attribute that may be absent or unsupported (`None`), read strictly
+/// otherwise.
+fn optional_net_attribute(
+    entry: &Path,
+    attribute: &'static str,
+) -> Result<Option<String>, InterfaceGap> {
+    match sysfs_attribute(&entry.join(attribute)) {
+        Ok(text) => Ok(text.filter(|text| !text.is_empty())),
+        Err(error) if unsupported(&error) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(InterfaceGap::Unusable(attribute))
+        }
+        Err(error) => Err(InterfaceGap::Unread {
+            attribute,
+            reason: reason_for(&error),
+        }),
+    }
+}
+
+/// Whether `name` is a devlink PCI function port name, as the kernel
+/// generates it for a switchdev representor (`__devlink_port_phys_port_name_get`,
+/// net/devlink/port.c): an optional controller `c<n>`, then `pf<n>`, then
+/// optionally `vf<n>` or `sf<n>`. A physical port's name (`p<n>`, `p<n>s<m>`)
+/// is not one.
+fn is_function_port_name(name: &str) -> bool {
+    let digits = |text: &str| -> usize { text.bytes().take_while(u8::is_ascii_digit).count() };
+    let mut rest = name;
+    if let Some(after) = rest.strip_prefix('c') {
+        let count = digits(after);
+        if count == 0 {
+            return false;
+        }
+        rest = &after[count..];
+    }
+    let Some(after) = rest.strip_prefix("pf") else {
+        return false;
+    };
+    let count = digits(after);
+    if count == 0 {
+        return false;
+    }
+    rest = &after[count..];
+    if rest.is_empty() {
+        return true;
+    }
+    match rest.strip_prefix("vf").or_else(|| rest.strip_prefix("sf")) {
+        Some(after) => !after.is_empty() && digits(after) == after.len(),
+        None => false,
+    }
+}
+
+/// The port a switchdev representor represents (verification round 1,
+/// F1): its `phys_port_name` where that is a PCI function port name and
+/// the interface states a `phys_switch_id`. A function port name with no
+/// switch identifier is no layout the kernel writes, and the kind is
+/// unknown rather than guessed.
+fn switchdev_representor(entry: &Path) -> Result<Option<String>, InterfaceGap> {
+    let Some(port) = optional_net_attribute(entry, "phys_port_name")? else {
+        return Ok(None);
+    };
+    if !is_function_port_name(&port) {
+        return Ok(None);
+    }
+    match optional_net_attribute(entry, "phys_switch_id")? {
+        Some(_) => Ok(Some(port)),
+        None => Err(InterfaceGap::Missing(
+            "phys_switch_id beside a representor's phys_port_name",
+        )),
+    }
+}
+
+/// Whether the hardware behind `entry` is a function of another device
+/// (verification round 1, F1): an SR-IOV virtual function (its `device`
+/// has a `physfn` link to its physical function) or an auxiliary-bus
+/// sub-function (its `device` sits inside its parent device). Returns
+/// whether it is SR-IOV and the interfaces the parent device's `net/`
+/// directory names, which [`resolve_functions`] compares with the read.
+fn parent_function(
+    entry: &Path,
+    bus: Option<&str>,
+) -> Result<Option<(bool, Vec<String>)>, InterfaceGap> {
+    // Paths are followed by the kernel, links first: `device/physfn` is the
+    // physical function's directory, and `device/..` the directory an
+    // auxiliary device sits in. Nothing is resolved or written here.
+    let device = entry.join("device");
+    let (sr_iov, parent) = match std::fs::metadata(device.join("physfn")) {
+        Ok(_) => (true, device.join("physfn")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if bus != Some("auxiliary") {
+                return Ok(None);
+            }
+            (false, device.join(".."))
+        }
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "device/physfn",
+                reason: reason_for(&error),
+            })
+        }
+    };
+    let mut parents = Vec::new();
+    match std::fs::read_dir(parent.join("net")) {
+        Ok(listing) => {
+            for (count, item) in listing.enumerate() {
+                if count == MAX_PARENT_NET_ENTRIES {
+                    return Err(InterfaceGap::Unusable("parent device's net directory"));
+                }
+                let item = item.map_err(|error| InterfaceGap::Unread {
+                    attribute: "parent device's net directory",
+                    reason: reason_for(&error),
+                })?;
+                parents.push(item.file_name().to_string_lossy().into_owned());
+            }
+        }
+        // A parent with no interface (bound to another driver, or its
+        // interface in another namespace): nothing here counts this one.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "parent device's net directory",
+                reason: reason_for(&error),
+            })
+        }
+    }
+    parents.sort();
+    Ok(Some((sr_iov, parents)))
+}
+
+/// Names, for each function read, the first interface of its parent device
+/// that this read adds as hardware (verification round 1, F1). Its
+/// counters may already include the function's traffic (an mlx5 uplink in
+/// switchdev mode counts its port, so every VF's traffic to the wire; a
+/// legacy-mode PF counts its own vport only): which, sysfs does not say, so
+/// the total names both instead of guessing.
+fn resolve_functions(
+    interfaces: &[NetCounters],
+    topologies: &mut [Result<NetTopology, InterfaceGap>],
+) {
+    let hardware: std::collections::HashSet<&str> = interfaces
+        .iter()
+        .zip(topologies.iter())
+        .filter(|(_, topology)| {
+            matches!(
+                topology,
+                Ok(NetTopology {
+                    kind: NetKind::Hardware { .. },
+                    ..
+                })
+            )
+        })
+        .map(|(counters, _)| counters.name.as_str())
+        .collect();
+    let mut found: Vec<Option<String>> = Vec::with_capacity(topologies.len());
+    for topology in topologies.iter() {
+        found.push(match topology {
+            Ok(NetTopology {
+                kind: NetKind::Function { parents, .. },
+                ..
+            }) => parents
+                .iter()
+                .find(|parent| hardware.contains(parent.as_str()))
+                .cloned(),
+            _ => None,
+        });
+    }
+    for (topology, parent) in topologies.iter_mut().zip(found) {
+        if let Ok(NetTopology {
+            kind: NetKind::Function { of, .. },
+            ..
+        }) = topology
+        {
+            *of = parent;
+        }
+    }
 }
 
 /// Makes unknown every interface whose index another interface of the same

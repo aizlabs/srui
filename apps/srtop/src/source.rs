@@ -708,6 +708,32 @@ pub enum NetKind {
     /// with nothing enslaved. `devtype` is the kernel's `DEVTYPE`, or `tun`
     /// or `tap` from `tun_flags`, where either is set.
     Virtual { devtype: Option<String> },
+    /// A switchdev port representor (verification round 1, F1): hardware
+    /// whose `phys_port_name` is a devlink PCI function port name the
+    /// kernel generates (`pfN`, `pfNvfM`, `pfNsfM`, with an optional
+    /// controller `cK` prefix) and which states a `phys_switch_id`. Its
+    /// counters are the represented function's traffic (mlx5
+    /// `mlx5e_rep_get_stats`), which the uplink port, or the function's own
+    /// interface, counts too.
+    Representor { port: String },
+    /// A wireless monitor interface (verification round 1, F2): `type`
+    /// 801-803 (`ARPHRD_IEEE80211`, `_PRISM`, `_RADIOTAP`). It receives
+    /// copies of frames its radio carries for its other interfaces.
+    Monitor,
+    /// Hardware that is a function of another device (verification round 1,
+    /// F1): an SR-IOV virtual function (its `device` has a `physfn` link) or
+    /// an auxiliary-bus sub-function (its `device` is on the `auxiliary`
+    /// bus), whose parent device's `net/` directory names `parents`. `of`
+    /// is the first of them read in this sample as added hardware: then
+    /// whether that interface's counters already include this one's traffic
+    /// depends on the driver and its switch mode, and the total is not
+    /// stated. With no such parent it is added like other hardware.
+    Function {
+        bus: Option<String>,
+        sr_iov: bool,
+        parents: Vec<String>,
+        of: Option<String>,
+    },
 }
 
 /// A network interface's identity and place in the stacking (PX-056), from

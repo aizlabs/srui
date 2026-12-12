@@ -79,6 +79,16 @@ struct Spec {
     lower: Vec<&'static str>,
     master: Option<&'static str>,
     tun_flags: Option<u32>,
+    /// The link type (`type`, an `ARPHRD_*`): 1, Ethernet, unless set.
+    link_type: u32,
+    /// The hardware's device directory under `devices/pci0000:00`, where
+    /// several interfaces share one (a PF, its uplink and representors).
+    device: Option<&'static str>,
+    /// For an SR-IOV virtual function, its physical function's device
+    /// directory (`device/physfn`).
+    physfn: Option<&'static str>,
+    /// Further attributes (`phys_port_name`, `phys_switch_id`).
+    attributes: Vec<(&'static str, &'static str)>,
 }
 
 impl Spec {
@@ -93,7 +103,23 @@ impl Spec {
             lower: Vec::new(),
             master: None,
             tun_flags: None,
+            link_type: 1,
+            device: None,
+            physfn: None,
+            attributes: Vec::new(),
         }
+    }
+    /// Hardware on `bus` in the shared device directory `device`.
+    fn on(name: &str, ifindex: u32, bus: &'static str, device: &'static str) -> Self {
+        Self {
+            bus: Some(bus),
+            device: Some(device),
+            ..Self::new(name, ifindex)
+        }
+    }
+    fn attribute(mut self, attribute: &'static str, value: &'static str) -> Self {
+        self.attributes.push((attribute, value));
+        self
     }
     fn hardware(name: &str, ifindex: u32, bus: &'static str) -> Self {
         Self {
@@ -201,8 +227,16 @@ impl Host {
     /// The interface's directory under `devices/`, relative to it.
     fn path(spec: &Spec) -> String {
         match spec.bus {
-            Some(_) => format!("pci0000:00/nic{}/net/{}", spec.ifindex, spec.name),
+            Some(_) => format!("{}/net/{}", Self::device_path(spec), spec.name),
             None => format!("virtual/net/{}", spec.name),
+        }
+    }
+
+    /// The hardware's device directory, relative to `devices/`.
+    fn device_path(spec: &Spec) -> String {
+        match spec.device {
+            Some(device) => format!("pci0000:00/{device}"),
+            None => format!("pci0000:00/nic{}", spec.ifindex),
         }
     }
 
@@ -222,18 +256,29 @@ impl Host {
         fs::write(directory.join("ifindex"), format!("{}\n", spec.ifindex)).unwrap();
         fs::write(directory.join("iflink"), format!("{}\n", spec.iflink)).unwrap();
         fs::write(directory.join("flags"), format!("0x{:x}\n", spec.flags)).unwrap();
-        fs::write(directory.join("type"), "1\n").unwrap();
+        fs::write(directory.join("type"), format!("{}\n", spec.link_type)).unwrap();
+        for (attribute, value) in &spec.attributes {
+            fs::write(directory.join(attribute), format!("{value}\n")).unwrap();
+        }
         if let Some(bus) = spec.bus {
-            let device = self
-                .root
-                .join(format!("sys/devices/pci0000:00/nic{}", spec.ifindex));
+            let device = self.root.join("sys/devices").join(Self::device_path(spec));
+            fs::create_dir_all(self.root.join("sys/bus").join(bus)).unwrap();
             let _ = fs::remove_file(device.join("subsystem"));
-            symlink(format!("../../../bus/{bus}"), device.join("subsystem")).unwrap();
             symlink(
-                "../../../nic".to_string() + &spec.ifindex.to_string(),
-                directory.join("device"),
+                self.root.join("sys/bus").join(bus),
+                device.join("subsystem"),
             )
             .unwrap();
+            // `<device>/net/<name>/device` leads two levels up, to the device.
+            symlink("../..", directory.join("device")).unwrap();
+            if let Some(physfn) = spec.physfn {
+                let _ = fs::remove_file(device.join("physfn"));
+                symlink(
+                    self.root.join("sys/devices/pci0000:00").join(physfn),
+                    device.join("physfn"),
+                )
+                .unwrap();
+            }
         }
         for lower in &spec.lower {
             symlink(
@@ -735,6 +780,272 @@ fn a_namespace_with_no_hardware_says_so_and_never_reads_zero() {
     assert_eq!(eth0[3], "2.9 KiB/s");
     assert_eq!(eth0[5], "2.0 packets/s");
     assert_eq!(eth0[10], "index 11 · link 126");
+}
+
+/// The PF device of the mlx5 switchdev layout below: its uplink and its
+/// representors share it (`SET_NETDEV_DEV(netdev, mdev->device)`, v6.10
+/// en_rep.c), and its `net/` directory names them all.
+const PF: &str = "0000:08:00.0";
+
+/// An mlx5 NIC in switchdev mode (verification round 1, F1), shaped from
+/// Linux v6.10 `drivers/net/ethernet/mellanox/mlx5/core/en_rep.c` and
+/// `en_main.c` and the devlink port names of `net/devlink/port.c`. The
+/// names are deliberately ordinary (`eth0`..`eth4`): only sysfs decides.
+///
+/// * `eth0`, the uplink representor: `phys_port_name` `p0`, a
+///   `phys_switch_id`; its counters are the physical port's (802.3), so
+///   every function's traffic to the wire;
+/// * `eth1`, the representor of VF 0 (`pf0vf0`) and `eth2`, that of SF 88
+///   (`pf0sf88`): the same device and switch, their counters the
+///   functions' vport traffic;
+/// * with `functions`, the VF's own interface `eth3` (device `0000:08:00.2`,
+///   whose `physfn` is the PF) and the SF's own interface `eth4` (an
+///   auxiliary device inside the PF's directory).
+fn switchdev(functions: bool) -> Host {
+    let mut host = Host::new();
+    host.add(Spec {
+        flags: 0x9,
+        ..Spec::new("lo", 1)
+    })
+    .add(
+        Spec::on("eth0", 2, "pci", PF)
+            .attribute("phys_port_name", "p0")
+            .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+    )
+    .add(
+        Spec::on("eth1", 3, "pci", PF)
+            .attribute("phys_port_name", "pf0vf0")
+            .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+    )
+    .add(
+        Spec::on("eth2", 4, "pci", PF)
+            .attribute("phys_port_name", "pf0sf88")
+            .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+    );
+    if functions {
+        host.add(Spec {
+            physfn: Some(PF),
+            ..Spec::on("eth3", 5, "pci", "0000:08:00.2")
+        })
+        .add(Spec::on(
+            "eth4",
+            6,
+            "auxiliary",
+            "0000:08:00.0/mlx5_core.sf.2",
+        ));
+    }
+    host.publish();
+    host
+}
+
+/// F1: switchdev representors are listed and never added, so a VF's traffic
+/// to the wire is counted once, on the uplink port. A VF's or SF's own
+/// interface beside an added interface of its parent device is a layout
+/// whose accounting sysfs does not state (an mlx5 uplink in switchdev mode
+/// counts the port, a legacy-mode PF its own vport): the total names both
+/// and sums neither. A VF alone in a namespace (a container's) is added.
+#[test]
+fn switchdev_representors_and_virtual_functions_are_never_counted_twice() {
+    let clock = Arc::new(ManualClock::default());
+    // Representors only (the VF and SF are given to a VM): the uplink alone.
+    let mut host = switchdev(false);
+    let mut source = host.source(&clock);
+    source.snapshot();
+    // VF 0 sends 1 MiB to the wire: its representor receives it, the uplink
+    // sends it.
+    let mib = 1 << 20;
+    host.set(
+        "eth1",
+        Counts {
+            rx_bytes: mib,
+            rx_packets: 1000,
+            ..counts(1)
+        },
+    );
+    host.set(
+        "eth0",
+        Counts {
+            tx_bytes: mib,
+            tx_packets: 1000,
+            ..counts(1)
+        },
+    );
+    clock.advance(Duration::from_secs(1));
+    let read = source.snapshot().system;
+    let read = activity(&read);
+    let kind = |name: &str| netio::kind_text(&find(read, name).topology);
+    assert_eq!(kind("eth0"), "hardware (pci bus)");
+    assert_eq!(kind("eth1"), "switchdev representor of port pf0vf0");
+    assert_eq!(kind("eth2"), "switchdev representor of port pf0sf88");
+    assert_eq!(
+        netio::counted_text(&netio::counted(&find(read, "eth1").topology)),
+        "Not added (switchdev representor: counted at the uplink port)"
+    );
+    match netio::total(read) {
+        Total::Measured { interfaces, sum } => {
+            assert_eq!(interfaces, ["eth0"]);
+            assert_eq!(
+                sum.rx_bytes + sum.tx_bytes,
+                mib - 1000,
+                "once, on the uplink"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let lines = netio::describe(&Ok(read.clone()), 0);
+    assert_eq!(
+        lines.devices.text,
+        "Interfaces: 4 read · 1 added to the host total · 3 listed and not added (1 \
+         loopback, 0 stacked, 0 virtual, 2 switchdev representors)"
+    );
+    drop(host);
+
+    // The VF's and the SF's own interfaces in the same namespace: unclear,
+    // so no total, naming the interfaces; never 2 or 3 MiB for 1.
+    let host = switchdev(true);
+    let figure = host.source(&clock).snapshot().system.network;
+    let read = activity_of(&figure);
+    let kind = |name: &str| netio::kind_text(&find(read, name).topology);
+    assert_eq!(
+        kind("eth3"),
+        "hardware (pci bus), SR-IOV virtual function of eth0"
+    );
+    assert_eq!(
+        kind("eth4"),
+        "hardware (auxiliary bus), sub-function of eth0"
+    );
+    assert_eq!(
+        netio::counted_text(&netio::counted(&find(read, "eth3").topology)),
+        "Not summed (eth0 may count it)"
+    );
+    let lines = netio::describe(&figure, 0);
+    assert_eq!(
+        lines.total.text,
+        "Host network total: Unavailable (eth3 is an SR-IOV virtual function of eth0, whose \
+         counters may already include its traffic (that depends on the driver and its switch \
+         mode), so neither is summed; nor 1 other such function)"
+    );
+    assert_eq!(lines.total.role, TextRole::Warning);
+    assert_eq!(
+        lines.devices.text,
+        "Interfaces: 6 read · 1 with hardware behind it, not summed while the host total is \
+         unavailable · 3 listed and not added (1 loopback, 0 stacked, 0 virtual, 2 switchdev \
+         representors) · 2 functions of an added interface's device, whose counters may \
+         include their traffic"
+    );
+    assert_eq!(lines.devices.role, TextRole::Warning);
+
+    // A VF given to a container: its PF's interfaces are in another
+    // namespace, so its parent device lists none here, and it is added.
+    let mut host = Host::new();
+    host.add(Spec {
+        flags: 0x9,
+        ..Spec::new("lo", 1)
+    })
+    .add(Spec {
+        physfn: Some(PF),
+        ..Spec::on("eth0", 5, "pci", "0000:08:00.2")
+    });
+    fs::create_dir_all(host.root.join("sys/devices/pci0000:00").join(PF)).unwrap();
+    host.publish();
+    let mut source = host.source(&clock);
+    source.snapshot();
+    host.step(2, 1);
+    clock.advance(Duration::from_secs(1));
+    let read = source.snapshot().system;
+    let read = activity(&read);
+    assert_eq!(
+        netio::kind_text(&find(read, "eth0").topology),
+        "hardware (pci bus), SR-IOV virtual function"
+    );
+    assert!(
+        matches!(netio::total(read), Total::Measured { interfaces, .. } if interfaces == ["eth0"])
+    );
+
+    // A function port name with no switch identifier is no layout the kernel
+    // writes: unknown, naming the attribute, and no total.
+    let mut host = Host::new();
+    host.add(Spec::on("eth0", 2, "pci", PF).attribute("phys_port_name", "pf0vf1"));
+    host.publish();
+    let figure = host.source(&clock).snapshot().system.network;
+    assert_eq!(
+        netio::kind_text(&find(activity_of(&figure), "eth0").topology),
+        "Unavailable: its sysfs entry has no phys_switch_id beside a representor's \
+         phys_port_name"
+    );
+    assert!(netio::describe(&figure, 0)
+        .total
+        .text
+        .starts_with("Host network total: Unavailable (the kind of eth0 is not known"));
+    // Physical port names are not representors: `p0`, a split `p1s0`, and
+    // names a driver writes itself.
+    for (port, kind) in [
+        ("p0", "hardware (pci bus)"),
+        ("p1s0", "hardware (pci bus)"),
+        ("pf", "hardware (pci bus)"),
+        ("pf0vf", "hardware (pci bus)"),
+        ("pf0x1", "hardware (pci bus)"),
+        ("c1pf0vf3", "switchdev representor of port c1pf0vf3"),
+        ("pf2", "switchdev representor of port pf2"),
+    ] {
+        let mut host = Host::new();
+        host.add(
+            Spec::on("eth0", 2, "pci", PF)
+                .attribute("phys_port_name", port)
+                .attribute("phys_switch_id", "00aa"),
+        );
+        host.publish();
+        let figure = host.source(&clock).snapshot().system.network;
+        assert_eq!(
+            netio::kind_text(&find(activity_of(&figure), "eth0").topology),
+            kind,
+            "{port}"
+        );
+    }
+}
+
+/// F2: a wireless monitor interface (`type` 803, radiotap) on the same radio
+/// as `wlan0` receives copies of the frames `wlan0` carries: listed, not
+/// added, so they are counted once.
+#[test]
+fn a_wireless_monitor_interface_is_listed_and_not_added() {
+    let mut host = Host::new();
+    host.add(Spec::on("wlan0", 2, "pci", "0000:04:00.0").devtype("wlan"))
+        .add(Spec {
+            link_type: 803,
+            ..Spec::on("mon0", 3, "pci", "0000:04:00.0").devtype("wlan")
+        })
+        .add(Spec {
+            link_type: 801,
+            ..Spec::on("wifi1", 4, "pci", "0000:05:00.0")
+        });
+    host.publish();
+    let clock = Arc::new(ManualClock::default());
+    let mut source = host.source(&clock);
+    source.snapshot();
+    host.step(5, 1);
+    clock.advance(Duration::from_secs(1));
+    let read = source.snapshot().system;
+    let read = activity(&read);
+    assert_eq!(
+        netio::kind_text(&find(read, "mon0").topology),
+        "wireless monitor"
+    );
+    assert_eq!(
+        netio::kind_text(&find(read, "wifi1").topology),
+        "wireless monitor"
+    );
+    assert_eq!(
+        netio::counted_text(&netio::counted(&find(read, "mon0").topology)),
+        "Not added (wireless monitor: copies of its radio's frames)"
+    );
+    match netio::total(read) {
+        Total::Measured { interfaces, sum } => {
+            assert_eq!(interfaces, ["wlan0"]);
+            assert_eq!(sum.rx_bytes, 1500 * 4);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Bytes and packets are separate counters, separate cells and separate
@@ -1592,14 +1903,53 @@ mod live {
                 .trim()
                 .to_string()
         };
+        // Unsupported attributes (EOPNOTSUPP) read as absent.
+        let optional = |attribute: &str| {
+            fs::read_to_string(entry.join(attribute))
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        let port = optional("phys_port_name").unwrap_or_default();
+        // A devlink PCI function port name: [c<n>]pf<n>[(vf|sf)<n>].
+        let representor = {
+            let number = |text: &str| {
+                text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len()
+            };
+            let mut rest = port.as_str();
+            if rest.starts_with('c') && number(&rest[1..]) > 0 {
+                rest = &rest[1 + number(&rest[1..])..];
+            }
+            match rest.strip_prefix("pf") {
+                Some(after) if number(after) > 0 => {
+                    let tail = &after[number(after)..];
+                    tail.is_empty()
+                        || ["vf", "sf"].iter().any(|kind| {
+                            tail.strip_prefix(kind)
+                                .is_some_and(|n| !n.is_empty() && number(n) == n.len())
+                        })
+                }
+                _ => false,
+            }
+        };
+        let function = fs::symlink_metadata(entry.join("device/physfn")).is_ok()
+            || fs::read_link(entry.join("device/subsystem"))
+                .map(|bus| bus.ends_with("auxiliary"))
+                .unwrap_or(false);
         if flags & 0x8 != 0 {
             "loopback"
         } else if lower {
             "stacked"
-        } else if device && read("iflink") == read("ifindex") {
-            "hardware"
-        } else if device {
+        } else if ["801", "802", "803"].contains(&read("type").as_str()) {
+            "monitor"
+        } else if device && representor && optional("phys_switch_id").is_some() {
+            "representor"
+        } else if device && read("iflink") != read("ifindex") {
             "carried"
+        } else if device && function {
+            "function"
+        } else if device {
+            "hardware"
         } else {
             "virtual"
         }
@@ -1612,6 +1962,9 @@ mod live {
             NetKind::Hardware { .. } => "hardware",
             NetKind::Carried { .. } => "carried",
             NetKind::Virtual { .. } => "virtual",
+            NetKind::Representor { .. } => "representor",
+            NetKind::Monitor => "monitor",
+            NetKind::Function { .. } => "function",
         }
     }
 
@@ -1629,15 +1982,47 @@ mod live {
     #[test]
     fn a_bounded_loopback_transfer_moves_the_live_counters() {
         let _guard = one_at_a_time();
-        let kernel = fs::read_to_string("/proc/net/dev").expect("a Linux host has /proc/net/dev");
+        // Every interface the kernel lists is read. Interfaces may come and
+        // go in a busy namespace (containers starting beside this test), so
+        // the names are compared with `/proc/net/dev` read just before and
+        // just after, and taken again when the two reads differ.
+        let names = || -> Vec<String> {
+            fs::read_to_string("/proc/net/dev")
+                .expect("a Linux host has /proc/net/dev")
+                .lines()
+                .skip(2)
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(name, _)| name.trim().to_string())
+                })
+                .collect()
+        };
         let mut source = ProcFsSource::live();
-        let before = source.snapshot().system;
-        let before = activity(&before).clone();
-        assert_eq!(
-            before.interfaces.len(),
-            (kernel.lines().count() - 2).min(MAX_NET_INTERFACES),
-            "every interface the kernel lists is read"
-        );
+        let mut tries = 0;
+        let before = loop {
+            let kernel = names();
+            let before = source.snapshot().system;
+            let before = activity(&before).clone();
+            let read: Vec<String> = before
+                .interfaces
+                .iter()
+                .map(|interface| interface.counters.name.clone())
+                .collect();
+            tries += 1;
+            if (kernel == names()
+                && read.len() == kernel.len().min(MAX_NET_INTERFACES)
+                && read[..] == kernel[..read.len()])
+                || tries == 5
+            {
+                assert_eq!(
+                    read[..],
+                    kernel[..read.len().min(kernel.len())],
+                    "every interface the kernel lists is read"
+                );
+                break before;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         for interface in &before.interfaces {
             let name = &interface.counters.name;
             let topology = interface

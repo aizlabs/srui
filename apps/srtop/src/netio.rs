@@ -32,7 +32,13 @@
 //!   the interfaces beneath them), virtual interfaces (a veth, tun or tap,
 //!   WireGuard, a tunnel, a dummy, an empty bridge or bond: no hardware is
 //!   behind them, and what they carry to other hosts crosses a hardware
-//!   interface too), or hardware carried by another interface. A bond's
+//!   interface too), hardware carried by another interface, a switchdev
+//!   port representor (verification round 1: its counters are its function's
+//!   vport traffic, which the uplink port counts too) or a wireless monitor
+//!   interface (copies of frames its radio carries). An SR-IOV virtual
+//!   function or auxiliary sub-function read beside an added interface of its
+//!   parent device makes the total unavailable, naming both: whether the
+//!   parent counts the function's traffic depends on the driver. A bond's
 //!   hardware slaves and a bridge's hardware ports are added; the bond and
 //!   the bridge are not, so nothing is counted twice. What an interface is
 //!   comes from sysfs, never from its name. A namespace with no hardware
@@ -204,6 +210,11 @@ pub enum Counted {
     NotAdded(&'static str),
     /// Its kind is not known, so neither is whether it is added.
     Unknown(InterfaceGap),
+    /// A virtual function or sub-function of the added interface named:
+    /// whether that interface's counters already include this one's
+    /// traffic depends on the driver and its switch mode, so neither the
+    /// sum with it nor the sum without it is known to be right.
+    Unclear(String),
 }
 
 /// Why each kind is not added, as the host-total cell says it.
@@ -211,6 +222,8 @@ pub const NOT_ADDED_LOOPBACK: &str = "loopback: its traffic never leaves the hos
 pub const NOT_ADDED_STACKED: &str = "stacked: counted on the interfaces beneath it";
 pub const NOT_ADDED_VIRTUAL: &str = "virtual: no hardware behind it";
 pub const NOT_ADDED_CARRIED: &str = "carried by another interface: counted there";
+pub const NOT_ADDED_REPRESENTOR: &str = "switchdev representor: counted at the uplink port";
+pub const NOT_ADDED_MONITOR: &str = "wireless monitor: copies of its radio's frames";
 
 /// Whether `topology`'s interface is added to the host total (the module's
 /// aggregate rule).
@@ -219,12 +232,15 @@ pub fn counted(topology: &Result<NetTopology, InterfaceGap>) -> Counted {
         Ok(topology) => topology,
         Err(gap) => return Counted::Unknown(gap.clone()),
     };
-    match topology.kind {
-        NetKind::Hardware { .. } => Counted::Yes,
+    match &topology.kind {
+        NetKind::Hardware { .. } | NetKind::Function { of: None, .. } => Counted::Yes,
+        NetKind::Function { of: Some(of), .. } => Counted::Unclear(of.clone()),
         NetKind::Carried { .. } => Counted::NotAdded(NOT_ADDED_CARRIED),
         NetKind::Loopback => Counted::NotAdded(NOT_ADDED_LOOPBACK),
         NetKind::Stacked { .. } => Counted::NotAdded(NOT_ADDED_STACKED),
         NetKind::Virtual { .. } => Counted::NotAdded(NOT_ADDED_VIRTUAL),
+        NetKind::Representor { .. } => Counted::NotAdded(NOT_ADDED_REPRESENTOR),
+        NetKind::Monitor => Counted::NotAdded(NOT_ADDED_MONITOR),
     }
 }
 
@@ -251,6 +267,8 @@ pub enum Total {
         stacked: usize,
         virtual_: usize,
         carried: usize,
+        representors: usize,
+        monitors: usize,
     },
     /// No sum can be stated.
     Unavailable(TotalGap),
@@ -269,6 +287,15 @@ pub enum TotalGap {
     KindUnknown {
         interface: String,
         gap: InterfaceGap,
+        others: usize,
+    },
+    /// A virtual function or sub-function was read beside an added
+    /// interface of its parent device: one of them may count the other's
+    /// traffic.
+    FunctionOfAdded {
+        interface: String,
+        of: String,
+        sr_iov: bool,
         others: usize,
     },
     /// A sum passes 64 bits.
@@ -310,6 +337,30 @@ pub fn total(activity: &NetActivity) -> Total {
         }
         SysfsCheck::NotProvided | SysfsCheck::Matches | SysfsCheck::Unchecked => {}
     }
+    let mut unclear =
+        activity
+            .interfaces
+            .iter()
+            .filter_map(|interface| match &interface.topology {
+                Ok(NetTopology {
+                    kind:
+                        NetKind::Function {
+                            of: Some(of),
+                            sr_iov,
+                            ..
+                        },
+                    ..
+                }) => Some((&interface.counters.name, of, *sr_iov)),
+                _ => None,
+            });
+    if let Some((interface, of, sr_iov)) = unclear.next() {
+        return Total::Unavailable(TotalGap::FunctionOfAdded {
+            interface: interface.clone(),
+            of: of.clone(),
+            sr_iov,
+            others: unclear.count(),
+        });
+    }
     let added: Vec<&NetInterface> = activity
         .interfaces
         .iter()
@@ -334,6 +385,10 @@ pub fn total(activity: &NetActivity) -> Total {
             carried: kinds()
                 .filter(|kind| matches!(kind, NetKind::Carried { .. }))
                 .count(),
+            representors: kinds()
+                .filter(|kind| matches!(kind, NetKind::Representor { .. }))
+                .count(),
+            monitors: kinds().filter(|kind| **kind == NetKind::Monitor).count(),
         };
     }
     if let Some((interface, why)) = added.iter().find_map(|interface| match interface.rate {
@@ -420,8 +475,8 @@ pub const SCOPE_TEXT: &str =
      process: per-second rates between two reads of /proc/net/dev; a new, recreated or reset \
      interface warms up again, a renamed one keeps its rate. The host total adds once each \
      interface with hardware behind it and nothing beneath it; loopback, stacked (bond, \
-     team, bridge with ports, VLAN, macvlan, VXLAN) and virtual (veth, tun/tap, WireGuard, \
-     tunnel, dummy) interfaces are listed, not added.";
+     team, bridge, VLAN, macvlan, VXLAN), virtual (veth, tun/tap, WireGuard, tunnel, dummy), \
+     switchdev representor and wireless monitor interfaces are listed, not added.";
 
 const TOTAL_PREFIX: &str = "Host network total";
 const INTERFACES_PREFIX: &str = "Interfaces";
@@ -472,10 +527,11 @@ pub fn describe(network: &NetFigure, unlisted: usize) -> Lines {
             };
         }
     };
+    let total = total(activity);
     Lines {
         scope,
-        total: total_line(&total(activity)),
-        devices: interfaces_line(activity, unlisted),
+        devices: interfaces_line(activity, unlisted, matches!(total, Total::Unavailable(_))),
+        total: total_line(&total),
     }
 }
 
@@ -527,6 +583,8 @@ fn total_line(total: &Total) -> Line {
             stacked,
             virtual_,
             carried,
+            representors,
+            monitors,
         } => {
             let mut kinds = vec![format!("{loopback} loopback")];
             if *stacked > 0 {
@@ -535,6 +593,15 @@ fn total_line(total: &Total) -> Line {
             kinds.push(format!("{virtual_} virtual"));
             if *carried > 0 {
                 kinds.push(format!("{carried} carried by another interface"));
+            }
+            if *representors > 0 {
+                kinds.push(format!(
+                    "{representors} switchdev {}",
+                    plural(*representors, "representor", "representors")
+                ));
+            }
+            if *monitors > 0 {
+                kinds.push(format!("{monitors} wireless monitor"));
             }
             Line::new(
                 format!(
@@ -645,6 +712,29 @@ fn total_gap(gap: &TotalGap) -> String {
             }
             text
         }
+        TotalGap::FunctionOfAdded {
+            interface,
+            of,
+            sr_iov,
+            others,
+        } => {
+            let mut text = format!(
+                "{interface} is {} of {of}, whose counters may already include its traffic \
+                 (that depends on the driver and its switch mode), so neither is summed",
+                if *sr_iov {
+                    "an SR-IOV virtual function"
+                } else {
+                    "a sub-function"
+                }
+            );
+            if *others > 0 {
+                text.push_str(&format!(
+                    "; nor {others} other such {}",
+                    plural(*others, "function", "functions")
+                ));
+            }
+            text
+        }
         TotalGap::TooLarge => "a sum passes 64 bits".to_string(),
         TotalGap::IntervalsDiffer => {
             "the interfaces were measured over different intervals".to_string()
@@ -687,35 +777,65 @@ pub fn interface_gap_text(gap: &InterfaceGap) -> String {
     }
 }
 
-fn interfaces_line(activity: &NetActivity, unlisted: usize) -> Line {
+/// The interface count. `unavailable` says the host total is not stated, in
+/// which case the hardware interfaces are said to be unsummed, never added.
+fn interfaces_line(activity: &NetActivity, unlisted: usize, unavailable: bool) -> Line {
     let read = activity.interfaces.len();
-    let mut added = 0;
-    let mut unknown = 0;
+    let (mut added, mut unknown, mut unclear) = (0, 0, 0);
     let (mut loopback, mut stacked, mut virtual_, mut carried) = (0, 0, 0, 0);
+    let (mut representors, mut monitors) = (0, 0);
     for interface in &activity.interfaces {
         match &interface.topology {
             Err(_) => unknown += 1,
             Ok(topology) => match topology.kind {
-                NetKind::Hardware { .. } => added += 1,
+                NetKind::Hardware { .. } | NetKind::Function { of: None, .. } => added += 1,
+                NetKind::Function { of: Some(_), .. } => unclear += 1,
                 NetKind::Loopback => loopback += 1,
                 NetKind::Stacked { .. } => stacked += 1,
                 NetKind::Virtual { .. } => virtual_ += 1,
                 NetKind::Carried { .. } => carried += 1,
+                NetKind::Representor { .. } => representors += 1,
+                NetKind::Monitor => monitors += 1,
             },
         }
     }
+    let summed = if unavailable {
+        format!(
+            "{added} with hardware behind {}, not summed while the host total is unavailable",
+            plural(added, "it", "them")
+        )
+    } else {
+        format!("{added} added to the host total")
+    };
     let mut text = format!(
-        "{INTERFACES_PREFIX}: {read} read · {added} added to the host total · {} listed and \
-         not added ({loopback} loopback, {stacked} stacked, {virtual_} virtual",
-        loopback + stacked + virtual_ + carried
+        "{INTERFACES_PREFIX}: {read} read · {summed} · {} listed and not added ({loopback} \
+         loopback, {stacked} stacked, {virtual_} virtual",
+        loopback + stacked + virtual_ + carried + representors + monitors
     );
     if carried > 0 {
         text.push_str(&format!(", {carried} carried by another interface"));
+    }
+    if representors > 0 {
+        text.push_str(&format!(
+            ", {representors} switchdev {}",
+            plural(representors, "representor", "representors")
+        ));
+    }
+    if monitors > 0 {
+        text.push_str(&format!(", {monitors} wireless monitor"));
     }
     text.push(')');
     let mut role = TextRole::Body;
     if unknown > 0 {
         text.push_str(&format!(" · {unknown} of unknown kind"));
+        role = TextRole::Warning;
+    }
+    if unclear > 0 {
+        text.push_str(&format!(
+            " · {unclear} {} of an added interface's device, whose counters may include {}",
+            plural(unclear, "function", "functions"),
+            plural(unclear, "its traffic", "their traffic")
+        ));
         role = TextRole::Warning;
     }
     if unlisted > 0 {
@@ -824,6 +944,25 @@ pub fn kind_text(topology: &Result<NetTopology, InterfaceGap>) -> String {
         NetKind::Loopback => "loopback".to_string(),
         NetKind::Stacked { devtype } => named("stacked", devtype),
         NetKind::Virtual { devtype } => named("virtual", devtype),
+        NetKind::Representor { port } => format!("switchdev representor of port {port}"),
+        NetKind::Monitor => "wireless monitor".to_string(),
+        NetKind::Function {
+            bus, sr_iov, of, ..
+        } => {
+            let mut text = format!(
+                "{}, {}",
+                named("hardware", &bus.as_ref().map(|bus| format!("{bus} bus"))),
+                if *sr_iov {
+                    "SR-IOV virtual function"
+                } else {
+                    "sub-function"
+                }
+            );
+            if let Some(of) = of {
+                text.push_str(&format!(" of {of}"));
+            }
+            text
+        }
     };
     if !topology.lower.is_empty() {
         text.push_str(" on ");
@@ -844,6 +983,7 @@ pub fn counted_text(counted: &Counted) -> String {
         Counted::Yes => "Added".to_string(),
         Counted::NotAdded(why) => format!("Not added ({why})"),
         Counted::Unknown(_) => "Unknown".to_string(),
+        Counted::Unclear(of) => format!("Not summed ({of} may count it)"),
     }
 }
 
@@ -1249,7 +1389,9 @@ mod tests {
                 loopback: 1,
                 stacked: 0,
                 virtual_: 1,
-                carried: 0
+                carried: 0,
+                representors: 0,
+                monitors: 0,
             }
         );
         let line = describe(&Ok(container), 0).total;

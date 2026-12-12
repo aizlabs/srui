@@ -11,19 +11,23 @@
       "H4": "https://raw.githubusercontent.com/htop-dev/htop/3.5.3/linux/Platform.c",
       "K5": "https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/net-procfs.c",
       "K6": "https://raw.githubusercontent.com/torvalds/linux/v6.10/Documentation/ABI/testing/sysfs-class-net",
-      "K7": "https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/dev.c"
+      "K7": "https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/dev.c",
+      "K8": "https://raw.githubusercontent.com/torvalds/linux/v6.10/drivers/net/ethernet/mellanox/mlx5/core/en_rep.c",
+      "K9": "https://raw.githubusercontent.com/torvalds/linux/v6.10/drivers/net/ethernet/mellanox/mlx5/core/en_main.c"
     }
   },
   "entries": [
     {
       "feature_id": "SRUI-PX056-001",
-      "feature": "The host network total adds once each interface with hardware behind it (a sysfs device link), not loopback (IFF_LOOPBACK), with no interface beneath it (no lower_* link) and its own index as its iflink, decided from sysfs and never from a name: loopback, stacked interfaces (bond, team, bridge with ports, VLAN, macvlan, ipvlan, VXLAN bound to a device), virtual interfaces (veth, tun/tap, WireGuard, tunnels, dummy, an empty bridge or bond) and hardware carried by another interface are listed and not added, each with its reason, so a bond and its slaves or a bridge and its ports are never counted twice; a namespace with no hardware interface (a container behind a veth) states that it has no total, never 0; interfaces past the read bound, an interface of unknown kind (naming it and the sysfs attribute at fault) or a sysfs directory that lists interfaces /proc/net/dev does not make the total unavailable, an added interface warming up makes it warm up, and a sum past 64 bits is refused",
-      "scope": "PX-056/apps/srtop src/netio.rs counted, total, add; src/procfs.rs read_net_topology, refuse_duplicate_indices, check_net_root; tests/network_test.rs stacked_and_virtual_interfaces_are_listed_and_only_hardware_is_added, a_namespace_with_no_hardware_says_so_and_never_reads_zero, unavailable_denied_and_unknown_are_words_and_the_total_is_never_partial; netio unit tests",
+      "feature": "The host network total adds once each interface with hardware behind it (a sysfs device link), not loopback (IFF_LOOPBACK), with no interface beneath it (no lower_* link) and its own index as its iflink, decided from sysfs and never from a name: loopback, stacked interfaces (bond, team, bridge with ports, VLAN, macvlan, ipvlan, VXLAN bound to a device), virtual interfaces (veth, tun/tap, WireGuard, tunnels, dummy, an empty bridge or bond), hardware carried by another interface, switchdev port representors (a devlink PCI function phys_port_name with a phys_switch_id, whose function's traffic the uplink port counts) and wireless monitor interfaces (type 801-803) are listed and not added, each with its reason, so a bond and its slaves, a bridge and its ports, or an uplink and its representors are never counted twice; an SR-IOV virtual function or auxiliary sub-function read beside an added interface of its parent device makes the total unavailable naming both (verification round 1); a namespace with no hardware interface (a container behind a veth) states that it has no total, never 0; interfaces past the read bound, an interface of unknown kind (naming it and the sysfs attribute at fault) or a sysfs directory that lists interfaces /proc/net/dev does not make the total unavailable, an added interface warming up makes it warm up, and a sum past 64 bits is refused",
+      "scope": "PX-056/apps/srtop src/netio.rs counted, total, add; src/procfs.rs read_net_topology, refuse_duplicate_indices, check_net_root; tests/network_test.rs stacked_and_virtual_interfaces_are_listed_and_only_hardware_is_added, a_namespace_with_no_hardware_says_so_and_never_reads_zero, unavailable_denied_and_unknown_are_words_and_the_total_is_never_partial; netio unit tests; verification round 1: src/procfs.rs switchdev_representor, is_function_port_name, parent_function, resolve_functions; tests/network_test.rs switchdev_representors_and_virtual_functions_are_never_counted_twice, a_wireless_monitor_interface_is_listed_and_not_added",
       "source_refs": [
         "D1",
         "H4",
         "K6",
-        "K7"
+        "K7",
+        "K8",
+        "K9"
       ],
       "owner": "PX-056",
       "status": "in_progress",
@@ -62,7 +66,7 @@
     },
     {
       "feature_id": "SRUI-PX056-004",
-      "feature": "Reads are bounded and linear in the interface count (528 KiB of /proc/net/dev, which always holds its header and 1,024 lines of the longest accepted length, 1024 interfaces, one stat, one bounded directory listing and three small reads per interface, one listing of /sys/class/net), with the rest counted and never a partial total; the interface table is a standard read-only Table over its own dense model, which the generic client virtualizes, charged a fixed 32 KiB of every catch-up snapshot, its rows listed as a prefix while their stable charges fit and the rest counted",
+      "feature": "Reads are bounded and linear in the interface count (528 KiB of /proc/net/dev, which always holds its header and 1,024 lines of the longest accepted length, 1024 interfaces, one stat, one bounded directory listing and four small reads per interface (and, for hardware, phys_port_name and a physfn stat), one listing of /sys/class/net), with the rest counted and never a partial total; the interface table is a standard read-only Table over its own dense model, which the generic client virtualizes, charged a fixed 32 KiB of every catch-up snapshot, its rows listed as a prefix while their stable charges fit and the rest counted",
       "scope": "PX-056/apps/srtop src/network.rs target, row_charge, NETWORK_RESERVE_BYTES; src/devtable.rs listed_prefix; src/refresh.rs bound_to_publishable_collection; network unit tests the_widest_section_fits_its_reserve, a_large_interface_set_is_listed_up_to_its_share_and_the_rest_are_counted; tests/network_test.rs interfaces_past_the_read_bound_are_counted_and_the_total_is_not_partial",
       "source_refs": [
         "D1"

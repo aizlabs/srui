@@ -1,0 +1,1653 @@
+//! PX-073-G01 acceptance in process: the native host dashboard and the
+//! sampled process-history drill-down, driven by a fake clock and scripted
+//! scans (dashboard.md §§4–8, metrics-profile.md §§5, 8, 9; D1 §§6–8, 11.1,
+//! 12, 18, 22, 26).
+//!
+//! * One stacked `Split`: the meters, memory detail and the four panels in
+//!   the panel pane, the process controls, table, tree and inspector in the
+//!   process pane, and the metrics profile registered as the session's commit
+//!   validator before any profile content.
+//! * Units, intervals, independent timestamps, gaps and current values; a
+//!   figure the collector could not state is a gap with its reason, never 0.
+//! * Pause gaps and a new rate baseline after them; staleness by the timer at
+//!   the deadline, and a series that keeps warming up is never stale.
+//! * Device series bounded at eight devices per panel; a vanished device
+//!   releases its series; missing optional hardware never suppresses the
+//!   core panels.
+//! * Selection, filter and rows untouched by panel updates.
+//! * The drill-down shows exactly what the history recorded for the target's
+//!   whole `ProcessKey`, labelled from the current row; an exited process's
+//!   history is read-only.
+//! * Steady-state traffic of the default and fully expanded layouts against
+//!   dashboard.md §7's bound, and the snapshot reserves.
+
+use srui_process_explorer::dashboard::{
+    DeviceRef, DeviceRefusal, Panel, Presentation, DRILL_FALLBACK, DRILL_GRAPH, FIRST_MODEL,
+    GRAPHS, HISTORY_RESERVE_BYTES, MAX_EXPANDED_DEVICES, MODELS_PER_GRAPH, NODE_COUNT, PANELS,
+    PANEL_PANE, PROCESS_PANE, SPLIT,
+};
+use srui_process_explorer::disks::DeviceKey;
+use srui_process_explorer::history::{
+    History, HistoryConfig, ProcessSeries, Recording, RecordingId,
+};
+use srui_process_explorer::network::{Identity, InterfaceKey};
+use srui_process_explorer::procfs::MonotonicClock;
+use srui_process_explorer::refresh::ProcessView;
+use srui_process_explorer::source::{
+    BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken, DiskActivity,
+    DiskCounters, DiskDevice, DiskInterval, DiskKind, DiskRate, DiskTopology, DisplayName,
+    EnumerationIssue, FigureGap, HostId, IssueScope, Lineage, MemoryFigures, MissingReason,
+    NetActivity, NetCounters, NetInterface, NetInterval, NetKind, NetRate, NetTopology, Observed,
+    PidNamespaceId, ProcessKey, ProcessRecord, ProcessSnapshot, ProcessSource, SkippedRecords,
+    SnapshotTime, SourceId, SwapFigures, SysfsCheck, SystemCpu, SystemCpuInterval, SystemSample,
+    ThreadScan, KIND_NOT_COLLECTED, OWNER_NOT_COLLECTED,
+};
+use srui_process_explorer::{
+    COLUMN, FILTER_INPUT, HEADING, INSPECTOR, INSPECTOR_HISTORY, MODEL, SAMPLING_ROW, STATUS, TABLE,
+};
+use srui_sdk::metrics::{GapReason, Reading};
+use srui_sdk::{ItemId, ModelId, NodeId, Operation, PropertyRef, TypeRef, Value};
+use srui_sessiond::Session;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+const SOURCE: &str = "dashboard-fixture";
+const CLIENT: &[u8] = b"dashboard-client-instance";
+const EPOCH: u64 = 1_800_000_000;
+const SECOND: u64 = 1000;
+
+fn key(pid: u32, token: &str) -> ProcessKey {
+    ProcessKey {
+        source: SourceId(SOURCE.into()),
+        host: Observed::Known(HostId("host".into())),
+        boot: Observed::Known(BootId("boot".into())),
+        pid_namespace: Observed::Known(PidNamespaceId(7)),
+        pid: Observed::Known(pid),
+        creation: CreationToken::Opaque(token.into()),
+        thread: None,
+    }
+}
+
+fn record(pid: u32, token: &str, name: &str, ticks: u64) -> ProcessRecord {
+    ProcessRecord {
+        kind: KIND_NOT_COLLECTED,
+        lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
+        owner: OWNER_NOT_COLLECTED,
+        key: key(pid, token),
+        display_name: DisplayName::from(name),
+        resident: Observed::Known(u64::from(pid) << 12),
+        cpu: CpuUsage::Measured(CpuInterval {
+            ticks,
+            ticks_per_second: 100,
+            elapsed: Duration::from_secs(1),
+        }),
+    }
+}
+
+fn processes() -> Vec<ProcessRecord> {
+    vec![record(1, "i", "init", 1), record(300, "w", "worker", 25)]
+}
+
+fn disk(index: u32, read: u64, written: u64) -> DiskDevice {
+    let name = format!("sd{}", char::from(b'a' + index as u8));
+    DiskDevice {
+        counters: DiskCounters {
+            major: 8,
+            minor: index * 16,
+            name,
+            reads: 1,
+            sectors_read: read,
+            writes: 1,
+            sectors_written: written,
+            in_flight: 0,
+            io_ms: 1,
+            discards: None,
+            flushes: None,
+        },
+        topology: Ok(DiskTopology {
+            kind: DiskKind::Disk,
+            lower: Vec::new(),
+            lower_omitted: 0,
+            diskseq: Some(u64::from(index) + 1),
+            stable_id: None,
+            iostats: Some(true),
+        }),
+        rate: DiskRate::Measured(DiskInterval {
+            elapsed: Duration::from_secs(1),
+            reads: 10,
+            sectors_read: read,
+            writes: 10,
+            sectors_written: written,
+            io_ms: 5,
+            discard_sectors: None,
+            flushes: None,
+        }),
+    }
+}
+
+fn interface(index: u32, rx: u64, tx: u64) -> NetInterface {
+    NetInterface {
+        counters: NetCounters {
+            name: format!("eth{index}"),
+            rx_bytes: rx,
+            rx_packets: 1,
+            tx_bytes: tx,
+            tx_packets: 1,
+        },
+        topology: Ok(NetTopology {
+            kind: NetKind::Hardware { bus: None },
+            ifindex: index + 2,
+            iflink: index + 2,
+            instance: Some(u64::from(index) + 100),
+            lower: Vec::new(),
+            lower_omitted: 0,
+            master: None,
+        }),
+        rate: NetRate::Measured {
+            interval: NetInterval {
+                elapsed: Duration::from_secs(1),
+                rx_bytes: rx,
+                rx_packets: 10,
+                tx_bytes: tx,
+                tx_packets: 10,
+            },
+            renamed_from: None,
+        },
+    }
+}
+
+/// A measured host at step `n`: `devices` disks and interfaces whose rates
+/// vary with `n`, so every sample is a new value of a typical width.
+fn host(n: u64, devices: u32) -> SystemSample {
+    let wobble = n % 7;
+    SystemSample {
+        cpu: SystemCpu::Measured(SystemCpuInterval {
+            busy: 300 + wobble * 37,
+            total: 1000,
+            cpus: Some(4),
+        }),
+        memory: Ok(MemoryFigures {
+            total: 8 << 30,
+            available: (5 << 30) - wobble * (13 << 20),
+        }),
+        swap: Ok(SwapFigures {
+            total: 2 << 30,
+            free: (1 << 30) + wobble * (7 << 20),
+        }),
+        disks: Ok(DiskActivity {
+            devices: (0..devices)
+                .map(|index| {
+                    disk(
+                        index,
+                        2048 + wobble * 311 + u64::from(index),
+                        4096 + wobble * 97,
+                    )
+                })
+                .collect(),
+            not_read: 0,
+            truncated: false,
+        }),
+        network: Ok(NetActivity {
+            interfaces: (0..devices)
+                .map(|index| interface(index, 1_250_000 + wobble * 4321, 85_000 + wobble * 17))
+                .collect(),
+            not_read: 0,
+            truncated: false,
+            sysfs: SysfsCheck::Matches,
+        }),
+        ..SystemSample::not_provided()
+    }
+}
+
+/// One scan.
+#[derive(Clone)]
+struct Step {
+    records: Vec<ProcessRecord>,
+    completeness: Completeness,
+    system: SystemSample,
+}
+
+fn measured(n: u64, devices: u32) -> Step {
+    Step {
+        records: processes(),
+        completeness: Completeness::Complete,
+        system: host(n, devices),
+    }
+}
+
+fn unreadable_root() -> Step {
+    Step {
+        records: Vec::new(),
+        completeness: Completeness::from_scan(
+            SkippedRecords::unenumerable(),
+            vec![EnumerationIssue {
+                scope: IssueScope::Root,
+                reason: MissingReason::Denied,
+                detail: "the process list could not be read".into(),
+            }],
+        ),
+        system: SystemSample::not_provided(),
+    }
+}
+
+/// Publishes the next step, or a generated one after the script runs out.
+struct Script {
+    steps: Vec<Step>,
+    next: usize,
+    then: fn(u64) -> Step,
+}
+
+impl ProcessSource for Script {
+    fn status_text(&self) -> &str {
+        "Read-only · Dashboard fixture"
+    }
+
+    fn snapshot(&mut self) -> ProcessSnapshot {
+        let n = self.next as u64;
+        let step = self
+            .steps
+            .get(self.next)
+            .cloned()
+            .unwrap_or_else(|| (self.then)(n));
+        self.next += 1;
+        ProcessSnapshot {
+            source: SourceId(SOURCE.into()),
+            sampled_at: SnapshotTime(UNIX_EPOCH + Duration::from_secs(EPOCH + n)),
+            records: step.records,
+            vanished: 0,
+            capped: CappedRecords::none(),
+            completeness: step.completeness,
+            system: step.system,
+            threads: ThreadScan::NotProvided,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FakeClock(Mutex<Duration>);
+
+impl MonotonicClock for FakeClock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct Harness {
+    session: Session,
+    view: ProcessView,
+    source: Script,
+    clock: Arc<FakeClock>,
+}
+
+fn steady(n: u64) -> Step {
+    measured(n, 2)
+}
+
+fn wide(n: u64) -> Step {
+    measured(n, 10)
+}
+
+impl Harness {
+    /// A view over `steps` (the first is the start's) with the dashboard
+    /// installed, and the history on when `history` is.
+    fn new(steps: Vec<Step>, then: fn(u64) -> Step, history: bool) -> Self {
+        let session = Session::mint();
+        let mut source = Script {
+            steps,
+            next: 0,
+            then,
+        };
+        let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
+        let (view, _) = ProcessView::start(&session, &mut source).unwrap();
+        let mut view = view.with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        if history {
+            view.enable_history_with(
+                &session,
+                History::new(
+                    HistoryConfig::default(),
+                    Recording::new(
+                        RecordingId::new(0xd001),
+                        UNIX_EPOCH + Duration::from_secs(EPOCH),
+                        Duration::ZERO,
+                    ),
+                ),
+            )
+            .unwrap();
+        }
+        view.install_dashboard(&session).unwrap();
+        Self {
+            session,
+            view,
+            source,
+            clock,
+        }
+    }
+
+    fn at(&self, ms: u64) {
+        *self.clock.0.lock().unwrap() = Duration::from_millis(ms);
+    }
+
+    fn refresh_at(&mut self, ms: u64) {
+        self.at(ms);
+        self.view.refresh(&self.session, &mut self.source).unwrap();
+    }
+
+    fn item(&self, pid: u32) -> ItemId {
+        self.session.with_store(|store| {
+            store
+                .get_model(MODEL)
+                .unwrap()
+                .items
+                .values()
+                .find(|item| {
+                    matches!(&item.value, Value::List(cells)
+                        if cells[0] == Value::UnsignedInt(u64::from(pid)))
+                })
+                .map(|item| item.item_id)
+                .unwrap_or_else(|| panic!("PID {pid} is shown"))
+        })
+    }
+
+    fn select(&mut self, pid: u32) {
+        let item = self.item(pid);
+        self.view
+            .select_item(&self.session, CLIENT, Some(item))
+            .unwrap();
+    }
+
+    fn toggle(&mut self, panel: Panel) -> Presentation {
+        self.view
+            .toggle_panel(&self.session, panel)
+            .unwrap()
+            .expect("the dashboard is installed")
+    }
+
+    /// Every series of `graph` (its node), as `(series label, items)`.
+    fn series(&self, graph: NodeId) -> Vec<(String, Vec<(u64, Reading)>)> {
+        let first =
+            FIRST_MODEL + (graph.get() - Panel::Cpu.ids().graph.get()) / 6 * MODELS_PER_GRAPH;
+        let first = if graph == DRILL_GRAPH {
+            FIRST_MODEL + 4 * MODELS_PER_GRAPH
+        } else {
+            first
+        };
+        self.session.with_store(|store| {
+            let set = store.get_model(ModelId::new(first)).expect("a series set");
+            (0..set.item_count())
+                .map(|index| {
+                    let item = set.get_item_by_index(index).unwrap();
+                    let text = |local: u32| {
+                        item.properties
+                            .iter()
+                            .find(|(property, _)| property.local_id == local)
+                            .map(|(_, value)| value.clone())
+                    };
+                    let label = match text(srui_sdk::metrics::props::SERIES_LABEL) {
+                        Some(Value::String(label)) => label,
+                        other => panic!("a series label: {other:?}"),
+                    };
+                    let slot = match text(srui_sdk::metrics::props::SAMPLES_MODEL) {
+                        Some(Value::UnsignedInt(slot)) => slot,
+                        other => panic!("a slot: {other:?}"),
+                    };
+                    let model = store.get_model(ModelId::new(slot)).unwrap();
+                    let items = (0..model.item_count())
+                        .map(|index| {
+                            let item = model.get_item_by_index(index).unwrap();
+                            let reading = match item.value {
+                                Value::Float64(value) => Reading::Sample(value),
+                                Value::UnsignedInt(code) => {
+                                    Reading::Gap(GapReason::from_code(code).unwrap())
+                                }
+                                ref other => panic!("a sample value: {other:?}"),
+                            };
+                            (item.item_id.get(), reading)
+                        })
+                        .collect();
+                    (label, items)
+                })
+                .collect()
+        })
+    }
+
+    /// A descriptor property of the graph's series, by series label.
+    fn descriptor(&self, graph: NodeId, label: &str, local: u32) -> Option<Value> {
+        let first = if graph == DRILL_GRAPH {
+            FIRST_MODEL + 4 * MODELS_PER_GRAPH
+        } else {
+            FIRST_MODEL + (graph.get() - Panel::Cpu.ids().graph.get()) / 6 * MODELS_PER_GRAPH
+        };
+        self.session.with_store(|store| {
+            let set = store.get_model(ModelId::new(first)).unwrap();
+            (0..set.item_count())
+                .map(|index| set.get_item_by_index(index).unwrap())
+                .find(|item| {
+                    item.properties.iter().any(|(property, value)| {
+                        property.local_id == srui_sdk::metrics::props::SERIES_LABEL
+                            && *value == Value::String(label.into())
+                    })
+                })
+                .and_then(|item| {
+                    item.properties
+                        .iter()
+                        .find(|(property, _)| property.local_id == local)
+                        .map(|(_, value)| value.clone())
+                })
+        })
+    }
+
+    /// The fallback table's rows of the graph whose fallback is `fallback`.
+    fn fallback(&self, fallback: NodeId) -> Vec<[String; 3]> {
+        self.session.with_store(|store| {
+            let model = match store
+                .get_node(fallback)
+                .and_then(|node| node.get_property(PropertyRef::MODEL_REF))
+            {
+                Some(Value::UnsignedInt(model)) => ModelId::new(*model),
+                other => panic!("a fallback model: {other:?}"),
+            };
+            let model = store.get_model(model).unwrap();
+            (0..model.item_count())
+                .map(
+                    |index| match &model.get_item_by_index(index).unwrap().value {
+                        Value::List(cells) => {
+                            let text = |cell: &Value| match cell {
+                                Value::String(text) => text.clone(),
+                                other => panic!("a cell: {other:?}"),
+                            };
+                            [text(&cells[0]), text(&cells[1]), text(&cells[2])]
+                        }
+                        other => panic!("a row: {other:?}"),
+                    },
+                )
+                .collect()
+        })
+    }
+
+    fn description(&self, node: NodeId) -> String {
+        self.session.with_store(|store| {
+            match store
+                .get_node(node)
+                .and_then(|node| node.get_property(PropertyRef::VALUE_DESCRIPTION))
+            {
+                Some(Value::String(text)) => text.clone(),
+                other => panic!("no summary on {node}: {other:?}"),
+            }
+        })
+    }
+
+    fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.session
+            .with_store(|store| store.get_node(node).and_then(|node| node.parent_id))
+    }
+
+    fn operations_since(&self, revision: u64) -> Vec<Operation> {
+        self.session
+            .collect_replayed_transactions(revision)
+            .unwrap()
+            .into_iter()
+            .flat_map(|transaction| transaction.operations)
+            .map(|op| Operation::try_from(op).unwrap())
+            .collect()
+    }
+}
+
+fn sample(value: f64) -> Reading {
+    Reading::Sample(value)
+}
+
+fn gap(reason: GapReason) -> Reading {
+    Reading::Gap(reason)
+}
+
+fn is_dashboard_model(id: ModelId) -> bool {
+    (FIRST_MODEL..FIRST_MODEL + GRAPHS * MODELS_PER_GRAPH).contains(&id.get())
+}
+
+fn is_dashboard_node(id: NodeId) -> bool {
+    (SPLIT.get()..SPLIT.get() + NODE_COUNT as u64).contains(&id.get())
+}
+
+#[test]
+fn the_panels_and_the_process_region_are_two_panes_of_one_stacked_split() {
+    let h = Harness::new(vec![steady(0)], steady, true);
+    h.session.with_store(|store| {
+        assert_eq!(
+            store.children_of(COLUMN).unwrap(),
+            [HEADING, STATUS, SPLIT].as_slice(),
+            "the title and status stay above the split"
+        );
+        let split = store.get_node(SPLIT).unwrap();
+        assert_eq!(split.node_type, TypeRef::SPLIT);
+        assert_eq!(
+            split.get_property(PropertyRef::SPLIT_AXIS),
+            Some(&Value::from(srui_sdk::EnumToken::from(
+                srui_sdk::SplitAxis::Stacked
+            )))
+        );
+        assert_eq!(
+            store.children_of(SPLIT).unwrap(),
+            [PANEL_PANE, PROCESS_PANE].as_slice()
+        );
+    });
+    // The meters, the memory detail and the meter controls are the compact
+    // CPU and memory presentation, in the panel pane; the disk and network
+    // sections are their panels' compact presentation.
+    assert_eq!(
+        h.parent(srui_process_explorer::summary::SUMMARY),
+        Some(PANELS)
+    );
+    h.session.with_store(|store| {
+        assert_eq!(
+            store.children_of(PANELS).unwrap()[0],
+            SAMPLING_ROW,
+            "the sampling controls lead the panels"
+        );
+    });
+    assert_eq!(
+        h.parent(srui_process_explorer::summary::METER_GROUPS),
+        Some(srui_process_explorer::summary::SUMMARY)
+    );
+    assert_eq!(
+        h.parent(srui_process_explorer::summary::MEMORY_DETAIL),
+        Some(PANELS)
+    );
+    assert_eq!(
+        h.parent(srui_process_explorer::METER_CONTROLS_ROW),
+        Some(PANELS)
+    );
+    h.session.with_store(|store| {
+        assert_eq!(
+            store.children_of(PANELS).unwrap()[4..],
+            [
+                srui_process_explorer::dashboard::PANEL_GROUP_1,
+                srui_process_explorer::dashboard::PANEL_GROUP_2,
+                srui_process_explorer::disks::DISKS,
+                srui_process_explorer::network::NETWORK,
+            ],
+            "the disk and network sections follow the panel groups"
+        );
+    });
+    // The process region keeps its order, the table and inspector included.
+    for node in [FILTER_INPUT, TABLE, INSPECTOR] {
+        let mut parent = h.parent(node);
+        while let Some(p) = parent.filter(|p| *p != PROCESS_PANE) {
+            parent = h.parent(p);
+        }
+        assert_eq!(parent, Some(PROCESS_PANE), "{node} is in the process pane");
+    }
+    // The default layout: CPU and memory expanded, disk and network compact.
+    let dashboard = h.view.dashboard().unwrap();
+    for (panel, presentation, series) in [
+        (Panel::Cpu, Presentation::Expanded, 1),
+        (Panel::Memory, Presentation::Expanded, 2),
+        (Panel::Disk, Presentation::Compact, 0),
+        (Panel::Network, Presentation::Compact, 0),
+    ] {
+        assert_eq!(dashboard.presentation(panel), presentation);
+        assert_eq!(dashboard.series_count(panel), series);
+        let ids = panel.ids();
+        h.session.with_store(|store| {
+            assert_eq!(
+                store
+                    .get_node(ids.body)
+                    .unwrap()
+                    .get_property(PropertyRef::VISIBILITY),
+                Some(&Value::from(srui_sdk::EnumToken::from(
+                    match presentation {
+                        Presentation::Expanded => srui_sdk::Visibility::Visible,
+                        Presentation::Compact => srui_sdk::Visibility::Collapsed,
+                    }
+                )))
+            );
+            let heading = store.get_node(ids.heading).unwrap();
+            assert_eq!(
+                heading.get_property(srui_sdk::TEXT),
+                Some(&Value::String(panel.name().into()))
+            );
+            assert_eq!(store.get_node(ids.graph).unwrap().parent_id, Some(ids.body));
+            assert_eq!(
+                store.get_node(ids.fallback).unwrap().node_type,
+                TypeRef::TABLE
+            );
+        });
+    }
+    // The drill-down sits under the inspector's history line.
+    h.session.with_store(|store| {
+        let children = store.children_of(INSPECTOR).unwrap();
+        let line = children
+            .iter()
+            .position(|node| *node == INSPECTOR_HISTORY)
+            .unwrap();
+        assert_eq!(children[line + 1], DRILL_GRAPH);
+        assert_eq!(
+            store.get_node(DRILL_FALLBACK).unwrap().parent_id,
+            Some(DRILL_GRAPH)
+        );
+    });
+}
+
+#[test]
+fn the_profile_is_the_sessions_commit_validator_before_any_of_its_content() {
+    let mut h = Harness::new(vec![steady(0)], steady, false);
+    h.refresh_at(SECOND);
+    let graph = h.view.dashboard().unwrap().graph(Panel::Cpu).clone();
+    let revision = h.session.current_revision();
+    // A raw profile write (an update of a published sample, T5, and an
+    // append of a share above its axis' range, T3) is judged by the profile
+    // on the session's own commit path and refused before it is journaled.
+    // (The fallback rows are the writer's obligation, F1–F4; the profile's
+    // check judges their shape, S1, not their contents.)
+    let slot = graph.ids().slots[0];
+    let refused = h.session.transaction(|ui| {
+        ui.apply_op(&Operation::ModelUpdate {
+            id: slot,
+            index: Some(0),
+            items: vec![srui_sdk::ModelItem::with_value(SECOND, Value::Float64(1.0))],
+        })
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(h.session.current_revision(), revision);
+    let refused = h.session.transaction(|ui| {
+        ui.apply_op(&Operation::model_insert(
+            slot,
+            1,
+            vec![srui_sdk::ModelItem::with_value(
+                2 * SECOND,
+                Value::Float64(150.0),
+            )],
+        ))
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(h.session.current_revision(), revision);
+    // The namespace is the session's, advertised as optional.
+    assert_ne!(h.view.dashboard().unwrap().namespace().id(), 0);
+}
+
+#[test]
+fn samples_carry_units_intervals_times_and_gaps_never_zero() {
+    let swapless = |n: u64| {
+        let mut step = steady(n);
+        step.system.swap = Ok(SwapFigures { total: 0, free: 0 });
+        step.system.cpu = if n == 0 {
+            SystemCpu::WarmingUp
+        } else {
+            step.system.cpu
+        };
+        step
+    };
+    let mut h = Harness::new(vec![swapless(0), swapless(1)], swapless, false);
+    h.refresh_at(SECOND);
+    // Disks unreadable and the network not provided by this source.
+    h.source.then = |n| {
+        let mut step = steady(n);
+        step.system.swap = Ok(SwapFigures { total: 0, free: 0 });
+        step.system.disks = Err(FigureGap::Unread(MissingReason::Denied).into());
+        step.system.network = Err(FigureGap::NotProvided.into());
+        step
+    };
+    h.source.steps.clear();
+    assert_eq!(h.toggle(Panel::Disk), Presentation::Expanded);
+    assert_eq!(h.toggle(Panel::Network), Presentation::Expanded);
+    h.refresh_at(2 * SECOND);
+    h.source.steps = vec![unreadable_root()];
+    h.source.next = 0;
+    h.refresh_at(3 * SECOND);
+    h.source.steps.clear();
+    h.refresh_at(4 * SECOND);
+
+    let cpu = h.series(Panel::Cpu.ids().graph);
+    assert_eq!(cpu[0].0, "CPU busy");
+    // One item per read: samples, and the failed scan a collector error.
+    assert!(
+        matches!(
+            cpu[0].1[..],
+            [
+                (1000, Reading::Sample(a)),
+                (2000, Reading::Sample(b)),
+                (3000, Reading::Gap(GapReason::CollectorError)),
+                (4000, Reading::Sample(c)),
+            ] if a > 30.0 && b > 30.0 && c > 30.0
+        ),
+        "{:?}",
+        cpu[0].1
+    );
+    let memory = h.series(Panel::Memory.ids().graph);
+    assert_eq!(memory[1].0, "Swap used");
+    assert_eq!(
+        memory[1].1,
+        vec![
+            (SECOND, gap(GapReason::NoneConfigured)),
+            (3 * SECOND, gap(GapReason::CollectorError)),
+            (4 * SECOND, gap(GapReason::NoneConfigured)),
+        ],
+        "no swap is none configured, never 0 bytes of 0; a repeat is one gap"
+    );
+    let disk = h.series(Panel::Disk.ids().graph);
+    assert_eq!(
+        disk[0].1,
+        vec![
+            (2 * SECOND, gap(GapReason::Denied)),
+            (3 * SECOND, gap(GapReason::CollectorError)),
+            (4 * SECOND, gap(GapReason::Denied)),
+        ]
+    );
+    let network = h.series(Panel::Network.ids().graph);
+    assert_eq!(network[1].0, "Transmit");
+    assert_eq!(network[1].1[0], (2 * SECOND, gap(GapReason::NotProvided)));
+    // No fallback row of a gap reads as a number, and the units are named.
+    for panel in Panel::ALL {
+        for [series, time, value] in h.fallback(panel.ids().fallback) {
+            assert_eq!(time.len(), 8, "{time}");
+            assert!(
+                value.ends_with('%')
+                    || value.ends_with('B')
+                    || value.ends_with("B/s")
+                    || value.starts_with("warming up")
+                    || value.starts_with("unconfigured")
+                    || value.starts_with("error")
+                    || value.starts_with("denied")
+                    || value.starts_with("not provided"),
+                "{series}: {value}"
+            );
+            assert_ne!(value, "0");
+            assert!(
+                !value.starts_with("0.0") && !value.starts_with("0 "),
+                "{series}: {value}"
+            );
+        }
+    }
+    // The summaries state the figures, time, interval and window in words.
+    let summary = h.description(Panel::Memory.ids().graph);
+    assert!(
+        summary.starts_with("Memory and swap: Memory used 3."),
+        "{summary}"
+    );
+    assert!(summary.contains("Swap used unconfigured"), "{summary}");
+    assert!(summary.contains("UTC, every 1 s; last 15 min"), "{summary}");
+    let summary = h.description(Panel::Disk.ids().graph);
+    assert_eq!(
+        summary.split(", sampled").next().unwrap(),
+        "Disk: Disk read denied, Disk write denied"
+    );
+    // Units and intervals are on every descriptor, and an interval change
+    // reaches them (D3), so staleness and the words follow it.
+    assert_eq!(
+        h.descriptor(
+            Panel::Cpu.ids().graph,
+            "CPU busy",
+            srui_sdk::metrics::props::INTERVAL_MS
+        ),
+        Some(Value::UnsignedInt(1000))
+    );
+    h.view
+        .adopt_interval(&h.session, Duration::from_secs(2))
+        .unwrap();
+    h.refresh_at(6 * SECOND);
+    assert_eq!(
+        h.descriptor(
+            Panel::Cpu.ids().graph,
+            "CPU busy",
+            srui_sdk::metrics::props::INTERVAL_MS
+        ),
+        Some(Value::UnsignedInt(2000))
+    );
+    assert_eq!(
+        h.descriptor(
+            Panel::Disk.ids().graph,
+            "Disk read",
+            srui_sdk::metrics::props::INTERVAL_MS
+        ),
+        Some(Value::UnsignedInt(2000))
+    );
+    assert!(h.description(Panel::Cpu.ids().graph).contains("every 2 s"));
+}
+
+#[test]
+fn a_pause_is_a_gap_and_the_next_rate_is_a_new_baseline() {
+    let mut h = Harness::new(vec![steady(0)], steady, false);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.at(2500);
+    h.view.pause_view(&h.session).unwrap();
+    h.at(9 * SECOND);
+    h.view.resume_view(&h.session).unwrap();
+    h.refresh_at(9 * SECOND);
+    h.refresh_at(10 * SECOND);
+    let cpu = &h.series(Panel::Cpu.ids().graph)[0].1;
+    assert!(
+        matches!(
+            cpu[..],
+            [
+                (1000, Reading::Sample(_)),
+                (2000, Reading::Sample(_)),
+                (2500, Reading::Gap(GapReason::Paused)),
+                (9000, Reading::Gap(GapReason::WarmingUp)),
+                (10000, Reading::Sample(_)),
+            ]
+        ),
+        "the first rate after a pause is a new baseline, never a mean across the pause: \
+         {cpu:?}"
+    );
+    let memory = &h.series(Panel::Memory.ids().graph)[0].1;
+    assert!(
+        matches!(memory[3], (9000, Reading::Sample(_))),
+        "a level is read as is: {memory:?}"
+    );
+    let rows = h.fallback(Panel::Cpu.ids().fallback);
+    assert!(
+        rows.iter().any(|row| row[2] == "paused 6s"),
+        "the pause gap's row says how long it lasted: {rows:?}"
+    );
+}
+
+#[test]
+fn staleness_is_marked_by_the_timer_at_the_deadline_and_never_while_warming_up() {
+    let mut h = Harness::new(vec![steady(0)], steady, false);
+    h.refresh_at(SECOND);
+    // No read for a while: the deadline is three intervals after the last
+    // successful read, and the timer is due exactly then.
+    h.at(2 * SECOND);
+    assert_eq!(h.view.dashboard_stale_due(), Some(Duration::from_secs(2)));
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
+    h.at(4 * SECOND + 250);
+    assert_eq!(h.view.dashboard_stale_due(), Some(Duration::ZERO));
+    // CPU busy, memory used and swap used.
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 3);
+    let cpu = &h.series(Panel::Cpu.ids().graph)[0].1;
+    assert_eq!(*cpu.last().unwrap(), (4 * SECOND, gap(GapReason::Stale)));
+    assert_eq!(h.view.dashboard_stale_due(), None, "stale once per outage");
+    assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
+    // The refresh loop's timer: a firing that marks nothing quiets it until
+    // the next sample, so it can never spin.
+    let mut quiet = Harness::new(vec![steady(0)], steady, false);
+    quiet.refresh_at(SECOND);
+    quiet.at(2 * SECOND);
+    assert!(quiet.view.dashboard_stale_due().is_some());
+    quiet.view.dashboard_timer_fired(&quiet.session);
+    assert_eq!(
+        quiet.view.dashboard_stale_due(),
+        None,
+        "quiet after an empty firing"
+    );
+    quiet.refresh_at(3 * SECOND);
+    assert_eq!(
+        quiet.view.dashboard_stale_due(),
+        Some(Duration::from_secs(3)),
+        "armed again by a sample"
+    );
+    quiet.at(6 * SECOND);
+    quiet.view.dashboard_timer_fired(&quiet.session);
+    assert_eq!(
+        *quiet.series(Panel::Cpu.ids().graph)[0].1.last().unwrap(),
+        (6 * SECOND, gap(GapReason::Stale)),
+        "a firing at the deadline marks it"
+    );
+    // The next read ends the gap.
+    h.refresh_at(5 * SECOND);
+    let cpu = &h.series(Panel::Cpu.ids().graph)[0].1;
+    assert!(matches!(cpu.last().unwrap(), (5000, Reading::Sample(_))));
+
+    // A host whose CPU counters keep re-baselining warms up at every read:
+    // one gap item, repeats suppressed, and never stale.
+    let warming = |n: u64| {
+        let mut step = steady(n);
+        step.system.cpu = SystemCpu::Interrupted;
+        step
+    };
+    let mut w = Harness::new(vec![warming(0)], warming, false);
+    for second in 1..=10 {
+        w.refresh_at(second * SECOND);
+        w.at(second * SECOND + 999);
+        w.view.mark_dashboard_stale(&w.session).unwrap();
+    }
+    assert_eq!(
+        w.series(Panel::Cpu.ids().graph)[0].1,
+        vec![(SECOND, gap(GapReason::WarmingUp))],
+        "a series that keeps warming up is read, so never stale"
+    );
+    // A read missed past the deadline is marked by the next read, at the
+    // deadline, before the read's own item.
+    let mut late = Harness::new(vec![steady(0)], steady, false);
+    late.refresh_at(SECOND);
+    late.refresh_at(9 * SECOND);
+    let cpu = &late.series(Panel::Cpu.ids().graph)[0].1;
+    assert_eq!(cpu[1], (4 * SECOND, gap(GapReason::Stale)));
+    assert!(matches!(cpu[2], (9000, Reading::Sample(_))));
+}
+
+/// A state the source states every read (none configured, not provided) is
+/// current, never stale; a failure that persists is stale once, at its
+/// deadline, and then keeps its own reason (once per outage).
+#[test]
+fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
+    let failing = |n: u64| {
+        let mut step = steady(n);
+        step.system.swap = Ok(SwapFigures { total: 0, free: 0 });
+        step.system.memory = Err(FigureGap::Unread(MissingReason::Denied));
+        step
+    };
+    let mut h = Harness::new(vec![failing(0)], failing, false);
+    for second in 1..=10 {
+        h.refresh_at(second * SECOND);
+        h.at(second * SECOND + 500);
+        h.view.mark_dashboard_stale(&h.session).unwrap();
+    }
+    let memory = h.series(Panel::Memory.ids().graph);
+    assert_eq!(
+        memory[1].1,
+        vec![(SECOND, gap(GapReason::NoneConfigured))],
+        "no swap is stated at every read: one item, never stale"
+    );
+    assert_eq!(
+        memory[0].1,
+        vec![
+            (SECOND, gap(GapReason::Denied)),
+            (4 * SECOND, gap(GapReason::Stale)),
+            (5 * SECOND, gap(GapReason::Denied)),
+        ],
+        "stale once, three intervals after the first failed read, then denied again"
+    );
+    // Only the CPU series, read at 10 s, has a deadline (13 s).
+    assert_eq!(
+        h.view.dashboard_stale_due(),
+        Some(Duration::from_millis(2500))
+    );
+    // A successful read ends the outage; the next one may be stale again.
+    h.source.then = |n| {
+        let mut step = steady(n);
+        step.system.cpu = SystemCpu::Missing(FigureGap::Unread(MissingReason::Denied));
+        step
+    };
+    h.refresh_at(11 * SECOND);
+    assert!(matches!(
+        h.series(Panel::Memory.ids().graph)[0].1.last(),
+        Some((11000, Reading::Sample(_)))
+    ));
+    h.at(14 * SECOND + 1);
+    assert_eq!(
+        h.view.mark_dashboard_stale(&h.session).unwrap(),
+        3,
+        "CPU, memory and swap: no success since"
+    );
+}
+
+#[test]
+fn device_series_are_bounded_and_a_vanished_device_releases_them() {
+    let mut h = Harness::new(vec![wide(0)], wide, false);
+    h.refresh_at(SECOND);
+    let disk = |index: u32| {
+        DeviceRef::Disk(DeviceKey {
+            name: format!("sd{}", char::from(b'a' + index as u8)),
+            major: 8,
+            minor: index * 16,
+            diskseq: Some(u64::from(index) + 1),
+        })
+    };
+    assert_eq!(
+        h.view.show_device_series(&h.session, disk(0)).unwrap(),
+        Err(DeviceRefusal::PanelCompact)
+    );
+    h.toggle(Panel::Disk);
+    let revision = h.session.current_revision();
+    for index in 0..MAX_EXPANDED_DEVICES as u32 {
+        assert_eq!(
+            h.view.show_device_series(&h.session, disk(index)).unwrap(),
+            Ok(())
+        );
+    }
+    assert_eq!(h.view.dashboard().unwrap().series_count(Panel::Disk), 18);
+    // Past the bound, a device already shown, one the sample does not list.
+    let before = h.session.current_revision();
+    assert_eq!(
+        h.view.show_device_series(&h.session, disk(8)).unwrap(),
+        Err(DeviceRefusal::Limit)
+    );
+    assert_eq!(
+        h.view.show_device_series(&h.session, disk(0)).unwrap(),
+        Err(DeviceRefusal::AlreadyShown)
+    );
+    assert_eq!(
+        h.session.current_revision(),
+        before,
+        "a refusal commits nothing"
+    );
+    // Showing a device's series adds series data, never nodes (§4).
+    assert!(h.operations_since(revision).iter().all(|op| !matches!(
+        op,
+        Operation::CreateNode { .. } | Operation::DeleteNode { .. }
+    )));
+    h.refresh_at(2 * SECOND);
+    let series = h.series(Panel::Disk.ids().graph);
+    assert_eq!(series.len(), 18);
+    assert_eq!(series[2].0, "read sda");
+    assert_eq!(series[3].0, "write sda");
+    // 2048 + 2 × 311 + 0 sectors of 512 bytes in one second.
+    assert_eq!(
+        series[2].1,
+        vec![(2 * SECOND, sample(((2048 + 2 * 311) * 512) as f64))]
+    );
+    assert_eq!(
+        h.descriptor(
+            Panel::Disk.ids().graph,
+            "read sda",
+            srui_sdk::metrics::props::SUBJECT_KEY
+        ),
+        Some(Value::String("disk:8:0:1".into()))
+    );
+    // Another panel's bound is its own; an interface known by name only
+    // has no identity to bind a series to.
+    h.toggle(Panel::Network);
+    let named = DeviceRef::Interface(InterfaceKey {
+        identity: Identity::Named("eth0".into()),
+        name: "eth0".into(),
+    });
+    assert_eq!(
+        h.view.show_device_series(&h.session, named).unwrap(),
+        Err(DeviceRefusal::NoStableIdentity)
+    );
+    let eth = |index: u32| {
+        DeviceRef::Interface(InterfaceKey {
+            identity: Identity::Indexed {
+                ifindex: index + 2,
+                instance: Some(u64::from(index) + 100),
+            },
+            name: format!("eth{index}"),
+        })
+    };
+    assert_eq!(
+        h.view.show_device_series(&h.session, eth(0)).unwrap(),
+        Ok(())
+    );
+    let gone = DeviceRef::Interface(InterfaceKey {
+        identity: Identity::Indexed {
+            ifindex: 99,
+            instance: Some(1),
+        },
+        name: "eth9".into(),
+    });
+    assert_eq!(
+        h.view.show_device_series(&h.session, gone).unwrap(),
+        Err(DeviceRefusal::NotListed)
+    );
+    // The disk sdc is removed (and sdb recreated under a new sequence
+    // number): both release their series at the next sample, and a later
+    // device with sdb's name is another device.
+    h.source.then = |n| {
+        let mut step = wide(n);
+        if let Ok(activity) = &mut step.system.disks {
+            activity.devices.remove(2);
+            if let Ok(topology) = &mut activity.devices[1].topology {
+                topology.diskseq = Some(77);
+            }
+        }
+        step
+    };
+    h.refresh_at(3 * SECOND);
+    let dashboard = h.view.dashboard().unwrap();
+    assert_eq!(dashboard.series_count(Panel::Disk), 14);
+    assert_eq!(dashboard.devices(Panel::Disk).len(), 6);
+    assert!(!dashboard.devices(Panel::Disk).contains(&disk(1)));
+    let labels: Vec<String> = h
+        .series(Panel::Disk.ids().graph)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    assert!(!labels.contains(&"read sdb".to_string()) && !labels.contains(&"read sdc".to_string()));
+    // Two devices whose labels cut to the same 14-byte fallback cell
+    // (`read mm…oot0`) cannot both be shown: their rows would read alike.
+    let twins = |n: u64| {
+        let mut step = wide(n);
+        if let Ok(activity) = &mut step.system.disks {
+            activity.devices[0].counters.name = "mmcblk0boot0".into();
+            activity.devices[1].counters.name = "mmcblk1boot0".into();
+        }
+        step
+    };
+    let mut t = Harness::new(vec![twins(0)], twins, false);
+    t.refresh_at(SECOND);
+    t.toggle(Panel::Disk);
+    let named = |index: u32, name: &str| {
+        DeviceRef::Disk(DeviceKey {
+            name: name.into(),
+            major: 8,
+            minor: index * 16,
+            diskseq: Some(u64::from(index) + 1),
+        })
+    };
+    assert_eq!(
+        t.view
+            .show_device_series(&t.session, named(0, "mmcblk0boot0"))
+            .unwrap(),
+        Ok(())
+    );
+    let before = t.session.current_revision();
+    assert_eq!(
+        t.view
+            .show_device_series(&t.session, named(1, "mmcblk1boot0"))
+            .unwrap(),
+        Err(DeviceRefusal::LabelCollision)
+    );
+    assert_eq!(t.session.current_revision(), before);
+    // Compacting the panel discards every series and device.
+    assert_eq!(h.toggle(Panel::Disk), Presentation::Compact);
+    assert_eq!(h.view.dashboard().unwrap().series_count(Panel::Disk), 0);
+    assert!(h.view.dashboard().unwrap().devices(Panel::Disk).is_empty());
+    assert!(h.series(Panel::Disk.ids().graph).is_empty());
+    assert!(h.fallback(Panel::Disk.ids().fallback).is_empty());
+}
+
+#[test]
+fn missing_optional_hardware_never_suppresses_the_core_dashboard() {
+    // A container: no disk with hardware, only loopback, no swap.
+    let bare = |n: u64| {
+        let mut step = steady(n);
+        step.system.swap = Ok(SwapFigures { total: 0, free: 0 });
+        step.system.disks = Ok(DiskActivity {
+            devices: Vec::new(),
+            not_read: 0,
+            truncated: false,
+        });
+        let mut lo = interface(0, 10, 10);
+        lo.counters.name = "lo".into();
+        if let Ok(topology) = &mut lo.topology {
+            topology.kind = NetKind::Loopback;
+        }
+        step.system.network = Ok(NetActivity {
+            interfaces: vec![lo],
+            not_read: 0,
+            truncated: false,
+            sysfs: SysfsCheck::Matches,
+        });
+        step
+    };
+    let mut h = Harness::new(vec![bare(0)], bare, false);
+    h.toggle(Panel::Disk);
+    h.toggle(Panel::Network);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    assert!(matches!(
+        h.series(Panel::Cpu.ids().graph)[0].1[..],
+        [(1000, Reading::Sample(_)), (2000, Reading::Sample(_))]
+    ));
+    assert_eq!(
+        h.series(Panel::Disk.ids().graph)[0].1,
+        vec![(SECOND, gap(GapReason::NoneConfigured))]
+    );
+    assert_eq!(
+        h.series(Panel::Network.ids().graph)[0].1,
+        vec![(SECOND, gap(GapReason::NoneConfigured))]
+    );
+    // A source that provides no system figure at all.
+    let mut none = Harness::new(
+        vec![Step {
+            records: processes(),
+            completeness: Completeness::Complete,
+            system: SystemSample::not_provided(),
+        }],
+        |_| Step {
+            records: processes(),
+            completeness: Completeness::Complete,
+            system: SystemSample::not_provided(),
+        },
+        true,
+    );
+    none.refresh_at(SECOND);
+    for panel in Panel::ALL {
+        none.session
+            .with_store(|store| assert!(store.get_node(panel.ids().graph).is_some()));
+    }
+    assert_eq!(
+        none.series(Panel::Cpu.ids().graph)[0].1,
+        vec![(SECOND, gap(GapReason::NotProvided))]
+    );
+}
+
+#[test]
+fn panel_updates_leave_the_selection_filter_and_rows_alone() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    h.view.set_filter(&h.session, "worker").unwrap();
+    h.refresh_at(SECOND);
+    let rows = h
+        .session
+        .with_store(|store| store.get_model(MODEL).unwrap().item_count());
+    let filter = h.session.with_store(|store| {
+        store
+            .get_node(FILTER_INPUT)
+            .unwrap()
+            .get_property(srui_sdk::VALUE)
+            .cloned()
+    });
+    let selected = h.view.inspector_view().process.clone();
+    let revision = h.session.current_revision();
+    h.toggle(Panel::Network);
+    for second in 2..=6 {
+        h.refresh_at(second * SECOND);
+    }
+    h.toggle(Panel::Network);
+    // Panel work touches only the dashboard's own nodes and models; the
+    // rows, the table, the filter and the inspector's selection are
+    // untouched by it.
+    let operations = h.operations_since(revision);
+    assert!(operations
+        .iter()
+        .any(|op| op.model_id().is_some_and(is_dashboard_model)));
+    for op in operations {
+        assert_ne!(op.model_id(), Some(MODEL), "no row changed: {op:?}");
+        match &op {
+            Operation::SetProperty { id, property, .. }
+            | Operation::ClearProperty { id, property } => {
+                assert!(
+                    *id != TABLE || *property != srui_sdk::VALUE,
+                    "no selection change: {op:?}"
+                );
+                assert_ne!(*id, FILTER_INPUT, "{op:?}");
+            }
+            Operation::MoveNode { .. }
+            | Operation::CreateNode { .. }
+            | Operation::DeleteNode { .. } => panic!("no structure changed: {op:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        h.session
+            .with_store(|store| store.get_model(MODEL).unwrap().item_count()),
+        rows
+    );
+    assert_eq!(
+        h.session.with_store(|store| store
+            .get_node(FILTER_INPUT)
+            .unwrap()
+            .get_property(srui_sdk::VALUE)
+            .cloned()),
+        filter
+    );
+    assert_eq!(h.view.inspector_view().process, selected);
+    assert_eq!(h.view.committed_filter().raw(), "worker");
+}
+
+#[test]
+fn the_drill_down_shows_only_what_was_recorded_for_the_process_key() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    // The host CPU and memory series are kept once: in the panels, not
+    // also in the history (PX-090 hand-off (b)).
+    assert!(!h.view.history().unwrap().keeps_host_summary());
+    // Nothing selected: no series, and the summary says so.
+    assert!(h.series(DRILL_GRAPH).is_empty());
+    assert!(h
+        .description(DRILL_GRAPH)
+        .starts_with("No recorded process selected"));
+    h.select(300);
+    // Recording starts with the next sample: nothing yet.
+    assert!(h.series(DRILL_GRAPH).is_empty());
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    let worker = key(300, "w");
+    let history = h.view.history().unwrap().get(&worker).unwrap();
+    let drill = h.series(DRILL_GRAPH);
+    assert_eq!(drill.len(), 2);
+    assert_eq!(drill[0].0, "CPU");
+    assert_eq!(
+        drill[0].1,
+        history.series(ProcessSeries::CpuShare).readings()
+    );
+    assert_eq!(
+        drill[1].1,
+        history.series(ProcessSeries::Resident).readings()
+    );
+    assert_eq!(
+        drill[0].1[0],
+        (SECOND, sample(25.0)),
+        "from the first recorded sample"
+    );
+    assert_eq!(
+        h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_LABEL),
+        Some(Value::String("PID 300 · worker".into()))
+    );
+    let summary = h.description(DRILL_GRAPH);
+    assert!(
+        summary.starts_with("PID 300 · worker: CPU 25.0% of one CPU, resident 1.2 MiB, sampled"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("recorded since 08:00:01 UTC in recording 0000d001"),
+        "{summary}"
+    );
+    // The same instance renamed: its series keep their ids and samples, and
+    // the label follows the current row (PX-090 hand-off (a)).
+    h.source.then = |n| {
+        let mut step = steady(n);
+        step.records[1].display_name = DisplayName::from("renamed");
+        step
+    };
+    h.refresh_at(4 * SECOND);
+    assert_eq!(
+        h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_LABEL),
+        Some(Value::String("PID 300 · renamed".into()))
+    );
+    assert_eq!(h.series(DRILL_GRAPH)[0].1.len(), 4);
+    // The process exits and its PID is reused: the old history ends
+    // read-only and the drill-down never mixes the newcomer's samples in.
+    h.source.then = |n| Step {
+        records: vec![record(1, "i", "init", 1), record(300, "w2", "newcomer", 50)],
+        completeness: Completeness::Complete,
+        system: host(n, 2),
+    };
+    h.refresh_at(5 * SECOND);
+    let summary = h.description(DRILL_GRAPH);
+    let drill = h.series(DRILL_GRAPH);
+    if h.view.dashboard().unwrap().drill_key() == Some(&worker) {
+        assert!(
+            summary.contains("exited: read-only, no action applies to it"),
+            "{summary}"
+        );
+        assert!(
+            drill[0]
+                .1
+                .iter()
+                .all(|(_, reading)| *reading != sample(50.0)),
+            "{drill:?}"
+        );
+    } else {
+        assert!(
+            drill
+                .iter()
+                .all(|(_, items)| items.iter().all(|(_, r)| *r != sample(25.0))),
+            "{drill:?}"
+        );
+    }
+    // The newcomer under the reused PID, selected: another instance, so
+    // another pair of series (another subject key), never the old ones.
+    let old_subject = h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_KEY);
+    h.select(300);
+    h.refresh_at(6 * SECOND);
+    let newcomer = key(300, "w2");
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), Some(&newcomer));
+    let new_subject = h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_KEY);
+    assert!(
+        new_subject.is_some() && new_subject != old_subject,
+        "{old_subject:?} {new_subject:?}"
+    );
+    assert_eq!(
+        h.series(DRILL_GRAPH)[0].1,
+        h.view
+            .history()
+            .unwrap()
+            .get(&newcomer)
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings()
+    );
+    // The drill-down is a graph and a table: nothing in it is a control.
+    h.session.with_store(|store| {
+        for node in [DRILL_GRAPH, DRILL_FALLBACK] {
+            assert_ne!(store.get_node(node).unwrap().node_type, TypeRef::BUTTON);
+        }
+    });
+}
+
+/// Two instances under one PID in two PID namespaces (a container's and the
+/// host's) are two processes: switching the selection from one to the other
+/// replaces the drill-down's series, never relabels or extends them.
+#[test]
+fn the_drill_down_never_takes_one_instance_for_another_under_the_same_pid() {
+    fn twin(namespace: u64, name: &str) -> ProcessRecord {
+        let mut record = record(300, name, name, 10 * namespace);
+        record.key.pid_namespace = Observed::Known(PidNamespaceId(namespace));
+        record
+    }
+    let step = |n: u64| Step {
+        records: vec![record(1, "i", "init", 1), twin(7, "alpha"), twin(8, "beta")],
+        completeness: Completeness::Complete,
+        system: host(n, 2),
+    };
+    let mut h = Harness::new(vec![step(0)], step, true);
+    let by_name = |h: &Harness, name: &str| {
+        h.session.with_store(|store| {
+            store
+                .get_model(MODEL)
+                .unwrap()
+                .items
+                .values()
+                .find(|item| matches!(&item.value, Value::List(cells) if cells[1] == Value::String(name.into())))
+                .map(|item| item.item_id)
+                .unwrap()
+        })
+    };
+    let alpha = by_name(&h, "alpha");
+    h.view.select_item(&h.session, CLIENT, Some(alpha)).unwrap();
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    let alpha_subject = h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_KEY);
+    assert_eq!(h.series(DRILL_GRAPH)[0].1.len(), 2);
+    // Selecting beta clears the drill-down at once (beta has no samples
+    // yet), and its first sample starts beta's own series.
+    let beta = by_name(&h, "beta");
+    h.view.select_item(&h.session, CLIENT, Some(beta)).unwrap();
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), None);
+    assert!(h.series(DRILL_GRAPH).is_empty());
+    h.refresh_at(3 * SECOND);
+    let mut beta_key = key(300, "beta");
+    beta_key.pid_namespace = Observed::Known(PidNamespaceId(8));
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), Some(&beta_key));
+    let beta_subject = h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_KEY);
+    assert!(beta_subject.is_some() && beta_subject != alpha_subject);
+    assert_eq!(
+        h.series(DRILL_GRAPH)[0].1,
+        h.view
+            .history()
+            .unwrap()
+            .get(&beta_key)
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings(),
+        "only beta's samples"
+    );
+    assert_eq!(
+        h.descriptor(DRILL_GRAPH, "CPU", srui_sdk::metrics::props::SUBJECT_LABEL),
+        Some(Value::String("PID 300 · beta".into()))
+    );
+}
+
+/// Bytes of the committed transactions from `revision` on: the dashboard's
+/// (those that touch its models or nodes) and how many, the disk and network
+/// sections' (PX-055, PX-056: their lines and device tables), and all of
+/// them.
+fn traffic_since(session: &Session, revision: u64) -> (usize, usize, usize, usize) {
+    let mut dashboard = (0, 0);
+    let mut sections = 0;
+    let mut all = 0;
+    for transaction in session.collect_replayed_transactions(revision).unwrap() {
+        let operations: Vec<Operation> = transaction
+            .operations
+            .iter()
+            .cloned()
+            .map(|op| Operation::try_from(op).unwrap())
+            .collect();
+        let bytes = srui_protocol::framed_payload_len(&srui_protocol::SruiMessage {
+            msg: Some(srui_protocol::srui_message::Msg::Transaction(transaction)),
+        });
+        all += bytes;
+        let touches = operations.iter().any(|op| match op {
+            Operation::ModelInsert { id, .. }
+            | Operation::ModelDelete { id, .. }
+            | Operation::ModelUpdate { id, .. }
+            | Operation::ModelResetRange { id, .. } => is_dashboard_model(*id),
+            Operation::SetProperty { id, .. } => is_dashboard_node(*id),
+            _ => false,
+        });
+        if touches {
+            dashboard.0 += bytes;
+            dashboard.1 += 1;
+        }
+        if operations.iter().any(|op| {
+            op.model_id().is_some_and(|id| {
+                id == srui_process_explorer::disks::DISK_MODEL
+                    || id == srui_process_explorer::network::NETWORK_MODEL
+            })
+        }) {
+            sections += bytes;
+        }
+    }
+    (dashboard.0, dashboard.1, sections, all)
+}
+
+/// The bound dashboard.md §7 states for the steady-state panel payload at
+/// the 1 s default with every panel expanded and 8 devices and 8 interfaces
+/// showing series (amended by PX-073-G01, issue #128).
+const STEADY_STATE_BOUND: usize = 8 * 1024;
+
+#[test]
+fn steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded_layouts() {
+    // Run past the 900-sample retention so every append also evicts, and the
+    // fallback past 60 rows, at the 1 s default.
+    let mut h = Harness::new(vec![wide(0)], wide, true);
+    h.select(300);
+    let warm = 905;
+    for second in 1..=warm {
+        h.refresh_at(second * SECOND);
+    }
+    let measured = 30;
+    let revision = h.session.current_revision();
+    for second in warm + 1..=warm + measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (default_dashboard, transactions, _, default_all) = traffic_since(&h.session, revision);
+    let default_per_second = default_dashboard / measured as usize;
+    assert_eq!(
+        transactions, measured as usize,
+        "one dashboard transaction per sample"
+    );
+
+    // Every panel expanded and eight disks and eight interfaces shown.
+    h.toggle(Panel::Disk);
+    h.toggle(Panel::Network);
+    for index in 0..MAX_EXPANDED_DEVICES as u32 {
+        let disk = DeviceRef::Disk(DeviceKey {
+            name: format!("sd{}", char::from(b'a' + index as u8)),
+            major: 8,
+            minor: index * 16,
+            diskseq: Some(u64::from(index) + 1),
+        });
+        let eth = DeviceRef::Interface(InterfaceKey {
+            identity: Identity::Indexed {
+                ifindex: index + 2,
+                instance: Some(u64::from(index) + 100),
+            },
+            name: format!("eth{index}"),
+        });
+        assert_eq!(h.view.show_device_series(&h.session, disk).unwrap(), Ok(()));
+        assert_eq!(h.view.show_device_series(&h.session, eth).unwrap(), Ok(()));
+    }
+    let start = warm + measured;
+    for second in start + 1..=start + warm {
+        h.refresh_at(second * SECOND);
+    }
+    let revision = h.session.current_revision();
+    for second in start + warm + 1..=start + warm + measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (expanded_dashboard, transactions, sections, expanded_all) =
+        traffic_since(&h.session, revision);
+    assert_eq!(transactions, measured as usize);
+    let expanded_per_second = expanded_dashboard / measured as usize;
+    println!(
+        "PX-073-G01 steady-state traffic at 1 s over {measured} samples: default layout \
+         dashboard={default_per_second} B/s (all transactions {} B/s); fully expanded \
+         (39 host series + drill-down 2) dashboard={expanded_per_second} B/s (all \
+         transactions {} B/s, of which the PX-055/PX-056 sections' lines and device \
+         tables for 10 disks and 10 interfaces {} B/s); bound={STEADY_STATE_BOUND} B/s",
+        default_all / measured as usize,
+        expanded_all / measured as usize,
+        sections / measured as usize
+    );
+    assert!(
+        expanded_per_second <= STEADY_STATE_BOUND,
+        "{expanded_per_second}"
+    );
+    assert!(default_per_second < expanded_per_second);
+
+    // The snapshot reserves: the dashboard's share of a fresh client's
+    // catch-up snapshot, every series at its 900-sample bound.
+    let host_graphs = dashboard_snapshot_bytes(&h.session, false);
+    let drill = dashboard_snapshot_bytes(&h.session, true);
+    println!(
+        "PX-073-G01 snapshot share: dashboard nodes and host graphs={host_graphs} \
+         reserve={}; drill-down graph={drill} reserve={HISTORY_RESERVE_BYTES}",
+        srui_process_explorer::dashboard::DASHBOARD_RESERVE_BYTES
+    );
+    assert!(host_graphs <= srui_process_explorer::dashboard::DASHBOARD_RESERVE_BYTES);
+    assert!(drill <= HISTORY_RESERVE_BYTES);
+    let series = h.series(Panel::Network.ids().graph);
+    assert_eq!(series.len(), 18);
+    assert!(
+        series.iter().take(2).all(|(_, items)| items.len() == 900),
+        "at the bound"
+    );
+}
+
+/// The encoded bytes of the operations a catch-up snapshot carries for the
+/// dashboard's nodes and the host graphs' models (or the drill-down's), as
+/// the session's own snapshot exporter emits them.
+fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
+    let hello = srui_protocol::ClientHello {
+        core_version: "0.5.0".to_string(),
+        profiles: vec!["org.srui.standard-widgets/1".to_string()],
+        limits: None,
+        client_instance_id: vec![9, 9, 9],
+        client_metadata: Default::default(),
+        known_resource_hashes: vec![],
+    };
+    let snapshot = session
+        .bootstrap_fresh_client(&hello)
+        .expect("a fresh client attaches")
+        .snapshot
+        .expect("a catch-up snapshot");
+    let drill_models = FIRST_MODEL + 4 * MODELS_PER_GRAPH..FIRST_MODEL + 5 * MODELS_PER_GRAPH;
+    let framed = |operations| {
+        srui_protocol::framed_payload_len(&srui_protocol::SruiMessage {
+            msg: Some(srui_protocol::srui_message::Msg::Transaction(
+                srui_protocol::Transaction {
+                    base_revision: 0,
+                    new_revision: 0,
+                    priority: 0,
+                    operations,
+                },
+            )),
+        })
+    };
+    // What one operation adds to a transaction: its bytes in
+    // `Transaction.operations` (the envelope's own prefixes may grow by a
+    // byte or two, which only over-counts).
+    let empty = framed(Vec::new());
+    snapshot
+        .operations
+        .into_iter()
+        .filter(|op| {
+            let op = Operation::try_from(op.clone()).unwrap();
+            let model = match &op {
+                Operation::CreateModel { id, .. }
+                | Operation::ModelResetRange { id, .. }
+                | Operation::ModelInsert { id, .. } => Some(id.get()),
+                _ => None,
+            };
+            let node = match &op {
+                Operation::CreateNode { id, .. } => Some(*id),
+                _ => None,
+            };
+            if drill {
+                model.is_some_and(|id| drill_models.contains(&id))
+                    || node.is_some_and(|id| id == DRILL_GRAPH || id == DRILL_FALLBACK)
+            } else {
+                model.is_some_and(|id| {
+                    is_dashboard_model(ModelId::new(id)) && !drill_models.contains(&id)
+                }) || node.is_some_and(|id| {
+                    is_dashboard_node(id) && id != DRILL_GRAPH && id != DRILL_FALLBACK
+                })
+            }
+        })
+        .map(|op| framed(vec![op]) - empty)
+        .sum()
+}

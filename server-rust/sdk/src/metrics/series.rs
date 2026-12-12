@@ -861,13 +861,33 @@ impl MetricsTxn<'_> {
     /// Appends a `stale` gap when no successful read (a sample or a `warming_up` baseline) is
     /// newer than `STALE_AFTER_INTERVALS` intervals before `now_offset_ms` — the server's own timer
     /// (spec 5.2 code 7, 5.7). A series that is already stale, paused or empty is left alone.
+    ///
+    /// The last successful read is derived from the held items, so a repeated `warming_up`
+    /// baseline that [`Self::record`] suppressed (T4) is not seen: a series that keeps warming up
+    /// would be marked stale. A writer that records such reads uses
+    /// [`Self::mark_stale_if_due_after`] with the offset of its last successful read.
     pub fn mark_stale_if_due(
         &mut self,
         graph: &SeriesGraph,
         series: SeriesId,
         now_offset_ms: u64,
     ) -> Result<bool, StoreError> {
-        let result = self.mark_stale_if_due_inner(graph, series, now_offset_ms);
+        let result = self.mark_stale_if_due_inner(graph, series, now_offset_ms, None);
+        self.latched(result)
+    }
+
+    /// [`Self::mark_stale_if_due`], with the offset of the last successful read the writer took
+    /// (`last_success_ms`, a sample or a `warming_up` baseline, recorded or suppressed): the
+    /// deadline counts from the later of it and the newest successful item held (PX-073-G01).
+    /// A suppressed repeated baseline therefore refreshes the deadline as an appended one does.
+    pub fn mark_stale_if_due_after(
+        &mut self,
+        graph: &SeriesGraph,
+        series: SeriesId,
+        now_offset_ms: u64,
+        last_success_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let result = self.mark_stale_if_due_inner(graph, series, now_offset_ms, last_success_ms);
         self.latched(result)
     }
 
@@ -876,6 +896,7 @@ impl MetricsTxn<'_> {
         graph: &SeriesGraph,
         series: SeriesId,
         now_offset_ms: u64,
+        last_success_ms: Option<u64>,
     ) -> Result<bool, StoreError> {
         let descriptors = self.descriptors(graph)?;
         let descriptor = descriptors[Self::position(&descriptors, series)?].clone();
@@ -889,7 +910,7 @@ impl MetricsTxn<'_> {
         ) {
             return Ok(false);
         }
-        let last_success = held
+        let held_success = held
             .iter()
             .rev()
             .find(|(_, value)| {
@@ -900,6 +921,7 @@ impl MetricsTxn<'_> {
             })
             .unwrap_or(&held[0])
             .0;
+        let last_success = last_success_ms.map_or(held_success, |ms| ms.max(held_success));
         let deadline = last_success.saturating_add(descriptor.interval_ms * STALE_AFTER_INTERVALS);
         if now_offset_ms < deadline || now_offset_ms <= *last_offset {
             return Ok(false);

@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-073-G02 — Release gate for the measured native dashboard
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G01, PX-095, PX-010-G01, PX-026-G01
+**Dependencies:** PX-073-G01, PX-073-G03, PX-073-G04, PX-095, PX-010-G01, PX-026-G01
 **Read:** D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090; sources BT1
 
 ### Standing execution contract

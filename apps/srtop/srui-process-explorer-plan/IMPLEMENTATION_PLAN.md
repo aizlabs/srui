@@ -134,7 +134,7 @@ Before using an unqualified full-coverage claim, the release report must name th
 
 ### G. Reach customization and visualization parity
 
-**PX-068–PX-075 plus four dashboard tickets · 12 tickets · presentation/dashboard branch; only PX-068 is required for R1.** Columns, saved views, meter layouts, bounded metric graphics, preferences and startup/import.
+**PX-068–PX-075 plus six dashboard tickets · 14 tickets · presentation/dashboard branch; only PX-068 is required for R1.** Columns, saved views, meter layouts, bounded metric graphics, preferences and startup/import.
 
 ### H. Add advanced inspection
 
@@ -2582,10 +2582,60 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G03 — Configure the dashboard panels and device series, and save the layout
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G01, PX-069
+**Read:** D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090; sources BT1
+
+##### Build
+
+Continue PX-073-G01's composition with the user-facing configuration dashboard.md §4 specifies. Add, beside PX-073-G01's Compact/Expanded buttons, each panel's Show/Hide, Move earlier and Move later, and Restore default panels: standard Buttons with ACTIVATE only, a control that would change nothing disabled and refused by event validation (the PX-070 rule), a change one transaction of MOVE_NODEs and visibility/label properties into PX-073-G01's two panel groups and a collapsed container, never a node created or deleted after the shell. Add the per-device control: Show series/Hide series for the device or interface selected in an expanded panel's table, through PX-073-G01's `ProcessView::show_device_series`/`hide_device_series`, refused past `MAX_EXPANDED_DEVICES` with the refusal worded.
+Save visibility, order, presentation and device expansion in saved views (PX-069) through a settings format version bump (3 to 4) with migration from version 3: a version-3 file opens as the default layout, a device is saved by its series key and restored only when the same device instance is listed again; window size, divider position, colours and theme are never stored or sent.
+Add focus shortcuts for each expanded device table in PX-016-G01's grammar (`primary+` required for printable keys) and assert the key-view order dashboard.md §4 states (filter, search, process table, inspector controls, action controls, then each panel's controls in panel order and each expanded device table); list the keys in the completion note.
+
+##### Out of scope
+
+No new panel, collector, graph kind or protocol/registry change; no geometry, divider position, colour or theme stored or sent; no change to PX-073-G01's series, staleness or drill-down rules.
+
+##### Verification / acceptance criteria
+
+Fake sources: every control at and past its bound (first, last, hidden, the ninth device), refused forged clicks, one transaction per change with no node created or deleted, selection/filter/viewport and every series kept across every layout change. A version-3 settings file migrates; a version-4 file round-trips; a device that is gone is not restored. Native: the controls, the device series and the shortcuts on a real window, keyboard-only and with VoiceOver's accessibility API, and the steady-state traffic of the fully expanded layout reached through the controls stays within dashboard.md §7.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G03.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G04 — Expose labelled Row and Column containers as native accessibility groups
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-070-G01
+**Read:** D1 §§7.4, 22.4, 22.8; PX-070-G01 §5, §10; sources BT1
+
+##### Build
+
+Generic renderer prerequisite found by PX-073-G01 (dashboard.md §5, §10): on a real window a labelled Row or Column is not an accessibility element (`ControlFactory.apply(property:value:to:store:)` sets `label` on the NSStackView, whose `isAccessibilityElement` stays false and whose role is `AXUnknown`), so a dashboard panel's heading and figures are not grouped for VoiceOver. Make a Row or Column that carries a non-empty `label` an accessibility element of role group (`AXGroup`) with that label (and `accessible_description` as its help), containing its children; an unlabelled Row or Column stays ignored, as today, so no existing layout gains a group. Keep `SemanticModel` free of AppKit.
+
+##### Out of scope
+
+No protocol, registry or SDK change, no new role or property, no srtop change, and no change to any other node type's accessibility.
+
+##### Verification / acceptance criteria
+
+RendererAppKit tests: a labelled Row and Column are AXGroup elements with their label and children, an unlabelled one is not an element, a label set to empty or cleared removes the group, and focus order is unchanged. On a real window, srtop's four panel columns are groups named `CPU panel`, `Memory and swap panel`, `Disk panel` and `Network panel`. Existing accessibility and widget-semantics conformance tests still pass.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G04.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G02 — Release gate for the measured native dashboard
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G01, PX-095, PX-010-G01, PX-026-G01
+**Dependencies:** PX-073-G01, PX-073-G03, PX-073-G04, PX-095, PX-010-G01, PX-026-G01
 **Read:** D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090; sources BT1
 
 ##### Build

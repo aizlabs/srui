@@ -605,8 +605,10 @@ fn a_collection_larger_than_one_snapshot_frame_is_published_truncated() {
         "a catch-up snapshot of {frame} bytes exceeds the {DEFAULT_MAX_FRAME_SIZE}-byte frame \
          limit and would be refused for every client that attaches"
     );
+    // PX-073-G01's dashboard and history reserves (1,600 KiB) lower the
+    // ceiling: a widest-row snapshot is now about 12.9 MB, not 14.5.
     assert!(
-        frame > 13 * 1024 * 1024,
+        frame > 12 * 1024 * 1024,
         "the collection must really approach the ceiling, not be trivially small; it was \
          {frame} bytes"
     );
@@ -830,7 +832,9 @@ fn a_failed_scan_at_the_snapshot_ceiling_deletes_no_row_however_long_its_status(
 #[test]
 fn a_collection_just_inside_the_snapshot_frame_is_published_whole() {
     let session = Session::mint();
-    let rows = 25_000;
+    // PX-073-G01's dashboard and history reserves lowered the widest-row
+    // ceiling from 25,564 to 22,659 rows, so this is no longer 25,000.
+    let rows = 22_500;
     start_from_source(&session, &mut Widest { rows, first_pid: 1 }).unwrap();
 
     assert_eq!(published(&session).len(), rows as usize);
@@ -841,7 +845,7 @@ fn a_collection_just_inside_the_snapshot_frame_is_published_whole() {
         "{frame} exceeds the frame limit"
     );
     assert!(
-        frame > 13 * 1024 * 1024,
+        frame > 12 * 1024 * 1024,
         "this collection must really approach the ceiling; it was {frame} bytes"
     );
 }
@@ -868,12 +872,19 @@ fn a_refresh_beyond_the_frame_bound_commits_as_frames_a_client_accepts() {
     // activity reserve (128 KiB) raised this from 8,000: 19,500 no longer
     // carries the plan past a frame, 20,000 does. PX-056's network activity
     // reserve (32 KiB) raised it again: 22,500 no longer does, 23,000 does.
-    // lc-debt: deleting 23,000 rows by item ID is quadratic in the store
+    // PX-073-G01's dashboard and history reserves (1,600 KiB) end that: the
+    // widest-row ceiling is 22,659 rows, so no refresh of published rows can
+    // carry more deletion bytes than the reserves, and a rebuild of the whole
+    // collection now fits one frame. This keeps the most deletions the ceiling
+    // allows and asserts every frame is deliverable; the split by size is
+    // asserted on the real encoder in
+    // `a_plan_too_large_for_one_frame_commits_as_several` (src/refresh.rs).
+    // lc-debt: deleting 22,000 rows by item ID is quadratic in the store
     // (`Model::delete_items` shifts every cached index per ID), so this test
     // takes about 4 minutes; upgrade path: a store delete that removes a
     // batch of IDs in one pass (or a planner that deletes contiguous runs by
     // range), after which the row count needs no change.
-    let vanishing = 23_000;
+    let vanishing = 22_000;
     let (mut view, _) = start_from_source(
         &session,
         &mut Widest {
@@ -951,22 +962,24 @@ fn a_refresh_beyond_the_frame_bound_commits_as_frames_a_client_accepts() {
              frame limit and would be refused on delivery"
         );
     }
-    // The published collection is itself bounded to one snapshot frame now, so
-    // a refresh that rebuilds it whole cannot exceed one frame in *encoded*
-    // bytes any more: it exceeds the planner's deliberately conservative upper
-    // bound, which is what splits it here. That the split is driven by size and
-    // not by operation count is asserted above; that a plan is split by a
-    // ceiling its real encoding would cross is asserted on the real encoder in
+    // The published collection is itself bounded to one snapshot frame, so a
+    // refresh that rebuilds it whole cannot exceed one frame in *encoded*
+    // bytes. Before PX-073-G01 it exceeded the planner's deliberately
+    // conservative upper bound, which split it; with the dashboard and
+    // history reserves it no longer does (see `vanishing`), so its row work
+    // is one transaction. That a plan is split by a ceiling its real encoding
+    // would cross is asserted on the real encoder in
     // `a_plan_too_large_for_one_frame_commits_as_several` (src/refresh.rs).
+    let row_frames = frames.iter().filter(|frame| **frame > 1024 * 1024).count();
+    assert_eq!(
+        row_frames, 1,
+        "the deletions and insertions now fit one frame: {frames:?}"
+    );
     assert!(
-        frames.iter().sum::<usize>() > 13 * 1024 * 1024,
+        frames.iter().sum::<usize>() > 12 * 1024 * 1024,
         "this refresh must really be near the ceiling, not a small one no bound \
          could have split; it carried {} bytes",
         frames.iter().sum::<usize>()
-    );
-    assert!(
-        outcome.transactions > 1,
-        "this refresh cannot fit in one frame"
     );
     // And the collection it left behind is one a fresh client can be sent.
     assert!(snapshot_frame_bytes(&session) <= DEFAULT_MAX_FRAME_SIZE);
@@ -997,8 +1010,9 @@ fn a_refresh_just_inside_the_frame_bound_still_commits_as_one_transaction() {
     // ceiling; the frame it really encodes to is asserted below. It tracks the
     // width of a row, so a ticket that adds a column lowers it (PX-005 added the
     // resident cell and PX-006 the CPU cell, which is why this is no longer
-    // 27,000 or 26,000).
-    let rows = 25_000;
+    // 27,000 or 26,000), and PX-073-G01's dashboard and history reserves
+    // lowered it from 25,000.
+    let rows = 22_500;
     let outcome = view
         .refresh(&session, &mut Widest { rows, first_pid: 1 })
         .unwrap();
@@ -1020,7 +1034,7 @@ fn a_refresh_just_inside_the_frame_bound_still_commits_as_one_transaction() {
         frames[0]
     );
     assert!(
-        frames[0] > 13 * 1024 * 1024,
+        frames[0] > 12 * 1024 * 1024,
         "this refresh must really approach the ceiling, not be a trivially small \
          one that no bound could have split; it was {} bytes",
         frames[0]

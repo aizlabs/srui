@@ -24,6 +24,7 @@ import Accessibility
 import AppKit
 import Darwin
 import Foundation
+import Metrics
 import Protocol
 import RendererAppKit
 import SemanticModel
@@ -418,6 +419,175 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    // PX-073-G01: the dashboard's node identities (apps/srtop/src/dashboard.rs).
+    fileprivate static let dashboardSplitID = NodeId(150)
+    fileprivate static let dashboardCPUPanelID = NodeId(156)
+    fileprivate static let dashboardCPUGraphID = NodeId(160)
+    fileprivate static let dashboardMemoryGraphID = NodeId(166)
+    fileprivate static let dashboardDiskToggleID = NodeId(170)
+    fileprivate static let dashboardDiskGraphID = NodeId(172)
+    fileprivate static let dashboardNetworkToggleID = NodeId(176)
+    fileprivate static let dashboardNetworkGraphID = NodeId(178)
+    fileprivate static let dashboardDrillGraphID = NodeId(180)
+
+    /// PX-073-G01: the dashboard renders natively in the unchanged generic client (the client
+    /// offers the metrics profile, so every graph is a native `MetricsGraphView` inside one
+    /// stacked `NSSplitView`), its presentation buttons are ordinary `ACTIVATE` clicks, the
+    /// drill-down follows the selected process, and resizing the window or moving the divider
+    /// sends no event at all while the server's sample traffic goes on at the sampling cadence.
+    /// Also records whether a labelled `Column` (a panel) is exposed as a native accessibility
+    /// group (dashboard.md §5).
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardRendersNativelyAndResizingSendsNoEvent() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
+        ) { client in
+            try await Self.exerciseDashboard(client, evidence: "px073g01-local")
+        }
+    }
+
+    /// PX-073-G01 on Linux: the same exercise against srtop built for Linux and run with
+    /// `--live-source` in a disposable container, reached by the client's unchanged SSH
+    /// transport whose `ssh` binary is the wrapper `PX073G01_LINUX_SSH` names (it runs
+    /// `srui-ssh-bridge` in the container). Opt-in: without the wrapper it is reported skipped,
+    /// never passed.
+    @Test(
+        .timeLimit(.minutes(3)),
+        .enabled(if: ProcessInfo.processInfo.environment["PX073G01_LINUX_SSH"] != nil)
+    )
+    @MainActor
+    func dashboardOnLinuxRendersAllFourPanelsAndTheDrillDown() async throws {
+        let wrapper = try #require(ProcessInfo.processInfo.environment["PX073G01_LINUX_SSH"])
+        _ = NSApplication.shared
+        let configuration = SSHConfiguration(
+            host: "px073g01-linux", batchMode: true, sshBinaryPath: wrapper
+        )
+        let client = AutomationClient(transport: SSHTransport(configuration: configuration))
+        var failure: (any Error)?
+        do {
+            try await client.controller.start()
+            try await Self.exerciseDashboard(client, evidence: "px073g01-linux")
+        } catch {
+            failure = error
+        }
+        client.tap.releaseInbound()
+        await client.controller.stop()
+        client.closeWindows()
+        if let failure { throw failure }
+    }
+
+    @MainActor
+    fileprivate static func exerciseDashboard(_ client: AutomationClient, evidence: String) async throws {
+        try await client.waitUntilReady(NodeId(5), Self.dashboardSplitID, Self.dashboardCPUGraphID)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let window = try #require(client.renderer.registry.allHandles.compactMap(\.window).first)
+        window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1100), display: true)
+
+        // One stacked split; native graphs because the client offers the profile.
+        let split = try #require(client.renderer.registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+        #expect(split.isVertical == false, "stacked: one horizontal divider")
+        #expect(split.arrangedSubviews.count == 2)
+        for graph in [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID] {
+            #expect(client.renderer.registry.view(for: graph) is MetricsGraphView, "#\(graph.value) is drawn natively")
+        }
+        // Accessibility grouping of a labelled panel column (dashboard.md §5).
+        let panel = try #require(client.renderer.registry.view(for: Self.dashboardCPUPanelID))
+        let grouping = "CPU panel column: isAccessibilityElement=\(panel.isAccessibilityElement()) "
+            + "role=\(panel.accessibilityRole()?.rawValue ?? "nil") label=\(panel.accessibilityLabel() ?? "nil")"
+        print("PX-073-G01 accessibility grouping: \(grouping)")
+
+        // Expand the disk and network panels: two ordinary clicks.
+        for (toggle, label) in [(Self.dashboardDiskToggleID, "Compact Disk panel"), (Self.dashboardNetworkToggleID, "Compact Network panel")] {
+            let button = try #require(client.renderer.registry.view(for: toggle) as? NSButton)
+            NativeActivation.click(button)
+            try await client.waitForLabel(toggle, label)
+        }
+        // Select a process: the drill-down follows the inspector's target.
+        let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+        let rows = try client.semanticRows(of: table.id)
+        let wanted = ProcessInfo.processInfo.environment["PX073G01_SELECT_PID"] ?? "4102"
+        let row = try #require(rows.first { $0.cells.first == wanted } ?? rows.last, "a row: \(rows.count)")
+        _ = try await table.select(row.itemID)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "drill-down samples") {
+            let graph = client.renderer.registry.view(for: Self.dashboardDrillGraphID) as? MetricsGraphView
+            return graph?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+        }
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "every panel graph holds samples") {
+            [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID].allSatisfy {
+                (client.renderer.registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+            }
+        }
+        let settledEvents = client.tap.events.count
+        try await Task.sleep(for: .seconds(2))
+        let before = client.tap.inboundTransactions
+        try await Task.sleep(for: .seconds(3))
+        let quiet = client.tap.inboundTransactions.dropFirst(before.count)
+
+        // Resize the window and move the divider for three seconds.
+        let resizingFrom = client.tap.inboundTransactions.count
+        let start = Date()
+        var step = 0
+        while Date().timeIntervalSince(start) < 3 {
+            step += 1
+            let width = 900 + CGFloat(step % 5) * 120, height = 700 + CGFloat(step % 4) * 100
+            window.setFrame(NSRect(x: 0, y: 0, width: width, height: height), display: true)
+            split.setPosition(CGFloat(150 + (step % 6) * 60), ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let resizing = client.tap.inboundTransactions.dropFirst(resizingFrom)
+        #expect(client.tap.events.count == settledEvents, "resizing and the divider sent no event")
+        let rate = { (frames: ArraySlice<(bytes: Int, at: Date)>, seconds: Double) in
+            Double(frames.reduce(0) { $0 + $1.bytes }) / seconds
+        }
+        print("PX-073-G01 resize evidence: \(step) resizes and divider moves in 3 s; events sent while resizing: "
+            + "\(client.tap.events.count - settledEvents); server transactions per second quiet=\(Double(quiet.count) / 3) "
+            + "(\(Int(rate(quiet, 3))) B/s) resizing=\(Double(resizing.count) / 3) (\(Int(rate(resizing, 3))) B/s)")
+
+        window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1250), display: true)
+        split.setPosition(620, ofDividerAt: 0)
+        try await Task.sleep(for: .seconds(2))
+        if let note = try DashboardEvidence.capture(window, name: evidence) {
+            print("PX-073-G01 window image (\(evidence)): \(note)")
+        }
+        // The panel pane scrolled to its top: the sampling controls, meters and panels.
+        if let pane = client.renderer.registry.view(for: NodeId(151)) as? NSScrollView,
+           let document = pane.documentView {
+            let top = max(0, document.frame.height - pane.contentView.bounds.height)
+            pane.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? 0 : top))
+            pane.reflectScrolledClipView(pane.contentView)
+            try await Task.sleep(for: .milliseconds(500))
+            if let note = try DashboardEvidence.capture(window, name: "\(evidence)-top") {
+                print("PX-073-G01 window image (\(evidence), panel pane at its top): \(note)")
+            }
+        }
+        if let column = client.renderer.registry.view(for: NodeId(2)) as? NSStackView {
+            let frames = column.arrangedSubviews.map {
+                "\(type(of: $0)) \($0.frame) hug=\($0.contentHuggingPriority(for: .vertical).rawValue) "
+                    + "cr=\($0.contentCompressionResistancePriority(for: .vertical).rawValue) "
+                    + "hidden=\($0.isHidden) ambiguous=\($0.hasAmbiguousLayout)"
+            }
+            print("PX-073-G01 layout: column \(column.frame) dist=\(column.distribution.rawValue) "
+                + "\(frames.joined(separator: " | ")) split=\(split.frame) panes=\(split.arrangedSubviews.map(\.frame))")
+            let nodes: [(String, UInt64)] = [("group2", 155), ("diskColumn", 168), ("disks", 139), ("diskTable", 143), ("netColumn", 174), ("table", 5), ("processPane", 153), ("panels", 152)]
+            let described = nodes.map { name, id -> String in
+                guard let view = client.renderer.registry.view(for: NodeId(id)) else { return "\(name)=nil" }
+                return "\(name)=\(type(of: view)) \(view.frame) inWindow=\(view.convert(view.bounds, to: nil)) hidden=\(view.isHiddenOrHasHiddenAncestor)"
+            }
+            if let pane = client.renderer.registry.view(for: NodeId(151)) as? NSScrollView {
+                print("PX-073-G01 pane: clip=\(pane.contentView.bounds) doc=\(pane.documentView?.frame ?? .zero) flipped=\(pane.documentView?.isFlipped ?? false)")
+            }
+            print("PX-073-G01 nodes: " + described.joined(separator: " | "))
+        }
+        let tree = inspector.snapshot()
+        let summaries = [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID, Self.dashboardDrillGraphID]
+            .map { "#\($0.value) \(tree.node($0)?.label ?? "?"): \(tree.node($0)?.valueDescription ?? "?")" }
+        try DashboardEvidence.write(summaries.joined(separator: "\n") + "\n\(grouping)\n", name: "\(evidence)-summaries")
+        print("PX-073-G01 panel summaries (\(evidence)):\n" + summaries.joined(separator: "\n"))
+    }
+
     /// Starts srtop over SSH, a generic client with a wire tap and its own outbox, runs `body`,
     /// then stops the client and ends every fixture process on a dedicated thread, never on the
     /// main actor or the cooperative pool.
@@ -641,6 +811,7 @@ fileprivate final class AutomationWireTap: Transport, @unchecked Sendable {
     private let lock = NSLock()
     private var sent: [SentEvent] = []
     private var acks: [SRUIServerEventAck] = []
+    private var received: [(bytes: Int, at: Date)] = []
     private var pending = Data()
     private var holding = false
     private var held: [Data] = []
@@ -651,6 +822,9 @@ fileprivate final class AutomationWireTap: Transport, @unchecked Sendable {
     }
 
     var events: [SentEvent] { lock.withLock { sent } }
+
+    /// Every transaction frame the server sent, with its size and arrival (PX-073-G01).
+    var inboundTransactions: [(bytes: Int, at: Date)] { lock.withLock { received } }
 
     func acknowledgement(settling seq: UInt64) -> SRUIServerEventAck? {
         lock.withLock { acks.first { $0.settledEventSeq == seq } }
@@ -757,8 +931,12 @@ fileprivate final class AutomationWireTap: Transport, @unchecked Sendable {
             let base = pending.startIndex
             let payload = pending.subdata(in: (base + prefix.header)..<(base + prefix.header + prefix.length))
             pending = pending.subdata(in: (base + prefix.header + prefix.length)..<pending.endIndex)
-            if let message = try? SRUIMessage(serializedBytes: payload), case .serverEventAck(let ack) = message.msg {
-                acks.append(ack)
+            if let message = try? SRUIMessage(serializedBytes: payload) {
+                switch message.msg {
+                case .serverEventAck(let ack): acks.append(ack)
+                case .transaction: received.append((prefix.header + prefix.length, Date()))
+                default: break
+                }
             }
         }
     }
@@ -908,5 +1086,56 @@ fileprivate func onAutomationThread(_ body: @escaping @Sendable () -> Void) asyn
             body()
             continuation.resume()
         }.start()
+    }
+}
+
+/// PX-073-G01's visual evidence, written only when `PX073G01_EVIDENCE_DIR` names a directory: the
+/// client window alone, rendered by AppKit's own drawing of its frame view (a `swift test` host
+/// never flushes its windows to the window server; see PX-008's `WindowEvidence`). Screenshots
+/// are illustrations, not conformance criteria (D1 §32).
+@MainActor
+fileprivate enum DashboardEvidence {
+    static var directory: URL? {
+        ProcessInfo.processInfo.environment["PX073G01_EVIDENCE_DIR"].map { URL(fileURLWithPath: $0) }
+    }
+
+    static func write(_ text: String, name: String) throws {
+        guard let directory else { return }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try text.write(to: directory.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
+    }
+
+    static func capture(_ window: NSWindow, name: String) throws -> String? {
+        guard let directory else { return nil }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("\(name).png")
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        guard let frameView = window.contentView?.superview,
+              let bitmap = NSBitmapImageRep(
+                  bitmapDataPlanes: nil, pixelsWide: Int(frameView.bounds.width),
+                  pixelsHigh: Int(frameView.bounds.height), bitsPerSample: 8, samplesPerPixel: 4,
+                  hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else {
+            return "no image: the window has no frame view to render"
+        }
+        bitmap.size = frameView.bounds.size
+        frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            return "no image: the rendering could not be encoded"
+        }
+        try png.write(to: url)
+        // The same window through AppKit's PDF drawing path, which draws views a cached
+        // bitmap of their layers can leave blank (table views among them).
+        var pdfNote = ""
+        let pdf = frameView.dataWithPDF(inside: frameView.bounds)
+        if let image = NSImage(data: pdf), let tiff = image.tiffRepresentation,
+           let rendered = NSBitmapImageRep(data: tiff),
+           let pdfPNG = rendered.representation(using: .png, properties: [:]) {
+            let pdfURL = directory.appendingPathComponent("\(name)-pdf.png")
+            try pdfPNG.write(to: pdfURL)
+            pdfNote = "; \(pdfURL.path) (\(pdfPNG.count) B)"
+        }
+        return "\(url.path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, \(png.count) B)\(pdfNote)"
     }
 }

@@ -179,6 +179,22 @@ pub fn unsampled() -> Target {
     }
 }
 
+/// The interface instance one sample's interface stands for: its row's key,
+/// and the identity a dashboard interface series is bound to (PX-073-G01).
+pub fn interface_key(interface: &crate::source::NetInterface) -> InterfaceKey {
+    let identity = match &interface.topology {
+        Ok(topology) => Identity::Indexed {
+            ifindex: topology.ifindex,
+            instance: topology.instance,
+        },
+        Err(_) => Identity::Named(interface.counters.name.clone()),
+    };
+    InterfaceKey {
+        identity,
+        name: interface.counters.name.clone(),
+    }
+}
+
 /// The section one sample's network figure states. A figure the sample
 /// could not read has no rows: rows of an earlier read would be stale. Rows
 /// are listed in the kernel's order while their charges fit
@@ -197,18 +213,7 @@ pub fn target(network: &NetFigure) -> Target {
             devtable::listed_prefix(&charges, NETWORK_ROWS_BUDGET_BYTES, MAX_INTERFACE_ROWS);
         unlisted = activity.interfaces.len() - listed;
         for (interface, cells) in activity.interfaces.iter().zip(cells).take(listed) {
-            let identity = match &interface.topology {
-                Ok(topology) => Identity::Indexed {
-                    ifindex: topology.ifindex,
-                    instance: topology.instance,
-                },
-                Err(_) => Identity::Named(interface.counters.name.clone()),
-            };
-            let key = InterfaceKey {
-                identity,
-                name: interface.counters.name.clone(),
-            };
-            rows.push((key, Value::List(cells)));
+            rows.push((interface_key(interface), Value::List(cells)));
         }
     }
     Target {

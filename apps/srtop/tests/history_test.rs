@@ -407,13 +407,13 @@ fn a_selected_process_is_recorded_from_its_first_sample_and_an_exit_leaves_it_re
     assert_eq!(h.history().counters().dropped_unwatched, 1);
     // The host summary took every accepted sample since the recording began.
     assert_eq!(
-        h.history().host(HostSeries::CpuBusy).readings(),
+        h.history().host(HostSeries::CpuBusy).unwrap().readings(),
         (1..=5)
             .map(|second| (second * SECOND, sample(30.0)))
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        h.history().host(HostSeries::MemoryUsed).last(),
+        h.history().host(HostSeries::MemoryUsed).unwrap().last(),
         Some((5 * SECOND, sample((3u64 << 30) as f64)))
     );
 }
@@ -473,7 +473,7 @@ fn pauses_failures_missed_samples_and_unread_figures_are_gaps_never_zeros() {
         "no unknown figure became a zero"
     );
     assert_eq!(
-        h.history().host(HostSeries::CpuBusy).readings()[1..4],
+        h.history().host(HostSeries::CpuBusy).unwrap().readings()[1..4],
         [
             (2 * SECOND, sample(30.0)),
             (3 * SECOND, gap(GapReason::CollectorError)),
@@ -666,7 +666,7 @@ fn the_history_stays_bounded_at_ten_thousand_rows() {
     }
     let history = view.history().unwrap();
     assert!(history.bytes() <= MAX_HISTORY_BYTES);
-    assert_eq!(history.host(HostSeries::CpuBusy).len(), 5);
+    assert_eq!(history.host(HostSeries::CpuBusy).unwrap().len(), 5);
     if let Some(entry) = history.processes().first() {
         // The selected synthetic process may churn away: never more than
         // one item per sample per series.
@@ -717,7 +717,10 @@ fn what_aged_out_while_paused_is_gone_at_resume() {
     // the window's edge (140 s), marked as begun before the window.
     let paused = vec![(140 * SECOND, gap(GapReason::Paused))];
     assert_eq!(h.series(&worker, ProcessSeries::CpuShare), paused);
-    assert_eq!(h.history().host(HostSeries::CpuBusy).readings(), paused);
+    assert_eq!(
+        h.history().host(HostSeries::CpuBusy).unwrap().readings(),
+        paused
+    );
     assert!(
         h.line().ends_with(
             "gaps kept: paused (the oldest began before the window); samples older than 1 min or past 900 per series evicted"
@@ -811,7 +814,7 @@ fn a_collector_outage_longer_than_the_window_never_reads_no_gaps() {
             "{second} s: {line}"
         );
         assert!(!h.series(&worker, ProcessSeries::CpuShare).is_empty());
-        assert!(!h.history().host(HostSeries::CpuBusy).is_empty());
+        assert!(!h.history().host(HostSeries::CpuBusy).unwrap().is_empty());
         if line != last {
             changes.push(second);
             last = line;

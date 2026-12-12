@@ -750,6 +750,15 @@ pub struct ProcessView {
     /// by [`crate::history`]; its one wire presence is the inspector's
     /// history line.
     history: Option<History>,
+    /// The host dashboard and drill-down (PX-073-G01), once installed.
+    /// Server-side metadata only: the samples live in the store's models.
+    dashboard: Option<crate::dashboard::Dashboard>,
+    /// Whether the last applied scan still has to reach the dashboard, and
+    /// whether it was a successful sample (`false`: a collector error).
+    dashboard_due: Option<bool>,
+    /// Set when the stale timer fired and marked nothing: the timer waits
+    /// for the next sample, so it can never spin (PX-073-G01).
+    dashboard_quiet: bool,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1061,6 +1070,9 @@ impl ProcessView {
                 network,
                 disks_due: false,
                 history: None,
+                dashboard: None,
+                dashboard_due: None,
+                dashboard_quiet: false,
             },
             snapshot,
         ))
@@ -1303,6 +1315,20 @@ impl ProcessView {
                     Ok(network) => {
                         refreshed.network = network;
                         refreshed.transactions += refreshed.disks + network;
+                        Ok(refreshed)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            (applied, _) => applied,
+        };
+        // The dashboard follows the same scan, in its own transaction after
+        // the sections (PX-073-G01): scalar summaries and series appends only.
+        let applied = match (applied, self.dashboard_due.take()) {
+            (Ok(mut refreshed), Some(success)) if self.dashboard.is_some() => {
+                match self.publish_dashboard_sample(session, success) {
+                    Ok(()) => {
+                        refreshed.transactions += 1;
                         Ok(refreshed)
                     }
                     Err(error) => Err(error),
@@ -3258,7 +3284,10 @@ impl ProcessView {
         let follow = self.follow_table_effects(&plan);
         plan.extend(follow);
         plan.extend(self.follow_view_effects());
-        self.publish_controls(session, plan)
+        let published = self.publish_controls(session, plan);
+        // The drill-down follows the inspector's target (PX-073-G01).
+        self.publish_drill(session);
+        published
     }
 
     /// Follow selected process (PX-017).
@@ -4155,6 +4184,8 @@ impl ProcessView {
         if let Some(history) = &mut self.history {
             history.pause(now);
         }
+        // Every dashboard series gets its pause gap now (PX-073-G01).
+        self.publish_dashboard_pause(session, now);
         let published = self.publish_sampling(session);
         // Frozen rows are not the latest scan: no action may be prepared or
         // confirmed on them (PX-028).
@@ -4311,9 +4342,206 @@ impl ProcessView {
         session: &Session,
         history: History,
     ) -> Result<Refreshed, SessionError> {
+        // The dashboard's CPU and memory panels keep the host figures, so
+        // the history keeps only processes (PX-090 hand-off (b)).
+        let history = if self.dashboard.is_some() {
+            history.without_host_summary()
+        } else {
+            history
+        };
         self.history = Some(history);
+        if let (Some(dashboard), Some(history)) = (&mut self.dashboard, &self.history) {
+            dashboard.enable_drill(session, history)?;
+        }
         let plan = self.inspector_effects(&self.rows, &self.unfiltered_rows, &self.unconfirmed);
         self.publish_controls(session, plan)
+    }
+
+    /// Registers the metrics profile and its commit validator and installs
+    /// the host dashboard and, while the process history is on, its
+    /// drill-down (PX-073-G01). Call it before any client attaches: the
+    /// profile is registered before negotiation (§15) and its validator
+    /// before any profile content is written (PX-072-G01). Installing it a
+    /// second time is refused.
+    pub fn install_dashboard(&mut self, session: &Session) -> Result<(), SessionError> {
+        if self.dashboard.is_some() {
+            return Err(SessionError::InvalidInput(
+                "the dashboard is already installed".to_string(),
+            ));
+        }
+        self.history = self.history.take().map(History::without_host_summary);
+        let dashboard = crate::dashboard::Dashboard::install(
+            session,
+            self.clock.now(),
+            self.sampling.interval(),
+            self.history.as_ref(),
+        )?;
+        self.dashboard = Some(dashboard);
+        // The drill-down starts with the inspector's current target.
+        self.publish_drill(session);
+        Ok(())
+    }
+
+    /// The host dashboard, once installed (PX-073-G01).
+    pub fn dashboard(&self) -> Option<&crate::dashboard::Dashboard> {
+        self.dashboard.as_ref()
+    }
+
+    /// One click on a panel's presentation button (PX-073-G01): the panel
+    /// switches between compact and expanded. Touches no row, selection,
+    /// filter or process.
+    pub fn toggle_panel(
+        &mut self,
+        session: &Session,
+        panel: crate::dashboard::Panel,
+    ) -> Result<Option<crate::dashboard::Presentation>, SessionError> {
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.toggle(session, panel).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Shows a disk's or an interface's own series in its expanded panel,
+    /// bound to the device instance the latest accepted sample lists
+    /// (PX-073-G01; at most [`crate::dashboard::MAX_EXPANDED_DEVICES`]).
+    pub fn show_device_series(
+        &mut self,
+        session: &Session,
+        device: crate::dashboard::DeviceRef,
+    ) -> Result<Result<(), crate::dashboard::DeviceRefusal>, SessionError> {
+        let system = self.sample.as_ref().map(|sample| &sample.system);
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.show_device(session, device, system),
+            None => Ok(Err(crate::dashboard::DeviceRefusal::PanelCompact)),
+        }
+    }
+
+    /// Stops showing a device's series (PX-073-G01).
+    pub fn hide_device_series(
+        &mut self,
+        session: &Session,
+        device: &crate::dashboard::DeviceRef,
+    ) -> Result<bool, SessionError> {
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.hide_device(session, device),
+            None => Ok(false),
+        }
+    }
+
+    /// How long until a dashboard series' `stale` deadline, on this view's
+    /// monotonic clock (PX-073-G01): what the refresh loop's own deadline
+    /// timer waits for. `None` while nothing can go stale.
+    pub fn dashboard_stale_due(&self) -> Option<Duration> {
+        if self.dashboard_quiet {
+            return None;
+        }
+        let dashboard = self.dashboard.as_ref()?;
+        dashboard.stale_due(self.clock.now(), self.history.as_ref())
+    }
+
+    /// The refresh loop's stale timer fired (PX-073-G01). A firing that marks
+    /// nothing (or fails) quiets the timer until the next sample, so it can
+    /// never spin.
+    pub fn dashboard_timer_fired(&mut self, session: &Session) {
+        match self.mark_dashboard_stale(session) {
+            Ok(0) => self.dashboard_quiet = true,
+            Ok(_) => {}
+            Err(error) => {
+                self.dashboard_quiet = true;
+                eprintln!("srtop: stale dashboard series not published: {error}");
+            }
+        }
+    }
+
+    /// Writes the dashboard's `stale` gaps due now (PX-073-G01): what the
+    /// refresh loop's deadline timer calls, between samples or while a scan
+    /// is in flight. Returns how many series were marked.
+    pub fn mark_dashboard_stale(&mut self, session: &Session) -> Result<usize, SessionError> {
+        let now = self.clock.now();
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.mark_stale(session, now, self.history.as_ref()),
+            None => Ok(0),
+        }
+    }
+
+    /// The inspector's target as the drill-down names it: its key and the
+    /// current row's subject.
+    fn drill_subject(&self) -> Option<(ProcessKey, String)> {
+        self.inspector
+            .selected_row()
+            .map(|row| (row.key.clone(), history_subject(row)))
+    }
+
+    /// Publishes one scan to the dashboard (PX-073-G01): the last accepted
+    /// sample's figures, or a collector error for every series.
+    fn publish_dashboard_sample(
+        &mut self,
+        session: &Session,
+        success: bool,
+    ) -> Result<(), SessionError> {
+        self.dashboard_quiet = false;
+        let target = self.drill_subject();
+        let now = self.clock.now();
+        let interval = self.sampling.interval();
+        let system = if success {
+            self.sample.as_ref().map(|sample| &sample.system)
+        } else {
+            None
+        };
+        let Some(dashboard) = &mut self.dashboard else {
+            return Ok(());
+        };
+        dashboard.publish_sample(
+            session,
+            now,
+            interval,
+            system,
+            self.history.as_ref(),
+            target
+                .as_ref()
+                .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
+        )
+    }
+
+    /// The dashboard's pause gaps (PX-073-G01). A failure is logged: the
+    /// pause itself stands, and the next sample brings the series forward.
+    fn publish_dashboard_pause(&mut self, session: &Session, now: Duration) {
+        let target = self.drill_subject();
+        let interval = self.sampling.interval();
+        if let Some(dashboard) = &mut self.dashboard {
+            let paused = dashboard.pause(
+                session,
+                now,
+                interval,
+                self.history.as_ref(),
+                target
+                    .as_ref()
+                    .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
+            );
+            if let Err(error) = paused {
+                eprintln!("srtop: dashboard pause not published: {error}");
+            }
+        }
+    }
+
+    /// Brings the drill-down to the inspector's target (PX-073-G01). A
+    /// failure is logged; the next sample tries again.
+    fn publish_drill(&mut self, session: &Session) {
+        let target = self.drill_subject();
+        let interval = self.sampling.interval();
+        if let Some(dashboard) = &mut self.dashboard {
+            let published = dashboard.publish_drill(
+                session,
+                interval,
+                self.history.as_ref(),
+                target
+                    .as_ref()
+                    .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
+            );
+            if let Err(error) = published {
+                eprintln!("srtop: drill-down not published: {error}");
+            }
+        }
     }
 
     /// The process history, while it is on (PX-090).
@@ -4341,6 +4569,8 @@ impl ProcessView {
     /// Has the history, if it is on, take this sample (PX-090): `None` for a
     /// scan this view could not use, a collector error for everything.
     fn record_history(&mut self, snapshot: Option<&ProcessSnapshot>) {
+        // The dashboard takes the same scan (PX-073-G01).
+        self.dashboard_due = Some(snapshot.is_some());
         if self.history.is_none() {
             return;
         }
@@ -5539,7 +5769,9 @@ fn bound_to_publishable_collection(rows: &mut Vec<Row>, limit: usize) -> usize {
             + METERS_RESERVE_BYTES
             + MEMORY_DETAIL_RESERVE_BYTES
             + crate::disks::DISKS_RESERVE_BYTES
-            + crate::network::NETWORK_RESERVE_BYTES,
+            + crate::network::NETWORK_RESERVE_BYTES
+            + crate::dashboard::DASHBOARD_RESERVE_BYTES
+            + crate::dashboard::HISTORY_RESERVE_BYTES,
     );
     let mut spent = 0usize;
     let mut kept = 0usize;
@@ -6975,6 +7207,10 @@ pub async fn poll<S>(
         // host sleeps past a deadline, it settles within that much of waking
         // (verification round 1, W3).
         let deadline = observation_timer(lock_view(&view).action_observation_due());
+        // The dashboard's stale deadline (PX-073-G01): its own timer, which
+        // samples nothing and marks the series that had no successful read
+        // for three intervals.
+        let stale = observation_timer(lock_view(&view).dashboard_stale_due());
         let mut ticked = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
@@ -6982,6 +7218,10 @@ pub async fn poll<S>(
             _ = ticker.tick(), if !paused => true,
             () = deadline => {
                 lock_view(&view).observe_actions(&session);
+                continue;
+            }
+            () = stale => {
+                lock_view(&view).dashboard_timer_fired(&session);
                 continue;
             }
             // A watch started: re-read its deadline.
@@ -7027,10 +7267,13 @@ pub async fn poll<S>(
         // time is re-read whenever one starts, not only once per scan.
         let sampled = loop {
             let deadline = observation_timer(lock_view(&view).action_observation_due());
+            // A stalled scan is exactly when a series goes stale.
+            let stale = observation_timer(lock_view(&view).dashboard_stale_due());
             tokio::select! {
                 biased;
                 sampled = &mut scan => break sampled,
                 () = deadline => lock_view(&view).observe_actions(&session),
+                () = stale => lock_view(&view).dashboard_timer_fired(&session),
                 () = watch_started.notified() => {}
             }
         };
@@ -7666,7 +7909,9 @@ mod tests {
                 + METERS_RESERVE_BYTES
                 + MEMORY_DETAIL_RESERVE_BYTES
                 + crate::disks::DISKS_RESERVE_BYTES
-                + crate::network::NETWORK_RESERVE_BYTES);
+                + crate::network::NETWORK_RESERVE_BYTES
+                + crate::dashboard::DASHBOARD_RESERVE_BYTES
+                + crate::dashboard::HISTORY_RESERVE_BYTES);
         let mut published = Vec::new();
         for system in [
             SystemSample::not_provided(),

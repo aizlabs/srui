@@ -954,6 +954,67 @@ fn writer_reproduces_fixture_04_gaps_and_server_detected_staleness() {
     h.assert_converged("fixture 04");
 }
 
+/// A series that keeps warming up (a counter that resets at every read) records one
+/// `warming_up` gap and suppresses the rest (T4). The held items then say nothing of the later
+/// baselines, so `mark_stale_if_due` reads the first one as the last success and marks a live
+/// series stale; `mark_stale_if_due_after` counts from the writer's own last successful read
+/// (PX-073-G01).
+#[test]
+fn a_suppressed_repeated_baseline_counts_as_a_success_for_staleness() {
+    let mut h = Harness::new();
+    let (graph, rx) = network_graph(&mut h);
+    let mut last_success = None;
+    for offset in [0, 1000, 2000, 3000, 4000] {
+        h.txn(|m| m.record(&graph, rx, offset, Reading::Gap(GapReason::WarmingUp)))
+            .unwrap();
+        last_success = Some(offset);
+    }
+    assert_eq!(
+        h.samples(&graph, 0),
+        [(0, Value::UnsignedInt(GapReason::WarmingUp.code()))],
+        "one item: the repeats were suppressed"
+    );
+    assert!(
+        !h.txn(|m| m.mark_stale_if_due_after(&graph, rx, 4000, last_success))
+            .unwrap(),
+        "the baseline read at 4000 is a success: not stale"
+    );
+    assert!(
+        !h.txn(|m| m.mark_stale_if_due_after(&graph, rx, 6999, last_success))
+            .unwrap(),
+        "due only three intervals after the last baseline"
+    );
+    assert!(h
+        .txn(|m| m.mark_stale_if_due_after(&graph, rx, 7000, last_success))
+        .unwrap());
+    assert_eq!(
+        h.samples(&graph, 0).last(),
+        Some(&(7000, Value::UnsignedInt(GapReason::Stale.code())))
+    );
+    // Without the writer's offset the held items are all there is: the same series reads as
+    // stale at 3000, while it was still warming up (the limitation the new method closes).
+    let mut fresh = Harness::new();
+    let (graph, rx) = network_graph(&mut fresh);
+    for offset in [0, 1000, 2000, 3000] {
+        fresh
+            .txn(|m| m.record(&graph, rx, offset, Reading::Gap(GapReason::WarmingUp)))
+            .unwrap();
+    }
+    assert!(fresh
+        .txn(|m| m.mark_stale_if_due(&graph, rx, 3001))
+        .unwrap());
+    // An older writer offset never moves the deadline before the held success.
+    let mut older = Harness::new();
+    let (graph, rx) = network_graph(&mut older);
+    older
+        .txn(|m| m.record(&graph, rx, 5000, Reading::Sample(1.0)))
+        .unwrap();
+    assert!(!older
+        .txn(|m| m.mark_stale_if_due_after(&graph, rx, 7999, Some(0)))
+        .unwrap());
+    h.assert_converged("suppressed baselines");
+}
+
 #[test]
 fn repeated_sample_suppression_is_of_non_reads_not_of_equal_values() {
     let mut h = Harness::new();

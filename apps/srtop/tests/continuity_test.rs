@@ -1126,3 +1126,53 @@ fn an_unusable_process_history_window_is_refused_without_publishing_a_socket() {
         server.stop();
     }
 }
+
+/// PX-073-G01: the host dashboard is opt-in (`--dashboard`, which needs a
+/// process source), so an instance started without it publishes the shell
+/// it always did and the R1 package is unchanged (dashboard.md §1).
+#[test]
+fn the_dashboard_is_opt_in_and_needs_a_process_source() {
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    for options in [
+        vec!["--dashboard"],
+        vec!["--fake-source", "--dashboard", "--dashboard"],
+    ] {
+        let exit = Command::new(env!("CARGO_BIN_EXE_srtop"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(&options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!exit.success(), "{options:?} must be refused");
+        assert!(!socket.exists(), "{options:?} published a socket");
+    }
+    for (options, installed) in [
+        (vec!["--fake-source"], false),
+        (vec!["--fake-source", "--dashboard"], true),
+    ] {
+        let server = Server::start(&socket, &options);
+        let client = Client::hello(&socket);
+        assert_eq!(
+            client
+                .replica
+                .get_node(srui_process_explorer::dashboard::SPLIT)
+                .is_some(),
+            installed,
+            "{options:?}"
+        );
+        assert_eq!(
+            client
+                .replica
+                .get_node(srui_process_explorer::dashboard::PANEL_TOGGLE_CPU)
+                .is_some(),
+            installed,
+            "{options:?}"
+        );
+        drop(client);
+        server.stop();
+    }
+}

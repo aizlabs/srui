@@ -190,22 +190,27 @@ pub fn target(disks: &DiskFigure) -> Target {
         let listed = listed_prefix(&charges, DISK_ROWS_BUDGET_BYTES);
         unlisted = activity.devices.len() - listed;
         for (device, cells) in activity.devices.iter().zip(cells).take(listed) {
-            let key = DeviceKey {
-                name: device.counters.name.clone(),
-                major: device.counters.major,
-                minor: device.counters.minor,
-                diskseq: device
-                    .topology
-                    .as_ref()
-                    .ok()
-                    .and_then(|topology| topology.diskseq),
-            };
-            rows.push((key, Value::List(cells)));
+            rows.push((device_key(device), Value::List(cells)));
         }
     }
     Target {
         lines: diskio::describe(disks, unlisted),
         rows,
+    }
+}
+
+/// The device instance one sample's device stands for: its row's key, and
+/// the identity a dashboard device series is bound to (PX-073-G01).
+pub fn device_key(device: &crate::source::DiskDevice) -> DeviceKey {
+    DeviceKey {
+        name: device.counters.name.clone(),
+        major: device.counters.major,
+        minor: device.counters.minor,
+        diskseq: device
+            .topology
+            .as_ref()
+            .ok()
+            .and_then(|topology| topology.diskseq),
     }
 }
 

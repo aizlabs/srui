@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G01",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop's native host dashboard: one stacked standard Split between a scrolling panel pane (sampling controls, PX-070 meters, PX-054 memory detail, meter controls, four core panels in two groups, the PX-055 and PX-056 sections) and the process pane; per panel a metrics-profile SeriesGraph with its Standard Widget fallback Table, fed from the one refresh loop's scan, CPU and memory/swap expanded and disk and network compact by default, a Compact/Expanded button per panel, and bounded per-device series (at most 8 disks or interfaces per panel) through a server API; the PX-090 drill-down as one more graph under the inspector's history line; the profile registered as srtop's commit validator before any profile content; pause gaps, new rate baselines and staleness by the refresh loop's own deadline timer; the dashboard and history snapshot reserves charged in the row ceiling; dashboard.md section 7's steady-state bound amended to 8 KiB/s (issue #128); no protocol, registry, generated-file or client product change. Panel show/hide/move/restore, the per-device control, saved-view persistence and focus shortcuts are PX-073-G03; accessibility grouping of labelled containers is PX-073-G04",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "M1": "docs/process-explorer/design/metrics-profile.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G01-001",
+      "feature": "With srtop's opt-in --dashboard (which needs a process source; without it the shell and the R1 package are unchanged), the dashboard is one stacked Split under the shell's column, above which only the title and status stay: the panel pane is a Scroll whose column holds the sampling controls, the PX-070 meters, the PX-054 memory detail, the meter controls, the CPU/memory and disk/network panel groups and then the PX-055 and PX-056 sections; the process pane holds every other control, the table, the tree, the inspector and the saved-view and action controls (created there once the dashboard is installed); the divider, window size and graph geometry are the client's, nothing is sent for them, and resizing the window or moving the divider sends no event while the server's sample traffic goes on at the sampling cadence",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs Dashboard::install, create, process_parent; src/lib.rs install_dashboard, install_actions, install_saved_views; src/main.rs collect; tests/dashboard_test.rs the_panels_and_the_process_region_are_two_panes_of_one_stacked_split; client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardRendersNativelyAndResizingSendsNoEvent",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G01-002",
+      "feature": "io.github.aizlabs.srui.metrics/1 is registered as an optional profile and the same MetricsProfile as the session's commit validator before any profile content is written, on the one install path every graph goes through; a raw profile write that breaks a rule (a sample update, a share above its range) is refused on the session's own commit path before it is journaled",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs Dashboard::install; tests/dashboard_test.rs the_profile_is_the_sessions_commit_validator_before_any_of_its_content",
+      "source_refs": ["M1"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G01-003",
+      "feature": "Each panel's graph carries its aggregate series (CPU busy; memory and swap used; disk read and write; receive and transmit) with unit, interval, denominator and a panel summary of current values, sample time, interval and window, at most 192 bytes; one item per read actually taken; every figure a collector could not state is a gap with its reason (warming up, unavailable, denied, not provided, none configured, collector error, stale, paused), never 0; the first rate after a pause is a new baseline; a definitive state (none configured, not provided) is current and never stale, a failure is stale once per outage three intervals after the last successful read, marked by the refresh loop's own deadline timer, which quiets until the next sample after an empty firing; an interval change reaches every descriptor",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs Aggregate, Tracked, record, pause, stale_due, mark_stale, retime; src/refresh.rs poll, dashboard_timer_fired; server-rust/sdk mark_stale_if_due_after; tests/dashboard_test.rs samples_carry_units_intervals_times_and_gaps_never_zero, a_pause_is_a_gap_and_the_next_rate_is_a_new_baseline, staleness_is_marked_by_the_timer_at_the_deadline_and_never_while_warming_up, a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once, missing_optional_hardware_never_suppresses_the_core_dashboard; server-rust/sdk/tests/metrics_profile_test.rs a_suppressed_repeated_baseline_counts_as_a_success_for_staleness",
+      "source_refs": ["DB", "M1"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G01-004",
+      "feature": "Presentation and device bounds: a Compact/Expanded button per panel (ACTIVATE only, bound to its panel when installed) switches the body's visibility, the button's label and the panel's series in one transaction, with no node created or deleted; at most 8 disks or interfaces per expanded panel show their own read/write or receive/transmit series, bound to the device instance (major:minor and sequence number, interface index and sysfs instance, never a name alone), refused past the bound, when compact, when already shown, when not listed, without a stable identity, or when its labels would read like another series'; a device that disappears releases its series",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs toggle, show_device, hide_device, release, DeviceRef; src/refresh.rs toggle_panel, show_device_series, hide_device_series; tests/dashboard_test.rs device_series_are_bounded_and_a_vanished_device_releases_them; tests/no_process_control_test.rs DASHBOARD_BUTTON_CONSTANTS",
+      "source_refs": ["DB"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G01-005",
+      "feature": "The drill-down shows exactly the samples the PX-090 history recorded for the inspector's target's whole ProcessKey, appended as they are recorded and rebuilt by delete-then-insert otherwise, with the history's recording start; another key is another pair of series; its labels follow the current row, not the name the history started with; an exited process's history stays shown and is called read-only; it is synced at every sample, pause and selection; the history keeps no host summary while the dashboard holds the host series; the drill-down is a graph and a table, never an action target",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs sync_drill, mirror, drill_deadlines; src/history.rs without_host_summary, stale_deadline, last_success; src/refresh.rs publish_drill, install_dashboard; tests/dashboard_test.rs the_drill_down_shows_only_what_was_recorded_for_the_process_key",
+      "source_refs": ["DB", "M1"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G01-006",
+      "feature": "Budgets: DASHBOARD_RESERVE_BYTES (1,179,648) and HISTORY_RESERVE_BYTES (458,752) are charged in the row ceiling whether or not the dashboard is installed (the widest-row fixture now publishes 22,659 rows) and cover the measured snapshot share (722,215 and 37,067 bytes at the 900-sample bound); panel updates touch only the dashboard's own nodes and models, never the rows, the selection or the filter; the steady-state traffic of the dashboard's per-sample transaction is 843 B/s in the default layout and 4,722 B/s fully expanded against dashboard.md section 7's amended 8 KiB/s bound (issue #128)",
+      "scope": "PX-073-G01/apps/srtop src/dashboard.rs DASHBOARD_RESERVE_BYTES, HISTORY_RESERVE_BYTES; src/refresh.rs bound_to_publishable_collection; tests/dashboard_test.rs steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded_layouts, panel_updates_leave_the_selection_filter_and_rows_alone; tests/refresh_test.rs; docs/process-explorer/design/dashboard.md section 7",
+      "source_refs": ["DB"],
+      "owner": "PX-073-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G01.md"]
+    }
+  ]
+}

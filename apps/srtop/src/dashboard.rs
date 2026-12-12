@@ -1947,8 +1947,11 @@ fn panel_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> St
             continue;
         };
         match tracked.last {
-            Some((offset, reading)) => {
-                newest = newest.max(Some(tracked.last_read.unwrap_or(offset).max(offset)));
+            Some((_, reading)) => {
+                // The time of the newest real read (a suppressed repeat
+                // included), never of an item the stale timer or a pause
+                // wrote: those are not reads.
+                newest = newest.max(tracked.last_read);
                 figures.push(format!(
                     "{} {}",
                     aggregate.label(),

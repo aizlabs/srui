@@ -850,6 +850,17 @@ fn a_pause_is_a_gap_and_the_next_rate_is_a_new_baseline() {
     h.refresh_at(2 * SECOND);
     h.at(2500);
     h.view.pause_view(&h.session).unwrap();
+    // The pause gap is not a read: the summary keeps the last real read.
+    let epoch = h.view.dashboard().unwrap().epoch_unix_ms();
+    let paused = h.description(Panel::Cpu.ids().graph);
+    assert!(
+        paused.starts_with("CPU: CPU busy paused, last read ")
+            && paused.contains(&format!(
+                "last read {} UTC",
+                srui_sdk::metrics::format_clock(epoch + 2 * SECOND, 0)
+            )),
+        "{paused}"
+    );
     h.at(9 * SECOND);
     h.view.resume_view(&h.session).unwrap();
     h.refresh_at(9 * SECOND);
@@ -896,6 +907,17 @@ fn staleness_is_marked_by_the_timer_at_the_deadline_and_never_while_warming_up()
     assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 3);
     let cpu = &h.series(Panel::Cpu.ids().graph)[0].1;
     assert_eq!(*cpu.last().unwrap(), (4 * SECOND, gap(GapReason::Stale)));
+    // The stale gap the timer wrote is not a read: the summary keeps the
+    // time of the last real read, 1 s.
+    let epoch = h.view.dashboard().unwrap().epoch_unix_ms();
+    let summary = h.description(Panel::Cpu.ids().graph);
+    assert!(
+        summary.starts_with(&format!(
+            "CPU: CPU busy stale, last read {} UTC",
+            srui_sdk::metrics::format_clock(epoch + SECOND, 0)
+        )),
+        "{summary}"
+    );
     assert_eq!(h.view.dashboard_stale_due(), None, "stale once per outage");
     assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
     // The refresh loop's timer: a firing that marks nothing quiets it until

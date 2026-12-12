@@ -678,9 +678,9 @@ struct Drill {
     graph: SeriesGraph,
     shown: Option<Shown>,
     summary: String,
-    /// The `(series, deadline)` pairs the timer already marked stale in the
-    /// graph before the history saw that outage's next read: not due again
-    /// (at most the two shown series).
+    /// The `(series, offset)` of each `stale` gap the timer wrote in the
+    /// graph that the history has not read past yet (at most the two shown
+    /// series): carried through every sync, and its series not due again.
     marked: Vec<(SeriesId, u64)>,
 }
 
@@ -1585,7 +1585,7 @@ impl Dashboard {
                 });
             }
         }
-        if let (Some(shown), Some((target, entry))) = (&mut drill.shown, recorded) {
+        let carried = if let (Some(shown), Some((target, entry))) = (&mut drill.shown, recorded) {
             // The label is the current row's (PX-090 hand-off (a)).
             let subject_label = drill_subject(target.subject);
             if subject_label != shown.subject_label {
@@ -1596,22 +1596,48 @@ impl Dashboard {
                 }
                 shown.subject_label = subject_label;
             }
+            let mut figures = [None; 2];
             for (id, series) in [
                 (shown.cpu, ProcessSeries::CpuShare),
                 (shown.resident, ProcessSeries::Resident),
             ] {
-                let want: Vec<(u64, Reading)> = entry
+                let mut want: Vec<(u64, Reading)> = entry
                     .series(series)
                     .iter()
                     .map(|(offset, reading)| (offset, publishable(reading)))
                     .collect();
+                // A `stale` gap the timer wrote is not in the history until
+                // its next read, so a sync that brings no read (an interval
+                // change, a selection, a pause) carries it through: the graph
+                // never drops it and never shows the old figures again
+                // during a stall, whatever the interval became (the host
+                // panels keep theirs too). The history's next read past the
+                // gap writes its own `stale` gap by the same rule, so the gap
+                // is then forgotten and the graph is the history's again
+                // (Codex review of PR #139). `drill.marked` names exactly
+                // the gaps the graph holds that the history does not.
+                if let Some(position) = drill.marked.iter().position(|(series, _)| *series == id) {
+                    let gap = drill.marked[position].1;
+                    let read_since = want.iter().any(|(offset, reading)| {
+                        *offset == gap
+                            || (*offset > gap && *reading != Reading::Gap(GapReason::Paused))
+                    });
+                    if read_since {
+                        drill.marked.swap_remove(position);
+                    } else {
+                        let at = want.partition_point(|(offset, _)| *offset < gap);
+                        want.insert(at, (gap, Reading::Gap(GapReason::Stale)));
+                    }
+                }
+                figures[series.index()] = want.last().map(|(_, reading)| *reading);
                 mirror(m, &drill.graph, id, &want)?;
             }
-        }
-        let summary = match (&drill.shown, recorded) {
-            (Some(shown), Some((_, entry))) => {
-                let figures = [ProcessSeries::CpuShare, ProcessSeries::Resident]
-                    .map(|series| entry.series(series).last().map(|(_, reading)| reading));
+            Some(figures)
+        } else {
+            None
+        };
+        let summary = match (&drill.shown, recorded, carried) {
+            (Some(shown), Some((_, entry)), Some(figures)) => {
                 drill_summary(history, &shown.subject_label, entry, figures, interval_ms)
             }
             _ => drill_idle_summary(history),
@@ -1672,7 +1698,7 @@ impl Dashboard {
                 .stale_deadline(series, self.interval_ms)
                 .map(|deadline| (id, deadline))
         })
-        .filter(|due| !drill.marked.contains(due))
+        .filter(|(id, _)| drill.marked.iter().all(|(series, _)| series != id))
         .collect()
     }
 
@@ -1741,9 +1767,13 @@ impl Dashboard {
                             marked += 1;
                         }
                         // Marked now, or found already marked: not due again
-                        // until the history's next read moves the deadline.
-                        drill.marked.retain(|(series, _)| series != id);
-                        drill.marked.push((*id, *deadline));
+                        // until the history reads past the gap.
+                        if let Some((gap, Reading::Gap(GapReason::Stale))) =
+                            held(m.store(), &drill.graph, *id)?.last().copied()
+                        {
+                            drill.marked.retain(|(series, _)| series != id);
+                            drill.marked.push((*id, gap));
+                        }
                     }
                     // The graph's summary follows the stale gaps it now
                     // holds, as the host panels' do (Codex review of PR #139).

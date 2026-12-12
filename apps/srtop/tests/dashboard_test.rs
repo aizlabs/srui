@@ -1180,6 +1180,79 @@ fn the_drill_down_summary_follows_the_stale_gaps_the_timer_writes() {
     );
 }
 
+/// Codex review of PR #139: a sync of the drill-down that brings no new read
+/// (here an interval change) keeps the `stale` gaps the timer wrote while
+/// their deadline still holds, so the graph never shows the old figures
+/// again during a stall; and when the deadline moves (a longer interval)
+/// the gap goes with it and the timer marks the new deadline.
+#[test]
+fn a_sync_without_a_new_read_keeps_the_drill_downs_stale_gaps() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.at(5500);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() >= 2);
+    let stale_at_5 = Some((5 * SECOND, gap(GapReason::Stale)));
+    // A shorter interval: the history keeps the deadline, so the gaps stay.
+    h.view.set_interval_input(&h.session, "500").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(500))
+    );
+    let drill = h.series(DRILL_GRAPH);
+    assert_eq!(drill[0].1.last().copied(), stale_at_5, "{drill:?}");
+    assert_eq!(drill[1].1.last().copied(), stale_at_5, "{drill:?}");
+    let summary = h.description(DRILL_GRAPH);
+    assert!(
+        summary.contains("CPU stale of one CPU, resident stale"),
+        "{summary}"
+    );
+    assert!(summary.contains("every 500 ms"), "{summary}");
+    assert_eq!(h.view.dashboard_stale_due(), None, "nothing left to mark");
+    // A longer interval keeps the gap, as the host panels keep theirs: it
+    // was stale by the interval in force, and there is still no read.
+    h.view.set_interval_input(&h.session, "2000").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_secs(2))
+    );
+    let drill = h.series(DRILL_GRAPH);
+    assert_eq!(drill[0].1.last().copied(), stale_at_5, "{drill:?}");
+    assert!(h.description(DRILL_GRAPH).contains("CPU stale of one CPU"));
+    assert_eq!(h.view.dashboard_stale_due(), None, "nothing left to mark");
+    // A pause keeps it too, before the pause gap.
+    h.at(6 * SECOND);
+    h.view.pause_view(&h.session).unwrap();
+    let drill = h.series(DRILL_GRAPH);
+    assert_eq!(
+        drill[0].1[drill[0].1.len() - 2..],
+        [
+            (5 * SECOND, gap(GapReason::Stale)),
+            (6 * SECOND, gap(GapReason::Paused))
+        ],
+        "{drill:?}"
+    );
+    // The history's first read after the resume is past the gap: the graph
+    // is the history's again (which never saw that outage's stale gap), and
+    // nothing of the old outage is due.
+    h.at(7 * SECOND);
+    h.view.resume_view(&h.session).unwrap();
+    h.refresh_at(8 * SECOND);
+    let worker = key(300, "w");
+    assert_eq!(
+        h.series(DRILL_GRAPH)[0].1,
+        h.view
+            .history()
+            .unwrap()
+            .get(&worker)
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings(),
+    );
+    assert!(h.description(DRILL_GRAPH).contains("CPU 25.0% of one CPU"));
+}
+
 /// Codex review of PR #139: an accepted interval reaches the dashboard at
 /// once (descriptors, summaries, stale deadlines, the drill-down too), not
 /// at the next sample, so a longer interval never earns false stale gaps.

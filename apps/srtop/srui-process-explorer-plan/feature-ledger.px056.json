@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-056",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Host and per-interface network activity for srtop: a bounded passive read of /proc/net/dev and each interface's /sys/class/net entry, per-interface received and sent byte and packet rates with explicit rate baselines that keep a renamed interface's rate and re-baseline a recreated or reset one, a documented host total that adds once each interface with hardware behind it, not loopback, with nothing beneath it, and a standard read-only Table over its own model (virtualized by the generic client) with three standard Text lines in a Column under the disk activity section; host and interface figures, never per-process ones; no packet capture, probing, socket or host configuration change; no metrics-profile gauge or graph, no protocol, registry, SDK, client or dependency change; pressure (PX-057) and the dashboard (PX-073-G01) out of scope",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md",
+      "H4": "https://raw.githubusercontent.com/htop-dev/htop/3.5.3/linux/Platform.c",
+      "K5": "https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/net-procfs.c",
+      "K6": "https://raw.githubusercontent.com/torvalds/linux/v6.10/Documentation/ABI/testing/sysfs-class-net",
+      "K7": "https://raw.githubusercontent.com/torvalds/linux/v6.10/net/core/dev.c"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX056-001",
+      "feature": "The host network total adds once each interface with hardware behind it (a sysfs device link), not loopback (IFF_LOOPBACK), with no interface beneath it (no lower_* link) and its own index as its iflink, decided from sysfs and never from a name: loopback, stacked interfaces (bond, team, bridge with ports, VLAN, macvlan, ipvlan, VXLAN bound to a device), virtual interfaces (veth, tun/tap, WireGuard, tunnels, dummy, an empty bridge or bond) and hardware carried by another interface are listed and not added, each with its reason, so a bond and its slaves or a bridge and its ports are never counted twice; a namespace with no hardware interface (a container behind a veth) states that it has no total, never 0; interfaces past the read bound, an interface of unknown kind (naming it and the sysfs attribute at fault) or a sysfs directory that lists interfaces /proc/net/dev does not make the total unavailable, an added interface warming up makes it warm up, and a sum past 64 bits is refused",
+      "scope": "PX-056/apps/srtop src/netio.rs counted, total, add; src/procfs.rs read_net_topology, refuse_duplicate_indices, check_net_root; tests/network_test.rs stacked_and_virtual_interfaces_are_listed_and_only_hardware_is_added, a_namespace_with_no_hardware_says_so_and_never_reads_zero, unavailable_denied_and_unknown_are_words_and_the_total_is_never_partial; netio unit tests",
+      "source_refs": [
+        "D1",
+        "H4",
+        "K6",
+        "K7"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX056-002",
+      "feature": "A rate is the difference of two reads of the same interface (same index and same sysfs directory inode) over the monotonic interval between them: a renamed interface keeps its rate, row and item ID and says what it was called; the first read, a new interface, the same name under another index, the same index under another sysfs directory, an index read at only one of the reads, any counter that went back (never taken for a 32-bit wrap) and an interval of zero each start a new baseline that reads Warming up with its reason, never a zero, negative or wrapped rate; a failed or malformed read of /proc/net/dev discards every baseline",
+      "scope": "PX-056/apps/srtop src/netio.rs rates_since, rate, interval; src/procfs.rs net_activity; tests/network_test.rs renamed_recreated_and_reset_interfaces_on_the_wire; netio unit tests",
+      "source_refs": [
+        "D1",
+        "K5",
+        "K6"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX056-003",
+      "feature": "Received and sent bytes per second and packets per second are separate counters, cells, catalogued units (bytes per second, packets per second) and headings, never swapped or mixed, on the table and the total, with received and sent byte totals, kind, host-total status, rate baseline and identity (index, and the index it sends through); the header's field order is checked and positions follow it; unreadable, refused or malformed input is a word naming the file, line and fault or the interface and sysfs attribute, in the warning role, and a value past 64 bits is Too large, never zero",
+      "scope": "PX-056/apps/srtop src/netio.rs cells, describe; src/procfs.rs parse_netdev, parse_netdev_header, parse_netdev_line; src/metric.rs and src/catalogue.rs net.* and system.net_* entries (Unit::PacketsPerSecond); tests/network_test.rs bytes_and_packets_are_distinct_units_and_never_swapped",
+      "source_refs": [
+        "D1",
+        "K5"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX056-004",
+      "feature": "Reads are bounded and linear in the interface count (528 KiB of /proc/net/dev, which always holds its header and 1,024 lines of the longest accepted length, 1024 interfaces, one stat, one bounded directory listing and three small reads per interface, one listing of /sys/class/net), with the rest counted and never a partial total; the interface table is a standard read-only Table over its own dense model, which the generic client virtualizes, charged a fixed 32 KiB of every catch-up snapshot, its rows listed as a prefix while their stable charges fit and the rest counted",
+      "scope": "PX-056/apps/srtop src/network.rs target, row_charge, NETWORK_RESERVE_BYTES; src/devtable.rs listed_prefix; src/refresh.rs bound_to_publishable_collection; network unit tests the_widest_section_fits_its_reserve, a_large_interface_set_is_listed_up_to_its_share_and_the_rest_are_counted; tests/network_test.rs interfaces_past_the_read_bound_are_counted_and_the_total_is_not_partial",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX056-005",
+      "feature": "On the wire the section changes only by model inserts, deletes and updates on its model and scalar SET_PROPERTY of its lines, through the publisher shared with the disk section; an unchanged sample publishes nothing; a renamed interface is an update of its row, a recreated one a new row; a failed scan keeps the section",
+      "scope": "PX-056/apps/srtop src/devtable.rs SectionView (shared with PX-055's disk section); src/refresh.rs apply, publish_network; network unit test a_rename_keeps_the_row_and_a_recreation_is_a_new_row; tests/network_test.rs renamed_recreated_and_reset_interfaces_on_the_wire",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX056-006",
+      "feature": "On a real Linux kernel, an unprivileged bounded transfer over loopback (8 MiB, every step under a timeout) moves lo's byte counters by at least its size and its packet counters by a count far below it, and is measured as a rate; every interface /proc/net/dev lists is read and its kind agrees with the kernel's own sysfs facts for bond, bridge, VLAN, macvlan, VXLAN, veth, tun, tap, WireGuard, dummy, tunnels and a virtio NIC; the host total is exactly the hardware interfaces' movement, never loopback's, or says the namespace has none; collection is passive",
+      "scope": "PX-056/apps/srtop tests/network_test.rs live::a_bounded_loopback_transfer_moves_the_live_counters",
+      "source_refs": [
+        "K5",
+        "K6"
+      ],
+      "owner": "PX-056",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-056.md"
+      ]
+    }
+  ]
+}

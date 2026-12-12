@@ -354,7 +354,7 @@ pub fn per_second(count: u64, elapsed: Duration) -> Option<u64> {
 }
 
 /// `count × scale` per second over `elapsed`, truncated.
-fn per_second_scaled(count: u64, scale: u128, elapsed: Duration) -> Option<u64> {
+pub(crate) fn per_second_scaled(count: u64, scale: u128, elapsed: Duration) -> Option<u64> {
     let nanos = elapsed.as_nanos();
     if nanos == 0 {
         return None;
@@ -448,19 +448,7 @@ const NAMED_DISKS: usize = 4;
 
 /// The three lines of the disk activity section (PX-055): the scope, the
 /// host total and the device count, in published order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Lines {
-    pub scope: Line,
-    pub total: Line,
-    pub devices: Line,
-}
-
-impl Lines {
-    /// The lines in published order.
-    pub fn lines(&self) -> [&Line; 3] {
-        [&self.scope, &self.total, &self.devices]
-    }
-}
+pub use crate::devtable::Lines;
 
 /// The lines before any sample.
 pub fn unsampled() -> Lines {

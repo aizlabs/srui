@@ -305,12 +305,14 @@ extension ProcessExplorerShellTests {
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
 
-            // The shell holds two standard tables (PX-055): the process table, node 5, labelled
-            // "Processes", and the disk activity table, node 143, labelled "Block devices". The
+            // The shell holds three standard tables (PX-055, PX-056): the process table, node 5,
+            // labelled "Processes", the disk activity table, node 143, labelled "Block devices",
+            // and the network activity table, node 148, labelled "Network interfaces". The
             // process table is located by its identity, never by its place in tree order.
             let tables = inspector.findAll(role: .table)
-            #expect(tables.count == 2, "two tables: \(tables.map(\.id))")
+            #expect(tables.count == 3, "three tables: \(tables.map(\.id))")
             #expect(tables.contains { $0.id == NodeId(143) && $0.label == "Block devices" }, "the disk table: \(tables.map(\.id))")
+            #expect(tables.contains { $0.id == NodeId(148) && $0.label == "Network interfaces" }, "the network table: \(tables.map(\.id))")
             let processTables = tables.filter { $0.label == "Processes" }
             try #require(processTables.count == 1, "one process table: \(tables.map(\.id))")
             let table = processTables[0]

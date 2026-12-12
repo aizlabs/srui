@@ -645,6 +645,273 @@ impl DiskActivity {
     }
 }
 
+/// The most network interfaces one sample reads (PX-056): the first this many
+/// interface lines of `/proc/net/dev`, in the kernel's order. Each is read
+/// with its sysfs entry and is one row of the interface table, so this bounds
+/// the sample's reads, its memory and the table's catch-up snapshot. Lines
+/// past it are counted and never read, and the host total is then
+/// unavailable, because an interface among them may be one it adds.
+pub const MAX_NET_INTERFACES: usize = 1024;
+
+/// The most lower interfaces one interface's stacking names (PX-056): its
+/// sysfs `lower_*` links. The rest are counted.
+pub const MAX_LOWER_INTERFACES: usize = 16;
+
+/// The longest interface name a `/proc/net/dev` line may carry (PX-056): the
+/// kernel's `IFNAMSIZ` (16) less its terminating NUL. A longer name is not
+/// the kernel's and refuses the file.
+pub const MAX_NET_NAME_BYTES: usize = 15;
+
+/// One network interface's line of `/proc/net/dev` (PX-056), stored exactly
+/// as read: the kernel's 64-bit link statistics (`rtnl_link_stats64`, what
+/// `dev_get_stats` returns), each cumulative since the interface was
+/// created. Bytes and packets are separate counters in separate fields and
+/// are never mixed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetCounters {
+    /// The kernel's name for the interface: at most [`MAX_NET_NAME_BYTES`]
+    /// bytes, with no `:`, `/` or space.
+    pub name: String,
+    /// Receive field 1: bytes received.
+    pub rx_bytes: u64,
+    /// Receive field 2: packets received.
+    pub rx_packets: u64,
+    /// Transmit field 1: bytes sent.
+    pub tx_bytes: u64,
+    /// Transmit field 2: packets sent.
+    pub tx_packets: u64,
+}
+
+/// What a network interface is, as its sysfs entry states it (PX-056). The
+/// kind decides whether the interface is added to the host total
+/// ([`crate::netio::counted`]); it is never read from the interface's name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetKind {
+    /// An interface with hardware behind it (a `device` link: a PCI, USB,
+    /// virtio, platform … network device), nothing beneath it (no `lower_*`
+    /// link) and its own interface as its link (`iflink` = `ifindex`): the
+    /// bottom of a stack. `bus` is the device's bus (`device/subsystem`),
+    /// where readable.
+    Hardware { bus: Option<String> },
+    /// An interface with hardware behind it whose `iflink` names another
+    /// interface index: it is carried by that interface (a DSA switch port
+    /// before its kernel linked it as an upper, an IPoIB child).
+    Carried { bus: Option<String>, by: u32 },
+    /// The loopback interface (`flags` has `IFF_LOOPBACK`).
+    Loopback,
+    /// An interface with interfaces beneath it (`lower_*` links): a bond,
+    /// a team, a bridge with ports, a VLAN, a macvlan or ipvlan, a VXLAN
+    /// bound to a device. `devtype` is the kernel's `DEVTYPE`, where set.
+    Stacked { devtype: Option<String> },
+    /// An interface with no hardware behind it and nothing beneath it: a
+    /// veth, a tun or tap, WireGuard, a tunnel, a dummy, a bridge or bond
+    /// with nothing enslaved. `devtype` is the kernel's `DEVTYPE`, or `tun`
+    /// or `tap` from `tun_flags`, where either is set.
+    Virtual { devtype: Option<String> },
+}
+
+/// A network interface's identity and place in the stacking (PX-056), from
+/// its sysfs entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetTopology {
+    pub kind: NetKind,
+    /// The interface index (`IFINDEX` of `uevent`): kept across a rename,
+    /// new for a recreated interface unless one was asked for.
+    pub ifindex: u32,
+    /// The index of the interface this one sends through (`iflink`): its own
+    /// for most, the lower interface's for a VLAN or macvlan, the peer's for
+    /// a veth (whose peer may be in another network namespace), 0 for a
+    /// tunnel bound to none.
+    pub iflink: u32,
+    /// The inode of the interface's sysfs directory: kept across a rename,
+    /// new for an interface created again (sysfs numbers every directory it
+    /// creates afresh), so a recreation under the same index is told apart.
+    pub instance: Option<u64>,
+    /// The interfaces directly beneath it (`lower_*`), at most
+    /// [`MAX_LOWER_INTERFACES`], sorted.
+    pub lower: Vec<String>,
+    /// Lower interfaces listed beyond that bound.
+    pub lower_omitted: usize,
+    /// The interface it is enslaved to (`master`: a bond, team or bridge),
+    /// where it has one. Shown only; it decides nothing.
+    pub master: Option<String>,
+}
+
+/// Why a network interface's kind or identity is not known (PX-056): which
+/// sysfs attribute of which interface is at fault. Never guessed from its
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum InterfaceGap {
+    /// The source reads no sysfs network directory at all.
+    NotProvided,
+    /// No sysfs entry by the interface's name.
+    NotListed,
+    /// An attribute (or `entry`, the directory itself) could not be read, or
+    /// reading it was refused.
+    Unread {
+        attribute: &'static str,
+        reason: MissingReason,
+    },
+    /// An attribute every interface has is absent.
+    Missing(&'static str),
+    /// An attribute is not what the kernel writes.
+    Unusable(&'static str),
+    /// The entry's `uevent` names another interface (`INTERFACE=`): it was
+    /// renamed between the reads of `/proc/net/dev` and of sysfs.
+    Renamed { sysfs: String },
+    /// Another interface read states the same index: one of them changed
+    /// between the reads.
+    DuplicateIndex(u32),
+}
+
+/// What is wrong with one `/proc/net/dev` line no kernel writes (PX-056).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetLineFault {
+    /// The two header lines do not name bytes and then packets first under
+    /// both Receive and Transmit.
+    Header,
+    /// Longer than the line bound, in bytes.
+    TooLong,
+    /// Not UTF-8, or no `name:` at its start.
+    NoName,
+    /// The name is empty, longer than [`MAX_NET_NAME_BYTES`], or holds a
+    /// byte the kernel refuses in a name.
+    BadName,
+    /// Not exactly the counters the header names.
+    CounterCount { found: usize, expected: usize },
+    /// A counter that is not a decimal fitting 64 bits.
+    BadCounter,
+    /// The interface name a previous line already listed.
+    Duplicate(String),
+}
+
+/// Why no network figure was stated (PX-056): the gap, and, for a
+/// `/proc/net/dev` that was read and refused, the first line at fault
+/// (counted from 1) and what is wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetDevGap {
+    pub gap: FigureGap,
+    pub fault: Option<(usize, NetLineFault)>,
+}
+
+impl From<FigureGap> for NetDevGap {
+    fn from(gap: FigureGap) -> Self {
+        Self { gap, fault: None }
+    }
+}
+
+/// The network figure of one sample (PX-056).
+pub type NetFigure = Result<NetActivity, NetDevGap>;
+
+/// Why an interface has no rate this sample (PX-056): every case is a new
+/// baseline, published as warming up and never as a zero rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NetWarmUp {
+    /// The first read of `/proc/net/dev`, or the first after one that failed.
+    FirstRead,
+    /// An interface the previous read did not list, by index or by name.
+    NewInterface,
+    /// The same name under another index, or the same index with another
+    /// sysfs directory: removed and created again between the reads.
+    Recreated,
+    /// Its index was read at one of the two reads and not at the other, so
+    /// whether it is the same interface is not known.
+    IdentityUnknown,
+    /// A counter went back: the driver reset its statistics, or a counter
+    /// wrapped (never taken for a wrap, which a reset cannot be told from).
+    CountersWentBack,
+    /// No time passed between the two reads.
+    NoInterval,
+}
+
+/// The counter differences of one interface across one measured interval
+/// (PX-056). Stored exactly; [`crate::netio`] turns them into rates once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NetInterval {
+    /// Monotonic time between the two reads; never a wall-clock difference.
+    pub elapsed: Duration,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+}
+
+/// An interface's rates this sample (PX-056).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetRate {
+    /// Measured since the previous read; `renamed_from` names the
+    /// interface's name then, where it was renamed in between (same index,
+    /// same sysfs directory).
+    Measured {
+        interval: NetInterval,
+        renamed_from: Option<String>,
+    },
+    /// A new baseline: no rate until the next read.
+    WarmingUp(NetWarmUp),
+}
+
+/// One network interface of a sample (PX-056).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetInterface {
+    pub counters: NetCounters,
+    pub topology: Result<NetTopology, InterfaceGap>,
+    pub rate: NetRate,
+}
+
+/// Interfaces the sysfs network directory lists and `/proc/net/dev` does
+/// not (PX-056): sysfs may show another network namespace's interfaces (a
+/// container given the host's `/sys`), or an interface came between the
+/// reads. Either way the kinds read are not known to be this list's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SysfsOnly {
+    /// The first such name, in the directory's order.
+    pub first: String,
+    /// How many there are, counting the first.
+    pub count: usize,
+    /// Whether the directory listing stopped at its bound, so that there may
+    /// be more.
+    pub at_least: bool,
+}
+
+/// The network interfaces one sample read (PX-056), in the kernel's order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetActivity {
+    /// At most [`MAX_NET_INTERFACES`].
+    pub interfaces: Vec<NetInterface>,
+    /// Complete interface lines listed past that bound, which were not read.
+    pub not_read: usize,
+    /// Whether the file ran past the byte bound of its read, so that more
+    /// interfaces than `not_read` may have been left out.
+    pub truncated: bool,
+    /// Whether the sysfs network directory lists exactly these interfaces.
+    pub sysfs: SysfsCheck,
+}
+
+/// Whether the sysfs network directory the kinds were read from lists the
+/// interfaces `/proc/net/dev` lists, and no other (PX-056).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SysfsCheck {
+    /// The source reads no sysfs network directory (every kind is then
+    /// [`InterfaceGap::NotProvided`]).
+    NotProvided,
+    /// Every interface the directory lists is one `/proc/net/dev` lists.
+    Matches,
+    /// The directory lists interfaces `/proc/net/dev` does not.
+    Others(SysfsOnly),
+    /// The directory could not be listed, or listing it was refused.
+    Unlisted(MissingReason),
+    /// Not checked: `/proc/net/dev` listed interfaces past the read bound,
+    /// which sysfs lists too. The total is unavailable for that already.
+    Unchecked,
+}
+
+impl NetActivity {
+    /// Whether every interface the kernel listed was read.
+    pub fn complete(&self) -> bool {
+        self.not_read == 0 && !self.truncated
+    }
+}
+
 /// The system-wide figures one scan read beside its records (PX-007). Each is
 /// read, and can be missing, on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -661,6 +928,8 @@ pub struct SystemSample {
     pub huge_pages: Figure<HugePages>,
     /// Block device activity (PX-055).
     pub disks: DiskFigure,
+    /// Network interface activity (PX-056).
+    pub network: NetFigure,
 }
 
 impl SystemSample {
@@ -680,6 +949,7 @@ impl SystemSample {
             memory_detail: Err(gap.into()),
             huge_pages: Err(gap),
             disks: Err(gap.into()),
+            network: Err(gap.into()),
         }
     }
 }
@@ -1651,6 +1921,7 @@ impl FakeProcessSource {
                 swap_cached: Some(0),
             }),
             disks: Err(FigureGap::NotProvided.into()),
+            network: Err(FigureGap::NotProvided.into()),
             huge_pages: Ok(HugePages::new(
                 vec![HugePagePool {
                     page_bytes: 2 << 20,
@@ -2385,6 +2656,7 @@ impl ScriptedFakeSource {
                 swap_cached: Some(16 << 20),
             }),
             disks: Err(FigureGap::NotProvided.into()),
+            network: Err(FigureGap::NotProvided.into()),
             huge_pages: Ok(HugePages::new(
                 vec![
                     HugePagePool {
@@ -3054,6 +3326,7 @@ impl SyntheticProcessSource {
             }),
             // This synthetic source states no huge-page pool at all.
             disks: Err(FigureGap::NotProvided.into()),
+            network: Err(FigureGap::NotProvided.into()),
             huge_pages: Err(FigureGap::NotProvided),
         }
     }

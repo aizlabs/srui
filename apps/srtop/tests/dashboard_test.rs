@@ -1648,7 +1648,9 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
         .collect();
     assert!(!labels.contains(&"read sdb".to_string()) && !labels.contains(&"read sdc".to_string()));
     // Two devices whose labels cut to the same 14-byte fallback cell
-    // (`read mm…oot0`) cannot both be shown: their rows would read alike.
+    // (`read mm…oot0`) are both shown, the second told apart by a tag from
+    // its identity, so their rows never read alike (D1; Codex review of
+    // PR #139).
     let twins = |n: u64| {
         let mut step = wide(n);
         if let Ok(activity) = &mut step.system.disks {
@@ -1674,20 +1676,171 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
             .unwrap(),
         Ok(())
     );
-    let before = t.session.current_revision();
     assert_eq!(
         t.view
             .show_device_series(&t.session, named(1, "mmcblk1boot0"))
             .unwrap(),
-        Err(DeviceRefusal::LabelCollision)
+        Ok(())
     );
-    assert_eq!(t.session.current_revision(), before);
+    let labels: Vec<String> = t
+        .series(Panel::Disk.ids().graph)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(labels[2..4], ["read mmcblk0boot0", "write mmcblk0boot0"]);
+    for (label, word) in labels[4..6].iter().zip(["read", "write"]) {
+        let tag = label
+            .strip_prefix(&format!("{word} mmcblk1boot0~"))
+            .unwrap_or_else(|| panic!("a tagged label: {label}"));
+        assert!(
+            tag.len() == 3 && tag.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{label}"
+        );
+    }
+    let cells: std::collections::HashSet<String> = labels
+        .iter()
+        .map(|label| srui_sdk::metrics::series_cell(label))
+        .collect();
+    assert_eq!(
+        cells.len(),
+        labels.len(),
+        "distinct fallback cells: {labels:?}"
+    );
+    let revision = t.session.current_revision();
+    t.refresh_at(2 * SECOND);
+    assert!(
+        t.session.current_revision() > revision,
+        "the next sample commits"
+    );
     // Compacting the panel discards every series and device.
     assert_eq!(h.toggle(Panel::Disk), Presentation::Compact);
     assert_eq!(h.view.dashboard().unwrap().series_count(Panel::Disk), 0);
     assert!(h.view.dashboard().unwrap().devices(Panel::Disk).is_empty());
     assert!(h.series(Panel::Disk.ids().graph).is_empty());
     assert!(h.fallback(Panel::Disk.ids().fallback).is_empty());
+}
+
+/// Codex review of PR #139: an interface renamed so its label cuts to the
+/// same fallback cell as another shown interface's is told apart (a tag
+/// from its identity, as `show_device` does), never left to make the
+/// validator refuse every later sample and freeze every graph.
+#[test]
+fn a_rename_that_would_collide_in_the_fallback_table_is_told_apart() {
+    let named_like = |n: u64| {
+        let mut step = wide(n);
+        if let Ok(network) = &mut step.system.network {
+            network.interfaces[0].counters.name = "vethaaaa1234".into();
+            if n >= 2 {
+                // eth1 is renamed: its labels would cut to `rx veth…1234`.
+                network.interfaces[1].counters.name = "vethbbbb1234".into();
+            }
+        }
+        step
+    };
+    let mut h = Harness::new(vec![named_like(0)], named_like, false);
+    h.refresh_at(SECOND);
+    h.toggle(Panel::Network);
+    let eth = |index: u32, name: &str| {
+        DeviceRef::Interface(InterfaceKey {
+            identity: Identity::Indexed {
+                ifindex: index + 2,
+                instance: Some(u64::from(index) + 100),
+            },
+            name: name.into(),
+        })
+    };
+    for (index, name) in [(0, "vethaaaa1234"), (1, "eth1")] {
+        assert_eq!(
+            h.view
+                .show_device_series(&h.session, eth(index, name))
+                .unwrap(),
+            Ok(())
+        );
+    }
+    let revision = h.session.current_revision();
+    h.refresh_at(2 * SECOND);
+    assert!(
+        h.session.current_revision() > revision,
+        "the renaming sample commits"
+    );
+    let series = h.series(Panel::Network.ids().graph);
+    let labels: Vec<&str> = series.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(labels[2..4], ["rx vethaaaa1234", "tx vethaaaa1234"]);
+    for (label, word) in labels[4..6].iter().zip(["rx", "tx"]) {
+        assert!(
+            label.starts_with(&format!("{word} vethbbbb1234~")),
+            "{labels:?}"
+        );
+    }
+    let cells: std::collections::HashSet<String> = labels
+        .iter()
+        .map(|label| srui_sdk::metrics::series_cell(label))
+        .collect();
+    assert_eq!(
+        cells.len(),
+        labels.len(),
+        "distinct fallback cells: {labels:?}"
+    );
+    // Every graph went on: the CPU panel and both interfaces hold the
+    // renaming sample, and the next sample commits too.
+    assert_eq!(series[4].1.last().map(|(at, _)| *at), Some(2 * SECOND));
+    let cpu = h.series(Panel::Cpu.ids().graph);
+    assert_eq!(cpu[0].1.last().map(|(at, _)| *at), Some(2 * SECOND));
+    h.refresh_at(3 * SECOND);
+    let cpu = h.series(Panel::Cpu.ids().graph);
+    assert_eq!(cpu[0].1.last().map(|(at, _)| *at), Some(3 * SECOND));
+    assert_eq!(
+        h.series(Panel::Network.ids().graph)[4].0,
+        labels[4],
+        "stable"
+    );
+}
+
+/// Audit (Codex review of PR #139): a row for the same device instance
+/// under another name (no disk sequence number, so `major:minor` is the
+/// identity) is the same series key, so it is refused as already shown
+/// rather than refused by the validator (D1: a series key twice).
+#[test]
+fn the_same_instance_under_another_name_is_already_shown() {
+    let unsequenced = |n: u64| {
+        let mut step = wide(n);
+        if let Ok(disks) = &mut step.system.disks {
+            if let Ok(topology) = &mut disks.devices[1].topology {
+                topology.diskseq = None;
+            }
+            if n >= 2 {
+                // An incomplete listing names 8:16 otherwise: the shown
+                // device is unread, not gone, and keeps its series.
+                disks.devices[1].counters.name = "sdz".into();
+                disks.truncated = true;
+            }
+        }
+        step
+    };
+    let mut h = Harness::new(vec![unsequenced(0)], unsequenced, false);
+    h.refresh_at(SECOND);
+    h.toggle(Panel::Disk);
+    let sd = |name: &str| {
+        DeviceRef::Disk(DeviceKey {
+            name: name.into(),
+            major: 8,
+            minor: 16,
+            diskseq: None,
+        })
+    };
+    assert_eq!(
+        h.view.show_device_series(&h.session, sd("sdb")).unwrap(),
+        Ok(())
+    );
+    h.refresh_at(2 * SECOND);
+    let before = h.session.current_revision();
+    assert_eq!(
+        h.view
+            .show_device_series(&h.session, sd("sdz"))
+            .map_err(|error| error.to_string()),
+        Ok(Err(DeviceRefusal::AlreadyShown))
+    );
+    assert_eq!(h.session.current_revision(), before);
 }
 
 #[test]

@@ -44,6 +44,7 @@
 //!   process.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,8 +52,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use srui_sdk::metrics::{
     format_clock, format_value, props, series_cell, AxisSpec, GapReason, GraphIds, GraphSpec,
     MetricsNamespace, MetricsProfile, MetricsTxn, Reading, SampleKind, SeriesAxis, SeriesGraph,
-    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_SAMPLES_PER_SERIES, MAX_SERIES_PER_GRAPH,
-    MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES, MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
+    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_SAMPLES_PER_SERIES, MAX_SERIES_LABEL_BYTES,
+    MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES, MAX_WINDOW_MS,
+    STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
     Button, Column, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row, Scroll, SpacingRole,
@@ -157,8 +159,6 @@ const PROCESS_TABLE_MIN_HEIGHT: f64 = 280.0;
 const PROCESS_PANE_MIN_HEIGHT: f64 = 160.0;
 /// The host panels' window: the profile's 15 minutes.
 pub const HOST_WINDOW_MS: u64 = MAX_WINDOW_MS;
-/// The longest device name a series label carries before its cut mark.
-const MAX_DEVICE_LABEL_NAME_BYTES: usize = 24;
 
 /// What every presentation button says to assistive technology.
 pub const TOGGLE_DESCRIPTION: &str = "Switches the panel between compact and expanded. \
@@ -539,8 +539,6 @@ pub enum DeviceRefusal {
     /// An interface known by name only has no stable identity to bind a
     /// series to.
     NoStableIdentity,
-    /// Its labels would read like another series' in the fallback table.
-    LabelCollision,
 }
 
 /// Where a series' readings come from.
@@ -1184,7 +1182,13 @@ impl Dashboard {
         if state.presentation == Presentation::Compact {
             return Ok(Err(DeviceRefusal::PanelCompact));
         }
-        if state.devices.contains(&device) {
+        // The same instance under another name (a renamed interface, or a
+        // row from before the rename) is the same series key (D1).
+        if state.devices.contains(&device)
+            || state.devices.iter().any(|shown| {
+                shown.subject_key().is_some() && shown.subject_key() == device.subject_key()
+            })
+        {
             return Ok(Err(DeviceRefusal::AlreadyShown));
         }
         if state.devices.len() >= MAX_EXPANDED_DEVICES {
@@ -1196,32 +1200,29 @@ impl Dashboard {
         let Some((name, _)) = system.and_then(|system| device.readings(system)) else {
             return Ok(Err(DeviceRefusal::NotListed));
         };
+        // Labels whose fallback cells would read like another series' are
+        // told apart by a tag from the device's identity, as a rename's are
+        // ([`free_label`]; Codex review of PR #139).
+        let mut taken: HashSet<String> = state
+            .series
+            .iter()
+            .map(|tracked| series_cell(&tracked.spec.label))
+            .collect();
         let specs: Vec<SeriesSpec> = device
             .direction_words()
             .iter()
             .map(|word| SeriesSpec {
                 key: format!("{subject_key}/{word}"),
-                label: device_label(word, &name),
+                label: free_label(word, &name, &subject_key, &mut taken),
                 axis: SeriesAxis::Primary,
                 kind: SampleKind::Interval,
                 interval_ms: self.interval_ms,
                 subject_key: subject_key.clone(),
-                subject_label: crate::bounded(&name, MAX_SUBJECT_LABEL_BYTES - '…'.len_utf8()),
+                subject_label: subject_label_of(&name, &subject_key),
                 unit: Unit::BytesPerSecond,
                 denominator: None,
             })
             .collect();
-        let cells: Vec<String> = state
-            .series
-            .iter()
-            .map(|tracked| series_cell(&tracked.spec.label))
-            .collect();
-        if specs
-            .iter()
-            .any(|spec| cells.contains(&series_cell(&spec.label)))
-        {
-            return Ok(Err(DeviceRefusal::LabelCollision));
-        }
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
         session.transaction(|ui| {
@@ -1294,14 +1295,41 @@ impl Dashboard {
         history: Option<&History>,
         target: Option<DrillTarget<'_>>,
     ) -> Result<(), SessionError> {
-        let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
-        session.transaction(|ui| {
-            profile.transaction(ui, |m| {
-                staged.record(m, now, interval, system)?;
-                staged.sync_drill(m, interval, history, target)
+        let attempt = |staged: &mut Self, release_devices: bool| {
+            session.transaction(|ui| {
+                profile.transaction(ui, |m| {
+                    if release_devices {
+                        for panel in Panel::ALL {
+                            for device in staged.panels[panel.index()].devices.clone() {
+                                staged.release(m, panel, &device)?;
+                            }
+                        }
+                    }
+                    staged.record(m, now, interval, system)?;
+                    staged.sync_drill(m, interval, history, target)
+                })
             })
-        })?;
+        };
+        let mut staged = self.clone();
+        match attempt(&mut staged, false) {
+            Ok(()) => {}
+            // A refused sample would freeze every graph until it changed.
+            // Device series are the only ones whose descriptors follow the
+            // host's listing, so a refusal sheds them, with the reason on
+            // stderr, and the aggregates and the drill-down go on; the user
+            // can show a device again (Codex review of PR #139). Every rule
+            // is also kept by construction (completion note's audit table),
+            // so this is the net, not the mechanism.
+            // lc-debt: sheds every device series, not only the offending
+            // one; narrow it if a refusal is ever traced to one device.
+            Err(error) if self.panels.iter().any(|state| !state.devices.is_empty()) => {
+                eprintln!("srtop: device series released after a refused sample: {error}");
+                staged = self.clone();
+                attempt(&mut staged, true)?;
+            }
+            Err(error) => return Err(error),
+        }
         *self = staged;
         Ok(())
     }
@@ -1346,19 +1374,21 @@ impl Dashboard {
                     state.devices.retain(|shown| *shown != device);
                 }
             }
-            for tracked in &mut state.series {
+            // A renamed device keeps its identity and its series; its labels
+            // follow the name, told apart from every other series' fallback
+            // cell (D1) as `show_device` tells them apart.
+            let labels = system.map_or_else(Vec::new, |system| device_labels(state, system));
+            for (index, tracked) in state.series.iter_mut().enumerate() {
                 if tracked.read_offset(offset).is_none() {
                     continue;
                 }
-                let (reading, name) = match (system, &tracked.source) {
-                    (None, _) => (Reading::Gap(GapReason::CollectorError), None),
-                    (Some(system), Source::Aggregate(aggregate)) => {
-                        (aggregate.reading(system), None)
-                    }
+                let reading = match (system, &tracked.source) {
+                    (None, _) => Reading::Gap(GapReason::CollectorError),
+                    (Some(system), Source::Aggregate(aggregate)) => aggregate.reading(system),
                     (Some(system), Source::Device(device, direction)) => {
                         match device.read(system) {
-                            DeviceRead::Read(name, readings) => (readings[*direction], Some(name)),
-                            DeviceRead::Unread(reason) => (Reading::Gap(reason), None),
+                            DeviceRead::Read(_, readings) => readings[*direction],
+                            DeviceRead::Unread(reason) => Reading::Gap(reason),
                             DeviceRead::Gone => continue,
                         }
                     }
@@ -1369,14 +1399,11 @@ impl Dashboard {
                     }
                     reading => publishable(reading),
                 };
-                // A renamed interface keeps its identity and its series; its
-                // labels follow the name (D3).
-                if let (Some(name), Source::Device(device, direction)) = (&name, &tracked.source) {
-                    let label = device_label(device.direction_words()[*direction], name);
-                    if label != tracked.spec.label {
-                        tracked.spec.label = label;
-                        tracked.spec.subject_label =
-                            crate::bounded(name, MAX_SUBJECT_LABEL_BYTES - '…'.len_utf8());
+                if let Some(Some((label, subject_label))) = labels.get(index) {
+                    if *label != tracked.spec.label || *subject_label != tracked.spec.subject_label
+                    {
+                        tracked.spec.label = label.clone();
+                        tracked.spec.subject_label = subject_label.clone();
                         update_descriptor(m, &state.graph, tracked.id, &tracked.spec)?;
                     }
                 }
@@ -2124,13 +2151,114 @@ fn interval_ms(interval: Duration) -> u64 {
         )
 }
 
-/// A device series' label: the direction first, so two devices whose names
-/// differ only at the end stay apart in the 14-byte fallback cell.
+/// A device series' label: the direction first, then the name, cut so the
+/// whole label stays within the profile's 32 bytes (D1) whatever the
+/// direction word (a 25-byte disk name once made `write …` 33 bytes).
 fn device_label(direction: &str, name: &str) -> String {
-    format!(
-        "{direction} {}",
-        crate::bounded(name, MAX_DEVICE_LABEL_NAME_BYTES)
-    )
+    bounded_label(direction, name, "")
+}
+
+/// `direction name tag`, the name cut (at a character boundary, with its
+/// cut mark) so the label is at most `MAX_SERIES_LABEL_BYTES`.
+fn bounded_label(direction: &str, name: &str, tag: &str) -> String {
+    let room = MAX_SERIES_LABEL_BYTES - direction.len() - 1 - tag.len();
+    let name = if name.len() <= room {
+        name.to_string()
+    } else {
+        crate::bounded(name, room - '…'.len_utf8())
+    };
+    format!("{direction} {name}{tag}")
+}
+
+/// The label for a device's `direction` series whose fallback cell no other
+/// series of the graph uses (`taken`, which receives it): the plain
+/// [`device_label`] when its cell is free, and otherwise the label with a tag
+/// derived from the device's `subject_key` (`~` and three hex digits, the
+/// end of the label, so the cell keeps it). The same device, name and taken
+/// cells always give the same label. `show_device` and a rename both label
+/// through here, so neither can make two series read alike in the fallback
+/// table, which the profile's validator refuses (D1; Codex review of PR
+/// #139).
+fn free_label(
+    direction: &str,
+    name: &str,
+    subject_key: &str,
+    taken: &mut HashSet<String>,
+) -> String {
+    let plain = device_label(direction, name);
+    let label = if taken.contains(&series_cell(&plain)) {
+        // The 4,096 tags, from the device's own: distinct tags end distinct
+        // cells, and a graph holds at most 18 series, so one is free.
+        let start = fnv1a(subject_key);
+        (0..=0xfff_u64)
+            .map(|step| {
+                let tag = format!("~{:03x}", start.wrapping_add(step) & 0xfff);
+                bounded_label(direction, name, &tag)
+            })
+            .find(|label| !taken.contains(&series_cell(label)))
+            .unwrap_or(plain)
+    } else {
+        plain
+    };
+    taken.insert(series_cell(&label));
+    label
+}
+
+/// A stable 64-bit FNV-1a of `text`: the same on every run and every
+/// build, unlike `DefaultHasher`.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A device series' subject label: its name, cut to the profile's 64 bytes,
+/// or its identity when the listing gave an empty name (U1/D1: 1..64 bytes).
+fn subject_label_of(name: &str, subject_key: &str) -> String {
+    let name = if name.is_empty() { subject_key } else { name };
+    crate::bounded(name, MAX_SUBJECT_LABEL_BYTES - '…'.len_utf8())
+}
+
+/// The labels every device series of `state` takes from `system`'s names:
+/// `(label, subject label)` by series position, `None` for an aggregate or
+/// a device `system` does not name. Series it does not relabel keep their
+/// cells first; the others are labelled in shown order through
+/// [`free_label`].
+fn device_labels(state: &PanelState, system: &SystemSample) -> Vec<Option<(String, String)>> {
+    let names: Vec<Option<(String, String)>> = state
+        .series
+        .iter()
+        .map(|tracked| match &tracked.source {
+            Source::Device(device, _) => match (device.read(system), device.subject_key()) {
+                (DeviceRead::Read(name, _), Some(key)) => Some((name, key)),
+                _ => None,
+            },
+            Source::Aggregate(_) => None,
+        })
+        .collect();
+    let mut taken: HashSet<String> = state
+        .series
+        .iter()
+        .zip(&names)
+        .filter(|(_, named)| named.is_none())
+        .map(|(tracked, _)| series_cell(&tracked.spec.label))
+        .collect();
+    state
+        .series
+        .iter()
+        .zip(names)
+        .map(|(tracked, named)| {
+            let (name, key) = named?;
+            let Source::Device(device, direction) = &tracked.source else {
+                return None;
+            };
+            let word = device.direction_words()[*direction];
+            Some((
+                free_label(word, &name, &key, &mut taken),
+                subject_label_of(&name, &key),
+            ))
+        })
+        .collect()
 }
 
 fn interval_text(interval_ms: u64) -> String {
@@ -2386,10 +2514,149 @@ mod tests {
         assert!(session.with_store(|store| descriptor(store, &graph, alpha_series).is_err()));
     }
 
+    /// The net under the construction (Codex review of PR #139): whatever
+    /// makes the profile refuse a sample, a device series must not freeze
+    /// every graph. Here a device descriptor is corrupted (an empty
+    /// denominator, which D1 refuses) so its relabel is refused: the sample
+    /// is published without the device series, and the CPU panel goes on.
+    #[test]
+    fn a_refused_sample_sheds_its_device_series_and_the_panels_go_on() {
+        use crate::source::{
+            NetActivity, NetCounters, NetInterface, NetInterval, NetKind, NetRate, NetTopology,
+            SysfsCheck, SystemCpu, SystemCpuInterval,
+        };
+        let session = Session::mint();
+        crate::initialize(&session).unwrap();
+        let interval = Duration::from_secs(1);
+        let mut dashboard = Dashboard::install(&session, Duration::ZERO, interval, None).unwrap();
+        let system = |name: &str| SystemSample {
+            cpu: SystemCpu::Measured(SystemCpuInterval {
+                busy: 300,
+                total: 1000,
+                cpus: Some(4),
+            }),
+            network: Ok(NetActivity {
+                interfaces: vec![NetInterface {
+                    counters: NetCounters {
+                        name: name.into(),
+                        rx_bytes: 1000,
+                        rx_packets: 1,
+                        tx_bytes: 1000,
+                        tx_packets: 1,
+                    },
+                    topology: Ok(NetTopology {
+                        kind: NetKind::Hardware { bus: None },
+                        ifindex: 2,
+                        iflink: 2,
+                        instance: Some(100),
+                        lower: Vec::new(),
+                        lower_omitted: 0,
+                        master: None,
+                    }),
+                    rate: NetRate::Measured {
+                        interval: NetInterval {
+                            elapsed: interval,
+                            rx_bytes: 1000,
+                            rx_packets: 1,
+                            tx_bytes: 1000,
+                            tx_packets: 1,
+                        },
+                        renamed_from: None,
+                    },
+                }],
+                not_read: 0,
+                truncated: false,
+                sysfs: SysfsCheck::Matches,
+            }),
+            ..SystemSample::not_provided()
+        };
+        dashboard.toggle(&session, Panel::Network).unwrap();
+        let eth = DeviceRef::Interface(crate::network::InterfaceKey {
+            identity: crate::network::Identity::Indexed {
+                ifindex: 2,
+                instance: Some(100),
+            },
+            name: "eth0".into(),
+        });
+        let first = system("eth0");
+        assert_eq!(
+            dashboard.show_device(&session, eth, Some(&first)).unwrap(),
+            Ok(())
+        );
+        dashboard
+            .publish_sample(
+                &session,
+                Duration::from_secs(1),
+                interval,
+                Some(&first),
+                None,
+                None,
+            )
+            .unwrap();
+        // Corrupt the device's descriptor-to-be, then rename it so the
+        // sample rewrites the descriptor.
+        let network = &mut dashboard.panels[Panel::Network.index()];
+        let device = network
+            .series
+            .iter_mut()
+            .find(|tracked| matches!(tracked.source, Source::Device(..)))
+            .unwrap();
+        device.spec.denominator = Some(String::new());
+        let renamed = system("eth9");
+        dashboard
+            .publish_sample(
+                &session,
+                Duration::from_secs(2),
+                interval,
+                Some(&renamed),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            dashboard.devices(Panel::Network).is_empty(),
+            "the device series were shed"
+        );
+        assert_eq!(dashboard.series_count(Panel::Network), 2);
+        let cpu = &dashboard.panels[Panel::Cpu.index()];
+        let held = session.with_store(|store| held(store, &cpu.graph, cpu.series[0].id).unwrap());
+        assert_eq!(
+            held.last().map(|(at, _)| *at),
+            Some(2000),
+            "the CPU panel went on"
+        );
+    }
+
     #[test]
     fn summaries_and_labels_stay_within_their_bounds() {
         let long = "x".repeat(400);
-        assert!(device_label("read", &long).len() <= srui_sdk::metrics::MAX_SERIES_LABEL_BYTES);
+        // Every direction word, a long name (a 25-byte disk name once made
+        // `write …` 33 bytes, which D1 refuses), a multi-byte name cut at a
+        // character boundary, and a tagged label.
+        for word in ["read", "write", "rx", "tx"] {
+            for name in [long.as_str(), "dm-0123456789abcdef012345", &"é".repeat(40)] {
+                let label = device_label(word, name);
+                assert!(label.len() <= MAX_SERIES_LABEL_BYTES, "{label}");
+                let mut taken = HashSet::from([series_cell(&label)]);
+                let tagged = free_label(word, name, "disk:8:16:2", &mut taken);
+                assert!(tagged.len() <= MAX_SERIES_LABEL_BYTES, "{tagged}");
+                assert_ne!(series_cell(&tagged), series_cell(&label));
+            }
+        }
+        // An empty name still gives a 1..64-byte subject label.
+        assert_eq!(subject_label_of("", "net:if3:7"), "net:if3:7");
+        // Tags are stable, and every series of a full graph gets its own
+        // cell even when every plain label cuts to the same one.
+        let mut taken = HashSet::new();
+        let first: Vec<String> = (0..MAX_SERIES_PER_GRAPH)
+            .map(|index| free_label("rx", "vethaaaa1234", &format!("net:if{index}"), &mut taken))
+            .collect();
+        assert_eq!(taken.len(), MAX_SERIES_PER_GRAPH);
+        let mut again = HashSet::new();
+        let second: Vec<String> = (0..MAX_SERIES_PER_GRAPH)
+            .map(|index| free_label("rx", "vethaaaa1234", &format!("net:if{index}"), &mut again))
+            .collect();
+        assert_eq!(first, second);
         assert!(drill_subject(&long).len() <= MAX_SUBJECT_LABEL_BYTES);
         assert!(cut(&long, MAX_PANEL_SUMMARY_BYTES).len() <= MAX_PANEL_SUMMARY_BYTES);
         assert_eq!(interval_text(50), "50 ms");

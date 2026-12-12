@@ -713,8 +713,10 @@ pub enum NetKind {
     /// kernel generates (`pfN`, `pfNvfM`, `pfNsfM`, with an optional
     /// controller `cK` prefix) and which states a `phys_switch_id`. Its
     /// counters are the represented function's traffic (mlx5
-    /// `mlx5e_rep_get_stats`), which the uplink port, or the function's own
-    /// interface, counts too.
+    /// `mlx5e_rep_get_stats`): an mlx5 uplink counts it too, and the
+    /// function's own interface where it is here; on drivers whose uplink
+    /// counts its own queues, offloaded function traffic is in no added
+    /// counter.
     Representor { port: String },
     /// A wireless monitor interface (verification round 1, F2): `type`
     /// 801-803 (`ARPHRD_IEEE80211`, `_PRISM`, `_RADIOTAP`). It receives
@@ -723,7 +725,9 @@ pub enum NetKind {
     /// Hardware that is a function of another device (verification round 1,
     /// F1): an SR-IOV virtual function (its `device` has a `physfn` link) or
     /// an auxiliary-bus sub-function (its `device` is on the `auxiliary`
-    /// bus), whose parent device's `net/` directory names `parents`. `of`
+    /// bus). `parent` is the parent device directory's identity (device and
+    /// inode), shared by every function of that device, whose `net/`
+    /// directory the collector lists once per sample. `of`
     /// is the first of them read in this sample as added hardware: then
     /// whether that interface's counters already include this one's traffic
     /// depends on the driver and its switch mode, and the total is not
@@ -731,7 +735,7 @@ pub enum NetKind {
     Function {
         bus: Option<String>,
         sr_iov: bool,
-        parents: Vec<String>,
+        parent: (u64, u64),
         of: Option<String>,
     },
 }

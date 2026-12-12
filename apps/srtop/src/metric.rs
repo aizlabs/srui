@@ -730,7 +730,8 @@ pub const NET_COUNTED: MetricDefinition = MetricDefinition {
                      loopback (its traffic never leaves the host), a stacked interface \
                      (counted on the interfaces beneath it), a virtual one (no hardware \
                      behind it), hardware carried by another interface, a switchdev \
-                     representor (its function's traffic is counted at the uplink port) and a \
+                     representor (a switch port's view of a function, whose traffic an mlx5 \
+                     uplink counts and some other drivers' uplinks do not) and a \
                      wireless monitor (copies of its radio's frames). An SR-IOV virtual \
                      function or sub-function read beside an added interface of its parent \
                      device is not summed and leaves no host total, since whether the \

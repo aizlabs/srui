@@ -879,7 +879,7 @@ fn switchdev_representors_and_virtual_functions_are_never_counted_twice() {
     assert_eq!(kind("eth2"), "switchdev representor of port pf0sf88");
     assert_eq!(
         netio::counted_text(&netio::counted(&find(read, "eth1").topology)),
-        "Not added (switchdev representor: counted at the uplink port)"
+        "Not added (switchdev representor: a function's switch port)"
     );
     match netio::total(read) {
         Total::Measured { interfaces, sum } => {
@@ -1001,6 +1001,188 @@ fn switchdev_representors_and_virtual_functions_are_never_counted_twice() {
             kind,
             "{port}"
         );
+    }
+}
+
+/// Verification round 2, F1: each parent device's `net/` directory is
+/// listed once per sample, however many functions it has, so the work is
+/// linear in the interfaces read plus the distinct parents' entries, never
+/// functions x entries. Up to the interface bound: an uplink, 509
+/// representors and 509 VFs of one PF, beside a second PF with VFs of its
+/// own; and the cost of a whole sample at the bound, switchdev and plain.
+#[test]
+fn parent_listings_are_read_once_per_parent_device() {
+    let clock = Arc::new(ManualClock::default());
+    // 509 is the most that fits the interface bound with the second PF.
+    for functions in [8u32, 128, 509] {
+        let mut host = Host::new();
+        host.add(Spec {
+            flags: 0x9,
+            ..Spec::new("lo", 1)
+        })
+        .add(
+            Spec::on("up0", 2, "pci", PF)
+                .attribute("phys_port_name", "p0")
+                .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+        );
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        for k in 0..functions {
+            host.add(
+                Spec::on(&format!("r{k}"), 10 + k, "pci", PF)
+                    .attribute("phys_port_name", leak(format!("pf0vf{k}")))
+                    .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+            );
+        }
+        for k in 0..functions {
+            host.add(Spec {
+                physfn: Some(PF),
+                ..Spec::on(
+                    &format!("v{k}"),
+                    2000 + k,
+                    "pci",
+                    leak(format!("0000:09:{:02x}.{}", k / 8, k % 8)),
+                )
+            });
+        }
+        // A second PF in legacy mode with two VFs of its own.
+        host.add(Spec::on("pf1", 5000, "pci", "0000:0a:00.0"));
+        for k in 0..2u32 {
+            host.add(Spec {
+                physfn: Some("0000:0a:00.0"),
+                ..Spec::on(
+                    &format!("w{k}"),
+                    5001 + k,
+                    "pci",
+                    leak(format!("0000:0b:00.{k}")),
+                )
+            });
+        }
+        host.publish();
+        let interfaces = activity(&host.source(&clock).snapshot().system)
+            .interfaces
+            .iter()
+            .map(|interface| interface.counters.clone())
+            .collect::<Vec<_>>();
+        let (topologies, cost) =
+            srui_process_explorer::procfs::read_net_topologies(Some(&host.net_root()), &interfaces);
+        // Two parents, each listed once: the first names the uplink and its
+        // representors, the second its own interface.
+        assert_eq!(cost.listings, 2, "{functions} functions");
+        assert_eq!(
+            cost.entries,
+            1 + functions as usize + 1,
+            "{functions} functions"
+        );
+        let of = |name: &str| {
+            let at = interfaces.iter().position(|c| c.name == name).unwrap();
+            match &topologies[at] {
+                Ok(NetTopology {
+                    kind: NetKind::Function { of, .. },
+                    ..
+                }) => of.clone(),
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        assert_eq!(of("v0").as_deref(), Some("up0"));
+        assert_eq!(of(&format!("v{}", functions - 1)).as_deref(), Some("up0"));
+        assert_eq!(of("w1").as_deref(), Some("pf1"));
+        host.lines.clear();
+    }
+    // A parent whose net/ cannot be listed: each of its functions is of
+    // unknown kind, naming that directory, and it is tried once.
+    let mut host = Host::new();
+    for k in 0..2u32 {
+        host.add(Spec {
+            physfn: Some("0000:0c:00.0"),
+            ..Spec::on(
+                &format!("x{k}"),
+                10 + k,
+                "pci",
+                if k == 0 {
+                    "0000:0d:00.0"
+                } else {
+                    "0000:0d:00.1"
+                },
+            )
+        });
+    }
+    let parent = host.root.join("sys/devices/pci0000:00/0000:0c:00.0");
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(parent.join("net"), "not a directory\n").unwrap();
+    host.publish();
+    let interfaces = activity(&host.source(&clock).snapshot().system)
+        .interfaces
+        .iter()
+        .map(|interface| interface.counters.clone())
+        .collect::<Vec<_>>();
+    let (topologies, cost) =
+        srui_process_explorer::procfs::read_net_topologies(Some(&host.net_root()), &interfaces);
+    assert_eq!(cost.listings, 1);
+    for topology in &topologies {
+        assert_eq!(
+            netio::kind_text(topology),
+            "Unavailable: its sysfs parent device's net directory could not be read"
+        );
+    }
+    host.lines.clear();
+    drop(host);
+    // A whole sample at the interface bound, switchdev and plain, timed (in a
+    // release build this is the cost the documents state).
+    for switchdev in [true, false] {
+        let mut host = Host::new();
+        host.add(Spec {
+            flags: 0x9,
+            ..Spec::new("lo", 1)
+        });
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        if switchdev {
+            host.add(
+                Spec::on("up0", 2, "pci", PF)
+                    .attribute("phys_port_name", "p0")
+                    .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+            );
+            for k in 0..511u32 {
+                host.add(
+                    Spec::on(&format!("r{k}"), 10 + k, "pci", PF)
+                        .attribute("phys_port_name", leak(format!("pf0vf{k}")))
+                        .attribute("phys_switch_id", "7c2f3a0003b4c2b8"),
+                );
+                host.add(Spec {
+                    physfn: Some(PF),
+                    ..Spec::on(
+                        &format!("v{k}"),
+                        2000 + k,
+                        "pci",
+                        leak(format!("0000:09:{:02x}.{}", k / 8, k % 8)),
+                    )
+                });
+            }
+        } else {
+            for k in 0..1023u32 {
+                host.add(Spec::hardware(&format!("e{k}"), 2 + k, "pci"));
+            }
+        }
+        host.publish();
+        let mut source = host.source(&clock);
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let started = std::time::Instant::now();
+            let figure = source.snapshot().system.network;
+            times.push(started.elapsed());
+            assert_eq!(activity_of(&figure).interfaces.len(), MAX_NET_INTERFACES);
+        }
+        times.sort();
+        println!(
+            "PX-056 whole sample at the bound ({}): median {:?}, max {:?}",
+            if switchdev {
+                "uplink + 511 representors + 511 VFs"
+            } else {
+                "1023 plain hardware"
+            },
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+        host.lines.clear();
     }
 }
 
@@ -1886,23 +2068,27 @@ mod live {
     /// What the kernel's own sysfs says an interface is, read here apart
     /// from the collector: the same facts, so a disagreement is a
     /// collector bug.
-    fn sysfs_kind(name: &str) -> &'static str {
+    /// `None` when the interface went away while it was read (a busy
+    /// namespace): the caller reads again.
+    fn sysfs_kind(name: &str) -> Option<&'static str> {
         let entry = Path::new("/sys/class/net").join(name);
-        let flags = fs::read_to_string(entry.join("flags")).unwrap();
-        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
-        let lower = fs::read_dir(&entry).unwrap().any(|item| {
-            item.unwrap()
+        let flags = fs::read_to_string(entry.join("flags")).ok()?;
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()?;
+        let mut lower = false;
+        for item in fs::read_dir(&entry).ok()? {
+            lower |= item
+                .ok()?
                 .file_name()
                 .to_string_lossy()
-                .starts_with("lower_")
-        });
+                .starts_with("lower_");
+        }
         let device = fs::symlink_metadata(entry.join("device")).is_ok();
         let read = |attribute: &str| {
             fs::read_to_string(entry.join(attribute))
-                .unwrap()
-                .trim()
-                .to_string()
+                .ok()
+                .map(|text| text.trim().to_string())
         };
+        let (link_type, iflink, ifindex) = (read("type")?, read("iflink")?, read("ifindex")?);
         // Unsupported attributes (EOPNOTSUPP) read as absent.
         let optional = |attribute: &str| {
             fs::read_to_string(entry.join(attribute))
@@ -1936,15 +2122,15 @@ mod live {
             || fs::read_link(entry.join("device/subsystem"))
                 .map(|bus| bus.ends_with("auxiliary"))
                 .unwrap_or(false);
-        if flags & 0x8 != 0 {
+        Some(if flags & 0x8 != 0 {
             "loopback"
         } else if lower {
             "stacked"
-        } else if ["801", "802", "803"].contains(&read("type").as_str()) {
+        } else if ["801", "802", "803"].contains(&link_type.as_str()) {
             "monitor"
         } else if device && representor && optional("phys_switch_id").is_some() {
             "representor"
-        } else if device && read("iflink") != read("ifindex") {
+        } else if device && iflink != ifindex {
             "carried"
         } else if device && function {
             "function"
@@ -1952,7 +2138,7 @@ mod live {
             "hardware"
         } else {
             "virtual"
-        }
+        })
     }
 
     fn kind_of(topology: &NetTopology) -> &'static str {
@@ -2009,7 +2195,20 @@ mod live {
                 .map(|interface| interface.counters.name.clone())
                 .collect();
             tries += 1;
+            // Each kind agrees with the kernel's own sysfs facts, read here
+            // apart from the collector; an interface gone meanwhile is
+            // taken again, never a panic.
+            let kinds: Vec<Option<(&'static str, Option<&'static str>)>> = before
+                .interfaces
+                .iter()
+                .map(|interface| {
+                    let topology = interface.topology.as_ref().ok()?;
+                    Some((kind_of(topology), sysfs_kind(&interface.counters.name)))
+                })
+                .collect();
+            let settled = kinds.iter().all(|kind| matches!(kind, Some((_, Some(_)))));
             if (kernel == names()
+                && settled
                 && read.len() == kernel.len().min(MAX_NET_INTERFACES)
                 && read[..] == kernel[..read.len()])
                 || tries == 5
@@ -2019,6 +2218,12 @@ mod live {
                     kernel[..read.len().min(kernel.len())],
                     "every interface the kernel lists is read"
                 );
+                for (interface, kind) in before.interfaces.iter().zip(&kinds) {
+                    let name = &interface.counters.name;
+                    let (ours, sysfs) =
+                        kind.unwrap_or_else(|| panic!("{name}: {:?}", interface.topology));
+                    assert_eq!(Some(ours), sysfs, "{name}");
+                }
                 break before;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -2029,7 +2234,6 @@ mod live {
                 .topology
                 .as_ref()
                 .unwrap_or_else(|gap| panic!("{name}: {gap:?}"));
-            assert_eq!(kind_of(topology), sysfs_kind(name), "{name}");
             println!(
                 "PX-056 live interface: {name} index={} link={} {:?} lower={:?} master={:?} -> {:?}",
                 topology.ifindex,

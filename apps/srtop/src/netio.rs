@@ -34,7 +34,7 @@
 //!   behind them, and what they carry to other hosts crosses a hardware
 //!   interface too), hardware carried by another interface, a switchdev
 //!   port representor (verification round 1: its counters are its function's
-//!   vport traffic, which the uplink port counts too) or a wireless monitor
+//!   vport traffic, which an mlx5 uplink counts too) or a wireless monitor
 //!   interface (copies of frames its radio carries). An SR-IOV virtual
 //!   function or auxiliary sub-function read beside an added interface of its
 //!   parent device makes the total unavailable, naming both: whether the
@@ -222,7 +222,12 @@ pub const NOT_ADDED_LOOPBACK: &str = "loopback: its traffic never leaves the hos
 pub const NOT_ADDED_STACKED: &str = "stacked: counted on the interfaces beneath it";
 pub const NOT_ADDED_VIRTUAL: &str = "virtual: no hardware behind it";
 pub const NOT_ADDED_CARRIED: &str = "carried by another interface: counted there";
-pub const NOT_ADDED_REPRESENTOR: &str = "switchdev representor: counted at the uplink port";
+/// A representor is a switch port's view of a function. Sysfs does not say
+/// where else that traffic is counted: an mlx5 uplink counts its physical
+/// port, so every function's traffic to the wire; other drivers' uplinks
+/// count their own queues, so offloaded function traffic may be in no added
+/// counter (verification round 2).
+pub const NOT_ADDED_REPRESENTOR: &str = "switchdev representor: a function's switch port";
 pub const NOT_ADDED_MONITOR: &str = "wireless monitor: copies of its radio's frames";
 
 /// Whether `topology`'s interface is added to the host total (the module's

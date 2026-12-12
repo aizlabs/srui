@@ -1686,16 +1686,7 @@ impl ProcFsSource {
         };
         // The instant the counters were read, for every interface's interval.
         let now = self.clock.now();
-        let mut topologies: Vec<Result<NetTopology, InterfaceGap>> = parsed
-            .interfaces
-            .iter()
-            .map(|counters| match &self.net_root {
-                Some(root) => read_net_topology(root, &counters.name),
-                None => Err(InterfaceGap::NotProvided),
-            })
-            .collect();
-        refuse_duplicate_indices(&mut topologies);
-        resolve_functions(&parsed.interfaces, &mut topologies);
+        let (topologies, _) = read_net_topologies(self.net_root.as_deref(), &parsed.interfaces);
         let sysfs = match &self.net_root {
             // Interfaces past the read bound are in sysfs too: only a
             // complete read can be compared with it.
@@ -2600,7 +2591,11 @@ fn link_name(path: &Path) -> Option<String> {
 /// `flags`, `type`) and, for hardware, a `phys_port_name` read and a
 /// `device/physfn` `stat` (verification round 1), plus a few link reads
 /// where present.
-fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGap> {
+fn read_net_topology(
+    root: &Path,
+    name: &str,
+    listings: &mut ParentListings,
+) -> Result<NetTopology, InterfaceGap> {
     let entry = root.join(name);
     let instance = match std::fs::metadata(&entry) {
         Ok(metadata) => metadata.ino(),
@@ -2690,11 +2685,11 @@ fn read_net_topology(root: &Path, name: &str) -> Result<NetTopology, InterfaceGa
         } else if iflink != ifindex {
             NetKind::Carried { bus, by: iflink }
         } else {
-            match parent_function(&entry, bus.as_deref())? {
-                Some((sr_iov, parents)) => NetKind::Function {
+            match parent_function(&entry, bus.as_deref(), listings)? {
+                Some((sr_iov, parent)) => NetKind::Function {
                     bus,
                     sr_iov,
-                    parents,
+                    parent,
                     of: None,
                 },
                 None => NetKind::Hardware { bus },
@@ -2816,16 +2811,63 @@ fn switchdev_representor(entry: &Path) -> Result<Option<String>, InterfaceGap> {
     }
 }
 
+/// The identity of a parent device's directory: its device and inode.
+type ParentKey = (u64, u64);
+
+/// Each parent device's `net/` listing, read at most once per sample
+/// (verification round 2, F1), whatever the number of its functions: so a
+/// sample lists `net/` directories in time linear in the interfaces read
+/// plus the entries of the distinct parents, never functions x entries.
+#[derive(Debug, Default)]
+struct ParentListings {
+    listed: HashMap<ParentKey, Result<Vec<String>, InterfaceGap>>,
+    /// Directories listed this sample, and the entries read from them.
+    cost: ParentCost,
+}
+
+/// What one sample spent on parent devices' `net/` directories
+/// (verification round 2, F1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParentCost {
+    /// `net/` directories listed: at most one per distinct parent.
+    pub listings: usize,
+    /// Entries read from them.
+    pub entries: usize,
+}
+
+/// The kind and identity of every interface of one read from the sysfs
+/// network directory `root` (or `NotProvided` without one), with duplicate
+/// indices refused and each function's added parent interface named, and
+/// what the parent listings cost.
+pub fn read_net_topologies(
+    root: Option<&Path>,
+    interfaces: &[NetCounters],
+) -> (Vec<Result<NetTopology, InterfaceGap>>, ParentCost) {
+    let mut listings = ParentListings::default();
+    let mut topologies: Vec<Result<NetTopology, InterfaceGap>> = interfaces
+        .iter()
+        .map(|counters| match root {
+            Some(root) => read_net_topology(root, &counters.name, &mut listings),
+            None => Err(InterfaceGap::NotProvided),
+        })
+        .collect();
+    refuse_duplicate_indices(&mut topologies);
+    resolve_functions(interfaces, &mut topologies, &listings);
+    (topologies, listings.cost)
+}
+
 /// Whether the hardware behind `entry` is a function of another device
 /// (verification round 1, F1): an SR-IOV virtual function (its `device`
 /// has a `physfn` link to its physical function) or an auxiliary-bus
 /// sub-function (its `device` sits inside its parent device). Returns
-/// whether it is SR-IOV and the interfaces the parent device's `net/`
-/// directory names, which [`resolve_functions`] compares with the read.
+/// whether it is SR-IOV and its parent directory's identity; the parent's
+/// `net/` directory is listed into `listings` the first time a function of
+/// it is read, and [`resolve_functions`] compares it with the read.
 fn parent_function(
     entry: &Path,
     bus: Option<&str>,
-) -> Result<Option<(bool, Vec<String>)>, InterfaceGap> {
+    listings: &mut ParentListings,
+) -> Result<Option<(bool, ParentKey)>, InterfaceGap> {
     // Paths are followed by the kernel, links first: `device/physfn` is the
     // physical function's directory, and `device/..` the directory an
     // auxiliary device sits in. Nothing is resolved or written here.
@@ -2845,18 +2887,42 @@ fn parent_function(
             })
         }
     };
-    let mut parents = Vec::new();
+    let key = match std::fs::metadata(&parent) {
+        Ok(metadata) => (metadata.dev(), metadata.ino()),
+        Err(error) => {
+            return Err(InterfaceGap::Unread {
+                attribute: "parent device",
+                reason: reason_for(&error),
+            })
+        }
+    };
+    if !listings.listed.contains_key(&key) {
+        listings.cost.listings += 1;
+        let listed = list_parent_net(&parent, &mut listings.cost.entries);
+        listings.listed.insert(key, listed);
+    }
+    match &listings.listed[&key] {
+        Ok(_) => Ok(Some((sr_iov, key))),
+        Err(gap) => Err(gap.clone()),
+    }
+}
+
+/// The interfaces a parent device's `net/` directory names, sorted, at most
+/// [`MAX_PARENT_NET_ENTRIES`]; `entries` counts what was read.
+fn list_parent_net(parent: &Path, entries: &mut usize) -> Result<Vec<String>, InterfaceGap> {
+    let mut names = Vec::new();
     match std::fs::read_dir(parent.join("net")) {
         Ok(listing) => {
             for (count, item) in listing.enumerate() {
                 if count == MAX_PARENT_NET_ENTRIES {
                     return Err(InterfaceGap::Unusable("parent device's net directory"));
                 }
+                *entries += 1;
                 let item = item.map_err(|error| InterfaceGap::Unread {
                     attribute: "parent device's net directory",
                     reason: reason_for(&error),
                 })?;
-                parents.push(item.file_name().to_string_lossy().into_owned());
+                names.push(item.file_name().to_string_lossy().into_owned());
             }
         }
         // A parent with no interface (bound to another driver, or its
@@ -2869,8 +2935,8 @@ fn parent_function(
             })
         }
     }
-    parents.sort();
-    Ok(Some((sr_iov, parents)))
+    names.sort();
+    Ok(names)
 }
 
 /// Names, for each function read, the first interface of its parent device
@@ -2879,9 +2945,13 @@ fn parent_function(
 /// switchdev mode counts its port, so every VF's traffic to the wire; a
 /// legacy-mode PF counts its own vport only): which, sysfs does not say, so
 /// the total names both instead of guessing.
+///
+/// Each distinct parent's listing is searched once (verification round 2):
+/// linear in its entries, however many functions it has.
 fn resolve_functions(
     interfaces: &[NetCounters],
     topologies: &mut [Result<NetTopology, InterfaceGap>],
+    listings: &ParentListings,
 ) {
     let hardware: std::collections::HashSet<&str> = interfaces
         .iter()
@@ -2897,16 +2967,23 @@ fn resolve_functions(
         })
         .map(|(counters, _)| counters.name.as_str())
         .collect();
+    let mut added_of: HashMap<ParentKey, Option<String>> = HashMap::new();
     let mut found: Vec<Option<String>> = Vec::with_capacity(topologies.len());
     for topology in topologies.iter() {
         found.push(match topology {
             Ok(NetTopology {
-                kind: NetKind::Function { parents, .. },
+                kind: NetKind::Function { parent, .. },
                 ..
-            }) => parents
-                .iter()
-                .find(|parent| hardware.contains(parent.as_str()))
-                .cloned(),
+            }) => added_of
+                .entry(*parent)
+                .or_insert_with(|| match listings.listed.get(parent) {
+                    Some(Ok(names)) => names
+                        .iter()
+                        .find(|name| hardware.contains(name.as_str()))
+                        .cloned(),
+                    _ => None,
+                })
+                .clone(),
             _ => None,
         });
     }

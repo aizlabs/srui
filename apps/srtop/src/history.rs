@@ -497,7 +497,9 @@ impl Series {
     /// `mark_stale_if_due` rule — no successful read (a sample or a `warming
     /// up` baseline; the first item when none succeeded) for `stale_after`
     /// ms, and the ongoing item is neither `stale` nor `paused` — at that
-    /// deadline, or 1 ms after a read taken exactly at it. PX-072 falls back
+    /// deadline when it is after the newest item, otherwise 1 ms after the
+    /// newest item (the deadline passed before it, as after a pause, a resume
+    /// and a failed read), so the push is never refused. PX-072 falls back
     /// to its oldest held item once the successful read has aged out; this
     /// store still knows when it was, and counts from it. srtop has no timer, so it is written when the next read arrives,
     /// once per outage: a failed read after it keeps its own reason, and the
@@ -1094,7 +1096,14 @@ pub fn line(history: Option<&History>, target: Option<LineTarget<'_>>, paused: b
                 None => format!("recorded since {since}"),
             };
             let gaps = entry.gap_reasons();
-            if gaps.is_empty() {
+            let empty = ProcessSeries::ALL
+                .iter()
+                .all(|series| entry.series(*series).is_empty());
+            if empty {
+                // An ended history whose every item aged out: nothing is
+                // left to say whether there were gaps.
+                text.push_str("; no sample or gap remains within the window");
+            } else if gaps.is_empty() {
                 text.push_str("; no gaps");
             } else {
                 text.push_str("; gaps kept: ");
@@ -1785,7 +1794,15 @@ mod tests {
         );
         // Age: once the window passes, the line says samples were evicted.
         history.expire(at(21 + 900));
-        assert!(line_of(&history, None, false).contains("evicted"));
+        let aged = line_of(&history, None, false);
+        assert!(aged.contains("evicted"), "{aged}");
+        assert!(!aged.contains("no gaps"), "{aged}");
+        assert!(
+            aged.contains(
+                "found it exited; no sample or gap remains within the window; samples older than"
+            ),
+            "{aged}"
+        );
         // Every line fits its bound, whatever the subject.
         let long = "\u{20000}".repeat(MAX_HISTORY_LINE_BYTES);
         let text = line(
@@ -2129,6 +2146,65 @@ mod tests {
                 (120_000, Reading::Gap(GapReason::CollectorError)),
             ]
         );
+    }
+
+    /// Verification round 2, W1: after a pause and resume into failures the
+    /// deadline (from the last success, before the pause) has passed before
+    /// the newest item, so the stale gap goes 1 ms after that item, never
+    /// refused and lost.
+    #[test]
+    fn a_stale_deadline_already_passed_goes_1_ms_after_the_newest_item() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        history.record(at(0), SECOND, HOST, &[read(&worker, 5.0, 1.0)]);
+        history.record(at(1), SECOND, HOST, &[read(&worker, 5.0, 1.0)]);
+        history.pause(at_ms(1500));
+        for second in 10..=15 {
+            history.record(
+                at(second),
+                SECOND,
+                FAILED_HOST_READINGS,
+                &[observed(
+                    &worker,
+                    Observation::Missing(GapReason::CollectorError),
+                )],
+            );
+        }
+        let expected = |value: f64| {
+            vec![
+                (0, Reading::Sample(value)),
+                (1000, Reading::Sample(value)),
+                (1500, Reading::Gap(GapReason::Paused)),
+                (10_000, Reading::Gap(GapReason::CollectorError)),
+                (10_001, Reading::Gap(GapReason::Stale)),
+                (11_000, Reading::Gap(GapReason::CollectorError)),
+            ]
+        };
+        assert_eq!(cpu(&history, &worker), expected(5.0));
+        assert_eq!(history.host(HostSeries::CpuBusy).readings(), expected(10.0));
+    }
+
+    /// Verification round 2, W2: a second read in the millisecond of a read
+    /// whose gap was suppressed (no item written) is refused and counted,
+    /// like any read not after the previous one.
+    #[test]
+    fn a_read_in_the_millisecond_of_a_suppressed_read_is_counted() {
+        let mut history = history(60);
+        let worker = key(300, 7);
+        let failed = || {
+            [observed(
+                &worker,
+                Observation::Missing(GapReason::CollectorError),
+            )]
+        };
+        history.record(at(1), SECOND, FAILED_HOST_READINGS, &failed());
+        history.record(at(2), SECOND, FAILED_HOST_READINGS, &failed());
+        history.record(at(2), SECOND, HOST, &[read(&worker, 5.0, 1.0)]);
+        assert_eq!(
+            cpu(&history, &worker),
+            vec![(1000, Reading::Gap(GapReason::CollectorError))]
+        );
+        assert_eq!(history.counters().not_after, 2);
     }
 
     /// Verification round 1, F3: a read in the millisecond a pause was moved

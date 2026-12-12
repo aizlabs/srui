@@ -51,8 +51,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use srui_sdk::metrics::{
     format_clock, format_value, props, series_cell, AxisSpec, GapReason, GraphIds, GraphSpec,
     MetricsNamespace, MetricsProfile, MetricsTxn, Reading, SampleKind, SeriesAxis, SeriesGraph,
-    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES,
-    MAX_SUMMARY_BYTES, MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
+    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_SAMPLES_PER_SERIES, MAX_SERIES_PER_GRAPH,
+    MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES, MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
     Button, Column, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row, Scroll, SpacingRole,
@@ -1991,15 +1991,17 @@ fn held(
         .collect()
 }
 
-/// Makes `id` hold exactly `want`: appends what follows the newest held
-/// item when `want` still holds it, and otherwise (or when retention
-/// differs) rebuilds the series by delete-then-insert.
+/// Makes `id` hold exactly `want`, bounded as the series' own writes bound
+/// it: appends what follows the newest held item when `want` still holds
+/// it, and otherwise (or when retention differs) rebuilds the series by
+/// delete-then-insert.
 fn mirror(
     m: &mut MetricsTxn<'_>,
     graph: &SeriesGraph,
     id: SeriesId,
     want: &[(u64, Reading)],
 ) -> Result<(), StoreError> {
+    let want = retained(want, graph.window_ms());
     let held_now = held(m.store(), graph, id)?;
     if held_now == want {
         return Ok(());
@@ -2015,6 +2017,24 @@ fn mirror(
         }
     }
     m.replace_series(graph, id, want)
+}
+
+/// The newest part of the ascending `items` a series keeps, by the SDK's own
+/// eviction (`MetricsTxn::record`, T6): nothing older than the newest
+/// offset less `window_ms`, and at most [`MAX_SAMPLES_PER_SERIES`], the
+/// oldest dropped first. The history and a carried `stale` gap together can
+/// exceed the bound by the gap; bounded here, a rebuild equals what the
+/// incremental writes left and is never refused (Codex review of PR #139).
+fn retained(items: &[(u64, Reading)], window_ms: u64) -> &[(u64, Reading)] {
+    let Some((newest, _)) = items.last() else {
+        return items;
+    };
+    let mut first = newest.checked_sub(window_ms).map_or(0, |cutoff| {
+        items.partition_point(|(offset, _)| *offset < cutoff)
+    });
+    let cap = usize::try_from(MAX_SAMPLES_PER_SERIES).unwrap_or(usize::MAX);
+    first = first.max(items.len().saturating_sub(cap));
+    &items[first..]
 }
 
 /// A reading the profile can carry: a non-finite, negative or out-of-range

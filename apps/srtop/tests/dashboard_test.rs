@@ -1258,6 +1258,69 @@ fn a_sync_without_a_new_read_keeps_the_drill_downs_stale_gaps() {
     assert!(h.description(DRILL_GRAPH).contains("CPU 25.0% of one CPU"));
 }
 
+/// Codex review of PR #139: a drill-down already at the profile's 900-sample
+/// bound, plus the `stale` gap the timer wrote, is mirrored within the bound
+/// (the oldest dropped, as the SDK's own eviction drops it), so an interval
+/// change during the stall is adopted, never refused for 901 samples.
+#[test]
+fn a_full_drill_down_with_a_stale_gap_still_adopts_an_interval() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.view.set_interval_input(&h.session, "500").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(500))
+    );
+    h.select(300);
+    let mut now = 0;
+    for _ in 0..905 {
+        now += 500;
+        h.refresh_at(now);
+    }
+    let worker = key(300, "w");
+    let recorded = h
+        .view
+        .history()
+        .unwrap()
+        .get(&worker)
+        .unwrap()
+        .series(ProcessSeries::CpuShare)
+        .readings();
+    assert_eq!(recorded.len(), 900, "the history is at the bound too");
+    // The stall: the timer writes the gap 1.5 s after the last read.
+    h.at(now + 1600);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() >= 2);
+    let before = h.series(DRILL_GRAPH);
+    assert_eq!(before[0].1.len(), 900);
+    assert_eq!(
+        before[0].1.last(),
+        Some(&(now + 1500, gap(GapReason::Stale)))
+    );
+    h.view.set_interval_input(&h.session, "250").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(250))
+    );
+    let interval = srui_sdk::metrics::props::INTERVAL_MS;
+    assert_eq!(
+        h.descriptor(Panel::Cpu.ids().graph, "CPU busy", interval),
+        Some(Value::UnsignedInt(250)),
+        "the host panels adopted the interval"
+    );
+    assert_eq!(
+        h.descriptor(DRILL_GRAPH, "CPU", interval),
+        Some(Value::UnsignedInt(250))
+    );
+    let after = h.series(DRILL_GRAPH);
+    assert_eq!(after, before, "exactly what the incremental writes left");
+    assert_eq!(after[0].1.len(), 900);
+    let summary = h.description(DRILL_GRAPH);
+    assert!(
+        summary.contains("CPU stale of one CPU, resident stale"),
+        "{summary}"
+    );
+    assert!(summary.contains("every 250 ms"), "{summary}");
+}
+
 /// Codex review of PR #139: an accepted interval reaches the dashboard at
 /// once (descriptors, summaries, stale deadlines, the drill-down too), not
 /// at the next sample, so a longer interval never earns false stale gaps.

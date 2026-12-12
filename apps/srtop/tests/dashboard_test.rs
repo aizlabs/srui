@@ -1034,6 +1034,125 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
     );
 }
 
+/// Codex review of PR #139: a failed or incomplete disk or network listing
+/// is not a device leaving. The shown device keeps its series, records the
+/// gap its panel's aggregate records, and the next good listing continues
+/// the same history; only a complete listing without it releases it.
+#[test]
+fn a_failed_listing_keeps_the_device_series_and_records_a_gap() {
+    let mut h = Harness::new(vec![wide(0)], wide, false);
+    h.refresh_at(SECOND);
+    h.toggle(Panel::Disk);
+    let sda = DeviceRef::Disk(DeviceKey {
+        name: "sda".into(),
+        major: 8,
+        minor: 0,
+        diskseq: Some(1),
+    });
+    assert_eq!(
+        h.view.show_device_series(&h.session, sda.clone()).unwrap(),
+        Ok(())
+    );
+    h.refresh_at(2 * SECOND);
+    let ids_before: Vec<String> = h
+        .series(Panel::Disk.ids().graph)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    // The disk statistics could not be read at all.
+    h.source.then = |n| {
+        let mut step = wide(n);
+        step.system.disks = Err(FigureGap::Unread(MissingReason::Denied).into());
+        step
+    };
+    h.refresh_at(3 * SECOND);
+    // The listing stopped at its bound before reaching the device.
+    h.source.then = |n| {
+        let mut step = wide(n);
+        if let Ok(activity) = &mut step.system.disks {
+            activity.devices.remove(0);
+            activity.not_read = 1;
+        }
+        step
+    };
+    h.refresh_at(4 * SECOND);
+    h.source.then = wide;
+    h.refresh_at(5 * SECOND);
+    let dashboard = h.view.dashboard().unwrap();
+    assert_eq!(
+        dashboard.devices(Panel::Disk),
+        [sda].as_slice(),
+        "the expansion is kept"
+    );
+    let series = h.series(Panel::Disk.ids().graph);
+    let labels: Vec<String> = series.iter().map(|(label, _)| label.clone()).collect();
+    assert_eq!(labels, ids_before);
+    let read_sda = &series
+        .iter()
+        .find(|(label, _)| label == "read sda")
+        .unwrap()
+        .1;
+    assert!(
+        matches!(
+            read_sda[..],
+            [
+                (2000, Reading::Sample(_)),
+                (3000, Reading::Gap(GapReason::Denied)),
+                (4000, Reading::Gap(GapReason::Unavailable)),
+                (5000, Reading::Sample(_)),
+            ]
+        ),
+        "the same history continues through the failed listings: {read_sda:?}"
+    );
+    // The aggregate records the same reasons.
+    let read = &series[0].1;
+    assert_eq!(read[1], (3 * SECOND, gap(GapReason::Denied)));
+    assert_eq!(read[2], (4 * SECOND, gap(GapReason::Unavailable)));
+}
+
+/// Codex review of PR #139: a search jump or promotion changes the
+/// inspector's target, and the drill-down follows it at once, paused or not:
+/// never the previous process's samples beside the new one's inspector.
+#[test]
+fn the_drill_down_follows_a_search_jump_at_once_even_while_paused() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    h.select(300);
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    let worker = key(300, "w");
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), Some(&worker));
+    h.at(3500);
+    h.view.pause_view(&h.session).unwrap();
+    // Jump to PID 1, which was never recorded: the drill-down empties.
+    h.view.set_pid_input(&h.session, "1").unwrap();
+    h.view.go_to_pid(&h.session).unwrap();
+    assert!(
+        h.view.inspector_view().process.contains("PID 1"),
+        "{}",
+        h.view.inspector_view().process
+    );
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), None);
+    assert!(h.series(DRILL_GRAPH).is_empty());
+    assert!(h
+        .description(DRILL_GRAPH)
+        .starts_with("No recorded process selected"));
+    // Jump back to PID 300, still recorded while paused: shown again at once.
+    h.view.set_pid_input(&h.session, "300").unwrap();
+    h.view.go_to_pid(&h.session).unwrap();
+    assert_eq!(h.view.dashboard().unwrap().drill_key(), Some(&worker));
+    assert_eq!(
+        h.series(DRILL_GRAPH)[0].1,
+        h.view
+            .history()
+            .unwrap()
+            .get(&worker)
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings()
+    );
+}
+
 #[test]
 fn device_series_are_bounded_and_a_vanished_device_releases_them() {
     let mut h = Harness::new(vec![wide(0)], wide, false);

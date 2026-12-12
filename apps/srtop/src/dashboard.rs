@@ -433,13 +433,36 @@ impl DeviceRef {
     /// This device's current name and its two rates in `system`, or `None`
     /// when the sample no longer lists this device instance.
     fn readings(&self, system: &SystemSample) -> Option<(String, [Reading; 2])> {
+        match self.read(system) {
+            DeviceRead::Read(name, readings) => Some((name, readings)),
+            DeviceRead::Unread(_) | DeviceRead::Gone => None,
+        }
+    }
+
+    /// What `system` says of this device: its name and rates, why it could
+    /// not say (the listing failed, or stopped before every device was read:
+    /// the reason the panel's aggregate gives), or that a complete listing no
+    /// longer holds this instance. Only the last releases its series; a
+    /// failed listing is a gap and the next good one continues the history
+    /// (Codex review of PR #139).
+    fn read(&self, system: &SystemSample) -> DeviceRead {
         match self {
             Self::Disk(key) => {
-                let activity = system.disks.as_ref().ok()?;
-                let device = activity
+                let activity = match &system.disks {
+                    Ok(activity) => activity,
+                    Err(gap) => return DeviceRead::Unread(crate::history::figure_gap(gap.gap)),
+                };
+                let Some(device) = activity
                     .devices
                     .iter()
-                    .find(|device| &crate::disks::device_key(device) == key)?;
+                    .find(|device| &crate::disks::device_key(device) == key)
+                else {
+                    return if activity.complete() {
+                        DeviceRead::Gone
+                    } else {
+                        DeviceRead::Unread(GapReason::Unavailable)
+                    };
+                };
                 let readings = match device.rate {
                     DiskRate::Measured(interval) => [
                         rate(
@@ -455,14 +478,24 @@ impl DeviceRef {
                     ],
                     DiskRate::WarmingUp(_) => [Reading::Gap(GapReason::WarmingUp); 2],
                 };
-                Some((device.counters.name.clone(), readings))
+                DeviceRead::Read(device.counters.name.clone(), readings)
             }
             Self::Interface(key) => {
-                let activity = system.network.as_ref().ok()?;
-                let interface = activity
+                let activity = match &system.network {
+                    Ok(activity) => activity,
+                    Err(gap) => return DeviceRead::Unread(crate::history::figure_gap(gap.gap)),
+                };
+                let Some(interface) = activity
                     .interfaces
                     .iter()
-                    .find(|interface| &crate::network::interface_key(interface) == key)?;
+                    .find(|interface| &crate::network::interface_key(interface) == key)
+                else {
+                    return if activity.complete() {
+                        DeviceRead::Gone
+                    } else {
+                        DeviceRead::Unread(GapReason::Unavailable)
+                    };
+                };
                 let readings = match &interface.rate {
                     NetRate::Measured { interval, .. } => [
                         rate(interval.rx_bytes, 1, interval.elapsed),
@@ -470,10 +503,21 @@ impl DeviceRef {
                     ],
                     NetRate::WarmingUp(_) => [Reading::Gap(GapReason::WarmingUp); 2],
                 };
-                Some((interface.counters.name.clone(), readings))
+                DeviceRead::Read(interface.counters.name.clone(), readings)
             }
         }
     }
+}
+
+/// What one sample says of a shown device ([`DeviceRef::read`]).
+#[derive(Debug, Clone, PartialEq)]
+enum DeviceRead {
+    /// Listed: its current name and its two rates.
+    Read(String, [Reading; 2]),
+    /// The listing failed or is incomplete: a gap with this reason.
+    Unread(GapReason),
+    /// A complete listing no longer holds this device instance.
+    Gone,
 }
 
 /// Why a device's series was not shown.
@@ -1233,12 +1277,13 @@ impl Dashboard {
             if state.presentation == Presentation::Compact {
                 continue;
             }
-            // A device the sample no longer lists releases its series.
+            // A device a complete listing no longer holds releases its
+            // series; a failed or incomplete listing keeps them (a gap).
             if let Some(system) = system {
                 let gone: Vec<DeviceRef> = state
                     .devices
                     .iter()
-                    .filter(|device| device.readings(system).is_none())
+                    .filter(|device| device.read(system) == DeviceRead::Gone)
                     .cloned()
                     .collect();
                 for device in gone {
@@ -1267,9 +1312,10 @@ impl Dashboard {
                         (aggregate.reading(system), None)
                     }
                     (Some(system), Source::Device(device, direction)) => {
-                        match device.readings(system) {
-                            Some((name, readings)) => (readings[*direction], Some(name)),
-                            None => continue,
+                        match device.read(system) {
+                            DeviceRead::Read(name, readings) => (readings[*direction], Some(name)),
+                            DeviceRead::Unread(reason) => (Reading::Gap(reason), None),
+                            DeviceRead::Gone => continue,
                         }
                     }
                 };

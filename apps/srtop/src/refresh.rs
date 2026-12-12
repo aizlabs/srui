@@ -2601,8 +2601,10 @@ impl ProcessView {
         let published = self.republish_rows(session, plan, switch);
         self.debug_check_tag_accounting();
         // A filter, search, sort, thread or view change can move the
-        // selection off a prepared intent's process (PX-030).
+        // selection off a prepared intent's process (PX-030), and the
+        // drill-down follows the inspector (PX-073-G01).
         self.sync_actions(session);
+        self.sync_drill_target(session);
         published
     }
 
@@ -3110,17 +3112,25 @@ impl ProcessView {
                 before,
             });
         }
+        // A promotion is a selection: the drill-down follows the inspector
+        // once the promotion committed or was put back (PX-073-G01, Codex
+        // review of PR #139).
+        self.sync_drill_target(session);
         published
     }
 
     /// Commits `plan`, which changes controls only and no row, in bounded
-    /// transactions.
+    /// transactions, then brings the drill-down to the inspector's target
+    /// (PX-073-G01): every inspector publication but a search's goes
+    /// through here.
     fn publish_controls(
         &mut self,
         session: &Session,
         plan: Vec<Planned>,
     ) -> Result<Refreshed, SessionError> {
-        self.publish_controls_reaching(session, plan).0
+        let published = self.publish_controls_reaching(session, plan).0;
+        self.sync_drill_target(session);
+        published
     }
 
     /// [`Self::publish_controls`], and how many of `plan`'s entries
@@ -3292,10 +3302,9 @@ impl ProcessView {
         let follow = self.follow_table_effects(&plan);
         plan.extend(follow);
         plan.extend(self.follow_view_effects());
-        let published = self.publish_controls(session, plan);
-        // The drill-down follows the inspector's target (PX-073-G01).
-        self.publish_drill(session);
-        published
+        // The drill-down follows the inspector's target (PX-073-G01):
+        // `publish_controls` brings it along.
+        self.publish_controls(session, plan)
     }
 
     /// Follow selected process (PX-017).
@@ -4542,6 +4551,34 @@ impl ProcessView {
             if let Err(error) = paused {
                 eprintln!("srtop: dashboard pause not published: {error}");
             }
+        }
+    }
+
+    /// Brings the drill-down to the inspector's target when it shows another
+    /// process (PX-073-G01): the instance the inspector describes, if the
+    /// history recorded it, or nothing. Called after every path that can
+    /// change the inspector's target (a selection, a clear, a search
+    /// promotion or PID jump, a republication, a view switch, a pause or
+    /// resume); commits nothing when the drill-down already shows it, so an
+    /// unchanged target keeps the wire idle.
+    fn sync_drill_target(&mut self, session: &Session) {
+        let Some(dashboard) = &self.dashboard else {
+            return;
+        };
+        if dashboard.drill_graph().is_none() {
+            return;
+        }
+        let wanted = self
+            .inspector
+            .selected_row()
+            .map(|row| &row.key)
+            .filter(|key| {
+                self.history
+                    .as_ref()
+                    .is_some_and(|history| history.get(key).is_some())
+            });
+        if wanted != dashboard.drill_key() {
+            self.publish_drill(session);
         }
     }
 

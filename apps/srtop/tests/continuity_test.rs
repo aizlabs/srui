@@ -1330,3 +1330,241 @@ fn live_and_history_labels_follow_every_continuity_decision_and_every_client() {
     assert!(!label.contains(&recording_id), "a new recording: {label}");
     assert!(rows.is_empty());
 }
+
+/// PX-092: the comparison's status and rows as one client replica holds
+/// them.
+fn comparison_of(client: &Client) -> (String, Vec<Vec<Value>>) {
+    use srui_process_explorer::history_view::{COMPARE_MODEL, COMPARE_STATUS};
+    let rows = client
+        .replica
+        .get_model(COMPARE_MODEL)
+        .map(|model| {
+            (0..model.item_count)
+                .filter_map(|index| model.get_item_by_index(index))
+                .map(|item| match &item.value {
+                    Value::List(cells) => cells.clone(),
+                    other => panic!("a row is a list: {other:?}"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (client.text(COMPARE_STATUS), rows)
+}
+
+/// PX-092: the kept time is the instance's, like History's chosen time, so
+/// every client holds the same comparison whatever continuity decision
+/// brought it there: a client attaching while a comparison is shown gets it
+/// by its snapshot, one that lost its transport while the other cleared it
+/// or kept another time resumes (`RESUME_OK`) to exactly that, and a
+/// restarted instance (`REPLACED`) keeps nothing.
+#[test]
+fn a_comparison_follows_every_continuity_decision_and_every_client() {
+    use srui_process_explorer::history_view::{
+        COMPARE_CLEAR, COMPARE_MARK, HISTORY_EARLIER, HISTORY_NEWEST, HISTORY_SHOW,
+    };
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let options = [
+        "--fake-sequence",
+        "--refresh-interval-ms",
+        INTERVAL_MS,
+        "--process-history",
+        "60",
+    ];
+    let server = Server::start(&socket, &options);
+    let mut first = Client::hello(&socket);
+    select_and_tag_steady_process(&mut first);
+    first.until("the steady process recorded", |client| {
+        client.text(INSPECTOR_HISTORY).contains("recorded since")
+    });
+    let recorded_at = first.revision();
+    first.until("more samples", |client| {
+        client.revision() >= recorded_at + 6
+    });
+    let effect = first.click(HISTORY_SHOW);
+    first.until("History", |client| client.revision() >= effect);
+    first.click(HISTORY_EARLIER);
+    let effect = first.click(COMPARE_MARK);
+    first.until("a kept time", |client| client.revision() >= effect);
+    let effect = first.click(HISTORY_NEWEST);
+    first.until("a comparison", |client| {
+        client.revision() >= effect
+            && comparison_of(client).0.starts_with("Comparing recording ")
+            && !comparison_of(client).1.is_empty()
+    });
+
+    // A second client attaching now gets the comparison by its snapshot.
+    let mut second = Client::hello_as(&socket, b"px092-second-client");
+    assert_eq!(comparison_of(&second), comparison_of(&first));
+
+    // Cleared while the first is detached: it resumes to no comparison.
+    first.lose_transport();
+    let detached_at = first.revision();
+    let effect = second.click(COMPARE_CLEAR);
+    second.until("cleared", |client| {
+        client.revision() >= effect && comparison_of(client).0.starts_with("Compare: none · ")
+    });
+    let_the_session_advance(&socket, second.revision(), 3);
+    assert_eq!(
+        first.resume(&socket),
+        Decision::ResumeOk {
+            replay_from: detached_at
+        }
+    );
+    first.until("cleared after the replay", |client| {
+        comparison_of(client).0.starts_with("Compare: none · ")
+    });
+    assert!(comparison_of(&first).1.is_empty());
+
+    // Another time kept while it is detached again: it resumes to exactly
+    // the comparison the second client holds.
+    first.lose_transport();
+    let detached_at = first.revision();
+    second.click(COMPARE_MARK);
+    let effect = second.click(HISTORY_EARLIER);
+    second.until("compared again", |client| {
+        client.revision() >= effect && !comparison_of(client).1.is_empty()
+    });
+    let compared = comparison_of(&second);
+    assert_eq!(
+        first.resume(&socket),
+        Decision::ResumeOk {
+            replay_from: detached_at
+        }
+    );
+    let target = second.revision();
+    first.until("the replay", |client| client.revision() >= target);
+    second.until("the same revision", |client| {
+        client.revision() >= first.revision()
+    });
+    assert_eq!(comparison_of(&first), comparison_of(&second));
+    assert_eq!(comparison_of(&first), compared, "both times stay");
+
+    // A restarted instance keeps nothing: Live, no comparison.
+    drop(second);
+    server.stop();
+    let _restarted = Server::start(&socket, &options);
+    assert_eq!(
+        first.resume(&socket),
+        Decision::Resync {
+            continuity: SessionContinuity::Replaced
+        }
+    );
+    let (status, rows) = comparison_of(&first);
+    assert_eq!(
+        status,
+        "Compare: choose History to compare two recorded times"
+    );
+    assert!(rows.is_empty());
+}
+
+/// PX-092 on Linux, live: a disposable child this test owns is recorded and
+/// a time kept for comparison; the user's selection moves on, so only
+/// History keeps the child's history; the child exits and is reaped, a
+/// complete `/proc` scan establishes the exit, and the comparison shows it
+/// `removed` with what established it, never a gap, while srtop itself,
+/// recorded at both times, is compared by its formula.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_procfs_comparison_shows_an_established_exit_as_removed() {
+    use srui_process_explorer::history_view::{COMPARE_MARK, HISTORY_NEWEST, HISTORY_SHOW};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let server = Server::start(
+        &socket,
+        &[
+            "--live-source",
+            "--no-settings",
+            "--refresh-interval-ms",
+            "200",
+            "--process-history",
+            "60",
+        ],
+    );
+    let own = u64::from(server.0.id());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("a disposable child");
+    let pid = u64::from(child.id());
+    let mut client = Client::hello(&socket);
+    client.until("the child's row", |client| client.item_of(pid).is_some());
+    let item = client.item_of(pid).unwrap();
+    client.select(item);
+    client.until("the child recorded", |client| {
+        client.text(INSPECTOR_HISTORY).contains("recorded since")
+    });
+    let effect = client.click(HISTORY_SHOW);
+    client.until("History", |client| client.revision() >= effect);
+    // The selection moves to srtop: History alone keeps the child's
+    // history now, and srtop is recorded too.
+    client.until("srtop's row", |client| client.item_of(own).is_some());
+    let item = client.item_of(own).unwrap();
+    client.select(item);
+    let enabled = |client: &Client, node| {
+        client.property(node, srui_sdk::ENABLED) != Some(Value::Bool(false))
+    };
+    let selected_at = client.revision();
+    client.until("srtop recorded for a while", |client| {
+        client.revision() >= selected_at + 4 && enabled(client, HISTORY_NEWEST)
+    });
+    let effect = client.click(HISTORY_NEWEST);
+    client.until("the newest time", |client| client.revision() >= effect);
+    let effect = client.click(COMPARE_MARK);
+    client.until("a kept time", |client| {
+        client.revision() >= effect && comparison_of(client).0.starts_with("Comparing from ")
+    });
+    // The child exits and is reaped (a zombie would still be listed).
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .unwrap()
+            .trim(),
+        "sleep",
+        "the child is ours"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let child_row = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no removed row: {:?}",
+            comparison_of(&client)
+        );
+        client.until("a later sample", |client| enabled(client, HISTORY_NEWEST));
+        let effect = client.click(HISTORY_NEWEST);
+        client.until("the newest time", |client| client.revision() >= effect);
+        let (_, rows) = comparison_of(&client);
+        let row = rows.into_iter().find(|row| {
+            matches!(&row[1], Value::String(subject) if subject.starts_with(&format!("PID {pid} ")))
+        });
+        if let Some(row) = row.filter(|row| row[0] == Value::from("removed")) {
+            break row;
+        }
+    };
+    let Value::String(coverage) = &child_row[5] else {
+        panic!("{child_row:?}")
+    };
+    assert!(
+        coverage.starts_with("recorded at the earlier time; exited: "),
+        "{coverage}"
+    );
+    let (_, rows) = comparison_of(&client);
+    let srtop = rows
+        .iter()
+        .find(|row| matches!(&row[1], Value::String(subject) if subject.starts_with(&format!("PID {own} "))))
+        .unwrap_or_else(|| panic!("srtop's row: {rows:?}"));
+    let Value::String(memory) = &srtop[4] else {
+        panic!("{srtop:?}")
+    };
+    assert!(
+        memory.contains(" resident = ") && memory.ends_with(" apart"),
+        "{memory}"
+    );
+    println!("PX-092 live comparison: child {child_row:?} | srtop {srtop:?}");
+    drop(client);
+    server.stop();
+}

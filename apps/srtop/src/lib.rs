@@ -32,6 +32,7 @@ pub mod filter;
 pub mod follow;
 pub mod handle;
 pub mod history;
+pub mod history_compare;
 pub mod history_view;
 pub mod hostmem;
 pub mod inspector;
@@ -805,8 +806,8 @@ pub fn install_history_view(
     view: &refresh::SharedView,
 ) -> Result<(), SessionError> {
     use history_view::{
-        Mode, Step, HISTORY_EARLIER, HISTORY_LATER, HISTORY_LIVE, HISTORY_NEWEST, HISTORY_OLDEST,
-        HISTORY_SHOW,
+        Mode, Step, COMPARE_CLEAR, COMPARE_MARK, HISTORY_EARLIER, HISTORY_LATER, HISTORY_LIVE,
+        HISTORY_NEWEST, HISTORY_OLDEST, HISTORY_SHOW,
     };
     refresh::lock_view(view).install_history_view(session)?;
     let mode = |mode: Mode| {
@@ -831,6 +832,23 @@ pub fn install_history_view(
     session.on(HISTORY_EARLIER, ACTIVATE, step(Step::Earlier));
     session.on(HISTORY_LATER, ACTIVATE, step(Step::Later));
     session.on(HISTORY_NEWEST, ACTIVATE, step(Step::Newest));
+    // The comparison (PX-092): each click names only its button.
+    let compare = |mark: bool| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, _: &srui_protocol::Event| {
+            let mut view = refresh::lock_view(&view);
+            let published = if mark {
+                view.mark_comparison(session)
+            } else {
+                view.clear_comparison(session)
+            };
+            if let Err(error) = published {
+                eprintln!("srtop: history comparison not published: {error}");
+            }
+        }
+    };
+    session.on(COMPARE_MARK, ACTIVATE, compare(true));
+    session.on(COMPARE_CLEAR, ACTIVATE, compare(false));
     Ok(())
 }
 

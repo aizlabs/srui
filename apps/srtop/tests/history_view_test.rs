@@ -25,7 +25,8 @@ use srui_process_explorer::actions::{
 };
 use srui_process_explorer::history::{History, HistoryConfig, Recording, RecordingId};
 use srui_process_explorer::history_view::{
-    Mode, Step, HISTORY_EARLIER, HISTORY_LATER, HISTORY_LIVE, HISTORY_MODEL, HISTORY_NEWEST,
+    Mode, Step, COMPARE_CLEAR, COMPARE_MARK, COMPARE_MODEL, COMPARE_ROW, COMPARE_STATUS,
+    COMPARE_TABLE, HISTORY_EARLIER, HISTORY_LATER, HISTORY_LIVE, HISTORY_MODEL, HISTORY_NEWEST,
     HISTORY_OLDEST, HISTORY_SHOW, HISTORY_STATUS, HISTORY_TABLE, HISTORY_TIME_ROW, HISTORY_VIEW,
 };
 use srui_process_explorer::owner::Accounts;
@@ -152,7 +153,8 @@ impl ProcessActions for Executed {
     }
 }
 
-/// Refuses every commit that touches the history view's status while armed.
+/// Refuses every commit that touches the history view's status or the
+/// comparison's status (PX-092) while armed.
 #[derive(Debug, Default)]
 struct RefuseStatus(AtomicBool);
 
@@ -165,7 +167,7 @@ impl CommitValidator for RefuseStatus {
     ) -> Result<(), StoreError> {
         let touches = ops
             .iter()
-            .any(|op| matches!(op, Operation::SetProperty { id, .. } if *id == HISTORY_STATUS));
+            .any(|op| matches!(op, Operation::SetProperty { id, .. } if *id == HISTORY_STATUS || *id == COMPARE_STATUS));
         if touches && self.0.load(Ordering::SeqCst) {
             return Err(StoreError::OperationError("refused by the test".into()));
         }
@@ -381,10 +383,16 @@ impl Harness {
 
     /// The history table's rows, as the replica holds them.
     fn history_rows(&self) -> Vec<Vec<String>> {
-        let model = self
-            .replica
-            .get_model(HISTORY_MODEL)
-            .expect("the history model");
+        self.rows_of(HISTORY_MODEL)
+    }
+
+    /// The comparison table's rows (PX-092), as the replica holds them.
+    fn compare_rows(&self) -> Vec<Vec<String>> {
+        self.rows_of(COMPARE_MODEL)
+    }
+
+    fn rows_of(&self, model: ModelId) -> Vec<Vec<String>> {
+        let model = self.replica.get_model(model).expect("the view's model");
         (0..model.item_count)
             .filter_map(|index| model.get_item_by_index(index))
             .map(|item| match &item.value {
@@ -419,8 +427,9 @@ impl Harness {
     }
 }
 
+/// The view's own nodes, the comparison's (PX-092) included.
 fn is_history_view_node(id: NodeId) -> bool {
-    (HISTORY_VIEW.get()..=HISTORY_TABLE.get()).contains(&id.get())
+    (HISTORY_VIEW.get()..=COMPARE_TABLE.get()).contains(&id.get())
 }
 
 fn node_of(op: &Operation) -> Option<NodeId> {
@@ -494,7 +503,9 @@ fn choosing_past_samples_never_rewinds_the_live_revision_or_touches_the_live_vie
     assert!(during > start, "every choice is a new commit");
     for op in h.operations_since(start) {
         let (node, model) = (node_of(&op), model_of(&op));
-        let own = node.is_some_and(is_history_view_node) || model == Some(HISTORY_MODEL);
+        let own = node.is_some_and(is_history_view_node)
+            || model == Some(HISTORY_MODEL)
+            || model == Some(COMPARE_MODEL);
         let gate = node.is_some_and(|id| {
             id == ACTION_PREPARE
                 || id == srui_process_explorer::ACTION_CANCEL
@@ -1014,5 +1025,406 @@ fn an_incomplete_scan_establishes_no_exit_for_a_kept_history() {
             3 * SECOND,
             srui_sdk::metrics::Reading::Gap(srui_sdk::metrics::GapReason::Unavailable)
         ))
+    );
+}
+
+// PX-092: comparing two recorded times.
+
+/// The comparison is standard controls and a read-only table of the view:
+/// Compare from this time keeps the chosen time, a step chooses the other,
+/// and each click is exactly one new commit of the view's own nodes and
+/// models; rows are matched by instance, state their formula, and a process
+/// the history never recorded has no row at all.
+#[test]
+fn comparing_two_recorded_times_is_one_read_only_commit_per_click() {
+    let mut h = Harness::new(rising());
+    assert!(h.collapsed(COMPARE_ROW) && h.collapsed(COMPARE_TABLE));
+    assert!(!h.enabled(COMPARE_MARK) && !h.enabled(COMPARE_CLEAR));
+    h.select("worker");
+    for second in 1..=4 {
+        h.refresh_at(second * SECOND);
+    }
+    let start = h.revision();
+    h.processed(HISTORY_SHOW);
+    assert!(!h.collapsed(COMPARE_ROW), "the comparison row in History");
+    assert!(h.collapsed(COMPARE_TABLE), "no table until a time is kept");
+    assert!(h.text(COMPARE_STATUS).starts_with("Compare: none · "));
+    assert!(h.enabled(COMPARE_MARK) && !h.enabled(COMPARE_CLEAR));
+    h.processed(HISTORY_EARLIER);
+    h.processed(HISTORY_EARLIER);
+    let before = h.revision();
+    h.processed(COMPARE_MARK);
+    assert_eq!(h.revision(), before + 1, "one commit");
+    assert_eq!(
+        h.text(COMPARE_STATUS),
+        "Comparing from 2027-01-15 08:00:02.000 UTC: choose another recorded time to compare it with"
+    );
+    assert!(!h.collapsed(COMPARE_TABLE) && h.compare_rows().is_empty());
+    assert!(!h.enabled(COMPARE_MARK) && h.enabled(COMPARE_CLEAR));
+    let before = h.revision();
+    h.processed(HISTORY_NEWEST);
+    assert_eq!(
+        h.revision(),
+        before + 1,
+        "a step and its comparison: one commit"
+    );
+    assert!(h
+        .text(COMPARE_STATUS)
+        .starts_with("Comparing recording 00910091: 2027-01-15 08:00:02.000 UTC to 08:00:04.000 UTC (2.000 s later) · aligned by process instance"));
+    let rows = h.compare_rows();
+    assert_eq!(rows.len(), 2, "the worker and the host summary: {rows:?}");
+    let worker = &rows[0];
+    assert_eq!(worker[0], "changed");
+    assert_eq!(worker[1], "PID 300 · worker");
+    assert!(worker[2].starts_with("instance "), "{worker:?}");
+    assert_eq!(
+        worker[3],
+        "+20.0 percentage points of one CPU = 40.0% (08:00:04.000 UTC) - 20.0% (08:00:02.000 UTC), taken 2.000 s apart"
+    );
+    assert_eq!(
+        worker[4],
+        "0 B resident = 1.2 MiB (08:00:04.000 UTC) - 1.2 MiB (08:00:02.000 UTC), taken 2.000 s apart"
+    );
+    assert_eq!(worker[5], "read at both times");
+    // The host's figures were never provided: compared as missing data.
+    assert_eq!(rows[1][1], "Host summary");
+    assert_eq!(rows[1][0], "not comparable");
+    assert!(
+        rows[1][3].starts_with("not compared: gap: not provided"),
+        "{:?}",
+        rows[1]
+    );
+    // init was never watched, so never recorded: it has no row, and is
+    // certainly not "removed".
+    assert!(rows.iter().all(|row| !row[1].contains("init")));
+    // Every commit touched only the view: nothing live, nothing of an action.
+    for op in h.operations_since(start) {
+        let (node, model) = (node_of(&op), model_of(&op));
+        let own = node.is_some_and(is_history_view_node)
+            || model == Some(HISTORY_MODEL)
+            || model == Some(COMPARE_MODEL);
+        let gate = node.is_some_and(|id| {
+            id == ACTION_PREPARE
+                || id == srui_process_explorer::ACTION_CANCEL
+                || id == srui_process_explorer::ACTIONS_STATUS
+        });
+        assert!(own || gate, "the comparison touched {op:?}");
+        assert_ne!(model, Some(MODEL));
+    }
+    // Clear: one commit, the rows released, the table collapsed.
+    let before = h.revision();
+    h.processed(COMPARE_CLEAR);
+    assert_eq!(h.revision(), before + 1);
+    assert!(h.compare_rows().is_empty() && h.collapsed(COMPARE_TABLE));
+    assert!(h.text(COMPARE_STATUS).starts_with("Compare: none · "));
+    assert_eq!(lock_view(&h.view).history_view().unwrap().baseline(), None);
+    // Live releases a kept time too.
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_EARLIER);
+    assert_eq!(h.compare_rows().len(), 2);
+    h.processed(HISTORY_LIVE);
+    assert_eq!(lock_view(&h.view).history_view().unwrap().baseline(), None);
+    assert!(h.compare_rows().is_empty());
+    assert!(h.collapsed(COMPARE_ROW) && h.collapsed(COMPARE_TABLE));
+    assert!(!h.enabled(COMPARE_MARK) && !h.enabled(COMPARE_CLEAR));
+    // History again: nothing kept.
+    h.processed(HISTORY_SHOW);
+    assert!(h.text(COMPARE_STATUS).starts_with("Compare: none · "));
+    assert!(h.compare_rows().is_empty());
+}
+
+/// Nothing about a comparison is a process control: a disabled or forged
+/// click that changes nothing commits nothing, the table has no handler, and
+/// every process action stays refused while a comparison is shown.
+#[test]
+fn comparison_clicks_that_change_nothing_commit_nothing_and_act_on_nothing() {
+    let mut h = Harness::new(rising());
+    h.select("worker");
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    // In Live both buttons are disabled: refused by validation.
+    for node in [COMPARE_MARK, COMPARE_CLEAR] {
+        assert!(!matches!(h.click(node), EventOutcome::Processed { .. }));
+    }
+    // Forged enabled in Live, they reach the server and change nothing.
+    h.session
+        .transaction(|ui| {
+            ui.set(COMPARE_MARK, ENABLED, true)?;
+            ui.set(COMPARE_CLEAR, ENABLED, true)
+        })
+        .unwrap();
+    h.sync();
+    let forged = h.revision();
+    h.processed(COMPARE_MARK);
+    h.processed(COMPARE_CLEAR);
+    assert_eq!(h.revision(), forged, "nothing is kept in Live");
+    assert_eq!(lock_view(&h.view).history_view().unwrap().baseline(), None);
+    // Undo the forgery (the view publishes differences from what it
+    // published, not from a store edited behind its back).
+    h.session
+        .transaction(|ui| {
+            ui.set(COMPARE_MARK, ENABLED, false)?;
+            ui.set(COMPARE_CLEAR, ENABLED, false)
+        })
+        .unwrap();
+    h.sync();
+    h.processed(HISTORY_SHOW);
+    assert!(h.enabled(COMPARE_MARK) && !h.enabled(COMPARE_CLEAR));
+    // Clear with nothing kept, and a second mark of the same time, commit
+    // nothing.
+    let shown = h.revision();
+    assert!(!lock_view(&h.view).clear_comparison(&h.session).unwrap());
+    assert_eq!(h.revision(), shown);
+    h.processed(COMPARE_MARK);
+    let marked = h.revision();
+    assert!(!lock_view(&h.view).mark_comparison(&h.session).unwrap());
+    assert!(!matches!(
+        h.click(COMPARE_MARK),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(h.revision(), marked);
+    // The comparison table has no handler.
+    h.processed(HISTORY_EARLIER);
+    let compared = h.revision();
+    assert!(!h.compare_rows().is_empty());
+    let wire = h.wire(
+        COMPARE_TABLE,
+        TypeRef::EVENT_SELECTION_CHANGED,
+        vec![(PropertyRef::VALUE, Value::ItemId(ItemId::new(1)))],
+    );
+    h.deliver(&wire);
+    assert_eq!(h.revision(), compared);
+    // A forged Prepare while comparing is refused; nothing is executed.
+    assert!(!h.enabled(ACTION_PREPARE));
+    h.session
+        .transaction(|ui| ui.set(ACTION_PREPARE, ENABLED, true))
+        .unwrap();
+    h.sync();
+    h.processed(ACTION_PREPARE);
+    assert!(lock_actions(&h.gate).pending().is_none());
+    assert_eq!(h.reached(), 0);
+}
+
+/// PID reuse through the live path: the worker is recorded and a time is
+/// kept; the user selects another process, so History alone keeps the
+/// worker's history, whose exit is still established by the scan that finds
+/// its PID naming a newer process. The comparison shows the worker removed
+/// and the newcomer added, never one PID changed; a process first recorded
+/// after the kept time is added with its coverage stated.
+#[test]
+fn a_reused_pid_compares_as_one_removed_and_one_added_instance() {
+    let spare = || record(400, "s", "spare", 5);
+    let with = |worker: ProcessRecord| vec![record(1, "i", "init", 1), spare(), worker];
+    let worker = || record(300, "w", "worker", 10);
+    let newcomer = || record(300, "w2", "newcomer", 70);
+    let mut h = Harness::new(vec![
+        with(worker()),
+        with(worker()),
+        with(worker()),
+        with(newcomer()),
+        with(newcomer()),
+        with(newcomer()),
+    ]);
+    h.select("worker");
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.processed(HISTORY_SHOW);
+    h.processed(COMPARE_MARK);
+    // The worker is kept only by History from here.
+    h.select("spare");
+    h.refresh_at(3 * SECOND);
+    h.select("newcomer");
+    h.refresh_at(4 * SECOND);
+    h.refresh_at(5 * SECOND);
+    h.processed(HISTORY_NEWEST);
+    let rows = h.compare_rows();
+    let named = |name: &str| {
+        rows.iter()
+            .find(|row| row[1] == name)
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"))
+            .clone()
+    };
+    let (old, new, spare) = (
+        named("PID 300 · worker"),
+        named("PID 300 · newcomer"),
+        named("PID 400 · spare"),
+    );
+    assert_eq!(old[0], "removed");
+    assert_eq!(
+        old[3],
+        "not compared: 10.0% at 08:00:02.000 UTC, then a scan at 08:00:03.000 UTC found it exited"
+    );
+    assert_eq!(
+        old[5],
+        "recorded at the earlier time; exited: its PID now names a newer process, established by a scan at 08:00:03.000 UTC"
+    );
+    assert!(old[2].ends_with("PID reused: instance 1 of 2 recorded under it"));
+    assert_eq!(new[0], "added");
+    assert!(new[2].ends_with("PID reused: instance 2 of 2 recorded under it"));
+    assert_ne!(old[2], new[2]);
+    assert!(
+        new[3].ends_with("then 70.0% at 08:00:05.000 UTC"),
+        "{new:?}"
+    );
+    // The spare ran all along but was recorded only once selected: added
+    // to the recording, and the row says its earlier state is unknown.
+    assert_eq!(spare[0], "added");
+    assert_eq!(
+        spare[5],
+        "first recorded at 08:00:03.000 UTC, after the earlier time: not recorded then, so whether it was running then is not known"
+    );
+}
+
+/// A scan that cannot account for every process establishes no exit: a
+/// compared process the scan did not list is missing data at the later
+/// time, never removed.
+#[test]
+fn an_incomplete_scan_compares_as_missing_data_never_as_removed() {
+    let three = || {
+        vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", 10),
+            record(400, "s", "spare", 5),
+        ]
+    };
+    let mut h = Harness::new(vec![
+        three(),
+        three(),
+        three(),
+        vec![record(1, "i", "init", 1), record(400, "s", "spare", 5)],
+    ]);
+    h.source.unenumerable.insert(3);
+    h.select("worker");
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.processed(HISTORY_SHOW);
+    h.processed(COMPARE_MARK);
+    h.select("spare");
+    h.refresh_at(3 * SECOND);
+    h.refresh_at(4 * SECOND);
+    h.processed(HISTORY_NEWEST);
+    let rows = h.compare_rows();
+    let worker = rows
+        .iter()
+        .find(|row| row[1] == "PID 300 · worker")
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(worker[0], "state changed");
+    assert_eq!(
+        worker[3],
+        "not compared: 10.0% at 08:00:02.000 UTC, then gap: unavailable, since 08:00:03.000 UTC"
+    );
+    assert_eq!(
+        worker[5],
+        "recorded at both times; a figure not read at one of them is missing data, not an exit"
+    );
+    assert!(rows.iter().all(|row| row[0] != "removed"), "{rows:?}");
+}
+
+/// While a comparison is shown an unchanging host is still an idle wire:
+/// both times are fixed recorded times, so a sample changes nothing shown
+/// beyond the first that makes Later and Newest usable.
+#[test]
+fn an_unchanging_host_stays_an_idle_wire_while_comparing() {
+    let mut h = Harness::new(vec![usual(10)]);
+    h.select("worker");
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    h.processed(HISTORY_SHOW);
+    h.processed(HISTORY_EARLIER);
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_NEWEST);
+    assert_eq!(h.compare_rows()[0][0], "unchanged");
+    let before = h.revision();
+    h.refresh_at(4 * SECOND);
+    assert_eq!(h.revision(), before + 1);
+    for op in h.operations_since(before) {
+        assert!(
+            matches!(op, Operation::SetProperty { id, property, .. }
+                if (id == HISTORY_LATER || id == HISTORY_NEWEST) && property == ENABLED),
+            "{op:?}"
+        );
+    }
+    let revision = h.revision();
+    for second in 5..=20 {
+        h.refresh_at(second * SECOND);
+        assert_eq!(
+            h.revision(),
+            revision,
+            "sample {second}: {:?}",
+            h.operations_since(revision)
+        );
+    }
+}
+
+/// A kept time that ages out of the window releases the comparison's rows at
+/// the next sample (or at resume), and the status says why; Clear and Live
+/// release the kept time itself.
+#[test]
+fn a_kept_time_that_ages_out_releases_the_comparison() {
+    let mut h = Harness::with_window(
+        rising(),
+        HistoryConfig::new(Duration::from_secs(60)).unwrap(),
+    );
+    h.select("worker");
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    h.processed(HISTORY_SHOW);
+    h.processed(HISTORY_OLDEST);
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_NEWEST);
+    assert_eq!(h.compare_rows().len(), 2);
+    // 62 s: the kept time (1 s) is older than the window; the chosen (3 s)
+    // is not.
+    h.refresh_at(62 * SECOND);
+    assert!(h.compare_rows().is_empty(), "rows released");
+    assert_eq!(
+        h.text(COMPARE_STATUS),
+        "Compare: the time 2027-01-15 08:00:01.000 UTC is older than the 1 min window, so its samples were evicted · Clear comparison, or Compare from this time to start again"
+    );
+    assert!(h.enabled(COMPARE_MARK) && h.enabled(COMPARE_CLEAR));
+    h.processed(COMPARE_CLEAR);
+    assert_eq!(lock_view(&h.view).history_view().unwrap().baseline(), None);
+    // Paused, then resumed past the chosen time: resume reports it at once.
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_NEWEST);
+    assert!(!h.compare_rows().is_empty());
+    *h.clock.0.lock().unwrap() = Duration::from_millis(62_500);
+    lock_view(&h.view).pause_view(&h.session).unwrap();
+    *h.clock.0.lock().unwrap() = Duration::from_secs(200);
+    lock_view(&h.view).resume_view(&h.session).unwrap();
+    h.sync();
+    assert!(
+        h.text(COMPARE_STATUS).starts_with("Compare: the time "),
+        "{}",
+        h.text(COMPARE_STATUS)
+    );
+    assert!(h.compare_rows().is_empty());
+    // Marking an aged chosen time is refused: nothing older than the window
+    // is ever kept.
+    assert!(!lock_view(&h.view).mark_comparison(&h.session).unwrap());
+}
+
+/// A refused commit keeps what the client shows: the kept time goes back.
+#[test]
+fn a_refused_comparison_commit_puts_the_kept_time_back() {
+    let mut h = Harness::new(rising());
+    h.select("worker");
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.processed(HISTORY_SHOW);
+    h.refuse.0.store(true, Ordering::SeqCst);
+    assert!(lock_view(&h.view).mark_comparison(&h.session).is_err());
+    assert_eq!(lock_view(&h.view).history_view().unwrap().baseline(), None);
+    h.sync();
+    assert!(h.text(COMPARE_STATUS).starts_with("Compare: none · "));
+    h.refuse.0.store(false, Ordering::SeqCst);
+    h.processed(COMPARE_MARK);
+    h.refuse.0.store(true, Ordering::SeqCst);
+    assert!(lock_view(&h.view).clear_comparison(&h.session).is_err());
+    assert_eq!(
+        lock_view(&h.view).history_view().unwrap().baseline(),
+        Some(2 * SECOND)
     );
 }

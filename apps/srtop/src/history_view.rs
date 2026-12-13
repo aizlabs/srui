@@ -39,6 +39,15 @@
 //!   controls and at most [`MAX_ROWS`] rows of [`COLUMNS`] cells of at most
 //!   [`MAX_CELL_BYTES`] bytes. Nothing is persisted: a restarted srtop is a
 //!   new recording and starts in Live. Choosing Live empties the table.
+//! * **Comparison (PX-092).** In History a second Row holds Compare from
+//!   this time, which keeps the chosen time, Clear comparison and a status,
+//!   and a second read-only `Table` over its own model compares the kept
+//!   time with the chosen one ([`crate::history_compare`]). It is part of
+//!   the view: the same commit as the step that changes it, the same
+//!   session-wide state, collapsed in Live. Live and Clear forget the kept
+//!   time; one older than the window shows no rows. Its buttons name only
+//!   themselves, its table has no handler, and History keeps every process
+//!   action refused, so no comparison can act on a process.
 //! * **Idle wire.** The status names the chosen time, not a sample count, so
 //!   while the chosen time stays within the window an unchanging host still
 //!   publishes nothing; a commit happens only when something shown changes
@@ -54,7 +63,9 @@ use srui_sdk::{
 use srui_semantic_tree::ModelItem;
 use srui_sessiond::{Session, SessionError};
 
-use crate::history::{gap_phrase, window_text, History, HostSeries, ProcessSeries, Series};
+use crate::history::{
+    gap_phrase, window_text, History, HostSeries, ProcessHistory, ProcessSeries, Series,
+};
 use crate::source::{Observed, ProcessKey};
 
 /// The view's column.
@@ -74,18 +85,34 @@ pub const HISTORY_LATER: NodeId = NodeId::new(212);
 pub const HISTORY_NEWEST: NodeId = NodeId::new(213);
 /// The recorded samples at the chosen time, collapsed in Live.
 pub const HISTORY_TABLE: NodeId = NodeId::new(214);
-pub const NODE_COUNT: usize = 11;
+/// The Row of the comparison's buttons and its status, collapsed in Live
+/// (PX-092).
+pub const COMPARE_ROW: NodeId = NodeId::new(215);
+/// Keeps the chosen time as one side of a comparison.
+pub const COMPARE_MARK: NodeId = NodeId::new(216);
+/// Forgets the time kept for comparison.
+pub const COMPARE_CLEAR: NodeId = NodeId::new(217);
+/// The comparison's status: what is compared, or what to do next.
+pub const COMPARE_STATUS: NodeId = NodeId::new(218);
+/// The differences between the kept time and the chosen time, collapsed
+/// unless a time is kept.
+pub const COMPARE_TABLE: NodeId = NodeId::new(219);
+pub const NODE_COUNT: usize = 16;
 /// The table's model.
 pub const HISTORY_MODEL: ModelId = ModelId::new(5);
+/// The comparison table's model (PX-092).
+pub const COMPARE_MODEL: ModelId = ModelId::new(6);
 
 // Numbered right after the dashboard's nodes, below the action panels'
-// range; the model sits between the shell's sections and the dashboard's.
+// range; the models sit between the shell's sections and the dashboard's.
 const _: () = assert!(
     HISTORY_VIEW.get() == crate::dashboard::NETWORK_SERIES.get() + 1
-        && HISTORY_TABLE.get() - HISTORY_VIEW.get() + 1 == NODE_COUNT as u64
-        && HISTORY_TABLE.get() < crate::actions::PANEL_RANGE_START
+        && COMPARE_ROW.get() == HISTORY_TABLE.get() + 1
+        && COMPARE_TABLE.get() - HISTORY_VIEW.get() + 1 == NODE_COUNT as u64
+        && COMPARE_TABLE.get() < crate::actions::PANEL_RANGE_START
         && HISTORY_MODEL.get() == crate::network::NETWORK_MODEL.get() + 1
-        && HISTORY_MODEL.get() < crate::dashboard::FIRST_MODEL
+        && COMPARE_MODEL.get() == HISTORY_MODEL.get() + 1
+        && COMPARE_MODEL.get() < crate::dashboard::FIRST_MODEL
 );
 
 pub const VIEW_LABEL: &str = "History view";
@@ -95,6 +122,13 @@ pub const HISTORY_LABEL: &str = "History";
 pub const HISTORY_DESCRIPTION: &str = "Shows what the process history recorded at a chosen time, in its own read-only table. Every process action is disabled while it is shown; the live table keeps updating.";
 pub const TABLE_LABEL: &str = "Recorded samples at the chosen time";
 pub const TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, with the value each series held at the chosen time, when it was taken, the instance and the recording. A gap is named with its reason, never shown as zero. Nothing here can be acted on.";
+pub const MARK_LABEL: &str = "Compare from this time";
+pub const MARK_DESCRIPTION: &str = "Keeps the chosen recorded time as one side of a comparison; then choose another recorded time to see what differs between the two. Nothing is acted on.";
+pub const CLEAR_LABEL: &str = "Clear comparison";
+pub const CLEAR_DESCRIPTION: &str =
+    "Forgets the time kept for comparison and empties the comparison table.";
+pub const COMPARE_TABLE_LABEL: &str = "Differences between two recorded times";
+pub const COMPARE_TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, matched by the whole process key, never by PID or name: added, removed (a scan established its exit), changed, state changed, unchanged or not comparable. Each difference is the later reading minus the earlier, with when each was taken; a gap is missing data, never an exit or a zero. Two observations show no cause, trend or leak. Nothing here can be acted on.";
 
 /// The table's headings.
 pub const COLUMNS: [&str; 6] = ["Process", "Instance", "Taken at", "CPU", "Memory", "Source"];
@@ -170,6 +204,16 @@ pub struct Shown {
     pub expanded: bool,
     /// The table's rows, each [`COLUMNS`] cells.
     pub rows: Vec<Vec<String>>,
+    /// The comparison's status (PX-092).
+    pub compare_status: String,
+    /// Compare from this time and Clear comparison.
+    pub mark_enabled: bool,
+    pub clear_enabled: bool,
+    /// Whether the comparison table is shown: in History, with a kept time.
+    pub compare_expanded: bool,
+    /// The comparison table's rows, each
+    /// [`crate::history_compare::COLUMNS`] cells.
+    pub compare_rows: Vec<Vec<String>>,
 }
 
 /// `text` cut to at most `limit` encoded bytes, cut mark included.
@@ -207,7 +251,7 @@ pub fn step_target(history: &History, at: Option<u64>, step: Step) -> Option<u64
 
 /// The wall-clock time of `offset`, to the millisecond: `08:00:12.250 UTC`,
 /// or with the date when `dated`.
-fn clock(history: &History, offset: u64, dated: bool) -> String {
+pub(crate) fn clock(history: &History, offset: u64, dated: bool) -> String {
     let time = history.recording().time_at(offset);
     let millis = time
         .duration_since(std::time::UNIX_EPOCH)
@@ -228,9 +272,31 @@ fn clock(history: &History, offset: u64, dated: bool) -> String {
 
 const READ_ONLY_CLAUSE: &str = "read-only: every process action is disabled while History is shown · live collection continues · choose Live for current data";
 
-/// What the view shows in `mode` at the chosen offset `at`, for a history
-/// whose newest instant is `now_ms` on its recording's timeline.
-pub fn shown(history: &History, mode: Mode, at: Option<u64>, now_ms: u64) -> Shown {
+/// Whether Compare from this time may keep the chosen time (PX-092): in
+/// History, at a chosen time still within the window and not already kept.
+/// The one rule for the button's state and for its handler, so a forged
+/// click is refused exactly where the button is disabled.
+pub fn can_mark(
+    history: &History,
+    mode: Mode,
+    at: Option<u64>,
+    baseline: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    let cutoff = now_ms.saturating_sub(history.window_ms());
+    mode == Mode::History && at.is_some_and(|at| at >= cutoff && Some(at) != baseline)
+}
+
+/// What the view shows in `mode` at the chosen offset `at`, with the time
+/// kept for comparison `baseline`, for a history whose newest instant is
+/// `now_ms` on its recording's timeline.
+pub fn shown(
+    history: &History,
+    mode: Mode,
+    at: Option<u64>,
+    baseline: Option<u64>,
+    now_ms: u64,
+) -> Shown {
     let recording = history.recording();
     let window = window_text(history.window_ms());
     if mode == Mode::Live {
@@ -247,6 +313,11 @@ pub fn shown(history: &History, mode: Mode, at: Option<u64>, now_ms: u64) -> Sho
             steps: [false; 4],
             expanded: false,
             rows: Vec::new(),
+            compare_status: LIVE_COMPARE_STATUS.to_string(),
+            mark_enabled: false,
+            clear_enabled: false,
+            compare_expanded: false,
+            compare_rows: Vec::new(),
         };
     }
     let mut steps = [false; 4];
@@ -280,6 +351,8 @@ pub fn shown(history: &History, mode: Mode, at: Option<u64>, now_ms: u64) -> Sho
             rows(history, at),
         ),
     };
+    let (compare_status, compare_rows) =
+        crate::history_compare::compared(history, at, baseline, now_ms);
     Shown {
         status: cut(&status, MAX_STATUS_BYTES),
         live_enabled: true,
@@ -287,7 +360,50 @@ pub fn shown(history: &History, mode: Mode, at: Option<u64>, now_ms: u64) -> Sho
         steps,
         expanded: true,
         rows,
+        compare_status: cut(&compare_status, MAX_STATUS_BYTES),
+        mark_enabled: can_mark(history, mode, at, baseline, now_ms),
+        clear_enabled: baseline.is_some(),
+        compare_expanded: baseline.is_some(),
+        compare_rows: cut_rows(compare_rows),
     }
+}
+
+/// The comparison's status in Live, where its row is collapsed.
+const LIVE_COMPARE_STATUS: &str = "Compare: choose History to compare two recorded times";
+
+/// Every cell cut to [`MAX_CELL_BYTES`].
+fn cut_rows(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| cut(&cell, MAX_CELL_BYTES))
+                .collect()
+        })
+        .collect()
+}
+
+/// ` · PID reused: instance N of M recorded under it` when another recorded
+/// instance has `key`'s source, host, boot, PID namespace and PID (or TID),
+/// ordered by recording start; `None` otherwise.
+pub(crate) fn reuse_clause(processes: &[ProcessHistory], key: &ProcessKey) -> Option<String> {
+    let identity = reuse_identity(key)?;
+    let mut same: Vec<_> = processes
+        .iter()
+        .filter(|other| reuse_identity(other.key()).is_some_and(|id| id == identity))
+        .collect();
+    if same.len() < 2 {
+        return None;
+    }
+    same.sort_by_key(|other| (other.since_ms(), other.ended().is_none()));
+    let rank = same
+        .iter()
+        .position(|other| other.key() == key)
+        .map_or(0, |index| index + 1);
+    let what = if key.thread.is_some() { "TID" } else { "PID" };
+    Some(format!(
+        " · {what} reused: instance {rank} of {} recorded under it",
+        same.len()
+    ))
 }
 
 /// A key's identity without its creation token: two keys equal here and
@@ -365,23 +481,8 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
         }
         // A PID (or TID) reused by another recorded instance: say which of
         // them this one is, oldest recording first.
-        if let Some(identity) = reuse_identity(key) {
-            let mut same: Vec<_> = processes
-                .iter()
-                .filter(|other| reuse_identity(other.key()).is_some_and(|id| id == identity))
-                .collect();
-            if same.len() > 1 {
-                same.sort_by_key(|other| (other.since_ms(), other.ended().is_none()));
-                let rank = same
-                    .iter()
-                    .position(|other| other.key() == key)
-                    .map_or(0, |index| index + 1);
-                let what = if key.thread.is_some() { "TID" } else { "PID" };
-                instance.push_str(&format!(
-                    " · {what} reused: instance {rank} of {} recorded under it",
-                    same.len()
-                ));
-            }
+        if let Some(clause) = reuse_clause(processes, key) {
+            instance.push_str(&clause);
         }
         let cells = match entry.ended() {
             _ if at < entry.since_ms() => {
@@ -454,13 +555,7 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
             format!("recording {recording} · host summary"),
         ]);
     }
-    rows.into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|cell| cut(&cell, MAX_CELL_BYTES))
-                .collect()
-        })
-        .collect()
+    cut_rows(rows)
 }
 
 fn row_value(cells: &[String]) -> Value {
@@ -485,9 +580,14 @@ fn visibility(expanded: bool) -> Value {
 pub struct HistoryView {
     mode: Mode,
     at: Option<u64>,
+    /// The time kept by Compare from this time (PX-092): History only.
+    baseline: Option<u64>,
     published: Shown,
     /// The published rows' item IDs, in table order.
     items: Vec<ItemId>,
+    /// The comparison table's item IDs, in table order.
+    compare_items: Vec<ItemId>,
+    /// The next free item ID, shared by both models.
     next_item: u64,
 }
 
@@ -496,6 +596,58 @@ pub struct HistoryView {
 pub struct Choice {
     pub mode: Mode,
     pub at: Option<u64>,
+    pub baseline: Option<u64>,
+}
+
+/// The operations of one publication and the item IDs after it.
+struct Planned {
+    operations: Vec<Operation>,
+    items: Vec<ItemId>,
+    compare_items: Vec<ItemId>,
+    next_item: u64,
+}
+
+/// Turns `held` rows of `model` into `target` rows: updated in place when
+/// their count is the same, otherwise replaced whole with fresh item IDs.
+fn plan_rows(
+    model: ModelId,
+    held: &[Vec<String>],
+    target: &[Vec<String>],
+    items: &mut Vec<ItemId>,
+    next_item: &mut u64,
+    operations: &mut Vec<Operation>,
+) {
+    if held == target {
+        return;
+    }
+    if held.len() == target.len() {
+        // The same subjects in the same order: update in place.
+        let changed: Vec<ModelItem> = items
+            .iter()
+            .zip(held.iter().zip(target))
+            .filter(|(_, (was, now))| was != now)
+            .map(|(item, (_, now))| ModelItem::with_value(*item, row_value(now)))
+            .collect();
+        operations.push(Operation::model_update(model, None, changed));
+        return;
+    }
+    if !items.is_empty() {
+        operations.push(Operation::model_delete_items(model, items.iter().copied()));
+    }
+    *items = (0..target.len() as u64)
+        .map(|offset| ItemId::new(*next_item + offset))
+        .collect();
+    *next_item += target.len() as u64;
+    if !target.is_empty() {
+        operations.push(Operation::model_insert(
+            model,
+            0,
+            items
+                .iter()
+                .zip(target)
+                .map(|(item, row)| ModelItem::with_value(*item, row_value(row))),
+        ));
+    }
 }
 
 impl HistoryView {
@@ -507,9 +659,10 @@ impl HistoryView {
         history: &History,
         now_ms: u64,
     ) -> Result<Self, SessionError> {
-        let shown = shown(history, Mode::Live, None, now_ms);
+        let shown = shown(history, Mode::Live, None, None, now_ms);
         session.transaction(|ui| {
             ui.apply_op(&Operation::create_model(HISTORY_MODEL, TypeRef::TABLE, 0))?;
+            ui.apply_op(&Operation::create_model(COMPARE_MODEL, TypeRef::TABLE, 0))?;
             Column::builder(HISTORY_VIEW)
                 .parent(parent)
                 .spacing_role(SpacingRole::Tight)
@@ -574,13 +727,73 @@ impl HistoryView {
                     .property(PropertyRef::VISIBILITY, visibility(shown.expanded))
                     .into_operation(),
             )?;
+            // The comparison (PX-092): a Row of two buttons and its status,
+            // collapsed in Live, and its table, collapsed until a time is
+            // kept.
+            ui.apply_op(&Operation::create_node(
+                COMPARE_ROW,
+                TypeRef::ROW,
+                Some(HISTORY_VIEW),
+                None,
+                [
+                    (
+                        PropertyRef::LABEL,
+                        Value::from("Compare two recorded times"),
+                    ),
+                    (PropertyRef::VISIBILITY, visibility(shown.expanded)),
+                ],
+            ))?;
+            for (button, label, description, enabled) in [
+                (
+                    COMPARE_MARK,
+                    MARK_LABEL,
+                    MARK_DESCRIPTION,
+                    shown.mark_enabled,
+                ),
+                (
+                    COMPARE_CLEAR,
+                    CLEAR_LABEL,
+                    CLEAR_DESCRIPTION,
+                    shown.clear_enabled,
+                ),
+            ] {
+                Button::builder(button)
+                    .parent(COMPARE_ROW)
+                    .label(label)
+                    .accessible_description(description)
+                    .create(ui)?;
+                ui.set(button, ENABLED, enabled)?;
+            }
+            Text::builder(COMPARE_STATUS)
+                .parent(COMPARE_ROW)
+                .text(shown.compare_status.as_str())
+                .role(TextRole::Status)
+                .create(ui)?;
+            ui.apply_op(
+                &Table::builder(COMPARE_TABLE)
+                    .parent(HISTORY_VIEW)
+                    .model_ref(COMPARE_MODEL)
+                    .columns(
+                        crate::history_compare::COLUMNS
+                            .iter()
+                            .map(|c| Value::from(*c))
+                            .collect::<Vec<_>>(),
+                    )
+                    .label(COMPARE_TABLE_LABEL)
+                    .accessible_description(COMPARE_TABLE_DESCRIPTION)
+                    .property(PropertyRef::READ_ONLY, true)
+                    .property(PropertyRef::VISIBILITY, visibility(shown.compare_expanded))
+                    .into_operation(),
+            )?;
             Ok(())
         })?;
         Ok(Self {
             mode: Mode::Live,
             at: None,
+            baseline: None,
             published: shown,
             items: Vec::new(),
+            compare_items: Vec::new(),
             next_item: 1,
         })
     }
@@ -599,10 +812,16 @@ impl HistoryView {
         &self.published
     }
 
+    /// The time kept for comparison, in History (PX-092).
+    pub fn baseline(&self) -> Option<u64> {
+        self.baseline
+    }
+
     pub fn choice(&self) -> Choice {
         Choice {
             mode: self.mode,
             at: self.at,
+            baseline: self.baseline,
         }
     }
 
@@ -610,10 +829,12 @@ impl HistoryView {
     pub fn restore(&mut self, choice: Choice) {
         self.mode = choice.mode;
         self.at = choice.at;
+        self.baseline = choice.baseline;
     }
 
     /// Chooses `mode`: History starts at the newest recorded time, Live
-    /// forgets the chosen time. `false` when `mode` is already shown.
+    /// forgets the chosen time and the time kept for comparison. `false`
+    /// when `mode` is already shown.
     pub fn choose(&mut self, history: &History, mode: Mode) -> bool {
         if self.mode == mode {
             return false;
@@ -623,7 +844,25 @@ impl HistoryView {
             Mode::History => step_target(history, None, Step::Newest),
             Mode::Live => None,
         };
+        self.baseline = None;
         true
+    }
+
+    /// Keeps the chosen time for comparison (PX-092), by [`can_mark`]: in
+    /// History, a time within the window that is not already kept. `false`
+    /// otherwise, changing nothing.
+    pub fn mark(&mut self, history: &History, now_ms: u64) -> bool {
+        if !can_mark(history, self.mode, self.at, self.baseline, now_ms) {
+            return false;
+        }
+        self.baseline = self.at;
+        true
+    }
+
+    /// Forgets the time kept for comparison (PX-092). `false` in Live or
+    /// when none is kept.
+    pub fn clear(&mut self) -> bool {
+        self.mode == Mode::History && self.baseline.take().is_some()
     }
 
     /// Takes one time step in History. `false` in Live, or when the step
@@ -650,38 +889,46 @@ impl HistoryView {
         history: &History,
         now_ms: u64,
     ) -> Result<bool, SessionError> {
-        let target = shown(history, self.mode, self.at, now_ms);
-        let (operations, items, next_item) = self.plan(&target);
-        if operations.is_empty() {
+        let target = shown(history, self.mode, self.at, self.baseline, now_ms);
+        let planned = self.plan(&target);
+        if planned.operations.is_empty() {
             return Ok(false);
         }
         session.transaction(|ui| {
-            for operation in &operations {
+            for operation in &planned.operations {
                 ui.apply_op(operation)?;
             }
             Ok(())
         })?;
         self.published = target;
-        self.items = items;
-        self.next_item = next_item;
+        self.items = planned.items;
+        self.compare_items = planned.compare_items;
+        self.next_item = planned.next_item;
         Ok(true)
     }
 
     /// The operations that turn what the client holds into `target`, the
     /// rows' item IDs after them, and the next free item ID.
-    fn plan(&self, target: &Shown) -> (Vec<Operation>, Vec<ItemId>, u64) {
+    fn plan(&self, target: &Shown) -> Planned {
         let held = &self.published;
         let mut operations = Vec::new();
-        if held.status != target.status {
-            operations.push(Operation::set_property(
-                HISTORY_STATUS,
-                PropertyRef::TEXT,
-                Value::from(target.status.as_str()),
-            ));
+        for (node, was, now) in [
+            (HISTORY_STATUS, &held.status, &target.status),
+            (COMPARE_STATUS, &held.compare_status, &target.compare_status),
+        ] {
+            if was != now {
+                operations.push(Operation::set_property(
+                    node,
+                    PropertyRef::TEXT,
+                    Value::from(now.as_str()),
+                ));
+            }
         }
         let buttons = [
             (HISTORY_LIVE, held.live_enabled, target.live_enabled),
             (HISTORY_SHOW, held.history_enabled, target.history_enabled),
+            (COMPARE_MARK, held.mark_enabled, target.mark_enabled),
+            (COMPARE_CLEAR, held.clear_enabled, target.clear_enabled),
         ]
         .into_iter()
         .chain(Step::ALL.into_iter().map(|step| {
@@ -697,7 +944,7 @@ impl HistoryView {
             }
         }
         if held.expanded != target.expanded {
-            for node in [HISTORY_TIME_ROW, HISTORY_TABLE] {
+            for node in [HISTORY_TIME_ROW, HISTORY_TABLE, COMPARE_ROW] {
                 operations.push(Operation::set_property(
                     node,
                     PropertyRef::VISIBILITY,
@@ -705,42 +952,38 @@ impl HistoryView {
                 ));
             }
         }
-        let mut items = self.items.clone();
-        let mut next_item = self.next_item;
-        if held.rows != target.rows {
-            if held.rows.len() == target.rows.len() {
-                // The same instances in the same order: update in place.
-                let changed: Vec<ModelItem> = items
-                    .iter()
-                    .zip(held.rows.iter().zip(&target.rows))
-                    .filter(|(_, (was, now))| was != now)
-                    .map(|(item, (_, now))| ModelItem::with_value(*item, row_value(now)))
-                    .collect();
-                operations.push(Operation::model_update(HISTORY_MODEL, None, changed));
-            } else {
-                if !items.is_empty() {
-                    operations.push(Operation::model_delete_items(
-                        HISTORY_MODEL,
-                        items.iter().copied(),
-                    ));
-                }
-                items = (0..target.rows.len() as u64)
-                    .map(|offset| ItemId::new(next_item + offset))
-                    .collect();
-                next_item += target.rows.len() as u64;
-                if !target.rows.is_empty() {
-                    operations.push(Operation::model_insert(
-                        HISTORY_MODEL,
-                        0,
-                        items
-                            .iter()
-                            .zip(&target.rows)
-                            .map(|(item, row)| ModelItem::with_value(*item, row_value(row))),
-                    ));
-                }
-            }
+        if held.compare_expanded != target.compare_expanded {
+            operations.push(Operation::set_property(
+                COMPARE_TABLE,
+                PropertyRef::VISIBILITY,
+                visibility(target.compare_expanded),
+            ));
         }
-        (operations, items, next_item)
+        let mut items = self.items.clone();
+        let mut compare_items = self.compare_items.clone();
+        let mut next_item = self.next_item;
+        plan_rows(
+            HISTORY_MODEL,
+            &held.rows,
+            &target.rows,
+            &mut items,
+            &mut next_item,
+            &mut operations,
+        );
+        plan_rows(
+            COMPARE_MODEL,
+            &held.compare_rows,
+            &target.compare_rows,
+            &mut compare_items,
+            &mut next_item,
+            &mut operations,
+        );
+        Planned {
+            operations,
+            items,
+            compare_items,
+            next_item,
+        }
     }
 }
 
@@ -845,7 +1088,7 @@ mod tests {
     #[test]
     fn live_shows_no_record_and_offers_only_history() {
         let (history, _, _) = reused();
-        let live = shown(&history, Mode::Live, None, 5000);
+        let live = shown(&history, Mode::Live, None, None, 5000);
         assert!(
             live.status.starts_with("Showing: Live · "),
             "{}",
@@ -860,7 +1103,7 @@ mod tests {
     #[test]
     fn a_chosen_time_shows_values_times_sources_and_gaps_never_zero() {
         let (history, old, new) = reused();
-        let at_1 = shown(&history, Mode::History, Some(1000), 5000);
+        let at_1 = shown(&history, Mode::History, Some(1000), None, 5000);
         assert_eq!(
             at_1.status,
             format!(
@@ -915,11 +1158,11 @@ mod tests {
 
         // At exactly 2 s the scan that found the old instance exited is the
         // time shown: it is no longer described by its last sample.
-        let at_2 = shown(&history, Mode::History, Some(2000), 5000);
+        let at_2 = shown(&history, Mode::History, Some(2000), None, 5000);
         assert_eq!(at_2.rows[0][3], "exited");
         assert_eq!(at_2.rows[1][3], "50.0% of one CPU");
         // At 3 s: a known zero stays a zero; the old instance has exited.
-        let at_3 = shown(&history, Mode::History, Some(3000), 5000);
+        let at_3 = shown(&history, Mode::History, Some(3000), None, 5000);
         assert_eq!(
             at_3.rows[0][2],
             "after a scan at 08:00:02.000 UTC found it exited"
@@ -927,12 +1170,12 @@ mod tests {
         assert_eq!(at_3.rows[0][3], "exited");
         assert_eq!(at_3.rows[1][3], "0.0% of one CPU");
         // At 4 s the view was paused: a gap with its reason and start.
-        let at_4 = shown(&history, Mode::History, Some(4000), 5000);
+        let at_4 = shown(&history, Mode::History, Some(4000), None, 5000);
         assert_eq!(at_4.rows[1][2], "08:00:03.500 UTC");
         assert_eq!(at_4.rows[1][3], "gap: paused, since 08:00:03.500 UTC");
         assert_eq!(at_4.rows[2][4], "gap: paused, since 08:00:03.500 UTC");
         // The newest: no later step.
-        let newest = shown(&history, Mode::History, Some(5000), 5000);
+        let newest = shown(&history, Mode::History, Some(5000), None, 5000);
         assert_eq!(newest.steps, [true, true, false, false]);
         assert_eq!(newest.rows[1][3], "51.0% of one CPU");
         for row in [at_1.rows, at_3.rows, at_4.rows, newest.rows].concat() {
@@ -968,7 +1211,14 @@ mod tests {
                     },
                 }],
             );
-            let row = &shown(&history, Mode::History, Some(second * 1000), second * 1000).rows[0];
+            let row = &shown(
+                &history,
+                Mode::History,
+                Some(second * 1000),
+                None,
+                second * 1000,
+            )
+            .rows[0];
             let phrase = gap_phrase(reason);
             assert_eq!(
                 row[3],
@@ -985,7 +1235,7 @@ mod tests {
         for second in 0..=70 {
             history.record(at(second), SECOND, HOST, &[read(&pid, 1.0, 1.0)]);
         }
-        let aged = shown(&history, Mode::History, Some(5000), 70_000);
+        let aged = shown(&history, Mode::History, Some(5000), None, 70_000);
         assert!(aged.rows.is_empty());
         assert!(
             aged.status.contains("the chosen time 2027-01-15 08:00:05.000 UTC is older than the 1 min window, so its samples were evicted"),
@@ -994,7 +1244,7 @@ mod tests {
         );
         assert_eq!(aged.steps, [true, false, true, true]);
         // Exactly at the window's edge it is still shown.
-        let edge = shown(&history, Mode::History, Some(10_000), 70_000);
+        let edge = shown(&history, Mode::History, Some(10_000), None, 70_000);
         assert_eq!(edge.rows.len(), 2);
         assert_eq!(edge.rows[0][3], "1.0% of one CPU");
     }
@@ -1006,7 +1256,7 @@ mod tests {
         let mut wide = read(&pid, 1.0, 1.0);
         wide.subject = "\u{20000}".repeat(100);
         history.record(at(0), SECOND, HOST, &[wide]);
-        let shown = shown(&history, Mode::History, Some(0), 0);
+        let shown = shown(&history, Mode::History, Some(0), None, 0);
         assert!(shown.status.len() <= MAX_STATUS_BYTES);
         assert!(shown.rows.len() <= MAX_ROWS);
         for row in &shown.rows {
@@ -1029,7 +1279,8 @@ mod tests {
 
     /// The widest view a client can hold fits the reserve the row ceiling
     /// charges for it, measured on the protocol's encoder: every node as a
-    /// snapshot `CREATE_NODE`, the model, and every row at its widest.
+    /// snapshot `CREATE_NODE`, both models, and every row of both tables and
+    /// both statuses at their widest (PX-091, PX-092).
     #[test]
     fn the_widest_history_view_fits_its_reserve() {
         let session = Session::mint();
@@ -1042,21 +1293,25 @@ mod tests {
             .unwrap();
         let mut view = HistoryView::create(&session, crate::COLUMN, &history, 0).unwrap();
         let wide = |limit: usize| cut(&"\u{20000}".repeat(limit / 4 + 1), limit);
-        let mut target = shown(&history, Mode::History, Some(0), 0);
+        let mut target = shown(&history, Mode::History, Some(0), Some(5000), 5000);
         target.status = wide(MAX_STATUS_BYTES);
         target.rows = vec![vec![wide(MAX_CELL_BYTES); COLUMNS.len()]; MAX_ROWS];
-        let (operations, items, next_item) = view.plan(&target);
+        target.compare_status = wide(MAX_STATUS_BYTES);
+        target.compare_rows =
+            vec![vec![wide(MAX_CELL_BYTES); crate::history_compare::COLUMNS.len()]; MAX_ROWS];
+        let planned = view.plan(&target);
         session
             .transaction(|ui| {
-                for operation in &operations {
+                for operation in &planned.operations {
                     ui.apply_op(operation)?;
                 }
                 Ok(())
             })
             .unwrap();
         view.published = target;
-        view.items = items;
-        view.next_item = next_item;
+        view.items = planned.items;
+        view.compare_items = planned.compare_items;
+        view.next_item = planned.next_item;
         let framed = |operations: Vec<Operation>| {
             srui_protocol::framed_payload_len(&srui_protocol::SruiMessage {
                 msg: Some(srui_protocol::srui_message::Msg::Transaction(
@@ -1070,7 +1325,7 @@ mod tests {
             })
         };
         let encoded: usize = session.with_store(|store| {
-            let nodes: usize = (HISTORY_VIEW.get()..=HISTORY_TABLE.get())
+            let nodes: usize = (HISTORY_VIEW.get()..=COMPARE_TABLE.get())
                 .map(|id| {
                     let id = NodeId::new(id);
                     let node = store.get_node(id).unwrap();
@@ -1085,16 +1340,22 @@ mod tests {
                     )])
                 })
                 .sum();
-            let model = store.get_model(HISTORY_MODEL).unwrap();
-            let rows = framed(vec![
-                Operation::create_model(HISTORY_MODEL, TypeRef::TABLE, 0),
-                Operation::model_insert(
-                    HISTORY_MODEL,
-                    0,
-                    (0..model.item_count)
-                        .filter_map(|index| model.get_item_by_index(index).cloned()),
-                ),
-            ]);
+            let rows: usize = [HISTORY_MODEL, COMPARE_MODEL]
+                .into_iter()
+                .map(|id| {
+                    let model = store.get_model(id).unwrap();
+                    assert_eq!(model.item_count, MAX_ROWS as u64, "{id:?} at its widest");
+                    framed(vec![
+                        Operation::create_model(id, TypeRef::TABLE, 0),
+                        Operation::model_insert(
+                            id,
+                            0,
+                            (0..model.item_count)
+                                .filter_map(|index| model.get_item_by_index(index).cloned()),
+                        ),
+                    ])
+                })
+                .sum();
             nodes + rows
         });
         let reserve = crate::refresh::HISTORY_VIEW_RESERVE_BYTES;
@@ -1106,7 +1367,7 @@ mod tests {
             encoded > reserve / 2,
             "measured on a really wide view: {encoded}"
         );
-        println!("PX-091 history view at its widest: encoded={encoded} reserve={reserve}");
+        println!("PX-092 history view and comparison at their widest: encoded={encoded} reserve={reserve}");
     }
 
     #[test]
@@ -1115,8 +1376,10 @@ mod tests {
         let mut view = HistoryView {
             mode: Mode::Live,
             at: None,
-            published: shown(&history, Mode::Live, None, 5000),
+            baseline: None,
+            published: shown(&history, Mode::Live, None, None, 5000),
             items: Vec::new(),
+            compare_items: Vec::new(),
             next_item: 1,
         };
         assert!(!view.choose(&history, Mode::Live), "already Live");
@@ -1134,7 +1397,50 @@ mod tests {
         assert!(view.step(&history, Step::Oldest));
         assert_eq!(view.at(), Some(0));
         assert!(!view.step(&history, Step::Earlier));
+        // PX-092: a time is kept once, a kept time is cleared once, and a
+        // time older than the window is never kept.
+        assert!(!view.clear(), "nothing kept yet");
+        assert!(!view.mark(&history, 900_001), "0 is older than the window");
+        assert_eq!(view.baseline(), None);
+        assert!(view.mark(&history, 5000));
+        assert_eq!(view.baseline(), Some(0));
+        assert!(!view.mark(&history, 5000), "already kept");
+        assert!(view.step(&history, Step::Later));
+        assert!(view.mark(&history, 5000), "another time replaces it");
+        assert_eq!(view.baseline(), Some(1000));
+        assert!(view.clear());
+        assert!(!view.clear());
+        assert!(view.mark(&history, 5000));
         assert!(view.choose(&history, Mode::Live));
         assert_eq!(view.at(), None, "Live forgets the chosen time");
+        assert_eq!(view.baseline(), None, "and the kept one");
+        assert!(!view.mark(&history, 5000), "nothing is kept in Live");
+        assert!(!view.clear());
+        assert_eq!(view.baseline(), None);
+        // History again starts with nothing kept.
+        assert!(view.choose(&history, Mode::History));
+        assert_eq!(view.baseline(), None);
+    }
+
+    /// The comparison's rules do not lean on Live having forgotten its
+    /// times (Mutation testing, M13/M14): in Live nothing is kept or
+    /// cleared, whatever the view holds.
+    #[test]
+    fn nothing_is_kept_or_cleared_in_live_whatever_the_view_holds() {
+        let (history, _, _) = reused();
+        assert!(!can_mark(&history, Mode::Live, Some(1000), None, 5000));
+        assert!(can_mark(&history, Mode::History, Some(1000), None, 5000));
+        let mut view = HistoryView {
+            mode: Mode::Live,
+            at: Some(1000),
+            baseline: Some(0),
+            published: shown(&history, Mode::Live, None, None, 5000),
+            items: Vec::new(),
+            compare_items: Vec::new(),
+            next_item: 1,
+        };
+        assert!(!view.mark(&history, 5000));
+        assert!(!view.clear());
+        assert_eq!(view.baseline(), Some(0));
     }
 }

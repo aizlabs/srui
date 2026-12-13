@@ -39,7 +39,7 @@
     {
       "feature_id": "SRUI-PX092-003",
       "feature": "Each difference is computed only between two samples and stated as its formula in one unit at one precision fine enough to resolve it, the printed difference being the printed operands' difference (a change is one that prints): the signed difference, the later and earlier values each with the time it was taken, and the time between them (unequal sampling intervals shown as they were); a measured zero difference is stated with its operands; anything else is not compared with both states named; the status names the recording, both times and the time between them and says two observations show a difference, not its cause or a trend",
-      "scope": "PX-092/apps/srtop src/history_compare.rs figure_cell, difference_text, state_text, compared; src/history_compare.rs tests a_difference_states_what_was_subtracted_and_over_what_interval, a_decrease_keeps_its_sign_and_unit, the_status_names_both_times_and_claims_no_cause; src/history_compare.rs formula, Formula; tests every_formula_is_self_consistent_arithmetic, a_difference_too_small_to_print_is_unchanged, the_widest_formula_fits_a_cell_uncut",
+      "scope": "PX-092/apps/srtop src/history_compare.rs figure_cell, state_text, compared; src/history_compare.rs tests a_difference_states_what_was_subtracted_and_over_what_interval, a_decrease_keeps_its_sign_and_unit, the_status_names_both_times_and_claims_no_cause; src/history_compare.rs formula, Formula; tests every_formula_is_self_consistent_arithmetic, a_difference_too_small_to_print_is_unchanged, the_widest_formula_fits_a_cell_uncut",
       "source_refs": [
         "D1"
       ],

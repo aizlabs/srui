@@ -128,7 +128,7 @@ pub const CLEAR_LABEL: &str = "Clear comparison";
 pub const CLEAR_DESCRIPTION: &str =
     "Forgets the time kept for comparison and empties the comparison table.";
 pub const COMPARE_TABLE_LABEL: &str = "Differences between two recorded times";
-pub const COMPARE_TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, matched by the whole process key, never by PID or name: added, removed (a scan established its exit), changed, state changed, unchanged or not comparable. Each difference is the later reading minus the earlier, with when each was taken; a gap is missing data, never an exit or a zero. Two observations show no cause, trend or leak. Nothing here can be acted on.";
+pub const COMPARE_TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, matched by the whole process key, never by PID or name: added, removed (a scan established its exit), changed, coverage changed, unchanged or not comparable. Each difference is the later reading minus the earlier, with when each was taken; a gap is missing data, never an exit or a zero. Two observations show no cause, trend or leak. Nothing here can be acted on.";
 
 /// The table's headings.
 pub const COLUMNS: [&str; 6] = ["Process", "Instance", "Taken at", "CPU", "Memory", "Source"];

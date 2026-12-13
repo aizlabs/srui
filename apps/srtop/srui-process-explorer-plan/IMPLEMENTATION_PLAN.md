@@ -146,7 +146,7 @@ Before using an unqualified full-coverage claim, the release report must name th
 
 ### J. Go beyond the baseline
 
-**PX-090–PX-097 · 8 tickets · expansion.** Sampled history, comparisons, threshold observations, export and isolated multi-host use.
+**PX-090–PX-097 plus PX-092-G01 · 9 tickets · expansion.** Sampled history, comparisons, threshold observations, export and isolated multi-host use.
 
 ### K. Administrative parity without a root daemon
 
@@ -3142,6 +3142,30 @@ Fixtures include PID reuse, missing samples, unequal intervals, and repeated nam
 ##### Handoff and completion
 
 Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-092.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-092-G01 — Record process run state in the history and compare it
+
+**Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-092
+**Read:** D1 §§6–8, 12, 20.4, 22, 26; D2 T9–T11, T16, T21
+
+##### Build
+
+Continuation of PX-092 (user decision 2026-12-13). PX-092's comparison can say only whether a figure was read (`coverage changed`), because PX-090's history keeps CPU share and resident memory per process instance, not its run state (R, S, D, T, Z and the rest that srtop already reads as `Observed<ProcessState>`). Extend PX-090's history store with a bounded per-instance run-state record: a change log of (offset, state) items appended only when a scan reads a state different from the last one kept, or an equivalent series. It lives within `MAX_HISTORY_BYTES`, the per-series item bound and the window, follows the store's eviction order (oldest first; a state or gap that lasts into the window kept at its edge, marked as begun before it), and is counted in `History::bytes` from real allocations. A state the scan could not read (unavailable, denied), a failed or incomplete scan and a pause are gaps with their reason, never a state value; an established exit still ends the history. Show the recorded state at the chosen time in PX-091's History table, with the time it was read, and compare it in PX-092's table as a real `run state changed` category that names both states and when each was read (for example `sleeping at 08:00:02.000 UTC, then stopped at 08:00:04.000 UTC`), distinct from `changed`, `coverage changed` and `removed`. Raise `HISTORY_VIEW_RESERVE_BYTES` if the widest view needs it, measured on the encoder.
+
+##### Out of scope
+
+No new collector, no protocol, registry, renderer, SDK or CLI flag change, no persistence across restarts, no claim that a process held a state for the whole interval between two scans, no process action, and no change to PX-092's formula, coverage or absence rules.
+
+##### Verification / acceptance criteria
+
+Unit tests at and past every bound: the run-state record stays within `MAX_HISTORY_BYTES`, the per-series bound and the window, is evicted oldest first, keeps a state lasting into the window at its edge, and an unchanging state appends nothing; a full store refuses admission exactly as PX-090 does. An unread, denied or unavailable state, a failed or incomplete scan and a pause are gaps with their reason, never shown or compared as a state value, and a zombie or exited process is never reported running. PID reuse: two instances under one PID keep separate state records and compare as `removed` and `added`, never as a state change. Fixtures with gaps, pauses, unequal intervals and repeated names. History shows the state at the chosen time; `run state changed` names both states and when each was read, and `coverage changed` keeps its meaning. One commit per change, an idle wire for an unchanging host, every process action still refused in History. Native evidence over a real localhost SSH subsystem in the unchanged generic client, with and without the metrics profile; on Linux, a live owned worker stopped (SIGSTOP) and continued (SIGCONT) by the test compares as `run state changed`. The widest view fits its reserve.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-092-G01.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
 
 ---
 

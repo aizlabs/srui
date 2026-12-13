@@ -1308,7 +1308,7 @@ fn an_incomplete_scan_compares_as_missing_data_never_as_removed() {
         .iter()
         .find(|row| row[1] == "PID 300 · worker")
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!(worker[0], "state changed");
+    assert_eq!(worker[0], "coverage changed");
     assert_eq!(
         worker[3],
         "not compared: 10.0% at 08:00:02.000 UTC, then gap: unavailable, since 08:00:03.000 UTC"

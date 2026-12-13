@@ -48,9 +48,11 @@ pub enum Change {
     Removed,
     /// A figure read at both times differs.
     Changed,
-    /// No figure read at both times differs, but what a figure states does
-    /// (a sample and a gap, or two different gaps).
-    StateChanged,
+    /// No figure read at both times differs, but whether a figure was read
+    /// does: a sample and a gap, two different gap reasons, or nothing kept
+    /// at one time. Not the process's run state (R/S/D/Z), which the
+    /// history does not record (PX-092-G01); an exit is [`Change::Removed`].
+    CoverageChanged,
     /// Every figure was read at both times, with equal values.
     Unchanged,
     /// Recorded at both times, no figure read at both, and nothing stated
@@ -66,7 +68,7 @@ impl Change {
             Self::Added => "added",
             Self::Removed => "removed",
             Self::Changed => "changed",
-            Self::StateChanged => "state changed",
+            Self::CoverageChanged => "coverage changed",
             Self::Unchanged => "unchanged",
             Self::NotComparable => "not comparable",
             Self::Neither => "not in either sample",
@@ -280,7 +282,7 @@ fn both_times(
     let change = if compared.contains(&Some(true)) {
         Change::Changed
     } else if cpu.1 || memory.1 {
-        Change::StateChanged
+        Change::CoverageChanged
     } else if compared.iter().all(|c| *c == Some(false)) {
         Change::Unchanged
     } else {
@@ -684,7 +686,7 @@ mod tests {
         let f = fixture();
         let rows = super::rows(&f.history, 1000, 5000);
         let other = row(&rows, &f.other);
-        assert_eq!(other[0], "state changed");
+        assert_eq!(other[0], "coverage changed");
         assert_eq!(
             other[3],
             "not compared: 3.0% at 08:00:01.000 UTC, then gap: collector error, since 08:00:05.000 UTC"
@@ -851,10 +853,10 @@ mod tests {
         );
     }
 
-    /// Two different gaps are a change of state; the same gap at both times
+    /// Two different gaps are a change of coverage; the same gap at both times
     /// is not (Mutation testing, M8).
     #[test]
-    fn two_different_gaps_are_a_state_change_and_the_same_gap_is_not() {
+    fn two_different_gaps_are_a_coverage_change_and_the_same_gap_is_not() {
         let mut history = history(900);
         let pid = key(700, 1);
         let gap = |reason| {
@@ -871,7 +873,7 @@ mod tests {
         history.record(at(1), second, HOST, &[gap(GapReason::Denied)]);
         history.record(at(2), second, HOST, &[gap(GapReason::Denied)]);
         let rows = super::rows(&history, 0, 1000);
-        assert_eq!(rows[0][0], "state changed");
+        assert_eq!(rows[0][0], "coverage changed");
         assert_eq!(
             rows[0][3],
             "not compared: gap: warming up, since 08:00:00.000 UTC, then gap: permission denied, since 08:00:01.000 UTC"

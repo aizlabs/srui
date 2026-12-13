@@ -677,7 +677,7 @@ extension ProcessExplorerShellTests {
         let compared = rows()
         let row = try #require(compared.first { $0.count > 1 && $0[1] == "PID 4102 · worker" }, "\(compared)")
         #expect(row.count == 6)
-        let categories = ["added", "removed", "changed", "state changed", "unchanged", "not comparable", "not in either sample"]
+        let categories = ["added", "removed", "changed", "coverage changed", "unchanged", "not comparable", "not in either sample"]
         #expect(categories.contains(row[0]), "\(row)")
         #expect(row[2].hasPrefix("instance "), "\(row)")
         for cell in row[3...4] {

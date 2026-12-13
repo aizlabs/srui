@@ -635,14 +635,17 @@ fn assert_described(e: &Explorer) {
             "{panel:?}: {description}"
         );
     }
+    // The whole text, in every case: the shown layout's words, then the
+    // waiting count (verification round 2, W1).
     if waiting == 0 {
         assert_eq!(description, shown.describe());
     } else {
-        assert!(
-            description.ends_with(&format!(
-                "; {waiting} device series wait for their device to be listed"
-            )),
-            "{description}"
+        assert_eq!(
+            description,
+            format!(
+                "{}; {waiting} device series wait for their device to be listed",
+                shown.describe()
+            )
         );
     }
 }
@@ -1448,4 +1451,177 @@ fn the_fully_expanded_layout_reached_through_the_controls_stays_within_the_bound
         .devices(Panel::Network)
         .iter()
         .all(|device| matches!(device, DeviceRef::Interface(_))));
+}
+
+/// The disk `index` of [`host`] as a device the server API takes.
+fn disk_ref(index: u32) -> DeviceRef {
+    DeviceRef::Disk(srui_process_explorer::disks::DeviceKey {
+        name: format!("sd{}", char::from(b'a' + index as u8)),
+        major: 8,
+        minor: index * 16,
+        diskseq: Some(u64::from(index) + 1),
+    })
+}
+
+/// Verification round 2, W2a: the bound counts the devices that wait. Six
+/// disks shown and two waiting (an incomplete listing does not hold them)
+/// leave no room: the server API, the layout and the button all refuse a
+/// seventh listed disk, and the button says how many wait.
+#[test]
+fn the_bound_counts_waiting_devices_on_every_path() {
+    let mut e = Explorer::start(
+        |n| {
+            let mut system = host(n, 10);
+            if let Ok(disks) = &mut system.disks {
+                // sda..sdg listed, the rest left out of a truncated read.
+                disks.devices.truncate(7);
+                disks.truncated = true;
+            }
+            system
+        },
+        None,
+        false,
+    );
+    e.refresh_at(SECOND);
+    e.processed(PANEL_TOGGLE_DISK);
+    let keys =
+        [0, 1, 2, 3, 4, 5, 7, 8].map(|index: u32| format!("disk:8:{}:{}", index * 16, index + 1));
+    let request = keys
+        .iter()
+        .try_fold(e.layout(), |layout, key| {
+            layout.with_device(Panel::Disk, key)
+        })
+        .unwrap();
+    assert!(lock_view(&e.view)
+        .set_panel_layout(&e.session, request)
+        .unwrap());
+    let waiting = lock_view(&e.view)
+        .dashboard()
+        .unwrap()
+        .pending_devices(Panel::Disk)
+        .to_vec();
+    assert_eq!(waiting, ["disk:8:112:8", "disk:8:128:9"]);
+    assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * 6, "six shown");
+    assert_described(&e);
+    let revision = e.session.current_revision();
+    assert_eq!(
+        lock_view(&e.view)
+            .show_device_series(&e.session, disk_ref(6))
+            .unwrap(),
+        Err(srui_process_explorer::dashboard::DeviceRefusal::Limit),
+        "the server API counts the waiting devices"
+    );
+    assert_eq!(
+        e.session.current_revision(),
+        revision,
+        "a refusal commits nothing"
+    );
+    assert_eq!(
+        e.layout().with_device(Panel::Disk, "disk:8:96:7"),
+        Err(AddRefusal::Limit)
+    );
+    e.select_disk("sdg");
+    assert_eq!(
+        e.label(DISK_SERIES),
+        "Series of sdg not shown: 8 disks already show theirs or wait to be listed \
+         (2 waiting); hide one or compact the panel first"
+    );
+    e.refused(DISK_SERIES);
+    assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * 6);
+}
+
+/// Verification round 2, W2b: a waiting device waits until the same
+/// instance is listed, through repeated failed listings and an incomplete
+/// one that does not hold it, and is shown at the first that does.
+#[test]
+fn a_waiting_device_survives_failed_and_incomplete_listings() {
+    let mut e = Explorer::start(
+        |n| {
+            let mut system = host(n, 3);
+            match n {
+                1 | 2 => system.disks = Err(FigureGap::Unread(MissingReason::Denied).into()),
+                3 => {
+                    if let Ok(disks) = &mut system.disks {
+                        disks.devices.remove(1);
+                        disks.not_read = 1;
+                    }
+                }
+                _ => {}
+            }
+            system
+        },
+        None,
+        false,
+    );
+    e.refresh_at(SECOND);
+    e.processed(PANEL_TOGGLE_DISK);
+    let request = e.layout().with_device(Panel::Disk, "disk:8:16:2").unwrap();
+    assert!(lock_view(&e.view)
+        .set_panel_layout(&e.session, request)
+        .unwrap());
+    let waiting = |e: &Explorer| {
+        lock_view(&e.view)
+            .dashboard()
+            .unwrap()
+            .pending_devices(Panel::Disk)
+            .to_vec()
+    };
+    assert_eq!(waiting(&e), ["disk:8:16:2"], "the listing failed: it waits");
+    assert_described(&e);
+    for (second, what) in [
+        (2, "a second failed listing"),
+        (3, "an incomplete listing without it"),
+    ] {
+        e.refresh_at(second * SECOND);
+        assert_eq!(waiting(&e), ["disk:8:16:2"], "{what}: it still waits");
+        assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:16:2"], "{what}");
+        assert_eq!(e.series(Panel::Disk).len(), 2, "{what}: nothing shown yet");
+        assert_described(&e);
+    }
+    e.refresh_at(4 * SECOND);
+    assert!(waiting(&e).is_empty());
+    assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sdb", "write sdb"]);
+    assert_described(&e);
+}
+
+/// Verification round 2, W3: a sample re-sends no control whose value did
+/// not change. Over idle samples, in the default layout and fully expanded
+/// with devices shown and selected, the samples' transactions set no
+/// layout or presentation button, no device button and no description.
+#[test]
+fn idle_samples_resend_no_unchanged_control() {
+    let mut controls: Vec<NodeId> = PANEL_BUTTONS.iter().map(|(node, _)| *node).collect();
+    controls.extend([PANEL_LAYOUT, DISK_SERIES, NETWORK_SERIES]);
+    let assert_idle = |e: &mut Explorer, from: u64, layout: &str| {
+        let revision = e.session.current_revision();
+        for second in from..from + 5 {
+            e.refresh_at(second * SECOND);
+        }
+        assert!(
+            e.session.current_revision() > revision,
+            "{layout}: the samples commit"
+        );
+        for op in e.operations_since(revision) {
+            if let Operation::SetProperty { id, .. } = &op {
+                assert!(
+                    !controls.contains(id),
+                    "{layout}: a sample re-sent an unchanged control: {op:?}"
+                );
+            }
+        }
+        assert_described(e);
+    };
+    let mut e = Explorer::start(|n| host(n, 10), None, false);
+    e.refresh_at(SECOND);
+    assert_idle(&mut e, 2, "default");
+    e.processed(PANEL_TOGGLE_DISK);
+    e.processed(PANEL_TOGGLE_NETWORK);
+    for index in 0..2 {
+        e.select_disk(&format!("sd{}", char::from(b'a' + index as u8)));
+        e.processed(DISK_SERIES);
+        e.select_interface(&format!("eth{index}"));
+        e.processed(NETWORK_SERIES);
+    }
+    e.select_disk("sdc");
+    assert_idle(&mut e, 10, "fully expanded");
 }

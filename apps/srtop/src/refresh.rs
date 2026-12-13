@@ -1147,8 +1147,9 @@ impl ProcessView {
 
     /// Records a tombstone for every watched row of the collection that is
     /// not in the next one, `kept` (PX-021), and drops the tombstones that
-    /// are too old or no longer watched. Watched means the inspector's
-    /// target, the followed process, or a tagged process.
+    /// are too old or no longer watched. Watched is [`Self::watching`]: the
+    /// inspector's target, the followed process, a sent request's process,
+    /// a tagged process, or a history History keeps (PX-091).
     ///
     /// A row in `evicted` was kept unconfirmed because scans could not
     /// account for it, and the row ceiling then dropped it: nothing
@@ -1166,17 +1167,9 @@ impl ProcessView {
         sampled_at: SystemTime,
     ) -> HashSet<ProcessKey> {
         let now = self.clock.now();
-        let (inspected, followed) = self.watched_keys();
+        let watching = self.watching();
         let tags = &self.tags;
-        // A process a sent request is watched for keeps its record too, so
-        // its exit can be established (PX-031).
-        let observed = self.action_watch();
-        let watched = |key: &ProcessKey| {
-            inspected.as_ref() == Some(key)
-                || followed.as_ref() == Some(key)
-                || observed.as_ref() == Some(key)
-                || tags.is_tagged(key)
-        };
+        let watched = |key: &ProcessKey| watching.watches(key, tags);
         let mut left = Vec::new();
         for row in &self.unfiltered_rows {
             if kept(row.item_id) {
@@ -1228,6 +1221,38 @@ impl ProcessView {
             .and_then(|gate| crate::actions::lock_actions(gate).observing().cloned())
     }
 
+    /// Every process whose departure this view records and whose record it
+    /// keeps (PX-021): the inspector's target, the followed process, the
+    /// process a sent request is watched for (PX-031, so its exit can be
+    /// established), and every history History keeps (PX-091: a history is
+    /// kept there only while its departure is tracked, so an established
+    /// exit ends it and a reused PID is told apart); tagged processes are
+    /// asked of the tags themselves. Bounded: three keys and at most
+    /// [`crate::history::MAX_HISTORY_PROCESSES`] histories. The one set both
+    /// [`Self::record_departures`] and [`Self::expire_tombstones`] use, so a
+    /// record is kept exactly while its departure is tracked; a history
+    /// Live releases loses its record at the next expiry.
+    fn watching(&self) -> Watching {
+        let (inspected, followed) = self.watched_keys();
+        let keys = [inspected, followed, self.action_watch()]
+            .into_iter()
+            .flatten()
+            .chain(self.history_retained().cloned())
+            .collect();
+        Watching { keys }
+    }
+
+    /// The histories History keeps whether or not anything else watches
+    /// their process (PX-091): every recorded history while History is
+    /// shown, none in Live.
+    fn history_retained(&self) -> impl Iterator<Item = &ProcessKey> + '_ {
+        self.history
+            .as_ref()
+            .filter(|_| self.inspecting_history())
+            .into_iter()
+            .flat_map(|history| history.processes().iter().map(|entry| entry.key()))
+    }
+
     /// The inspector's target and the followed process (PX-021).
     fn watched_keys(&self) -> (Option<ProcessKey>, Option<ProcessKey>) {
         (
@@ -1251,15 +1276,10 @@ impl ProcessView {
     /// retired tag forgotten.
     fn expire_tombstones(&mut self) {
         let now = self.clock.now();
-        let (inspected, followed) = self.watched_keys();
-        let observed = self.action_watch();
+        let watching = self.watching();
         let tags = &self.tags;
-        self.last_seen.expire(now, |key| {
-            inspected.as_ref() == Some(key)
-                || followed.as_ref() == Some(key)
-                || observed.as_ref() == Some(key)
-                || tags.is_tagged(key)
-        });
+        self.last_seen
+            .expire(now, |key| watching.watches(key, tags));
     }
 
     /// The most rows this view will publish.
@@ -5042,22 +5062,37 @@ impl ProcessView {
         }
         // While History is shown (PX-091) no recorded history is dropped for
         // being unwatched: the one being inspected stays, within the store's
-        // own bounds. Each is still observed by its whole key.
-        if self.inspecting_history() {
-            if let Some(history) = &self.history {
-                for entry in history.processes() {
-                    if watched.iter().any(|watched| &watched.key == entry.key()) {
-                        continue;
-                    }
-                    watched.push(Watched {
-                        key: entry.key().clone(),
-                        subject: entry.subject().to_string(),
-                        observation: observe(entry.key()),
-                    });
+        // own bounds. Each is still observed by its whole key, and its
+        // departure is tracked like the target's ([`Self::watching`]), so a
+        // complete scan that establishes its exit ends it.
+        if let Some(history) = &self.history {
+            for key in self.history_retained() {
+                if watched.iter().any(|watched| &watched.key == key) {
+                    continue;
                 }
+                let subject = history
+                    .get(key)
+                    .map_or_else(String::new, |entry| entry.subject().to_string());
+                watched.push(Watched {
+                    key: key.clone(),
+                    subject,
+                    observation: observe(key),
+                });
             }
         }
         watched
+    }
+}
+
+/// The processes whose departure a view tracks and whose record it keeps
+/// ([`ProcessView::watching`]), besides the tagged ones.
+struct Watching {
+    keys: Vec<ProcessKey>,
+}
+
+impl Watching {
+    fn watches(&self, key: &ProcessKey, tags: &Tags) -> bool {
+        self.keys.contains(key) || tags.is_tagged(key)
     }
 }
 

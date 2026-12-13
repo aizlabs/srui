@@ -88,6 +88,9 @@ fn usual(ticks: u64) -> Vec<ProcessRecord> {
 /// Publishes `steps` in turn, then repeats the last.
 struct Steps {
     steps: Vec<Vec<ProcessRecord>>,
+    /// Steps whose scan cannot say what it missed: every absent row is kept,
+    /// unconfirmed, and no exit is established.
+    unenumerable: std::collections::BTreeSet<usize>,
     next: usize,
 }
 
@@ -112,7 +115,11 @@ impl ProcessSource for Steps {
             vanished: 0,
             threads: ThreadScan::NotProvided,
             capped: CappedRecords::none(),
-            completeness: Completeness::Complete,
+            completeness: if self.unenumerable.contains(&index) {
+                Completeness::from_scan(SkippedRecords::unenumerable(), Vec::new())
+            } else {
+                Completeness::Complete
+            },
             system: SystemSample::not_provided(),
         }
     }
@@ -189,7 +196,11 @@ impl Harness {
         let session = Arc::new(Session::mint());
         let refuse = Arc::new(RefuseStatus::default());
         session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
-        let mut source = Steps { steps, next: 0 };
+        let mut source = Steps {
+            steps,
+            unenumerable: Default::default(),
+            next: 0,
+        };
         let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
         let (view, _) = ProcessView::start(&session, &mut source).unwrap();
         let mut view = view.with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
@@ -875,4 +886,133 @@ fn resume_reports_a_chosen_time_that_aged_out_while_paused() {
         h.text(HISTORY_STATUS)
     );
     assert!(h.history_rows().is_empty());
+}
+
+/// Codex review of PR #143: a history kept only because History is shown
+/// still learns its process's established exit. The worker is recorded,
+/// History is chosen, the user selects another process in the live table,
+/// and then a complete scan no longer lists the worker (or lists a newer
+/// process under its PID): History shows the worker exited, read-only, never
+/// a gap or "still recorded". An incomplete scan establishes nothing.
+#[test]
+fn a_history_kept_by_history_learns_its_established_exit() {
+    let spare = || record(400, "s", "spare", 5);
+    let with = |worker: Option<ProcessRecord>| {
+        let mut records = vec![record(1, "i", "init", 1), spare()];
+        records.extend(worker);
+        records
+    };
+    for (name, after) in [
+        ("exit", with(None)),
+        ("PID reuse", with(Some(record(300, "w2", "newcomer", 70)))),
+    ] {
+        let worker = || Some(record(300, "w", "worker", 10));
+        let mut h = Harness::new(vec![
+            with(worker()),
+            with(worker()),
+            with(worker()),
+            after.clone(),
+            after.clone(),
+        ]);
+        h.select("worker");
+        h.refresh_at(SECOND);
+        h.refresh_at(2 * SECOND);
+        h.processed(HISTORY_SHOW);
+        // The live selection moves on; the worker is kept only by History.
+        h.select("spare");
+        h.refresh_at(3 * SECOND);
+        h.refresh_at(4 * SECOND);
+        let view = lock_view(&h.view);
+        let entry = view
+            .history()
+            .unwrap()
+            .get(&key(300, "w"))
+            .unwrap_or_else(|| panic!("{name}: the worker's history is kept"));
+        assert!(
+            entry
+                .ended()
+                .is_some_and(|(at, departure)| at == 3 * SECOND && departure.exited()),
+            "{name}: {:?}",
+            entry.ended()
+        );
+        // Its record is kept while History keeps it, a sample later too.
+        assert!(
+            view.last_seen().get(&key(300, "w")).is_some(),
+            "{name}: the record is kept while History keeps the history"
+        );
+        drop(view);
+        h.processed(HISTORY_NEWEST);
+        let rows = h.history_rows();
+        let row = rows
+            .iter()
+            .find(|row| row[0] == "PID 300 · worker")
+            .unwrap_or_else(|| panic!("{name}: {rows:?}"));
+        assert!(
+            row[1].contains("found it exited; read-only"),
+            "{name}: {row:?}"
+        );
+        assert_eq!(row[3], "exited", "{name}: {row:?}");
+        // Back in Live the worker's history and its record are released.
+        h.processed(HISTORY_LIVE);
+        h.refresh_at(5 * SECOND);
+        let view = lock_view(&h.view);
+        assert!(
+            view.history().unwrap().get(&key(300, "w")).is_none(),
+            "{name}"
+        );
+        assert!(
+            view.last_seen().get(&key(300, "w")).is_none(),
+            "{name}: record released"
+        );
+    }
+}
+
+/// A scan that cannot account for every process establishes no exit, for a
+/// history kept by History as for any other: the worker is unavailable, not
+/// exited, and its history goes on.
+#[test]
+fn an_incomplete_scan_establishes_no_exit_for_a_kept_history() {
+    let mut h = Harness::new(vec![
+        vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", 10),
+            record(400, "s", "spare", 5),
+        ],
+        vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", 10),
+            record(400, "s", "spare", 5),
+        ],
+        vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", 10),
+            record(400, "s", "spare", 5),
+        ],
+        vec![record(1, "i", "init", 1), record(400, "s", "spare", 5)],
+    ]);
+    h.source.unenumerable.insert(3);
+    h.select("worker");
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    h.processed(HISTORY_SHOW);
+    h.select("spare");
+    h.refresh_at(3 * SECOND);
+    h.refresh_at(4 * SECOND);
+    let view = lock_view(&h.view);
+    let entry = view.history().unwrap().get(&key(300, "w")).expect("kept");
+    assert_eq!(
+        entry.ended(),
+        None,
+        "an incomplete scan establishes no exit"
+    );
+    assert_eq!(
+        entry
+            .series(srui_process_explorer::history::ProcessSeries::CpuShare)
+            .last(),
+        // Unavailable from the scan at 3 s, recorded once while it lasts.
+        Some((
+            3 * SECOND,
+            srui_sdk::metrics::Reading::Gap(srui_sdk::metrics::GapReason::Unavailable)
+        ))
+    );
 }

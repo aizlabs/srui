@@ -504,6 +504,11 @@ pub trait ActionTargets {
     fn account(&self) -> Observed<u32>;
     /// Whether the view is paused, so its rows are not the latest scan.
     fn paused(&self) -> bool;
+    /// Whether the view shows the recorded history (PX-091): every process
+    /// action is refused and published disabled, and a pending intent is
+    /// withdrawn, until the user chooses Live again. The rows stay the
+    /// latest scan, so a watched request is still observed.
+    fn inspecting_history(&self) -> bool;
     /// Whether the view was resumed and has not yet published a sample, so
     /// its rows are still the frozen ones, not the latest scan.
     fn resuming(&self) -> bool;
@@ -570,6 +575,9 @@ pub enum Refusal {
     /// The view was resumed and waits for its first sample: its rows, and
     /// what they confirm, are still those of before the pause.
     Resuming,
+    /// The view shows the recorded history (PX-091): no action applies to a
+    /// recorded sample, and none is taken while History is shown.
+    History,
     /// No process row is selected.
     NothingSelected,
     /// A thread row is selected; actions target processes.
@@ -633,6 +641,10 @@ impl Refusal {
                 "the view is resuming: waiting for a fresh sample; its rows are still those of before the pause"
                     .into()
             }
+            Self::History => {
+                "the view shows recorded history, to which no action applies; choose Live first"
+                    .into()
+            }
             Self::NothingSelected => "select a process row first".into(),
             Self::NotAProcess => "a thread is selected; actions target processes".into(),
             Self::PidUnknown => "the scan could not read the process's PID".into(),
@@ -690,6 +702,19 @@ pub fn hold_of(targets: &dyn ActionTargets) -> Option<Refusal> {
         Some(Refusal::Resuming)
     } else {
         None
+    }
+}
+
+/// Why no action can be prepared or confirmed on `targets` now, whatever the
+/// target: the view shows the recorded history (PX-091), or its rows are
+/// not the latest scan ([`hold_of`]). What Prepare and Confirm check and
+/// what the controls' enabled state is published by. Observation of a sent
+/// request asks [`hold_of`] alone: in History the rows are still current.
+pub fn gate_of(targets: &dyn ActionTargets) -> Option<Refusal> {
+    if targets.inspecting_history() {
+        Some(Refusal::History)
+    } else {
+        hold_of(targets)
     }
 }
 
@@ -1298,7 +1323,7 @@ impl ActionGate {
     /// are published for it. Changes no intent: Prepare and Confirm check
     /// `targets` again themselves.
     pub fn hold_for(&mut self, targets: &dyn ActionTargets) {
-        self.hold = hold_of(targets);
+        self.hold = gate_of(targets);
     }
 
     /// Why the controls are on hold, as last recorded.
@@ -1520,7 +1545,7 @@ impl ActionGate {
             });
         }
         let account = Self::account(targets).map_err(refused)?;
-        if let Some(hold) = hold_of(targets) {
+        if let Some(hold) = gate_of(targets) {
             return Err(refused(hold));
         }
         let key = targets
@@ -1658,7 +1683,7 @@ impl ActionGate {
         if !intent.still_selected(targets) {
             return Err(Refusal::Navigated);
         }
-        if let Some(hold) = hold_of(targets) {
+        if let Some(hold) = gate_of(targets) {
             return Err(hold);
         }
         for target in &intent.targets {
@@ -1702,6 +1727,11 @@ impl ActionGate {
         }
         if !intent.still_selected(targets) {
             return Some(Refusal::Navigated);
+        }
+        // History is no hold (PX-091): an intent prepared on the live rows
+        // is withdrawn, so returning to Live never brings it back.
+        if targets.inspecting_history() {
+            return Some(Refusal::History);
         }
         if hold_of(targets).is_some() {
             return None;
@@ -2213,6 +2243,7 @@ mod tests {
     struct Fake {
         account: Option<u32>,
         paused: bool,
+        history: bool,
         resuming: bool,
         selected: Option<ProcessKey>,
         states: HashMap<ProcessKey, TargetState>,
@@ -2244,6 +2275,9 @@ mod tests {
         }
         fn paused(&self) -> bool {
             self.paused
+        }
+        fn inspecting_history(&self) -> bool {
+            self.history
         }
         fn resuming(&self) -> bool {
             self.resuming
@@ -2867,6 +2901,69 @@ mod tests {
         assert_eq!(
             gate.withdrawn().map(|(_, why)| why),
             Some(&Refusal::Navigated)
+        );
+        assert!(recording.reached.lock().unwrap().is_empty());
+    }
+
+    /// PX-091: History is not a hold. A pending intent is withdrawn (so
+    /// returning to Live never brings it back), Prepare and Confirm are
+    /// refused and published disabled while History is shown, a click on the
+    /// withdrawn confirmation stays refused after Live is chosen again, and
+    /// nothing reaches the executor. Observation is not stopped: the rows are
+    /// still the latest scan.
+    #[test]
+    fn history_withdraws_the_pending_intent_and_refuses_every_action() {
+        let recording = Arc::new(Recording::default());
+        let clock = Arc::new(ManualClock::default());
+        let mut gate = gate(&recording, &clock);
+        let (mut fake, _) = mine(4101);
+        let id = prepared(&mut gate, &fake);
+        fake.history = true;
+        assert_eq!(gate_of(&fake), Some(Refusal::History));
+        assert_eq!(hold_of(&fake), None, "the rows are still current");
+        gate.hold_for(&fake);
+        gate.revalidate(&fake);
+        assert!(gate.pending().is_none(), "withdrawn, not held");
+        assert_eq!(gate.withdrawn(), Some((id, &Refusal::History)));
+        let view = gate.view();
+        assert!(!view.prepare_enabled && view.panel.is_none());
+        assert_eq!(
+            gate.prepare(&fake, CLIENT, ActionOperation::Terminate),
+            Err(ActionOutcome::Refused {
+                intent: None,
+                reason: Refusal::History
+            })
+        );
+        assert!(matches!(
+            gate.confirm(&fake, CLIENT, 100),
+            ActionOutcome::Refused {
+                reason: Refusal::NoPendingIntent,
+                ..
+            }
+        ));
+        // Back to Live: Prepare is enabled again, the old confirmation is
+        // gone for good, and a fresh intent needs a fresh Prepare.
+        fake.history = false;
+        gate.hold_for(&fake);
+        assert!(gate.view().prepare_enabled);
+        assert!(matches!(
+            gate.confirm_panel(&fake, CLIENT, 100, 0),
+            ActionOutcome::Refused {
+                reason: Refusal::Withdrawn,
+                ..
+            }
+        ));
+        assert!(recording.reached.lock().unwrap().is_empty());
+        // A Confirm of an intent prepared after the return is checked again
+        // in full: History shown before the click refuses it.
+        let again = prepared(&mut gate, &fake);
+        fake.history = true;
+        assert_eq!(
+            gate.confirm(&fake, CLIENT, 100),
+            ActionOutcome::Refused {
+                intent: Some(again),
+                reason: Refusal::History
+            }
         );
         assert!(recording.reached.lock().unwrap().is_empty());
     }

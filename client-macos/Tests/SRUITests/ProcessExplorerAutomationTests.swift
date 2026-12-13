@@ -419,6 +419,145 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    // PX-091: the Live/History view's node identities (apps/srtop/src/history_view.rs).
+    fileprivate static let historyLiveID = NodeId(206)
+    fileprivate static let historyShowID = NodeId(207)
+    fileprivate static let historyStatusID = NodeId(208)
+    fileprivate static let historyTimeRowID = NodeId(209)
+    fileprivate static let historyEarlierID = NodeId(211)
+    fileprivate static let historyTableID = NodeId(214)
+    fileprivate static let historyPrepareID = NodeId(84)
+
+    /// PX-091: with `--process-history` the Live/History view is standard controls in the
+    /// unchanged generic client over SSH. History, chosen by a native click, shows a read-only
+    /// table of what was recorded at the chosen time (values with units, the time each was taken,
+    /// the instance and the recording) and takes every process action off: the native Prepare
+    /// button is disabled. Earlier sample (by the accessibility API) moves the chosen time; Live
+    /// (a native click) empties and collapses the history table and gives Prepare back.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func historyViewInspectsRecordedSamplesReadOnlyAndLiveGivesActionsBack() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await Self.exerciseHistoryView(client, actions: true, evidence: "px091-history-view")
+        }
+    }
+
+    /// PX-091: a client that does not offer the metrics profile is a base client for it (§11.1):
+    /// with `--dashboard` the drill-down and the panels arrive as their standard fallback tables,
+    /// never as native graphs, and the Live/History view, which is standard controls and a
+    /// standard table, works exactly as for a capable client.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func historyViewWorksForAClientWithoutTheMetricsProfileThroughTables() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250",
+            ],
+            clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.dashboardDrillGraphID)
+            let registry = client.renderer.registry
+            for graph in [Self.dashboardCPUGraphID, Self.dashboardDrillGraphID] {
+                #expect(!(registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not a native graph")
+            }
+            #expect(registry.handle(for: NodeId(181)) != nil, "the drill-down's fallback table is mounted")
+            try await Self.exerciseHistoryView(client, actions: false, evidence: "px091-history-view-base-client")
+            let fallback = try client.semanticRows(of: NodeId(181))
+            #expect(!fallback.isEmpty, "the drill-down's fallback table holds the recorded samples")
+            print("PX-091 base client drill-down fallback rows: \(fallback.count), first \(fallback.first?.cells ?? [])")
+        }
+    }
+
+    @MainActor
+    fileprivate static func exerciseHistoryView(_ client: AutomationClient, actions: Bool, evidence: String) async throws {
+        try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.historyTableID)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let registry = client.renderer.registry
+        @MainActor func status() -> String { inspector.snapshot().node(Self.historyStatusID)?.text ?? "" }
+        @MainActor func button(_ id: NodeId) throws -> NSButton {
+            try #require(registry.view(for: id) as? NSButton, "#\(id.value) is a native button")
+        }
+        @MainActor func hidden(_ id: NodeId) -> Bool { registry.view(for: id)?.isHiddenOrHasHiddenAncestor ?? true }
+
+        // Live: located semantically, the Live button disabled, History usable, nothing recorded shown.
+        let live = try client.locate(role: .button, label: "Live")
+        let history = try client.locate(role: .button, label: "History")
+        #expect(live.id == Self.historyLiveID && history.id == Self.historyShowID)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live") {
+            status().hasPrefix("Showing: Live · ")
+        }
+        #expect(!live.node.state.enabled && history.node.state.enabled)
+        #expect(try !button(Self.historyLiveID).isEnabled && button(Self.historyShowID).isEnabled)
+        #expect(hidden(Self.historyTimeRowID) && hidden(Self.historyTableID), "collapsed in Live")
+        if actions {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare usable in Live") {
+                (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == true
+            }
+        }
+
+        // Record a process for a few samples.
+        let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+        let rows = try client.semanticRows(of: table.id)
+        let worker = try #require(rows.first { $0.cells.first == "4102" }, "PID 4102: \(rows)")
+        _ = try await table.select(worker.itemID)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "PID 4102 recorded") {
+            inspector.snapshot().node(NodeId(149))?.text?.contains("PID 4102 · worker: recorded since ") == true
+        }
+        try await Task.sleep(for: .seconds(1.5))
+
+        // History, by a native click.
+        NativeActivation.click(try button(Self.historyShowID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "History shown") {
+            status().hasPrefix("Showing: History · recording ") && !hidden(Self.historyTableID)
+                && ((try? client.semanticRows(of: Self.historyTableID)) ?? []).isEmpty == false
+        }
+        let shownAt = status()
+        #expect(try button(Self.historyLiveID).isEnabled && !button(Self.historyShowID).isEnabled)
+        #expect(!hidden(Self.historyTimeRowID))
+        if actions {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare off in History") {
+                (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == false
+                    && inspector.snapshot().node(Self.historyPrepareID)?.state.enabled == false
+            }
+        }
+        let recorded = try client.semanticRows(of: Self.historyTableID)
+        let row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
+        #expect(row.cells.count == 6)
+        #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
+        #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
+        #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
+        let historyTable = try #require(inspector.findAll(role: .table, label: "Recorded samples at the chosen time").first)
+        #expect(historyTable.id == Self.historyTableID)
+
+        // Earlier sample, through the accessibility API.
+        let earlier = try client.locate(role: .button, label: "Earlier sample")
+        #expect(earlier.id == Self.historyEarlierID && earlier.node.state.enabled)
+        _ = try await earlier.activate()
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "an earlier time") {
+            status().hasPrefix("Showing: History · ") && status() != shownAt
+        }
+        let earlierAt = status()
+
+        // Live again, by a native click: the history table empties and collapses.
+        NativeActivation.click(try button(Self.historyLiveID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live again") {
+            status().hasPrefix("Showing: Live · ") && hidden(Self.historyTableID)
+                && (try? client.semanticRows(of: Self.historyTableID))?.isEmpty ?? true
+        }
+        if actions {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare back in Live") {
+                (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == true
+            }
+        }
+        print("PX-091 \(evidence): shown=\(shownAt) | earlier=\(earlierAt) | row=\(row.cells) | live=\(status())")
+    }
+
     // PX-073-G01: the dashboard's node identities (apps/srtop/src/dashboard.rs).
     fileprivate static let dashboardSplitID = NodeId(150)
     fileprivate static let dashboardCPUPanelID = NodeId(156)
@@ -1187,11 +1326,15 @@ extension ProcessExplorerShellTests {
     @MainActor
     fileprivate static func withAutomationExplorer(
         arguments: [String],
+        clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1],
         _ body: @MainActor (AutomationClient) async throws -> Void
     ) async throws {
         let harness = try await Self.launch(arguments: arguments)
         _ = NSApplication.shared
-        let client = AutomationClient(transport: SSHTransport(configuration: harness.configuration))
+        let client = AutomationClient(
+            transport: SSHTransport(configuration: harness.configuration),
+            clientCapabilities: clientCapabilities
+        )
         var failure: (any Error)?
         do {
             try await client.controller.start()
@@ -1219,9 +1362,15 @@ fileprivate final class AutomationClient {
     /// The T35 inspector a test made; `locate` only ever reads it.
     var inspector: SemanticInspector?
 
-    init(transport: any Transport) {
+    init(
+        transport: any Transport,
+        clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1]
+    ) {
         tap = AutomationWireTap(inner: transport)
-        controller = SessionController(transport: tap, applier: applier, outbox: outbox, renderer: renderer)
+        controller = SessionController(
+            transport: tap, applier: applier, outbox: outbox, renderer: renderer,
+            clientCapabilities: clientCapabilities
+        )
         controller.attachRenderer(renderer)
     }
 

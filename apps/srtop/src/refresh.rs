@@ -398,6 +398,14 @@ pub const ACTIONS_RESERVE_BYTES: usize = 4096;
 /// never change which rows fit.
 pub const SAVED_VIEWS_RESERVE_BYTES: usize = 6144;
 
+/// What the Live/History view is charged in the row ceiling (PX-091), only
+/// once it is installed: its column, rows, buttons with their labels and
+/// descriptions, the status at [`crate::history_view::MAX_STATUS_BYTES`],
+/// the table with its headings, and [`crate::history_view::MAX_ROWS`] rows
+/// of every cell at [`crate::history_view::MAX_CELL_BYTES`].
+/// `the_widest_history_view_fits_its_reserve` measures it on the encoder.
+pub const HISTORY_VIEW_RESERVE_BYTES: usize = 12_288;
+
 /// Bytes reserved for the meter layout controls in a catch-up snapshot
 /// (PX-070): their row, the twenty-three buttons with their widest labels and
 /// descriptions, and the layout status at
@@ -770,6 +778,10 @@ pub struct ProcessView {
     /// is installed (PX-073-G03): what a view saved then keeps, so a run
     /// without `--dashboard` never resets a saved layout to the default.
     carried_panels: crate::panel_layout::PanelLayout,
+    /// The Live/History view (PX-091), once installed: its mode, chosen
+    /// time and published controls and rows, bounded by
+    /// [`crate::history_view::MAX_ROWS`].
+    history_view: Option<crate::history_view::HistoryView>,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1086,6 +1098,7 @@ impl ProcessView {
                 dashboard_quiet: None,
                 device_selection: [None, None],
                 carried_panels: crate::panel_layout::PanelLayout::default(),
+                history_view: None,
             },
             snapshot,
         ))
@@ -1134,8 +1147,9 @@ impl ProcessView {
 
     /// Records a tombstone for every watched row of the collection that is
     /// not in the next one, `kept` (PX-021), and drops the tombstones that
-    /// are too old or no longer watched. Watched means the inspector's
-    /// target, the followed process, or a tagged process.
+    /// are too old or no longer watched. Watched is [`Self::watching`]: the
+    /// inspector's target, the followed process, a sent request's process,
+    /// a tagged process, or a history History keeps (PX-091).
     ///
     /// A row in `evicted` was kept unconfirmed because scans could not
     /// account for it, and the row ceiling then dropped it: nothing
@@ -1153,17 +1167,9 @@ impl ProcessView {
         sampled_at: SystemTime,
     ) -> HashSet<ProcessKey> {
         let now = self.clock.now();
-        let (inspected, followed) = self.watched_keys();
+        let watching = self.watching();
         let tags = &self.tags;
-        // A process a sent request is watched for keeps its record too, so
-        // its exit can be established (PX-031).
-        let observed = self.action_watch();
-        let watched = |key: &ProcessKey| {
-            inspected.as_ref() == Some(key)
-                || followed.as_ref() == Some(key)
-                || observed.as_ref() == Some(key)
-                || tags.is_tagged(key)
-        };
+        let watched = |key: &ProcessKey| watching.watches(key, tags);
         let mut left = Vec::new();
         for row in &self.unfiltered_rows {
             if kept(row.item_id) {
@@ -1215,6 +1221,38 @@ impl ProcessView {
             .and_then(|gate| crate::actions::lock_actions(gate).observing().cloned())
     }
 
+    /// Every process whose departure this view records and whose record it
+    /// keeps (PX-021): the inspector's target, the followed process, the
+    /// process a sent request is watched for (PX-031, so its exit can be
+    /// established), and every history History keeps (PX-091: a history is
+    /// kept there only while its departure is tracked, so an established
+    /// exit ends it and a reused PID is told apart); tagged processes are
+    /// asked of the tags themselves. Bounded: three keys and at most
+    /// [`crate::history::MAX_HISTORY_PROCESSES`] histories. The one set both
+    /// [`Self::record_departures`] and [`Self::expire_tombstones`] use, so a
+    /// record is kept exactly while its departure is tracked; a history
+    /// Live releases loses its record at the next expiry.
+    fn watching(&self) -> Watching {
+        let (inspected, followed) = self.watched_keys();
+        let keys = [inspected, followed, self.action_watch()]
+            .into_iter()
+            .flatten()
+            .chain(self.history_retained().cloned())
+            .collect();
+        Watching { keys }
+    }
+
+    /// The histories History keeps whether or not anything else watches
+    /// their process (PX-091): every recorded history while History is
+    /// shown, none in Live.
+    fn history_retained(&self) -> impl Iterator<Item = &ProcessKey> + '_ {
+        self.history
+            .as_ref()
+            .filter(|_| self.inspecting_history())
+            .into_iter()
+            .flat_map(|history| history.processes().iter().map(|entry| entry.key()))
+    }
+
     /// The inspector's target and the followed process (PX-021).
     fn watched_keys(&self) -> (Option<ProcessKey>, Option<ProcessKey>) {
         (
@@ -1238,15 +1276,10 @@ impl ProcessView {
     /// retired tag forgotten.
     fn expire_tombstones(&mut self) {
         let now = self.clock.now();
-        let (inspected, followed) = self.watched_keys();
-        let observed = self.action_watch();
+        let watching = self.watching();
         let tags = &self.tags;
-        self.last_seen.expire(now, |key| {
-            inspected.as_ref() == Some(key)
-                || followed.as_ref() == Some(key)
-                || observed.as_ref() == Some(key)
-                || tags.is_tagged(key)
-        });
+        self.last_seen
+            .expire(now, |key| watching.watches(key, tags));
     }
 
     /// The most rows this view will publish.
@@ -1348,6 +1381,18 @@ impl ProcessView {
                 }
             }
             (applied, _) => applied,
+        };
+        // The Live/History view follows the same sample, in its own
+        // transaction, and only when what it shows changed (PX-091).
+        let applied = match applied {
+            Ok(mut refreshed) => match self.publish_history_view(session) {
+                Ok(published) => {
+                    refreshed.transactions += usize::from(published);
+                    Ok(refreshed)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
         };
         self.debug_check_tag_accounting();
         // The first sample after Resume view ends the resume: the action
@@ -4216,6 +4261,10 @@ impl ProcessView {
         }
         // Every dashboard series gets its pause gap now (PX-073-G01).
         self.publish_dashboard_pause(session, now);
+        // The pause gap is a recorded time the History view can reach.
+        if let Err(error) = self.publish_history_view(session) {
+            eprintln!("srtop: history view not published: {error}");
+        }
         let published = self.publish_sampling(session);
         // Frozen rows are not the latest scan: no action may be prepared or
         // confirmed on them (PX-028).
@@ -4239,6 +4288,9 @@ impl ProcessView {
         let now = self.clock.now();
         if let Some(history) = &mut self.history {
             history.expire(now);
+        }
+        if let Err(error) = self.publish_history_view(session) {
+            eprintln!("srtop: history view not published: {error}");
         }
         let published = self.publish_sampling(session);
         // Until the resume's sample is applied the rows are still the frozen
@@ -4442,13 +4494,22 @@ impl ProcessView {
     /// (PX-073-G01): [`crate::dashboard::DASHBOARD_RESERVE_BYTES`] and
     /// [`crate::dashboard::HISTORY_RESERVE_BYTES`] once the dashboard is
     /// installed, nothing without it, so an instance started without
-    /// `--dashboard` keeps the row ceiling it always had.
+    /// `--dashboard` keeps the row ceiling it always had; plus
+    /// [`HISTORY_VIEW_RESERVE_BYTES`] once the Live/History view is installed
+    /// (PX-091), likewise.
     fn dashboard_reserve(&self) -> usize {
-        if self.dashboard.is_some() {
+        let dashboard = if self.dashboard.is_some() {
             crate::dashboard::DASHBOARD_RESERVE_BYTES + crate::dashboard::HISTORY_RESERVE_BYTES
         } else {
             0
-        }
+        };
+        // The Live/History view (PX-091), likewise only once installed.
+        let history_view = if self.history_view.is_some() {
+            HISTORY_VIEW_RESERVE_BYTES
+        } else {
+            0
+        };
+        dashboard + history_view
     }
 
     /// The host dashboard, once installed (PX-073-G01).
@@ -4800,6 +4861,129 @@ impl ProcessView {
         self.history.as_ref()
     }
 
+    /// Installs the Live/History view (PX-091) under the process region, in
+    /// Live, in one transaction. Needs the process history; installing it a
+    /// second time is refused.
+    pub fn install_history_view(&mut self, session: &Session) -> Result<(), SessionError> {
+        if self.history_view.is_some() {
+            return Err(SessionError::InvalidInput(
+                "the history view is already installed".to_string(),
+            ));
+        }
+        let Some(history) = &self.history else {
+            return Err(SessionError::InvalidInput(
+                "the history view needs the process history (--process-history)".to_string(),
+            ));
+        };
+        let now_ms = history.recording().offset_ms(self.clock.now());
+        let parent = crate::dashboard::process_parent(session);
+        self.history_view = Some(crate::history_view::HistoryView::create(
+            session, parent, history, now_ms,
+        )?);
+        Ok(())
+    }
+
+    /// The Live/History view, once installed (PX-091).
+    pub fn history_view(&self) -> Option<&crate::history_view::HistoryView> {
+        self.history_view.as_ref()
+    }
+
+    /// Whether the History view is shown (PX-091).
+    pub fn inspecting_history(&self) -> bool {
+        self.history_view
+            .as_ref()
+            .is_some_and(|view| view.mode() == crate::history_view::Mode::History)
+    }
+
+    /// Chooses Live or History (PX-091). Choosing the view already shown
+    /// commits nothing. History takes the action gate off first (its own
+    /// commit, withdrawing a pending intent), then shows the newest recorded
+    /// time; Live shows the live view first, then puts the gate back. A
+    /// failed publication puts the earlier choice back. Returns whether the
+    /// view changed.
+    pub fn choose_history_mode(
+        &mut self,
+        session: &Session,
+        mode: crate::history_view::Mode,
+    ) -> Result<bool, SessionError> {
+        use crate::history_view::Mode;
+        let now = self.clock.now();
+        let (Some(view), Some(history)) = (&mut self.history_view, &mut self.history) else {
+            return Ok(false);
+        };
+        // Nothing older than the window is offered (PX-090: a pause keeps
+        // aged items in memory until resume).
+        if mode == Mode::History {
+            history.expire(now);
+        }
+        let before = view.choice();
+        if !view.choose(history, mode) {
+            return Ok(false);
+        }
+        if mode == Mode::History {
+            // Protective first: no action can be prepared or confirmed once
+            // the gate knows, before any history is shown.
+            self.sync_actions(session);
+        }
+        match self.publish_history_view(session) {
+            Ok(_) => {
+                if mode == Mode::Live {
+                    self.sync_actions(session);
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(view) = &mut self.history_view {
+                    view.restore(before);
+                }
+                self.sync_actions(session);
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes one time step in History (PX-091): one transaction, or nothing
+    /// in Live or when the step leads nowhere new. A failed publication
+    /// keeps the time the client shows.
+    pub fn step_history(
+        &mut self,
+        session: &Session,
+        step: crate::history_view::Step,
+    ) -> Result<bool, SessionError> {
+        let now = self.clock.now();
+        let (Some(view), Some(history)) = (&mut self.history_view, &mut self.history) else {
+            return Ok(false);
+        };
+        if view.mode() != crate::history_view::Mode::History {
+            return Ok(false);
+        }
+        history.expire(now);
+        let before = view.choice();
+        if !view.step(history, step) {
+            return Ok(false);
+        }
+        match self.publish_history_view(session) {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                if let Some(view) = &mut self.history_view {
+                    view.restore(before);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Publishes the Live/History view as it should be now (PX-091): one
+    /// transaction when what it shows changed, nothing otherwise.
+    fn publish_history_view(&mut self, session: &Session) -> Result<bool, SessionError> {
+        let now = self.clock.now();
+        let (Some(view), Some(history)) = (&mut self.history_view, &self.history) else {
+            return Ok(false);
+        };
+        let now_ms = history.recording().offset_ms(now);
+        view.publish(session, history, now_ms)
+    }
+
     /// The inspector's history line for the current target (PX-090).
     fn history_line(&self) -> String {
         let target = self.inspector.selected_row();
@@ -4841,7 +5025,28 @@ impl ProcessView {
     /// found in the scan by its whole key, never by PID; one the scan does
     /// not list ended only if a scan established its exit (PX-021).
     fn history_watched(&self, snapshot: Option<&ProcessSnapshot>) -> Vec<Watched> {
-        let mut watched: Vec<Watched> = Vec::with_capacity(2);
+        let observe = |key: &ProcessKey| match snapshot {
+            None => Observation::Missing(srui_sdk::metrics::GapReason::CollectorError),
+            Some(snapshot) => match snapshot
+                .records
+                .iter()
+                .chain(snapshot.threads.records())
+                .find(|record| &record.key == key)
+            {
+                Some(record) => Observation::Read {
+                    cpu: crate::history::cpu_reading(&record.cpu),
+                    resident: crate::history::resident_reading(&record.resident),
+                },
+                None => match self.last_seen.get(key) {
+                    Some(tombstone) if tombstone.departure().exited() => {
+                        Observation::Left(tombstone.departure())
+                    }
+                    _ => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
+                },
+            },
+        };
+        let mut watched: Vec<Watched> =
+            Vec::with_capacity(2 + crate::history::MAX_HISTORY_PROCESSES);
         for row in [self.inspector.selected_row(), self.follow.followed()]
             .into_iter()
             .flatten()
@@ -4849,33 +5054,45 @@ impl ProcessView {
             if watched.iter().any(|entry| entry.key == row.key) {
                 continue;
             }
-            let observation = match snapshot {
-                None => Observation::Missing(srui_sdk::metrics::GapReason::CollectorError),
-                Some(snapshot) => match snapshot
-                    .records
-                    .iter()
-                    .chain(snapshot.threads.records())
-                    .find(|record| record.key == row.key)
-                {
-                    Some(record) => Observation::Read {
-                        cpu: crate::history::cpu_reading(&record.cpu),
-                        resident: crate::history::resident_reading(&record.resident),
-                    },
-                    None => match self.last_seen.get(&row.key) {
-                        Some(tombstone) if tombstone.departure().exited() => {
-                            Observation::Left(tombstone.departure())
-                        }
-                        _ => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
-                    },
-                },
-            };
             watched.push(Watched {
                 key: row.key.clone(),
                 subject: history_subject(row),
-                observation,
+                observation: observe(&row.key),
             });
         }
+        // While History is shown (PX-091) no recorded history is dropped for
+        // being unwatched: the one being inspected stays, within the store's
+        // own bounds. Each is still observed by its whole key, and its
+        // departure is tracked like the target's ([`Self::watching`]), so a
+        // complete scan that establishes its exit ends it.
+        if let Some(history) = &self.history {
+            for key in self.history_retained() {
+                if watched.iter().any(|watched| &watched.key == key) {
+                    continue;
+                }
+                let subject = history
+                    .get(key)
+                    .map_or_else(String::new, |entry| entry.subject().to_string());
+                watched.push(Watched {
+                    key: key.clone(),
+                    subject,
+                    observation: observe(key),
+                });
+            }
+        }
         watched
+    }
+}
+
+/// The processes whose departure a view tracks and whose record it keeps
+/// ([`ProcessView::watching`]), besides the tagged ones.
+struct Watching {
+    keys: Vec<ProcessKey>,
+}
+
+impl Watching {
+    fn watches(&self, key: &ProcessKey, tags: &Tags) -> bool {
+        self.keys.contains(key) || tags.is_tagged(key)
     }
 }
 
@@ -5017,6 +5234,10 @@ impl crate::actions::ActionTargets for ProcessView {
 
     fn paused(&self) -> bool {
         self.sampling.frozen().is_some()
+    }
+
+    fn inspecting_history(&self) -> bool {
+        ProcessView::inspecting_history(self)
     }
 
     fn resuming(&self) -> bool {

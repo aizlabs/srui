@@ -431,6 +431,26 @@ impl Series {
         self.clipped
     }
 
+    /// The newest item at or before `offset`: what the series states at that
+    /// instant, since a sample or a gap lasts until the next item (PX-091).
+    /// O(log n).
+    pub fn at_or_before(&self, offset: u64) -> Option<(u64, Reading)> {
+        let after = self.items.partition_point(|(at, _)| *at <= offset);
+        after.checked_sub(1).map(|index| self.items[index])
+    }
+
+    /// The offset of the newest item strictly before `offset` (PX-091).
+    pub fn offset_before(&self, offset: u64) -> Option<u64> {
+        let at = self.items.partition_point(|(at, _)| *at < offset);
+        at.checked_sub(1).map(|index| self.items[index].0)
+    }
+
+    /// The offset of the oldest item strictly after `offset` (PX-091).
+    pub fn offset_after(&self, offset: u64) -> Option<u64> {
+        let at = self.items.partition_point(|(at, _)| *at <= offset);
+        self.items.get(at).map(|(at, _)| *at)
+    }
+
     /// The allocation this series owns: preallocated at the sample bound.
     pub fn capacity(&self) -> usize {
         self.items.capacity()
@@ -1094,7 +1114,7 @@ pub struct LineTarget<'a> {
     pub departed: Option<Departure>,
 }
 
-fn gap_phrase(reason: GapReason) -> &'static str {
+pub(crate) fn gap_phrase(reason: GapReason) -> &'static str {
     match reason {
         GapReason::WarmingUp => "warming up",
         GapReason::Unavailable => "unavailable",
@@ -1107,7 +1127,7 @@ fn gap_phrase(reason: GapReason) -> &'static str {
     }
 }
 
-fn window_text(window_ms: u64) -> String {
+pub(crate) fn window_text(window_ms: u64) -> String {
     if window_ms.is_multiple_of(60_000) {
         format!("{} min", window_ms / 60_000)
     } else if window_ms.is_multiple_of(1000) {

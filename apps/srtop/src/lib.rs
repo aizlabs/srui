@@ -32,6 +32,7 @@ pub mod filter;
 pub mod follow;
 pub mod handle;
 pub mod history;
+pub mod history_view;
 pub mod hostmem;
 pub mod inspector;
 pub mod lastseen;
@@ -786,6 +787,50 @@ pub fn install_dashboard(
     session.on(NETWORK_TABLE, SELECTION_CHANGED, move |session, event| {
         refresh::device_selected(&network_selection, session, event);
     });
+    Ok(())
+}
+
+/// Installs the Live/History view (PX-091) under the process region, in
+/// Live, and its buttons' `ACTIVATE` handlers. Needs the process history;
+/// call it after the action controls exist, so the view follows them.
+///
+/// Each click names only its button, fixed here: Live, History, or one time
+/// step. Nothing the client sent is read, no row, selection, filter or
+/// process is touched, and the history view's table has no handler: no
+/// recorded sample can be selected or acted on. History takes every process
+/// action off ([`actions::gate_of`]); Live gives them back without bringing
+/// back an intent prepared before.
+pub fn install_history_view(
+    session: &Session,
+    view: &refresh::SharedView,
+) -> Result<(), SessionError> {
+    use history_view::{
+        Mode, Step, HISTORY_EARLIER, HISTORY_LATER, HISTORY_LIVE, HISTORY_NEWEST, HISTORY_OLDEST,
+        HISTORY_SHOW,
+    };
+    refresh::lock_view(view).install_history_view(session)?;
+    let mode = |mode: Mode| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, _: &srui_protocol::Event| {
+            if let Err(error) = refresh::lock_view(&view).choose_history_mode(session, mode) {
+                eprintln!("srtop: history view not published: {error}");
+            }
+        }
+    };
+    let step = |step: Step| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, _: &srui_protocol::Event| {
+            if let Err(error) = refresh::lock_view(&view).step_history(session, step) {
+                eprintln!("srtop: history view not published: {error}");
+            }
+        }
+    };
+    session.on(HISTORY_LIVE, ACTIVATE, mode(Mode::Live));
+    session.on(HISTORY_SHOW, ACTIVATE, mode(Mode::History));
+    session.on(HISTORY_OLDEST, ACTIVATE, step(Step::Oldest));
+    session.on(HISTORY_EARLIER, ACTIVATE, step(Step::Earlier));
+    session.on(HISTORY_LATER, ACTIVATE, step(Step::Later));
+    session.on(HISTORY_NEWEST, ACTIVATE, step(Step::Newest));
     Ok(())
 }
 

@@ -1176,3 +1176,157 @@ fn the_dashboard_is_opt_in_and_needs_a_process_source() {
         server.stop();
     }
 }
+
+/// PX-091: the Live/History view's source label and its rows as one client
+/// replica holds them.
+fn history_view_of(client: &Client) -> (String, Vec<Vec<Value>>) {
+    use srui_process_explorer::history_view::{HISTORY_MODEL, HISTORY_STATUS};
+    let rows = client
+        .replica
+        .get_model(HISTORY_MODEL)
+        .map(|model| {
+            (0..model.item_count)
+                .filter_map(|index| model.get_item_by_index(index))
+                .map(|item| match &item.value {
+                    Value::List(cells) => cells.clone(),
+                    other => panic!("a row is a list: {other:?}"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (client.text(HISTORY_STATUS), rows)
+}
+
+/// PX-091: the Live/History choice is the instance's, like the history it
+/// shows, so every client holds the same source label whatever continuity
+/// decision brought it there, even while another client changes the view
+/// and the session keeps sampling:
+///
+/// * a client that attaches while History is shown is given History, with
+///   the same recording, chosen time and rows, by its snapshot;
+/// * a client that lost its transport while the other chose an earlier time
+///   resumes (`RESUME_OK`) to that time, and one that lost it while the other
+///   chose Live resumes to Live with no history rows;
+/// * no client ever holds a label of another recording, and a restarted
+///   instance (`REPLACED`) starts in Live under a new recording.
+#[test]
+fn live_and_history_labels_follow_every_continuity_decision_and_every_client() {
+    use srui_process_explorer::history_view::{HISTORY_EARLIER, HISTORY_LIVE, HISTORY_SHOW};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let options = [
+        "--fake-sequence",
+        "--refresh-interval-ms",
+        INTERVAL_MS,
+        "--process-history",
+        "60",
+    ];
+    let server = Server::start(&socket, &options);
+    let mut first = Client::hello(&socket);
+    let recording = recording_of(&first.text(INSPECTOR_HISTORY));
+    let recording_id = recording
+        .trim_start_matches("Process history: recording ")
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(history_view_of(&first).0.starts_with("Showing: Live · "));
+    select_and_tag_steady_process(&mut first);
+    first.until("the steady process recorded", |client| {
+        client.text(INSPECTOR_HISTORY).contains("recorded since")
+    });
+    // A few more samples, so there are earlier times to choose.
+    let recorded_at = first.revision();
+    first.until("more samples", |client| {
+        client.revision() >= recorded_at + 6
+    });
+    let effect = first.click(HISTORY_SHOW);
+    first.until("the choice applied", |client| client.revision() >= effect);
+    let history_label = format!("Showing: History · recording {recording_id} at ");
+    first.until("History", |client| {
+        history_view_of(client).0.starts_with(&history_label)
+            && !history_view_of(client).1.is_empty()
+    });
+
+    // A second client attaching now is given History by its snapshot.
+    let mut second = Client::hello_as(&socket, b"px091-second-client");
+    assert_eq!(history_view_of(&second), history_view_of(&first));
+
+    // The first loses its transport; the second chooses an earlier time
+    // while the session keeps sampling; the first resumes to that time.
+    let enabled = |client: &Client, node| {
+        client.property(node, srui_sdk::ENABLED) != Some(Value::Bool(false))
+    };
+    assert!(enabled(&second, HISTORY_EARLIER));
+    first.lose_transport();
+    let detached_at = first.revision();
+    second.click(HISTORY_EARLIER);
+    let effect = second.click(HISTORY_EARLIER);
+    second.until("the second choice applied", |client| {
+        client.revision() >= effect
+    });
+    let chosen = history_view_of(&second);
+    assert!(chosen.0.starts_with(&history_label), "{}", chosen.0);
+    let_the_session_advance(&socket, second.revision(), 3);
+    assert_eq!(
+        first.resume(&socket),
+        Decision::ResumeOk {
+            replay_from: detached_at
+        }
+    );
+    second.until("the second client current", |client| {
+        client.revision() >= detached_at + 5
+    });
+    let target = second.revision();
+    first.until("the replay", |client| client.revision() >= target);
+    second.until("the same revision", |client| {
+        client.revision() >= first.revision()
+    });
+    assert_eq!(history_view_of(&first).0, history_view_of(&second).0);
+    assert_eq!(history_view_of(&first).0, chosen.0, "the chosen time stays");
+    for row in history_view_of(&first).1 {
+        let Value::String(source) = &row[5] else {
+            panic!("a source cell: {row:?}")
+        };
+        assert!(
+            source.starts_with(&format!("recording {recording_id} · ")),
+            "{row:?}"
+        );
+    }
+
+    // Live while the first is detached again: it resumes to Live.
+    first.lose_transport();
+    let detached_at = first.revision();
+    second.click(HISTORY_LIVE);
+    second.until("Live", |client| {
+        history_view_of(client).0.starts_with("Showing: Live · ")
+    });
+    assert_eq!(
+        first.resume(&socket),
+        Decision::ResumeOk {
+            replay_from: detached_at
+        }
+    );
+    first.until("Live after the replay", |client| {
+        history_view_of(client).0.starts_with("Showing: Live · ")
+    });
+    assert!(history_view_of(&first).1.is_empty(), "Live holds no record");
+    assert!(history_view_of(&first)
+        .0
+        .contains(&format!("recording {recording_id} kept")));
+
+    // A restarted instance is a new recording, in Live.
+    drop(second);
+    server.stop();
+    let _restarted = Server::start(&socket, &options);
+    assert_eq!(
+        first.resume(&socket),
+        Decision::Resync {
+            continuity: SessionContinuity::Replaced
+        }
+    );
+    let (label, rows) = history_view_of(&first);
+    assert!(label.starts_with("Showing: Live · "), "{label}");
+    assert!(!label.contains(&recording_id), "a new recording: {label}");
+    assert!(rows.is_empty());
+}

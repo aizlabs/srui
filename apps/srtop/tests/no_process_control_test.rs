@@ -48,7 +48,9 @@
 //!   `SAVED_VIEWS_RESTORE`) with `ACTIVATE` or `SAVED_VIEW_NAME_INPUT` with
 //!   `TEXT_EDIT` (PX-069), or a meter layout button (`METER_TOGGLE_*`,
 //!   `METER_EARLIER_*`, `METER_LATER_*`, `METER_MODE_*`, `METERS_HEADER`,
-//!   `METERS_RESTORE`) with `ACTIVATE` (PX-070), or, in `src/lib.rs` only, exactly `panel_confirm` with
+//!   `METERS_RESTORE`) with `ACTIVATE` (PX-070), or a Live/History view button
+//!   (`HISTORY_LIVE`, `HISTORY_SHOW`, `HISTORY_OLDEST`, `HISTORY_EARLIER`,
+//!   `HISTORY_LATER`, `HISTORY_NEWEST`) with `ACTIVATE` (PX-091), or, in `src/lib.rs` only, exactly `panel_confirm` with
 //!   `ACTIVATE`, the confirmation panels' Confirm handlers (PX-030), whose
 //!   gate reaches one of the two production executors pinned below;
 //!   `on_result`, `on_text_edit`, `on_expansion_changed`
@@ -1663,6 +1665,20 @@ const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
     "NETWORK_SERIES",
 ];
 
+/// The Live/History view's buttons (PX-091), whose `ACTIVATE` handlers choose
+/// the live view or a read-only look at the recorded history and step its
+/// chosen time. They publish only the view's own nodes and model and take the
+/// action gate off in History: none signals, opens for control or
+/// reconfigures a process.
+const HISTORY_VIEW_BUTTON_CONSTANTS: &[&str] = &[
+    "HISTORY_LIVE",
+    "HISTORY_SHOW",
+    "HISTORY_OLDEST",
+    "HISTORY_EARLIER",
+    "HISTORY_LATER",
+    "HISTORY_NEWEST",
+];
+
 /// The text inputs whose `TEXT_EDIT` handlers are allowed: the filter input
 /// (PX-010), the search and PID fields (PX-011), and the user and PID-set
 /// fields (PX-012), and the sampling interval field (PX-015), and the saved
@@ -1718,6 +1734,7 @@ fn is_sort_button_activation(tokens: &[Tok]) -> bool {
             || SAVED_VIEW_BUTTON_CONSTANTS.contains(&name)
             || METER_BUTTON_CONSTANTS.contains(&name)
             || DASHBOARD_BUTTON_CONSTANTS.contains(&name)
+            || HISTORY_VIEW_BUTTON_CONSTANTS.contains(&name)
     ) && event.as_deref() == Some("ACTIVATE")
 }
 

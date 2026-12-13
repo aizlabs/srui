@@ -439,6 +439,9 @@ public final class ControlFactory {
             let label = value?.asString
             handle.accessibilityMetadata.label = label
             handle.view.setAccessibilityLabel(label)
+            if handle.nodeType == .row || handle.nodeType == .column {
+                applyContainerGrouping(label: label, to: handle)
+            }
             handle.window?.title = label ?? "SRUI"
             if let button = handle.view as? NSButton {
                 button.title = label ?? defaultLabel(for: handle.nodeType)
@@ -1005,6 +1008,22 @@ public final class ControlFactory {
         default: ""
         }
     }
+
+    /// A Row or Column carrying a non-empty `label` is an accessibility group (`AXGroup`) named by
+    /// that label, its `accessible_description` the group's help (set by `.accessibleDescription`
+    /// on the same view) and its children the group's children (PX-073-G04; §7.4, §22.4, §22.8).
+    /// Without a label, or with an empty one, the stack view stays ignored, as an unlabelled
+    /// container always was, so assistive technology sees its children directly. Called on every
+    /// set and clear of `label`, at build and in place; it never touches focus or the key-view loop.
+    private func applyContainerGrouping(label: String?, to handle: RenderHandle) {
+        let grouped = label?.isEmpty == false
+        handle.view.setAccessibilityElement(grouped)
+        // Setting `nil` would leave no role at all, not AppKit's default: restore that default.
+        handle.view.setAccessibilityRole(grouped ? .group : Self.ungroupedStackRole)
+    }
+
+    /// The role AppKit gives an `NSStackView` nobody configured (`AXUnknown` on macOS 26).
+    private static let ungroupedStackRole = NSStackView().accessibilityRole()
 
     private func applyRole(_ token: EnumToken?, to handle: RenderHandle) {
         let textRole = token.flatMap(StandardTextRole.init(enumToken:))

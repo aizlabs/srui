@@ -606,6 +606,47 @@ fn assert_published(e: &Explorer, layout: &PanelLayout) {
     }
 }
 
+/// The published layout description says what is shown (verification
+/// round 1, B1): it is the dashboard's [`description`], every device key of
+/// the shown layout is a device whose two series the graph holds, and with
+/// nothing waiting it is exactly the shown layout's words.
+fn assert_described(e: &Explorer) {
+    let (description, shown, waiting) = {
+        let view = lock_view(&e.view);
+        let dashboard = view.dashboard().unwrap();
+        (
+            dashboard.description(),
+            dashboard.shown_layout(),
+            dashboard.pending_devices(Panel::Disk).len()
+                + dashboard.pending_devices(Panel::Network).len(),
+        )
+    };
+    assert_eq!(
+        e.property(PANEL_LAYOUT, PropertyRef::ACCESSIBLE_DESCRIPTION),
+        Some(Value::String(description.clone())),
+        "the published description is the shown layout's"
+    );
+    for panel in [Panel::Disk, Panel::Network] {
+        let series = e.series(panel).len();
+        let devices = if series == 0 { 0 } else { (series - 2) / 2 };
+        assert_eq!(
+            shown.devices(panel).len(),
+            devices,
+            "{panel:?}: {description}"
+        );
+    }
+    if waiting == 0 {
+        assert_eq!(description, shown.describe());
+    } else {
+        assert!(
+            description.ends_with(&format!(
+                "; {waiting} device series wait for their device to be listed"
+            )),
+            "{description}"
+        );
+    }
+}
+
 fn is_dashboard_node(id: NodeId) -> bool {
     (SPLIT.get()..SPLIT.get() + NODE_COUNT as u64).contains(&id.get())
 }
@@ -799,6 +840,13 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         let before = e.layout();
         let expected = action.apply(&before);
         let series: Vec<_> = Panel::ALL.iter().map(|panel| e.series(*panel)).collect();
+        // The containers the panels and their control rows live in, as held
+        // before the change: every move of the change is replayed on them.
+        let mut held: Vec<(NodeId, Vec<NodeId>)> =
+            [PANEL_GROUP_1, PANEL_GROUP_2, PANELS_HIDDEN, PANEL_LAYOUT]
+                .into_iter()
+                .map(|container| (container, e.children(container)))
+                .collect();
         let revision = e.session.current_revision();
         if expected == before {
             e.refused(button(action));
@@ -813,6 +861,59 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         );
         assert_eq!(e.layout(), expected, "step {step} {action:?}");
         assert_published(&e, &expected);
+        assert_described(&e);
+        // A node already where it belongs is never moved (W1): replayed in
+        // order, every move changes its node's parent or its index there.
+        for op in e.operations_since(revision) {
+            let Operation::MoveNode {
+                id,
+                new_parent_id,
+                new_child_index,
+            } = op
+            else {
+                continue;
+            };
+            let parent = new_parent_id.expect("a panel moves under a container");
+            let before = held
+                .iter()
+                .find_map(|(container, children)| {
+                    children
+                        .iter()
+                        .position(|child| *child == id)
+                        .map(|index| (*container, index))
+                })
+                .expect("a moved node is in a container");
+            for (_, children) in &mut held {
+                children.retain(|child| *child != id);
+            }
+            let children = &mut held
+                .iter_mut()
+                .find(|(container, _)| *container == parent)
+                .expect("a known container")
+                .1;
+            let index = new_child_index
+                .unwrap_or(children.len())
+                .min(children.len());
+            children.insert(index, id);
+            assert_ne!(
+                before,
+                (parent, index),
+                "step {step} {action:?}: {id:?} was moved where it already was"
+            );
+        }
+        for (container, children) in &held {
+            assert_eq!(&e.children(*container), children, "step {step}: the replay");
+        }
+        if step == 0 {
+            // Move CPU panel later from the default: one move in the first
+            // group and one among the control rows, nothing else.
+            let moves = e
+                .operations_since(revision)
+                .into_iter()
+                .filter(|op| matches!(op, Operation::MoveNode { .. }))
+                .count();
+            assert_eq!(moves, 2, "step 0: only the panels whose position changes");
+        }
         for op in e.operations_since(revision) {
             match &op {
                 Operation::CreateNode { .. } | Operation::DeleteNode { .. } => {
@@ -857,6 +958,8 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         assert_eq!(lock_view(&e.view).committed_filter().raw(), "worker");
         // The panels go on sampling after each change.
         e.refresh_at((6 + step as u64) * SECOND);
+        assert_published(&e, &e.layout());
+        assert_described(&e);
     }
     assert!(refused >= 5, "controls at their bounds were exercised");
     // Restore default panels dropped the device series with the expansion.
@@ -889,6 +992,7 @@ fn device_series_through_the_controls_are_bounded_and_the_ninth_is_refused_in_wo
         assert_eq!(e.session.current_revision(), revision + 1, "{name}");
         assert_eq!(e.label(DISK_SERIES), format!("Hide series of disk {name}"));
         assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * (index + 1));
+        assert_described(&e);
     }
     // The ninth: refused in words, disabled, its forged click refused, and
     // the layout refuses it too.
@@ -1119,15 +1223,110 @@ fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances
         .to_vec();
     assert_eq!(waiting, ["disk:8:0:1", "disk:8:16:2"]);
     assert_eq!(e.series(Panel::Disk).len(), 2, "only the aggregates yet");
+    // The description says the disks wait, never that they are shown.
+    assert_described(&e);
+    assert!(e.label(PANEL_LAYOUT).eq("Panel layout"));
     e.refresh_at(SECOND);
     assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sda", "write sda"]);
     assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
-    let dashboard = lock_view(&e.view);
-    assert!(dashboard
+    assert_described(&e);
+    assert_published(&e, &e.layout());
+    assert!(lock_view(&e.view)
         .dashboard()
         .unwrap()
         .pending_devices(Panel::Disk)
         .is_empty());
+    // The saved view still names the recreated sdb: applying it again
+    // changes no dashboard node and no series.
+    let revision = e.session.current_revision();
+    e.processed(SAVED_VIEW_SLOTS[1]);
+    for op in e.operations_since(revision) {
+        match &op {
+            Operation::MoveNode { .. } => panic!("{op:?}"),
+            Operation::SetProperty { id, .. } => {
+                assert!(!is_dashboard_node(*id), "a dashboard node changed: {op:?}")
+            }
+            _ => assert!(
+                op.model_id().is_none_or(|model| !is_dashboard_model(model)),
+                "{op:?}"
+            ),
+        }
+    }
+    assert_described(&e);
+}
+
+/// Verification round 1, B1: the layout description and the no-op check
+/// follow the devices shown, not the ones requested. A request naming a
+/// gone device shows the rest and says so, and applying it again commits
+/// nothing; a device a complete listing drops is no longer described.
+#[test]
+fn the_description_and_the_no_op_follow_the_devices_shown() {
+    let mut e = Explorer::start(
+        |n| {
+            let mut system = host(n, 3);
+            if n >= 3 {
+                if let Ok(disks) = &mut system.disks {
+                    disks.devices.remove(1);
+                }
+            }
+            system
+        },
+        None,
+        false,
+    );
+    e.refresh_at(SECOND);
+    e.processed(PANEL_TOGGLE_DISK);
+    assert_described(&e);
+    let request = e
+        .layout()
+        .with_device(Panel::Disk, "disk:8:0:1")
+        .and_then(|layout| layout.with_device(Panel::Disk, "disk:8:999:42"))
+        .unwrap();
+    let revision = e.session.current_revision();
+    assert!(lock_view(&e.view)
+        .set_panel_layout(&e.session, request.clone())
+        .unwrap());
+    assert_eq!(e.session.current_revision(), revision + 1);
+    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
+    assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sda", "write sda"]);
+    assert!(
+        e.layout()
+            .describe()
+            .contains("Disk (expanded, 1 device series)"),
+        "{}",
+        e.layout().describe()
+    );
+    assert_described(&e);
+    // The same request again, three times: the layout it leads to is the one
+    // held, so nothing is committed.
+    for _ in 0..3 {
+        assert!(!lock_view(&e.view)
+            .set_panel_layout(&e.session, request.clone())
+            .unwrap());
+    }
+    assert_eq!(e.session.current_revision(), revision + 1);
+    // sdb shown through its button, then dropped from a complete listing:
+    // its series leave and the description follows in that sample.
+    e.select_disk("sdb");
+    e.processed(DISK_SERIES);
+    assert!(e.layout().describe().contains("2 device series"));
+    assert_described(&e);
+    e.refresh_at(2 * SECOND);
+    assert_described(&e);
+    let revision = e.session.current_revision();
+    e.refresh_at(3 * SECOND);
+    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
+    assert_eq!(e.series(Panel::Disk).len(), 4);
+    assert_described(&e);
+    assert_published(&e, &e.layout());
+    assert!(
+        e.operations_since(revision).iter().any(|op| matches!(
+            op,
+            Operation::SetProperty { id, property, .. }
+                if *id == PANEL_LAYOUT && *property == PropertyRef::ACCESSIBLE_DESCRIPTION
+        )),
+        "the description follows in the sample's transactions"
+    );
 }
 
 /// A version 3 settings file (PX-070) opens with the default panel layout,

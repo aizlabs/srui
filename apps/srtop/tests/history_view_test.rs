@@ -1083,7 +1083,7 @@ fn comparing_two_recorded_times_is_one_read_only_commit_per_click() {
     );
     assert_eq!(
         worker[4],
-        "0 B resident = 1.2 MiB (08:00:04.000 UTC) - 1.2 MiB (08:00:02.000 UTC), taken 2.000 s apart"
+        "0.0 MiB resident = 1.2 MiB (08:00:04.000 UTC) - 1.2 MiB (08:00:02.000 UTC), taken 2.000 s apart"
     );
     assert_eq!(worker[5], "read at both times");
     // The host's figures were never provided: compared as missing data.

@@ -16,8 +16,12 @@
 //!   not known: the history records only watched processes.
 //! * **Transparent formulas.** A difference is computed only between two
 //!   samples, and its cell states the later value minus the earlier value,
-//!   with the time each was taken and the time between them, in the figure's
-//!   unit. Anything else is `not compared`, with both states named.
+//!   with the time each was taken and the time between them. The three
+//!   numbers share one unit and precision, fine enough to resolve the
+//!   difference, and the printed difference is the printed operands'
+//!   difference, so the arithmetic can be checked from the cell; a change is
+//!   a difference that prints. Anything else is `not compared`, with both
+//!   states named.
 //! * **No claims.** Two observations show a difference; they say nothing of
 //!   its cause, a trend or a leak, and the status line says so.
 //! * **Pure and bounded.** A function of the history, the two times and the
@@ -132,20 +136,95 @@ fn state_text(history: &History, figure: Figure<'_>, state: Stated) -> String {
     }
 }
 
-/// `later − earlier` in the figure's unit, signed: `+48.5 percentage points
-/// of one CPU`, `-4.0 KiB resident`, `0 B resident`.
-fn difference_text(figure: Figure<'_>, difference: f64) -> String {
-    let sign = if difference > 0.0 {
-        "+"
-    } else if difference < 0.0 {
-        "-"
-    } else {
-        ""
+/// The IEC byte units a formula may use, smallest first.
+const BYTE_UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+/// The most decimals a percentage formula prints.
+const MAX_PERCENT_DECIMALS: u32 = 6;
+
+/// A formula's three numbers in one unit at one precision: the operands
+/// rounded to it, and their difference computed from the rounded operands,
+/// so the printed equation is exact arithmetic (PX-092 verification W1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Formula {
+    /// The later operand minus the earlier, signed: `+0.2 MiB`.
+    difference: String,
+    later: String,
+    earlier: String,
+    /// Whether the printed difference is not zero.
+    changed: bool,
+}
+
+/// `scaled` (a count of `10^-decimals` units) as a decimal number.
+fn fixed(scaled: i128, decimals: u32) -> String {
+    let digits = scaled.unsigned_abs().to_string();
+    let sign = if scaled < 0 { "-" } else { "" };
+    if decimals == 0 {
+        return format!("{sign}{digits}");
+    }
+    let width = decimals as usize + 1;
+    let digits = format!("{digits:0>width$}");
+    let (whole, fraction) = digits.split_at(digits.len() - decimals as usize);
+    format!("{sign}{whole}.{fraction}")
+}
+
+/// `value / unit` in `10^-decimals` units, rounded half away from zero.
+fn scale(value: f64, unit: f64, decimals: u32) -> i128 {
+    (value / unit * 10f64.powi(decimals as i32)).round() as i128
+}
+
+/// The coarsest unit and precision at which the two values print as
+/// different (the coarsest when they are equal, the finest offered when
+/// they differ by less than it): for bytes, one decimal of the larger
+/// operand's IEC unit, stepping down a unit at a time to whole bytes; for a
+/// percentage, one decimal, then up to [`MAX_PERCENT_DECIMALS`].
+fn formula(unit: Unit, earlier: f64, later: f64) -> Formula {
+    let build = |earlier: i128, later: i128, decimals: u32, suffix: &str| {
+        let difference = later - earlier;
+        let sign = if difference > 0 { "+" } else { "" };
+        Formula {
+            difference: format!("{sign}{}{suffix}", fixed(difference, decimals)),
+            later: format!("{}{suffix}", fixed(later, decimals)),
+            earlier: format!("{}{suffix}", fixed(earlier, decimals)),
+            changed: difference != 0,
+        }
     };
-    let size = difference.abs();
+    match unit {
+        Unit::Bytes => {
+            let largest = earlier.abs().max(later.abs());
+            let mut top = 0;
+            while top + 1 < BYTE_UNITS.len() && largest >= 1024f64.powi(top as i32 + 1) {
+                top += 1;
+            }
+            for index in (0..=top).rev() {
+                let size = 1024f64.powi(index as i32);
+                let decimals = u32::from(index > 0);
+                let (was, now) = (scale(earlier, size, decimals), scale(later, size, decimals));
+                // Equal values print at the larger operand's unit.
+                if was != now || index == 0 || earlier == later {
+                    return build(was, now, decimals, &format!(" {}", BYTE_UNITS[index]));
+                }
+            }
+            unreachable!("index 0 always returns")
+        }
+        _ => {
+            let suffix = if unit == Unit::Percent { "%" } else { "" };
+            for decimals in 1..=MAX_PERCENT_DECIMALS {
+                let (was, now) = (scale(earlier, 1.0, decimals), scale(later, 1.0, decimals));
+                if was != now || decimals == MAX_PERCENT_DECIMALS || earlier == later {
+                    return build(was, now, decimals, suffix);
+                }
+            }
+            unreachable!("the last precision always returns")
+        }
+    }
+}
+
+/// The difference's words after its number: `percentage points of one
+/// CPU`, `resident`.
+fn difference_words(figure: Figure<'_>) -> String {
     match figure.unit {
-        Unit::Percent => format!("{sign}{size:.1} percentage points {}", figure.noun),
-        unit => format!("{sign}{} {}", format_value(unit, size), figure.noun),
+        Unit::Percent => format!("percentage points {}", figure.noun),
+        _ => figure.noun.to_string(),
     }
 }
 
@@ -159,16 +238,19 @@ fn figure_cell(
     let (was, now) = (stated(figure.series, earlier), stated(figure.series, later));
     match (was, now) {
         (Stated::Sample(was_at, was_value), Stated::Sample(now_at, now_value)) => {
-            let difference = now_value - was_value;
+            // The printed operands subtract exactly to the printed
+            // difference, and a change is one that prints.
+            let printed = formula(figure.unit, was_value, now_value);
+            let difference = printed.difference.trim_end_matches('%');
             (
-                Some(difference != 0.0),
+                Some(printed.changed),
                 false,
                 format!(
-                    "{} = {} ({}) - {} ({}), taken {} apart",
-                    difference_text(figure, difference),
-                    format_value(figure.unit, now_value),
+                    "{difference} {} = {} ({}) - {} ({}), taken {} apart",
+                    difference_words(figure),
+                    printed.later,
                     clock(history, now_at, false),
-                    format_value(figure.unit, was_value),
+                    printed.earlier,
                     clock(history, was_at, false),
                     span(now_at.saturating_sub(was_at)),
                 ),
@@ -363,6 +445,21 @@ pub fn compared(
             Vec::new(),
         );
     };
+    let aged = |time: u64| {
+        (
+            format!(
+                "Compare: the time {} is older than the {} window, so its samples were evicted · Clear comparison, or Compare from this time to start again",
+                clock(history, time, true),
+                window_text(history.window_ms())
+            ),
+            Vec::new(),
+        )
+    };
+    // A kept time that aged out says so, whether or not another time is
+    // chosen (PX-092 verification W3).
+    if baseline < cutoff {
+        return aged(baseline);
+    }
     let Some(at) = at.filter(|at| *at != baseline) else {
         return (
             format!(
@@ -374,14 +471,7 @@ pub fn compared(
     };
     let (earlier, later) = (baseline.min(at), baseline.max(at));
     if earlier < cutoff {
-        return (
-            format!(
-                "Compare: the time {} is older than the {} window, so its samples were evicted · Clear comparison, or Compare from this time to start again",
-                clock(history, earlier, true),
-                window_text(history.window_ms())
-            ),
-            Vec::new(),
-        );
+        return aged(earlier);
     }
     (
         format!(
@@ -638,7 +728,7 @@ mod tests {
         // A known zero difference is a stated zero with its operands.
         assert_eq!(
             other[4],
-            "0 B resident = 4.0 KiB (08:00:06.000 UTC) - 4.0 KiB (08:00:00.000 UTC), taken 6.000 s apart"
+            "0.0 KiB resident = 4.0 KiB (08:00:06.000 UTC) - 4.0 KiB (08:00:00.000 UTC), taken 6.000 s apart"
         );
         assert_eq!(other[5], "read at both times");
         let host = &rows[4];
@@ -837,6 +927,218 @@ mod tests {
                 .1
                 .len(),
             5
+        );
+        // A kept time that is also the chosen time and has aged out says it
+        // aged out, not "choose another" (verification W3).
+        let (status, rows) = compared(&f.history, Some(1000), Some(1000), 901_001);
+        assert_eq!(status, aged);
+        assert!(rows.is_empty());
+        let (status, _) = compared(&f.history, None, Some(1000), 901_001);
+        assert_eq!(status, aged);
+        // At the edge it is still the kept time awaiting another.
+        assert!(compared(&f.history, Some(1000), Some(1000), 901_000)
+            .0
+            .starts_with("Comparing from 2027-01-15 08:00:01.000 UTC: "));
+    }
+
+    /// `"+12.3 KiB"`, `"12.30%"`, `"-4 B"` as a count of `10^-decimals`
+    /// units, its decimals and its unit.
+    fn parse(text: &str) -> (i128, u32, String) {
+        let (number, unit) = match text.split_once(' ') {
+            Some((number, unit)) => (number, unit.to_string()),
+            None => (text.strip_suffix('%').expect("a percentage"), "%".into()),
+        };
+        let number = number.strip_prefix('+').unwrap_or(number);
+        let decimals = number.split_once('.').map_or(0, |(_, f)| f.len() as u32);
+        let digits = number.replace('.', "");
+        (digits.parse().expect("a number"), decimals, unit)
+    }
+
+    fn unit_bytes(unit: &str) -> f64 {
+        let index = BYTE_UNITS.iter().position(|u| *u == unit).expect(unit);
+        1024f64.powi(index as i32)
+    }
+
+    /// Every printed formula is checkable arithmetic (verification W1): its
+    /// three numbers share one unit and precision, the printed operands
+    /// subtract exactly to the printed difference, the printed difference is
+    /// within one unit of the last printed place of the true one, a change
+    /// is a printed non-zero difference, and a real difference of a whole
+    /// byte or of 10^-6 percentage points is always resolved.
+    #[test]
+    fn every_formula_is_self_consistent_arithmetic() {
+        let mut seed: u64 = 0x5eed_0092;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 11
+        };
+        let mut pairs: Vec<(Unit, f64, f64)> = Vec::new();
+        // Bytes at and around every unit boundary, and the verifier's case.
+        for power in 0..6 {
+            let edge = 1u64 << (10 * power);
+            for (a, b) in [
+                (edge - 1, edge),
+                (edge, edge + 1),
+                (edge.saturating_sub(1), edge.saturating_sub(1)),
+                (edge * 1023, edge * 1024),
+                (0, edge),
+            ] {
+                pairs.push((Unit::Bytes, a as f64, b as f64));
+                pairs.push((Unit::Bytes, b as f64, a as f64));
+            }
+        }
+        pairs.push((Unit::Bytes, 12.1 * 1048576.0, 12.3 * 1048576.0));
+        pairs.push((Unit::Bytes, 12_681_216.0, 12_812_288.0));
+        pairs.push((
+            Unit::Bytes,
+            ((1u64 << 53) - 2) as f64,
+            ((1u64 << 53) - 1) as f64,
+        ));
+        // Percentages: whole tenths, and differences below a tenth down to
+        // below the finest printed place.
+        pairs.push((Unit::Percent, 0.3, 0.3004));
+        pairs.push((Unit::Percent, 0.3, 0.30000001));
+        pairs.push((Unit::Percent, 99.95, 100.05));
+        pairs.push((Unit::Percent, 6399.999999, 6400.0));
+        for _ in 0..4000 {
+            let magnitude = 1u64 << (next() % 51);
+            let a = next() % magnitude;
+            let b = match next() % 3 {
+                0 => next() % magnitude,
+                1 => a + next() % 4096,
+                _ => a.saturating_sub(next() % 2),
+            };
+            pairs.push((Unit::Bytes, a as f64, b as f64));
+            let a = (next() % 64_000) as f64 / 10.0;
+            let b = match next() % 3 {
+                0 => (next() % 64_000) as f64 / 10.0,
+                1 => a + (next() % 1000) as f64 / 1e6,
+                _ => a,
+            };
+            pairs.push((Unit::Percent, a, b));
+        }
+        for (unit, earlier, later) in pairs {
+            let printed = formula(unit, earlier, later);
+            let (difference, dd, du) = parse(&printed.difference);
+            let (now, ld, lu) = parse(&printed.later);
+            let (was, ed, eu) = parse(&printed.earlier);
+            let context = format!("{unit:?} {earlier} -> {later}: {printed:?}");
+            assert!(dd == ld && ld == ed && du == lu && lu == eu, "{context}");
+            assert_eq!(now - was, difference, "{context}");
+            assert_eq!(printed.changed, difference != 0, "{context}");
+            let size = if unit == Unit::Bytes {
+                unit_bytes(&du)
+            } else {
+                1.0
+            };
+            let place = size / 10f64.powi(dd as i32);
+            let shown = difference as f64 * place;
+            assert!(
+                (shown - (later - earlier)).abs() <= place * 1.000_001,
+                "{context}"
+            );
+            if unit == Unit::Bytes && earlier != later {
+                assert!(printed.changed, "a whole byte resolves: {context}");
+            }
+            if unit == Unit::Percent && (later - earlier).abs() >= 1.5e-6 {
+                assert!(printed.changed, "10^-6 points resolve: {context}");
+            }
+            if earlier == later {
+                assert!(!printed.changed && !printed.difference.starts_with('-'));
+            }
+        }
+        // The verifier's live case reads as arithmetic now.
+        let live = formula(Unit::Bytes, 12_681_216.0, 12_890_112.0);
+        assert_eq!(
+            (
+                live.difference.as_str(),
+                live.later.as_str(),
+                live.earlier.as_str()
+            ),
+            ("+0.2 MiB", "12.3 MiB", "12.1 MiB")
+        );
+        // A difference below the larger unit's tenth steps down a unit.
+        let step = formula(Unit::Bytes, 12_582_912.0, 12_587_008.0);
+        assert_eq!(
+            (
+                step.difference.as_str(),
+                step.later.as_str(),
+                step.earlier.as_str()
+            ),
+            ("+4.0 KiB", "12292.0 KiB", "12288.0 KiB")
+        );
+        let small = formula(Unit::Percent, 0.3, 0.3004);
+        assert_eq!(
+            (
+                small.difference.as_str(),
+                small.later.as_str(),
+                small.earlier.as_str()
+            ),
+            ("+0.0004%", "0.3004%", "0.3000%")
+        );
+    }
+
+    /// A difference too small to print is no change: nothing is called
+    /// `changed` with a printed zero (verification W1).
+    #[test]
+    fn a_difference_too_small_to_print_is_unchanged() {
+        let mut history = history(900);
+        let pid = key(800, 1);
+        let second = Duration::from_secs(1);
+        history.record(at(0), second, HOST, &[read(&pid, 0.3, 4096.0)]);
+        history.record(at(1), second, HOST, &[read(&pid, 0.300_000_01, 4096.0)]);
+        history.record(at(2), second, HOST, &[read(&pid, 0.3004, 4096.0)]);
+        let rows = super::rows(&history, 0, 1000);
+        assert_eq!(rows[0][0], "unchanged", "{rows:?}");
+        let rows = super::rows(&history, 0, 2000);
+        assert_eq!(rows[0][0], "changed");
+        assert_eq!(
+            rows[0][3],
+            "+0.0004 percentage points of one CPU = 0.3004% (08:00:02.000 UTC) - 0.3000% (08:00:00.000 UTC), taken 2.000 s apart"
+        );
+    }
+
+    /// The widest formulas fit a cell uncut: the longest nouns, the finest
+    /// precision, the largest exact byte counts, the longest span.
+    #[test]
+    fn the_widest_formula_fits_a_cell_uncut() {
+        let mut history = history(900);
+        let pid = key(900, 1);
+        let host = |cpu: f64, bytes: u64| [Reading::Sample(cpu), Reading::Sample(bytes as f64)];
+        let big = (1u64 << 53) - 1;
+        history.record(
+            at(0),
+            Duration::from_secs(1),
+            host(6399.999999, big - 1),
+            &[read(&pid, 6399.999999, (big - 1) as f64)],
+        );
+        history.record(
+            at(900),
+            Duration::from_secs(1),
+            host(6400.0, big),
+            &[read(&pid, 6400.0, big as f64)],
+        );
+        let rows = super::rows(&history, 0, 900_000);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            for cell in &row[3..5] {
+                assert!(cell.contains(" = "), "{row:?}");
+                assert!(
+                    cell.len() <= crate::history_view::MAX_CELL_BYTES,
+                    "{} bytes: {cell}",
+                    cell.len()
+                );
+            }
+        }
+        assert_eq!(
+            rows[1][3],
+            "+0.000001 percentage points of all CPUs busy = 6400.000000% (08:15:00.000 UTC) - 6399.999999% (08:00:00.000 UTC), taken 900.000 s apart"
+        );
+        assert_eq!(
+            rows[1][4],
+            "+1 B used = 9007199254740991 B (08:15:00.000 UTC) - 9007199254740990 B (08:00:00.000 UTC), taken 900.000 s apart"
         );
     }
 }

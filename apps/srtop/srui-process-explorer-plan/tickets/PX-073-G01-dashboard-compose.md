@@ -61,3 +61,7 @@ Read [BASELINE.md](../BASELINE.md) and [SOURCES.md](../SOURCES.md). External ref
 
 - **PX071-F1 — steady-state traffic bound ([aizlabs/srui#128](https://github.com/aizlabs/srui/issues/128)).** PX-071 measured that, with every panel expanded and 8 devices and 8 interfaces showing series, the series appends and evictions plus the mandatory fallback rows alone come to about 4,446 B/s. That is above the 4 KiB/s steady-state bound in `docs/process-explorer/design/dashboard.md` section 7, which PX-073-G02 uses as a pass/fail threshold. The arithmetic is in `docs/process-explorer/design/metrics-profile.md` section 7.3.
 - Under the user's decision of 2026-11-28 (option (a): a recorded follow-up), this ticket owns the fix. Recompute the figure from the real encoding and amend dashboard.md section 7's bound (likely to 8 KiB/s), with the reason, before PX-073-G02 measures.
+
+### Scope split (2026-12-12)
+
+With the user's approval, the panel show/hide/move/restore controls, the per-device series control, saved-view persistence (the settings format bump) and the focus shortcuts moved to PX-073-G03, and accessibility grouping of labelled containers to PX-073-G04; PX-073-G02 depends on both. The dashboard is installed with srtop's opt-in `--dashboard` (accepted by the user). See `docs/process-explorer/completions/PX-073-G01.md`.

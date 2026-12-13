@@ -24,6 +24,7 @@
 pub mod actions;
 pub mod catalogue;
 pub mod command;
+pub mod dashboard;
 pub mod devtable;
 pub mod diskio;
 pub mod disks;
@@ -667,6 +668,38 @@ pub fn install_meter_handlers(session: &Session, view: &refresh::SharedView) {
     session.on(METERS_RESTORE, ACTIVATE, handler(RestoreDefaults));
 }
 
+/// Installs the host dashboard and its drill-down (PX-073-G01) and the
+/// panels' presentation buttons' `ACTIVATE` handlers.
+///
+/// Registers the metrics profile and its commit validator before writing any
+/// profile content, so call it before the socket is served (§15,
+/// PX-072-G01), after the process history is turned on (if it is) and before
+/// the saved views and action controls, which it places in the process pane.
+/// A click names only its panel, fixed here; nothing the client sent is
+/// read, and no row, selection, filter or process is touched.
+pub fn install_dashboard(
+    session: &Session,
+    view: &refresh::SharedView,
+) -> Result<(), SessionError> {
+    use dashboard::{
+        Panel, PANEL_TOGGLE_CPU, PANEL_TOGGLE_DISK, PANEL_TOGGLE_MEMORY, PANEL_TOGGLE_NETWORK,
+    };
+    refresh::lock_view(view).install_dashboard(session)?;
+    let handler = |panel: Panel| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, _: &srui_protocol::Event| {
+            if let Err(error) = refresh::lock_view(&view).toggle_panel(session, panel) {
+                eprintln!("srtop: panel presentation not published: {error}");
+            }
+        }
+    };
+    session.on(PANEL_TOGGLE_CPU, ACTIVATE, handler(Panel::Cpu));
+    session.on(PANEL_TOGGLE_MEMORY, ACTIVATE, handler(Panel::Memory));
+    session.on(PANEL_TOGGLE_DISK, ACTIVATE, handler(Panel::Disk));
+    session.on(PANEL_TOGGLE_NETWORK, ACTIVATE, handler(Panel::Network));
+    Ok(())
+}
+
 /// One click on a meter layout button.
 fn meter_clicked(
     view: &std::sync::Mutex<refresh::ProcessView>,
@@ -915,7 +948,8 @@ pub fn install_actions(
     // its node in that range, which no other run of srtop uses.
     let (slots, base) = {
         let mut gate = actions::lock_actions(gate);
-        gate.create_controls(session, COLUMN)?;
+        // Under the process pane once the dashboard is installed (PX-073-G01).
+        gate.create_controls(session, dashboard::process_parent(session))?;
         (gate.panel_slots(), gate.panel_base())
     };
     let (prepare_gate, prepare_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
@@ -955,7 +989,8 @@ pub fn install_saved_views(
 ) -> Result<(), SessionError> {
     {
         let mut views = saved_views::lock_saved_views(saved);
-        views.create_controls(session, COLUMN)?;
+        // Under the process pane once the dashboard is installed (PX-073-G01).
+        views.create_controls(session, dashboard::process_parent(session))?;
         views.apply_active(session, &mut refresh::lock_view(view))?;
     }
     let slot = |index: usize| {

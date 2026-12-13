@@ -33,16 +33,24 @@
 //! host summary, keeping at most SECONDS (1 to 900) of samples in memory. It
 //! is a new recording on every start: nothing is written or restored.
 //! Without the option nothing is recorded and the inspector says so.
+//!
+//! `--dashboard` (PX-073-G01, only with a process source) installs the host
+//! dashboard: a stacked split of the host panels (CPU, memory and swap, disk,
+//! network, each with a metrics-profile history graph) above the process
+//! table, and, with `--process-history`, the drill-down graph under the
+//! inspector. It is opt-in, so the R1 package and its idle-wire evidence are
+//! unchanged (dashboard.md section 1); PX-073-G02 gates its release.
 use srui_process_explorer::{
     actions::{
         ActionGate, ActionMode, DryRunExecutor, ProcessActions, DEFAULT_PROTECTED_PIDS,
         MAX_CONFIGURED_PROTECTED_PIDS,
     },
     history::{HistoryConfig, HISTORY_OPTION},
-    initialize, install_actions, install_column_handlers, install_filter_handlers,
-    install_follow_handlers, install_inspector, install_meter_handlers, install_owner_handlers,
-    install_sampling_handlers, install_saved_views, install_search_handlers, install_sort_handlers,
-    install_tag_handlers, install_thread_handlers, install_view_handlers,
+    initialize, install_actions, install_column_handlers, install_dashboard,
+    install_filter_handlers, install_follow_handlers, install_inspector, install_meter_handlers,
+    install_owner_handlers, install_sampling_handlers, install_saved_views,
+    install_search_handlers, install_sort_handlers, install_tag_handlers, install_thread_handlers,
+    install_view_handlers,
     procfs::ProcFsSource,
     refresh::{poll, ProcessView, DEFAULT_REFRESH_INTERVAL},
     sampling::parse_interval,
@@ -117,6 +125,9 @@ struct Features<'a> {
     settings: Option<&'a std::path::Path>,
     actions: Option<&'a Actions>,
     history: Option<HistoryConfig>,
+    /// The host dashboard (PX-073-G01), opt-in so the R1 package is
+    /// unchanged.
+    dashboard: bool,
 }
 
 /// Publishes the first snapshot and starts the refresh loop for one source.
@@ -135,6 +146,7 @@ where
         settings,
         actions,
         history,
+        dashboard,
     } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
@@ -148,6 +160,13 @@ where
     // (PX-009). The handlers are installed here, before the socket is served,
     // so a ready instance always answers a click.
     let view = Arc::new(Mutex::new(view));
+    // The host dashboard (PX-073-G01), with `--dashboard`: the metrics
+    // profile and its commit validator are registered before any profile
+    // content and before the socket is served, and the saved views and
+    // action controls below are created in its process pane.
+    if dashboard {
+        install_dashboard(session, &view)?;
+    }
     install_sort_handlers(session, &view);
     install_filter_handlers(session, &view);
     install_column_handlers(session, &view);
@@ -215,7 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              | --fake-sequence \
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
-             [--settings-path PATH | --no-settings] [--process-history SECONDS] \
+             [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
     }
@@ -227,6 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut actions = None;
     let mut settings = SettingsChoice::Default;
     let mut history = None;
+    let mut dashboard = false;
     let mut protected: Vec<u32> = Vec::new();
     let mut args = args.peekable();
     while let Some(value) = args.next() {
@@ -290,6 +310,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--no-settings") if settings == SettingsChoice::Default => {
                 settings = SettingsChoice::Disabled;
             }
+            Some("--dashboard") if !dashboard => dashboard = true,
             Some(HISTORY_OPTION) if history.is_none() => {
                 // A window past 15 minutes is refused, never clamped
                 // (PX-090).
@@ -346,6 +367,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if history.is_some() && collection == Collection::None {
         return Err("--process-history needs a process source".into());
     }
+    if dashboard && collection == Collection::None {
+        return Err("--dashboard needs a process source".into());
+    }
     // Only the live source uses this user's own settings file by default; a
     // fixture keeps none unless a path is named (PX-069).
     let settings: Option<PathBuf> = match settings {
@@ -371,6 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings,
         actions,
         history,
+        dashboard,
     };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;

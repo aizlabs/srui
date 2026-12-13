@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-073-G02 — Release gate for the measured native dashboard
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G01, PX-095, PX-010-G01, PX-026-G01
+**Dependencies:** PX-073-G01, PX-073-G03, PX-073-G04, PX-095, PX-010-G01, PX-026-G01
 **Read:** D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090; sources BT1
 
 ### Standing execution contract
@@ -39,6 +39,8 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 Package a later dashboard release using the existing install/update path. Demonstrate the four core panels, searchable process table, sampled-history inspector, configurable panels, and isolated host windows. Show host/account/incarnation and freshness.
 Run PX-070-G01 evaluation tasks against the pinned btop version with matched fields, sampling, hardware, workload, and transport. Record collection overhead, memory/queue caps, payload versus transport bytes, local input/remote-result latency, and task-completion evidence. State specific observations rather than blanket superiority.
 Exercise 0/100/300/600 ms RTT, constrained bandwidth, disconnect/resume, server replacement, and two-host isolation. Recheck keyboard/VoiceOver, compact windows, numeric fallback, and clean installation. Document optional GPU/per-CPU availability separately.
+Decide whether srtop's dashboard becomes its default presentation: since PX-073-G01 it is installed only with the opt-in `--dashboard` option (user decision 2026-12-12), so the R1 package is unchanged. Until this ticket decides, the dashboard release's installation and launcher pass `--dashboard` to srtop explicitly, and the R1 package does not.
+Check the dashboard's split panes at compact and wide windows: since PX-073-G01 a pane's width does not follow its slot, so content wider than a pane is clipped at its right edge and cannot be scrolled sideways (the generic `SplitRendering.swift` limitation). If an evaluation task depends on that content, record a generic renderer prerequisite rather than a dashboard workaround.
 
 ### Out of scope
 

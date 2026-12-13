@@ -827,6 +827,38 @@ fn a_failed_scan_at_the_snapshot_ceiling_deletes_no_row_however_long_its_status(
 /// The row count tracks how wide a row is. PX-005 added the resident cell and
 /// PX-006 the CPU cell, so the largest collection that still fits one frame is
 /// smaller than it was — which is the ceiling working, not a regression.
+/// PX-073-G01: the host dashboard's reserves (`DASHBOARD_RESERVE_BYTES` and
+/// `HISTORY_RESERVE_BYTES`, 1,600 KiB) come out of the row ceiling only once
+/// the dashboard is installed (`--dashboard`). The same widest rows that fit
+/// whole without it are cut to the lower ceiling at the next sample after it
+/// is installed, the status says how many were left out, and a fresh client's
+/// snapshot still fits one frame with the dashboard in it.
+#[test]
+fn the_dashboard_reserves_lower_the_ceiling_only_once_installed() {
+    let session = Session::mint();
+    let rows = 25_000;
+    let mut source = Widest { rows, first_pid: 1 };
+    let (mut view, _) = start_from_source(&session, &mut source).unwrap();
+    assert_eq!(
+        published(&session).len(),
+        rows as usize,
+        "no dashboard, no lower ceiling"
+    );
+    view.install_dashboard(&session).unwrap();
+    let outcome = view.refresh(&session, &mut source).unwrap();
+    let kept = published(&session).len();
+    println!("PX-073-G01 widest-row ceiling with the dashboard: {kept} rows");
+    assert_eq!(kept, 22_659);
+    assert_eq!(outcome.truncated, rows as usize - kept);
+    assert!(
+        status_text(&session).contains(&format!("{} ", rows as usize - kept)),
+        "{}",
+        status_text(&session)
+    );
+    let frame = snapshot_frame_bytes(&session);
+    assert!(frame <= DEFAULT_MAX_FRAME_SIZE, "{frame}");
+}
+
 #[test]
 fn a_collection_just_inside_the_snapshot_frame_is_published_whole() {
     let session = Session::mint();

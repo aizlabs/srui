@@ -1633,6 +1633,17 @@ const METER_BUTTON_CONSTANTS: &[&str] = &[
     "METERS_RESTORE",
 ];
 
+/// The dashboard panels' presentation buttons (PX-073-G01), whose `ACTIVATE`
+/// handlers switch a panel between compact and expanded: a body's visibility,
+/// a button's label and the panel's metrics-profile series. Like the meter
+/// layout buttons', they touch no row and no process.
+const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
+    "PANEL_TOGGLE_CPU",
+    "PANEL_TOGGLE_MEMORY",
+    "PANEL_TOGGLE_DISK",
+    "PANEL_TOGGLE_NETWORK",
+];
+
 /// The text inputs whose `TEXT_EDIT` handlers are allowed: the filter input
 /// (PX-010), the search and PID fields (PX-011), and the user and PID-set
 /// fields (PX-012), and the sampling interval field (PX-015), and the saved
@@ -1687,6 +1698,7 @@ fn is_sort_button_activation(tokens: &[Tok]) -> bool {
             || ACTION_BUTTON_CONSTANTS.contains(&name)
             || SAVED_VIEW_BUTTON_CONSTANTS.contains(&name)
             || METER_BUTTON_CONSTANTS.contains(&name)
+            || DASHBOARD_BUTTON_CONSTANTS.contains(&name)
     ) && event.as_deref() == Some("ACTIVATE")
 }
 

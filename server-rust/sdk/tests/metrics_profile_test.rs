@@ -954,6 +954,112 @@ fn writer_reproduces_fixture_04_gaps_and_server_detected_staleness() {
     h.assert_converged("fixture 04");
 }
 
+/// A series that keeps warming up (a counter that resets at every read) records one
+/// `warming_up` gap and suppresses the rest (T4). The held items then say nothing of the later
+/// baselines, so `mark_stale_if_due` reads the first one as the last success and marks a live
+/// series stale; `mark_stale_if_due_after` counts from the writer's own last successful read
+/// (PX-073-G01).
+#[test]
+fn a_suppressed_repeated_baseline_counts_as_a_success_for_staleness() {
+    let mut h = Harness::new();
+    let (graph, rx) = network_graph(&mut h);
+    let mut last_success = None;
+    for offset in [0, 1000, 2000, 3000, 4000] {
+        h.txn(|m| m.record(&graph, rx, offset, Reading::Gap(GapReason::WarmingUp)))
+            .unwrap();
+        last_success = Some(offset);
+    }
+    assert_eq!(
+        h.samples(&graph, 0),
+        [(0, Value::UnsignedInt(GapReason::WarmingUp.code()))],
+        "one item: the repeats were suppressed"
+    );
+    assert!(
+        !h.txn(|m| m.mark_stale_if_due_after(&graph, rx, 4000, last_success))
+            .unwrap(),
+        "the baseline read at 4000 is a success: not stale"
+    );
+    assert!(
+        !h.txn(|m| m.mark_stale_if_due_after(&graph, rx, 6999, last_success))
+            .unwrap(),
+        "due only three intervals after the last baseline"
+    );
+    assert!(h
+        .txn(|m| m.mark_stale_if_due_after(&graph, rx, 7000, last_success))
+        .unwrap());
+    assert_eq!(
+        h.samples(&graph, 0).last(),
+        Some(&(7000, Value::UnsignedInt(GapReason::Stale.code())))
+    );
+    // Without the writer's offset the held items are all there is: the same series reads as
+    // stale at 3000, while it was still warming up (the limitation the new method closes).
+    let mut fresh = Harness::new();
+    let (graph, rx) = network_graph(&mut fresh);
+    for offset in [0, 1000, 2000, 3000] {
+        fresh
+            .txn(|m| m.record(&graph, rx, offset, Reading::Gap(GapReason::WarmingUp)))
+            .unwrap();
+    }
+    assert!(fresh
+        .txn(|m| m.mark_stale_if_due(&graph, rx, 3001))
+        .unwrap());
+    // An older writer offset never moves the deadline before the held success.
+    let mut older = Harness::new();
+    let (graph, rx) = network_graph(&mut older);
+    older
+        .txn(|m| m.record(&graph, rx, 5000, Reading::Sample(1.0)))
+        .unwrap();
+    assert!(!older
+        .txn(|m| m.mark_stale_if_due_after(&graph, rx, 7999, Some(0)))
+        .unwrap());
+    h.assert_converged("suppressed baselines");
+}
+
+/// Codex review of PR #139: after a pause longer than the window and failed reads, the window
+/// holds nothing but a failure. The writer's supplied last success then sets the deadline; the
+/// failure's offset never stands in for a success. Without a supplied success the oldest held
+/// item still does.
+#[test]
+fn a_supplied_success_outranks_a_held_failure_after_eviction() {
+    let mut h = Harness::new();
+    let (graph, rx) = network_graph(&mut h);
+    h.txn(|m| m.record(&graph, rx, 1000, Reading::Sample(1.0)))
+        .unwrap();
+    h.txn(|m| m.record(&graph, rx, 2000, Reading::Gap(GapReason::Paused)))
+        .unwrap();
+    // Resumed into a collector error past the 15-minute window: both earlier items are evicted.
+    let resumed = 1_000_000;
+    h.txn(|m| m.record(&graph, rx, resumed, Reading::Gap(GapReason::CollectorError)))
+        .unwrap();
+    assert_eq!(
+        h.samples(&graph, 0),
+        [(
+            resumed,
+            Value::UnsignedInt(GapReason::CollectorError.code())
+        )]
+    );
+    // The writer's deadline: 1000 + 3 × 1000, so due right after the failure.
+    assert!(h
+        .txn(|m| m.mark_stale_if_due_after(&graph, rx, resumed + 1, Some(1000)))
+        .unwrap());
+    assert_eq!(
+        h.samples(&graph, 0).last(),
+        Some(&(resumed + 1, Value::UnsignedInt(GapReason::Stale.code())))
+    );
+    // Without a supplied success, the held failure is all there is: due three intervals on.
+    let mut bare = Harness::new();
+    let (graph, rx) = network_graph(&mut bare);
+    bare.txn(|m| m.record(&graph, rx, resumed, Reading::Gap(GapReason::CollectorError)))
+        .unwrap();
+    assert!(!bare
+        .txn(|m| m.mark_stale_if_due(&graph, rx, resumed + 2999))
+        .unwrap());
+    assert!(bare
+        .txn(|m| m.mark_stale_if_due(&graph, rx, resumed + 3000))
+        .unwrap());
+    h.assert_converged("a supplied success after eviction");
+}
+
 #[test]
 fn repeated_sample_suppression_is_of_non_reads_not_of_equal_values() {
     let mut h = Harness::new();

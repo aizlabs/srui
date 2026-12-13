@@ -2005,17 +2005,63 @@
       ]
     },
     {
+      "id": "PX-073-G03",
+      "key": "dashboard-config",
+      "title": "Configure the dashboard panels and device series, and save the layout",
+      "depends_on": [
+        "PX-073-G01",
+        "PX-069"
+      ],
+      "gate": "none",
+      "build": "Continue PX-073-G01's composition with the user-facing configuration dashboard.md §4 specifies. Add, beside PX-073-G01's Compact/Expanded buttons, each panel's Show/Hide, Move earlier and Move later, and Restore default panels: standard Buttons with ACTIVATE only, a control that would change nothing disabled and refused by event validation (the PX-070 rule), a change one transaction of MOVE_NODEs and visibility/label properties into PX-073-G01's two panel groups and a collapsed container, never a node created or deleted after the shell. Add the per-device control: Show series/Hide series for the device or interface selected in an expanded panel's table, through PX-073-G01's `ProcessView::show_device_series`/`hide_device_series`, refused past `MAX_EXPANDED_DEVICES` with the refusal worded.\nSave visibility, order, presentation and device expansion in saved views (PX-069) through a settings format version bump (3 to 4) with migration from version 3: a version-3 file opens as the default layout, a device is saved by its series key and restored only when the same device instance is listed again; window size, divider position, colours and theme are never stored or sent.\nAdd focus shortcuts for each expanded device table in PX-016-G01's grammar (`primary+` required for printable keys) and assert the key-view order dashboard.md §4 states (filter, search, process table, inspector controls, action controls, then each panel's controls in panel order and each expanded device table); list the keys in the completion note.",
+      "verify": "Fake sources: every control at and past its bound (first, last, hidden, the ninth device), refused forged clicks, one transaction per change with no node created or deleted, selection/filter/viewport and every series kept across every layout change. A version-3 settings file migrates; a version-4 file round-trips; a device that is gone is not restored. Native: the controls, the device series and the shortcuts on a real window, keyboard-only and with VoiceOver's accessibility API, and the steady-state traffic of the fully expanded layout reached through the controls stays within dashboard.md §7.",
+      "out": "No new panel, collector, graph kind or protocol/registry change; no geometry, divider position, colour or theme stored or sent; no change to PX-073-G01's series, staleness or drill-down rules.",
+      "phase": "G",
+      "size": "M",
+      "status": "planned",
+      "refs": "D1 §§6–8, 12, 18, 22, 25–26, 31–32; PX-070–PX-073, PX-090",
+      "sources": "BT1",
+      "file": "tickets/PX-073-G03-dashboard-config.md",
+      "deps": [
+        "dashboard-compose",
+        "screens"
+      ]
+    },
+    {
+      "id": "PX-073-G04",
+      "key": "a11y-groups",
+      "title": "Expose labelled Row and Column containers as native accessibility groups",
+      "depends_on": [
+        "PX-070-G01"
+      ],
+      "gate": "none",
+      "build": "Generic renderer prerequisite found by PX-073-G01 (dashboard.md §5, §10): on a real window a labelled Row or Column is not an accessibility element (`ControlFactory.apply(property:value:to:store:)` sets `label` on the NSStackView, whose `isAccessibilityElement` stays false and whose role is `AXUnknown`), so a dashboard panel's heading and figures are not grouped for VoiceOver. Make a Row or Column that carries a non-empty `label` an accessibility element of role group (`AXGroup`) with that label (and `accessible_description` as its help), containing its children; an unlabelled Row or Column stays ignored, as today, so no existing layout gains a group. Keep `SemanticModel` free of AppKit.",
+      "verify": "RendererAppKit tests: a labelled Row and Column are AXGroup elements with their label and children, an unlabelled one is not an element, a label set to empty or cleared removes the group, and focus order is unchanged. On a real window, srtop's four panel columns are groups named `CPU panel`, `Memory and swap panel`, `Disk panel` and `Network panel`. Existing accessibility and widget-semantics conformance tests still pass.",
+      "out": "No protocol, registry or SDK change, no new role or property, no srtop change, and no change to any other node type's accessibility.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§7.4, 22.4, 22.8; PX-070-G01 §5, §10",
+      "sources": "BT1",
+      "file": "tickets/PX-073-G04-a11y-groups.md",
+      "deps": [
+        "dashboard-design"
+      ]
+    },
+    {
       "id": "PX-073-G02",
       "key": "dashboard-gate",
       "title": "Release gate for the measured native dashboard",
       "depends_on": [
         "PX-073-G01",
+        "PX-073-G03",
+        "PX-073-G04",
         "PX-095",
         "PX-010-G01",
         "PX-026-G01"
       ],
       "gate": "R-Dashboard",
-      "build": "Package a later dashboard release using the existing install/update path. Demonstrate the four core panels, searchable process table, sampled-history inspector, configurable panels, and isolated host windows. Show host/account/incarnation and freshness.\nRun PX-070-G01 evaluation tasks against the pinned btop version with matched fields, sampling, hardware, workload, and transport. Record collection overhead, memory/queue caps, payload versus transport bytes, local input/remote-result latency, and task-completion evidence. State specific observations rather than blanket superiority.\nExercise 0/100/300/600 ms RTT, constrained bandwidth, disconnect/resume, server replacement, and two-host isolation. Recheck keyboard/VoiceOver, compact windows, numeric fallback, and clean installation. Document optional GPU/per-CPU availability separately.",
+      "build": "Package a later dashboard release using the existing install/update path. Demonstrate the four core panels, searchable process table, sampled-history inspector, configurable panels, and isolated host windows. Show host/account/incarnation and freshness.\nRun PX-070-G01 evaluation tasks against the pinned btop version with matched fields, sampling, hardware, workload, and transport. Record collection overhead, memory/queue caps, payload versus transport bytes, local input/remote-result latency, and task-completion evidence. State specific observations rather than blanket superiority.\nExercise 0/100/300/600 ms RTT, constrained bandwidth, disconnect/resume, server replacement, and two-host isolation. Recheck keyboard/VoiceOver, compact windows, numeric fallback, and clean installation. Document optional GPU/per-CPU availability separately.\nDecide whether srtop's dashboard becomes its default presentation: since PX-073-G01 it is installed only with the opt-in `--dashboard` option (user decision 2026-12-12), so the R1 package is unchanged. Until this ticket decides, the dashboard release's installation and launcher pass `--dashboard` to srtop explicitly, and the R1 package does not.\nCheck the dashboard's split panes at compact and wide windows: since PX-073-G01 a pane's width does not follow its slot, so content wider than a pane is clipped at its right edge and cannot be scrolled sideways (the generic `SplitRendering.swift` limitation). If an evaluation task depends on that content, record a generic renderer prerequisite rather than a dashboard workaround.",
       "verify": "Publish reproducible measurements/native evidence for the support envelope. Graph/table updates stay bounded and identity-correct; stale/historical data cannot authorize actions; host sessions do not leak selection/history/intent. Required core/native evidence must pass. Optional panels are verified or explicitly unavailable. Passing does not certify full htop or btop parity.",
       "out": "No full btop parity, unqualified better-than claims, fleet administration, or dashboard requirement for R1.",
       "phase": "G",
@@ -2026,6 +2072,8 @@
       "file": "tickets/PX-073-G02-dashboard-gate.md",
       "deps": [
         "dashboard-compose",
+        "dashboard-config",
+        "a11y-groups",
         "multihost",
         "early-scale",
         "r1-package"
@@ -3623,6 +3671,8 @@
     "PX-056",
     "PX-090",
     "PX-073-G01",
+    "PX-073-G03",
+    "PX-073-G04",
     "PX-073-G02",
     "PX-091",
     "PX-092",

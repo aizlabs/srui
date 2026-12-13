@@ -269,6 +269,11 @@ impl Recording {
         u64::try_from(now.saturating_sub(self.started_mono).as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// The monotonic instant of offset 0.
+    pub fn started_mono(&self) -> Duration {
+        self.started_mono
+    }
+
     /// The wall-clock time an offset stands for (display only).
     pub fn time_at(&self, offset_ms: u64) -> SystemTime {
         self.started_at
@@ -405,6 +410,13 @@ impl Series {
 
     pub fn first(&self) -> Option<(u64, Reading)> {
         self.items.front().copied()
+    }
+
+    /// The offset the stale deadline counts from: the newest successful read
+    /// (a sample or a `warming up` baseline, suppressed or not), or the first
+    /// item while none succeeded.
+    pub fn last_success(&self) -> Option<u64> {
+        self.last_success
     }
 
     /// Items evicted by age or by the sample bound, ever; a gap cut at the
@@ -700,6 +712,30 @@ impl ProcessHistory {
         self.track.evicted()
     }
 
+    /// Where a `stale` gap of `series` is due on the recording's timeline,
+    /// by the same rule the next read applies ([`Series`]'s `stale_due`: no
+    /// successful read for `STALE_AFTER_INTERVALS` intervals of the longer
+    /// of `interval_ms` and the interval at the last read, and the ongoing
+    /// item neither `stale` nor `paused`), or `None` when none is due: what
+    /// the dashboard's drill-down timer marks between reads (PX-073-G01,
+    /// PX-090 hand-off (c)). An ended history is never stale.
+    pub fn stale_deadline(&self, series: ProcessSeries, interval_ms: u64) -> Option<u64> {
+        if self.ended.is_some() {
+            return None;
+        }
+        let kept = &self.track.series[series.index()];
+        let (last, ongoing) = kept.last()?;
+        if kept.stale_marked
+            || matches!(ongoing, Reading::Gap(GapReason::Stale | GapReason::Paused))
+        {
+            return None;
+        }
+        let after = interval_ms
+            .max(self.track.last_interval_ms)
+            .saturating_mul(STALE_AFTER_INTERVALS);
+        Some(kept.last_success?.saturating_add(after).max(last + 1))
+    }
+
     /// Whether a series' oldest kept item is a gap that began before the
     /// window (re-anchored at its edge).
     pub fn gap_began_before_window(&self) -> bool {
@@ -730,7 +766,10 @@ pub struct History {
     config: HistoryConfig,
     recording: Recording,
     processes: Vec<ProcessHistory>,
-    host: Track,
+    /// The limited host summary, or `None` once the dashboard's host panels
+    /// own those figures (PX-073-G01, [`History::without_host_summary`]):
+    /// the same two host series are never kept twice.
+    host: Option<Track>,
     /// The refused keys' digests (a key itself could be what did not fit).
     refused: Vec<(u64, Refusal)>,
     counters: HistoryCounters,
@@ -742,7 +781,7 @@ impl History {
             config,
             recording,
             processes: Vec::with_capacity(MAX_HISTORY_PROCESSES),
-            host: Track::new(),
+            host: Some(Track::new()),
             refused: Vec::with_capacity(MAX_REFUSED),
             counters: HistoryCounters::default(),
         }
@@ -770,8 +809,24 @@ impl History {
         self.processes.iter().find(|entry| &entry.key == key)
     }
 
-    pub fn host(&self, series: HostSeries) -> &Series {
-        &self.host.series[series.index()]
+    /// The host summary's series, or `None` when this store keeps no host
+    /// summary ([`History::without_host_summary`]).
+    pub fn host(&self, series: HostSeries) -> Option<&Series> {
+        self.host.as_ref().map(|host| &host.series[series.index()])
+    }
+
+    /// Stops keeping the host summary and frees it (PX-073-G01): the
+    /// dashboard's CPU and memory panels record the same two figures, from
+    /// the same scan, as metrics-profile series, so the history keeps only
+    /// the watched processes (PX-090 hand-off (b): never both).
+    pub fn without_host_summary(mut self) -> Self {
+        self.host = None;
+        self
+    }
+
+    /// Whether this store keeps the host summary.
+    pub fn keeps_host_summary(&self) -> bool {
+        self.host.is_some()
     }
 
     /// Why this instance was refused at the last sample, if it was.
@@ -797,7 +852,7 @@ impl History {
                 .iter()
                 .map(ProcessHistory::heap_bytes)
                 .sum::<usize>()
-            + self.host.heap_bytes()
+            + self.host.as_ref().map_or(0, Track::heap_bytes)
             + self.refused.capacity() * size_of::<(u64, Refusal)>()
     }
 
@@ -816,8 +871,10 @@ impl History {
         let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
         let window_ms = self.window_ms();
         self.rewatch(now, watched);
-        if !self.host.record(now, interval_ms, host, window_ms) {
-            self.counters.not_after += 1;
+        if let Some(track) = &mut self.host {
+            if !track.record(now, interval_ms, host, window_ms) {
+                self.counters.not_after += 1;
+            }
         }
         for entry in &mut self.processes {
             let observation = watched
@@ -849,7 +906,9 @@ impl History {
             let end = entry.ended.map(|(at, _)| at);
             entry.track.expire(now, window_ms, end);
         }
-        self.host.expire(now, window_ms, None);
+        if let Some(track) = &mut self.host {
+            track.expire(now, window_ms, None);
+        }
     }
 
     /// The view paused at `now` (PX-015): every series that is still
@@ -857,7 +916,9 @@ impl History {
     pub fn pause(&mut self, now: Duration) {
         let now = self.recording.offset_ms(now);
         let window_ms = self.window_ms();
-        self.host.pause(now, window_ms);
+        if let Some(track) = &mut self.host {
+            track.pause(now, window_ms);
+        }
         for entry in &mut self.processes {
             if entry.ended.is_none() {
                 entry.track.pause(now, window_ms);
@@ -870,7 +931,9 @@ impl History {
     pub fn expire(&mut self, now: Duration) {
         let now = self.recording.offset_ms(now);
         let window_ms = self.window_ms();
-        self.host.expire(now, window_ms, None);
+        if let Some(track) = &mut self.host {
+            track.expire(now, window_ms, None);
+        }
         for entry in &mut self.processes {
             let end = entry.ended.map(|(at, _)| at);
             entry.track.expire(now, window_ms, end);
@@ -957,14 +1020,14 @@ fn key_heap_bytes(key: &ProcessKey) -> usize {
             .map_or(0, |thread| creation_heap_bytes(&thread.creation))
 }
 
-fn missing_gap(reason: MissingReason) -> GapReason {
+pub(crate) fn missing_gap(reason: MissingReason) -> GapReason {
     match reason {
         MissingReason::Unavailable => GapReason::Unavailable,
         MissingReason::Denied => GapReason::Denied,
     }
 }
 
-fn figure_gap(gap: FigureGap) -> GapReason {
+pub(crate) fn figure_gap(gap: FigureGap) -> GapReason {
     match gap {
         FigureGap::NotProvided => GapReason::NotProvided,
         FigureGap::Unread(reason) => missing_gap(reason),
@@ -1291,14 +1354,14 @@ mod tests {
         assert_eq!(kept.len(), 61);
         assert_eq!(kept.first().unwrap().0, 1000);
         assert_eq!(history.get(&worker).unwrap().evicted(), 1);
-        assert_eq!(history.host(HostSeries::CpuBusy).len(), 61);
+        assert_eq!(history.host(HostSeries::CpuBusy).unwrap().len(), 61);
         // Age is time, not samples: with no sample, `expire` still drops
         // what is older than the window.
         history.expire(at(61 + 30));
         assert_eq!(cpu(&history, &worker).len(), 31);
         history.expire(at(61 + 61));
         assert!(cpu(&history, &worker).is_empty());
-        assert!(history.host(HostSeries::MemoryUsed).is_empty());
+        assert!(history.host(HostSeries::MemoryUsed).unwrap().is_empty());
     }
 
     #[test]
@@ -1388,7 +1451,7 @@ mod tests {
             vec![(0, Reading::Gap(GapReason::Unavailable))]
         );
         assert_eq!(
-            history.host(HostSeries::MemoryUsed).readings(),
+            history.host(HostSeries::MemoryUsed).unwrap().readings(),
             vec![(0, Reading::Gap(GapReason::Unavailable))]
         );
     }
@@ -1942,7 +2005,7 @@ mod tests {
             for series in ProcessSeries::ALL
                 .map(|series| entry.series(series))
                 .into_iter()
-                .chain(HostSeries::ALL.map(|series| history.host(series)))
+                .chain(HostSeries::ALL.map(|series| history.host(series).unwrap()))
             {
                 assert!(!series.is_empty(), "a series emptied at {second} s");
                 assert!(
@@ -1962,7 +2025,7 @@ mod tests {
         let cpu = cpu(&history, &worker);
         assert_eq!(cpu, vec![(140_000, Reading::Gap(GapReason::Unavailable))]);
         assert_eq!(
-            history.host(HostSeries::CpuBusy).readings(),
+            history.host(HostSeries::CpuBusy).unwrap().readings(),
             vec![(140_000, Reading::Gap(GapReason::CollectorError))]
         );
         assert!(history.get(&worker).unwrap().gap_began_before_window());
@@ -2046,7 +2109,7 @@ mod tests {
         let mut history = super::tests::history(60);
         history.pause(at(0));
         history.expire(at(100));
-        let host = history.host(HostSeries::CpuBusy);
+        let host = history.host(HostSeries::CpuBusy).unwrap();
         assert_eq!(
             host.readings(),
             vec![(40_000, Reading::Gap(GapReason::Paused))]
@@ -2090,7 +2153,7 @@ mod tests {
         };
         assert_eq!(cpu(&history, &worker), expected(Reading::Sample(5.0)));
         assert_eq!(
-            history.host(HostSeries::CpuBusy).readings(),
+            history.host(HostSeries::CpuBusy).unwrap().readings(),
             expected(Reading::Sample(10.0))
         );
         // A warming-up baseline is a successful read; after one, the next
@@ -2153,7 +2216,7 @@ mod tests {
             vec![(0, Reading::Gap(GapReason::WarmingUp))]
         );
         assert_eq!(
-            history.host(HostSeries::CpuBusy).readings(),
+            history.host(HostSeries::CpuBusy).unwrap().readings(),
             vec![(0, Reading::Gap(GapReason::WarmingUp))]
         );
         assert_eq!(
@@ -2245,7 +2308,10 @@ mod tests {
             ]
         };
         assert_eq!(cpu(&history, &worker), expected(5.0));
-        assert_eq!(history.host(HostSeries::CpuBusy).readings(), expected(10.0));
+        assert_eq!(
+            history.host(HostSeries::CpuBusy).unwrap().readings(),
+            expected(10.0)
+        );
     }
 
     /// Verification round 2, W2: a second read in the millisecond of a read
@@ -2297,7 +2363,7 @@ mod tests {
             Some(&(1002, Reading::Sample(6.0)))
         );
         assert_eq!(
-            history.host(HostSeries::CpuBusy).last(),
+            history.host(HostSeries::CpuBusy).unwrap().last(),
             Some((1002, Reading::Sample(10.0)))
         );
     }

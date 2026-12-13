@@ -599,12 +599,15 @@ fn the_panels_and_the_process_region_are_two_panes_of_one_stacked_split() {
         assert_eq!(
             store.children_of(PANELS).unwrap()[4..],
             [
+                srui_process_explorer::dashboard::PANEL_LAYOUT,
                 srui_process_explorer::dashboard::PANEL_GROUP_1,
                 srui_process_explorer::dashboard::PANEL_GROUP_2,
+                srui_process_explorer::dashboard::PANELS_HIDDEN,
                 srui_process_explorer::disks::DISKS,
                 srui_process_explorer::network::NETWORK,
             ],
-            "the disk and network sections follow the panel groups"
+            "the panel layout controls lead the panel groups (PX-073-G03), and the disk and \
+             network sections follow them"
         );
     });
     // The process region keeps its order, the table and inspector included.

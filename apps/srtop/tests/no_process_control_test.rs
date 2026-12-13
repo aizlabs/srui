@@ -1636,12 +1636,31 @@ const METER_BUTTON_CONSTANTS: &[&str] = &[
 /// The dashboard panels' presentation buttons (PX-073-G01), whose `ACTIVATE`
 /// handlers switch a panel between compact and expanded: a body's visibility,
 /// a button's label and the panel's metrics-profile series. Like the meter
-/// layout buttons', they touch no row and no process.
+/// layout buttons', they touch no row and no process. The panel layout
+/// buttons (PX-073-G03) hide, show, move or restore the panels, and the
+/// device panels' Show series/Hide series buttons add or remove the series
+/// of the device the server resolved as selected in its table: structure,
+/// labels and series only, through the same layout path.
 const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
     "PANEL_TOGGLE_CPU",
     "PANEL_TOGGLE_MEMORY",
     "PANEL_TOGGLE_DISK",
     "PANEL_TOGGLE_NETWORK",
+    "PANEL_VISIBILITY_CPU",
+    "PANEL_EARLIER_CPU",
+    "PANEL_LATER_CPU",
+    "PANEL_VISIBILITY_MEMORY",
+    "PANEL_EARLIER_MEMORY",
+    "PANEL_LATER_MEMORY",
+    "PANEL_VISIBILITY_DISK",
+    "PANEL_EARLIER_DISK",
+    "PANEL_LATER_DISK",
+    "PANEL_VISIBILITY_NETWORK",
+    "PANEL_EARLIER_NETWORK",
+    "PANEL_LATER_NETWORK",
+    "PANELS_RESTORE",
+    "DISK_SERIES",
+    "NETWORK_SERIES",
 ];
 
 /// The text inputs whose `TEXT_EDIT` handlers are allowed: the filter input
@@ -1797,13 +1816,17 @@ fn is_follow_toggle(tokens: &[Tok]) -> bool {
 /// already expanded or collapsed; and the thread controls' `VALUE_CHANGED`
 /// (PX-019), whose boolean chooses which tasks the collection holds and
 /// whether the next sample reads threads. None signals, opens for control or
-/// reconfigures a process.
+/// reconfigures a process. The disk and network tables' `SELECTION_CHANGED`
+/// (PX-073-G03) resolve one published device row for its panel's Show
+/// series/Hide series button, and touch no process either.
 const VIEW_AND_TREE_INPUTS: &[(&str, &str)] = &[
     ("VIEW_TOGGLE", "VALUE_CHANGED"),
     ("TREE", "SELECTION_CHANGED"),
     ("TREE", "EXPANSION_CHANGED"),
     ("USER_THREADS_TOGGLE", "VALUE_CHANGED"),
     ("KERNEL_THREADS_TOGGLE", "VALUE_CHANGED"),
+    ("DISK_TABLE", "SELECTION_CHANGED"),
+    ("NETWORK_TABLE", "SELECTION_CHANGED"),
 ];
 
 /// Whether an `on(..)` argument list is exactly one of

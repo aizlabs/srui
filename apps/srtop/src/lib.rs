@@ -41,6 +41,7 @@ pub mod netio;
 pub mod network;
 pub mod on_demand;
 pub mod owner;
+pub mod panel_layout;
 pub mod procfs;
 mod projection;
 pub mod refresh;
@@ -682,21 +683,109 @@ pub fn install_dashboard(
     view: &refresh::SharedView,
 ) -> Result<(), SessionError> {
     use dashboard::{
-        Panel, PANEL_TOGGLE_CPU, PANEL_TOGGLE_DISK, PANEL_TOGGLE_MEMORY, PANEL_TOGGLE_NETWORK,
+        Panel, DISK_SERIES, NETWORK_SERIES, PANELS_RESTORE, PANEL_EARLIER_CPU, PANEL_EARLIER_DISK,
+        PANEL_EARLIER_MEMORY, PANEL_EARLIER_NETWORK, PANEL_LATER_CPU, PANEL_LATER_DISK,
+        PANEL_LATER_MEMORY, PANEL_LATER_NETWORK, PANEL_TOGGLE_CPU, PANEL_TOGGLE_DISK,
+        PANEL_TOGGLE_MEMORY, PANEL_TOGGLE_NETWORK, PANEL_VISIBILITY_CPU, PANEL_VISIBILITY_DISK,
+        PANEL_VISIBILITY_MEMORY, PANEL_VISIBILITY_NETWORK,
     };
+    use disks::DISK_TABLE;
+    use network::NETWORK_TABLE;
+    use panel_layout::PanelAction::{self, Earlier, Later, Presentation, RestoreDefaults};
     refresh::lock_view(view).install_dashboard(session)?;
-    let handler = |panel: Panel| {
+    // PX-073-G01's presentation buttons and PX-073-G03's layout buttons:
+    // each click names only its action, fixed here, and goes through the
+    // one layout path (`ProcessView::click_panel`).
+    let handler = |action: PanelAction| {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, _: &srui_protocol::Event| {
-            if let Err(error) = refresh::lock_view(&view).toggle_panel(session, panel) {
-                eprintln!("srtop: panel presentation not published: {error}");
+            if let Err(error) = refresh::lock_view(&view).click_panel(session, action) {
+                eprintln!("srtop: panel layout not published: {error}");
             }
         }
     };
-    session.on(PANEL_TOGGLE_CPU, ACTIVATE, handler(Panel::Cpu));
-    session.on(PANEL_TOGGLE_MEMORY, ACTIVATE, handler(Panel::Memory));
-    session.on(PANEL_TOGGLE_DISK, ACTIVATE, handler(Panel::Disk));
-    session.on(PANEL_TOGGLE_NETWORK, ACTIVATE, handler(Panel::Network));
+    session.on(
+        PANEL_TOGGLE_CPU,
+        ACTIVATE,
+        handler(Presentation(Panel::Cpu)),
+    );
+    session.on(
+        PANEL_TOGGLE_MEMORY,
+        ACTIVATE,
+        handler(Presentation(Panel::Memory)),
+    );
+    session.on(
+        PANEL_TOGGLE_DISK,
+        ACTIVATE,
+        handler(Presentation(Panel::Disk)),
+    );
+    session.on(
+        PANEL_TOGGLE_NETWORK,
+        ACTIVATE,
+        handler(Presentation(Panel::Network)),
+    );
+    session.on(
+        PANEL_VISIBILITY_CPU,
+        ACTIVATE,
+        handler(PanelAction::Visibility(Panel::Cpu)),
+    );
+    session.on(PANEL_EARLIER_CPU, ACTIVATE, handler(Earlier(Panel::Cpu)));
+    session.on(PANEL_LATER_CPU, ACTIVATE, handler(Later(Panel::Cpu)));
+    session.on(
+        PANEL_VISIBILITY_MEMORY,
+        ACTIVATE,
+        handler(PanelAction::Visibility(Panel::Memory)),
+    );
+    session.on(
+        PANEL_EARLIER_MEMORY,
+        ACTIVATE,
+        handler(Earlier(Panel::Memory)),
+    );
+    session.on(PANEL_LATER_MEMORY, ACTIVATE, handler(Later(Panel::Memory)));
+    session.on(
+        PANEL_VISIBILITY_DISK,
+        ACTIVATE,
+        handler(PanelAction::Visibility(Panel::Disk)),
+    );
+    session.on(PANEL_EARLIER_DISK, ACTIVATE, handler(Earlier(Panel::Disk)));
+    session.on(PANEL_LATER_DISK, ACTIVATE, handler(Later(Panel::Disk)));
+    session.on(
+        PANEL_VISIBILITY_NETWORK,
+        ACTIVATE,
+        handler(PanelAction::Visibility(Panel::Network)),
+    );
+    session.on(
+        PANEL_EARLIER_NETWORK,
+        ACTIVATE,
+        handler(Earlier(Panel::Network)),
+    );
+    session.on(
+        PANEL_LATER_NETWORK,
+        ACTIVATE,
+        handler(Later(Panel::Network)),
+    );
+    session.on(PANELS_RESTORE, ACTIVATE, handler(RestoreDefaults));
+    // The device panels' Show series/Hide series buttons act on the device
+    // the server resolved as selected in their table, never on anything the
+    // click carries.
+    let series = |panel: Panel| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, _: &srui_protocol::Event| {
+            if let Err(error) = refresh::lock_view(&view).click_device_series(session, panel) {
+                eprintln!("srtop: device series not published: {error}");
+            }
+        }
+    };
+    session.on(DISK_SERIES, ACTIVATE, series(Panel::Disk));
+    session.on(NETWORK_SERIES, ACTIVATE, series(Panel::Network));
+    let disk_selection = std::sync::Arc::clone(view);
+    session.on(DISK_TABLE, SELECTION_CHANGED, move |session, event| {
+        refresh::device_selected(&disk_selection, session, event);
+    });
+    let network_selection = std::sync::Arc::clone(view);
+    session.on(NETWORK_TABLE, SELECTION_CHANGED, move |session, event| {
+        refresh::device_selected(&network_selection, session, event);
+    });
     Ok(())
 }
 

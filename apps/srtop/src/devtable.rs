@@ -290,6 +290,15 @@ impl<K: RowKey> SectionView<K> {
         &self.lines
     }
 
+    /// The key of the published row `item` (PX-073-G03: a device selected
+    /// in the table), or `None` when this table holds no such row.
+    pub fn key_of(&self, item: ItemId) -> Option<&K> {
+        self.rows
+            .iter()
+            .find(|row| row.item_id == item)
+            .map(|row| &row.key)
+    }
+
     /// The published rows' device names and item IDs, in table order.
     pub fn rows(&self) -> Vec<(String, ItemId)> {
         self.rows

@@ -57,7 +57,7 @@ pub const RENAME_LABEL: &str = "Rename active view";
 pub const DELETE_LABEL: &str = "Delete active view";
 pub const RESTORE_LABEL: &str = "Restore default views";
 pub const SLOT_DESCRIPTION: &str =
-    "Applies this saved view: its columns, sort, filters, table or tree, thread controls and meter layout. It changes no process.";
+    "Applies this saved view: its columns, sort, filters, table or tree, thread controls, meter layout and dashboard panel layout. It changes no process.";
 pub const ROW_DESCRIPTION: &str =
     "Saved views, kept in this user's srtop settings on the server. Views hold presentation only: no process, selection or action.";
 
@@ -91,6 +91,9 @@ pub fn capture(view: &ProcessView, name: ViewName) -> SavedView {
         tree: view.view_mode() == ViewMode::Tree,
         threads: view.thread_settings(),
         meters: view.meter_layout().clone(),
+        // PX-073-G03: the dashboard's panel layout, or without one the
+        // layout of the view applied last.
+        panels: view.panel_layout(),
     }
 }
 
@@ -107,6 +110,10 @@ pub fn apply(
     // The meter layout (PX-070): structure only, and nothing when it is
     // already the one shown.
     view.set_meter_layout(session, saved.meters.clone())?;
+    // The dashboard's panel layout (PX-073-G03), through the path its own
+    // controls take: one transaction, nothing when it is already shown; a
+    // saved device is shown once a sample lists the same instance.
+    view.set_panel_layout(session, saved.panels.clone())?;
     if let Some(order) = saved.sort.filter(|order| view.sort() != Some(*order)) {
         view.set_sort(session, order)?;
     }

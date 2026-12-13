@@ -613,6 +613,317 @@ extension ProcessExplorerShellTests {
         print("PX-073-G01 panel summaries (\(evidence)):\n" + summaries.joined(separator: "\n"))
     }
 
+    // PX-073-G03: the panel layout controls, the device panels' Show series buttons and the
+    // device tables' focus shortcuts.
+    fileprivate static let panelLayoutID = NodeId(183)
+    fileprivate static let panelRestoreID = NodeId(200)
+    fileprivate static let hiddenPanelsID = NodeId(201)
+    fileprivate static let diskSeriesID = NodeId(202)
+    fileprivate static let networkSeriesID = NodeId(203)
+    fileprivate static let diskTableID = NodeId(143)
+    fileprivate static let networkTableID = NodeId(148)
+    /// The panels' columns and presentation buttons, in default order (CPU, Memory and swap,
+    /// Disk, Network).
+    fileprivate static let panelColumnIDs: [NodeId] = [156, 162, 168, 174].map { NodeId($0) }
+    fileprivate static let panelToggleIDs: [NodeId] = [158, 164, 170, 176].map { NodeId($0) }
+    fileprivate static let panelGroupIDs = [NodeId(154), NodeId(155)]
+    /// A panel's Show/Hide, Move earlier and Move later buttons.
+    fileprivate static func layoutButtonIDs(_ panel: Int) -> [NodeId] {
+        (0..<3).map { NodeId(UInt64(188 + 3 * panel + $0)) }
+    }
+
+    /// PX-073-G03: the panel layout controls on a real window, keyboard-only and through the
+    /// accessibility API VoiceOver uses, in the unchanged generic client.
+    ///
+    ///  - Every control is a native button announcing its label and its enabled state; a control
+    ///    that would change nothing is announced disabled, and pressing it sends nothing.
+    ///  - The device tables' focus shortcuts (⌥⌘I, ⌥⌘N) are bound, announced and move focus.
+    ///  - The key-view loop reaches, from the filter field: the search field, the process table,
+    ///    the inspector, the action controls, then the panel layout controls in panel order, the
+    ///    panels' presentation buttons in panel order, and the device tables (dashboard.md §4).
+    ///  - A layout button pressed with the space bar, and others pressed through the accessibility
+    ///    API, each send one `ACTIVATE` and re-arrange the native panels: moved, hidden in the
+    ///    collapsed container, restored.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardPanelsAreConfiguredFromTheKeyboardAndTheAccessibilityAPI() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await client.waitUntilReady(
+                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.diskSeriesID, NodeId(84)
+            )
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
+            client.renderer.layoutRenderer.shortcutRouter.isWindowKey = { $0 === window }
+
+            // The accessibility API: each control is located by role and label, is a native
+            // button, and announces its label, its role, its enabled state and what it does.
+            let announced: [(NodeId, String, Bool)] = [
+                (Self.layoutButtonIDs(0)[0], "Hide CPU panel", true),
+                (Self.layoutButtonIDs(0)[1], "Move CPU panel earlier", false),
+                (Self.layoutButtonIDs(0)[2], "Move CPU panel later", true),
+                (Self.layoutButtonIDs(1)[0], "Hide Memory and swap panel", true),
+                (Self.layoutButtonIDs(3)[2], "Move Network panel later", false),
+                (Self.panelRestoreID, "Restore default panels", false),
+                (Self.panelToggleIDs[2], "Expand Disk panel", true),
+                (Self.diskSeriesID, "Expand the Disk panel to show a disk's own series", false),
+                (Self.networkSeriesID, "Expand the Network panel to show an interface's own series", false),
+            ]
+            var report: [String] = []
+            for (id, label, enabled) in announced {
+                let handle = try client.locate(role: .button, label: label)
+                #expect(handle.id == id, "\(label)")
+                #expect(handle.node.state.enabled == enabled, "\(label)")
+                #expect(handle.supportedEventTypes == [.EVENT_ACTIVATE], "\(label)")
+                let button = try #require(registry.view(for: id) as? NSButton, "\(label) is a native button")
+                #expect(button.accessibilityLabel() == label)
+                // AppKit exposes a button's role on the button or, as here, on its cell.
+                #expect(button.accessibilityRole() == .button || button.cell?.accessibilityRole() == .button, "\(label)")
+                #expect(button.isAccessibilityEnabled() == enabled, "\(label) is announced \(enabled ? "enabled" : "disabled")")
+                #expect(button.accessibilityHelp()?.isEmpty == false, "\(label) says what it does")
+                report.append("\(label): enabled=\(button.isAccessibilityEnabled()) help=\(button.accessibilityHelp() ?? "nil")")
+            }
+            print("PX-073-G03 accessibility:\n" + report.joined(separator: "\n"))
+
+            // The device tables' focus shortcuts: bound, announced, and only moving focus.
+            for (id, key, keyCode, display) in [
+                (Self.diskTableID, "i", UInt16(34), "⌥⌘I"), (Self.networkTableID, "n", UInt16(45), "⌥⌘N"),
+            ] {
+                let handle = try #require(registry.handle(for: id))
+                #expect(handle.shortcutDiagnostic == nil, "#\(id.value): \(String(describing: handle.shortcutDiagnostic))")
+                #expect(handle.accessibilityMetadata.shortcut == display, "#\(id.value)")
+                let table = try #require((handle.view as? NSScrollView)?.documentView as? NSTableView)
+                #expect(table.accessibilityHelp()?.hasSuffix("Keyboard shortcut \(display)") == true,
+                        "#\(id.value): \(table.accessibilityHelp() ?? "nil")")
+                let sent = client.tap.events.count
+                #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(key, [.command, .option], keyCode: keyCode, in: window)))
+                #expect(window.firstResponder === table, "\(display) focuses #\(id.value)")
+                #expect(client.tap.events.count == sent, "a focus shortcut sends nothing")
+            }
+
+            // The key-view loop, from the filter field around the window (dashboard.md §4).
+            window.recalculateKeyViewLoop()
+            @MainActor func nodeID(of view: NSView) -> UInt64? {
+                registry.allHandles.first {
+                    $0.view === view || ($0.view as? NSScrollView)?.documentView === view
+                }?.nodeID.value
+            }
+            let filter = try #require(registry.view(for: NodeId(26)))
+            var loop: [UInt64] = []
+            var visited = Set<ObjectIdentifier>()
+            var current: NSView = filter
+            while let next = current.nextKeyView, next !== filter, visited.insert(ObjectIdentifier(next)).inserted {
+                if let id = nodeID(of: next), loop.last != id { loop.append(id) }
+                current = next
+            }
+            print("PX-073-G03 key-view loop from the filter (\(NSApp.isFullKeyboardAccessEnabled ? "full" : "text and lists") keyboard access): \(loop)")
+            let layoutButtons = (0..<4).flatMap { Self.layoutButtonIDs($0) }.map(\.value) + [Self.panelRestoreID.value]
+            let expectedOrder: [[UInt64]] = [
+                [43],  // the search field
+                [5],  // the process table
+                [60],  // the inspector's command line
+                [84],  // Prepare action
+                layoutButtons,  // the panel layout controls, in panel order
+                Self.panelToggleIDs.map(\.value),  // the panels' presentation buttons, in panel order
+                [Self.diskTableID.value, Self.networkTableID.value],  // the device tables
+            ]
+            var positions: [Int] = []
+            for group in expectedOrder {
+                for id in group {
+                    let at = try #require(loop.firstIndex(of: id), "#\(id) is in the key-view loop: \(loop)")
+                    positions.append(at)
+                }
+            }
+            #expect(positions == positions.sorted(), "key-view order \(positions) in \(loop)")
+
+            // Keyboard: the focused button's own action. A button takes focus, as Tab or Full
+            // Keyboard Access gives it; its space-bar press is AppKit's `performClick`, which this
+            // suite never calls (it nests the main run loop, NativeActivationTestSupport.swift), so
+            // the button's own target/action is dispatched, as that press would.
+            let later = try #require(registry.view(for: Self.layoutButtonIDs(0)[2]) as? NSButton)
+            #expect(loop.contains(Self.layoutButtonIDs(0)[2].value), "Move CPU panel later is in the key-view loop")
+            #expect(window.makeFirstResponder(later))
+            #expect(window.firstResponder === later, "Move CPU panel later takes keyboard focus")
+            var sent = client.tap.events.count
+            NativeActivation.click(later)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU panel moved later") {
+                client.tap.events.count == sent + 1
+                    && inspector.snapshot().node(Self.panelGroupIDs[0])?.childIDs == [Self.panelColumnIDs[1], Self.panelColumnIDs[0]]
+                    && inspector.snapshot().node(Self.layoutButtonIDs(0)[1])?.state.enabled == true
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native panels moved") {
+                let group = registry.view(for: Self.panelGroupIDs[0]) as? NSStackView
+                return group?.arrangedSubviews.first === registry.view(for: Self.panelColumnIDs[1])
+                    && (registry.view(for: Self.layoutButtonIDs(0)[1]) as? NSButton)?.isEnabled == true
+            }
+
+            // The semantic automation path (T35, the API an assistive client drives): hide the
+            // Memory and swap panel, located by role and label.
+            sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden") {
+                let snapshot = inspector.snapshot()
+                return client.tap.events.count == sent + 1
+                    && snapshot.node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
+                    && snapshot.node(Self.layoutButtonIDs(1)[0])?.label == "Show Memory and swap panel"
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native memory panel hidden") {
+                let column = registry.view(for: Self.panelColumnIDs[1])
+                let button = registry.view(for: Self.layoutButtonIDs(1)[0]) as? NSButton
+                return column?.isHiddenOrHasHiddenAncestor == true
+                    && button?.accessibilityLabel() == "Show Memory and swap panel"
+                    && (registry.view(for: Self.layoutButtonIDs(1)[1]) as? NSButton)?.isAccessibilityEnabled() == false
+            }
+            // A control at its bound (a hidden panel's Move earlier) is announced disabled and
+            // refuses automation and a native click alike: nothing is sent.
+            sent = client.tap.events.count
+            let earlierMemory = try client.locate(role: .button, label: "Move Memory and swap panel earlier")
+            #expect(!earlierMemory.node.state.enabled)
+            await #expect(throws: SemanticAutomationError.nodeDisabled(Self.layoutButtonIDs(1)[1])) {
+                try await earlierMemory.activate()
+            }
+            NativeActivation.click(try #require(registry.view(for: Self.layoutButtonIDs(1)[1]) as? NSButton))
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(client.tap.events.count == sent, "a disabled control sends nothing")
+            // Expanding the disk panel: its device button now asks for a selection.
+            NativeActivation.click(try #require(registry.view(for: Self.panelToggleIDs[2]) as? NSButton))
+            try await client.waitForLabel(Self.diskSeriesID, "Select a disk in Block devices to show its own series")
+            let restore = try #require(registry.view(for: Self.panelRestoreID) as? NSButton)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Restore default panels enabled") {
+                restore.isAccessibilityEnabled()
+            }
+            sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Restore default panels").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default panels") {
+                let snapshot = inspector.snapshot()
+                return client.tap.events.count == sent + 1
+                    && snapshot.node(Self.panelGroupIDs[0])?.childIDs == Array(Self.panelColumnIDs[0...1])
+                    && snapshot.node(Self.panelGroupIDs[1])?.childIDs == Array(Self.panelColumnIDs[2...3])
+                    && snapshot.node(Self.hiddenPanelsID)?.childIDs.isEmpty == true
+                    && snapshot.node(Self.panelRestoreID)?.state.enabled == false
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native default panels") {
+                registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
+                    && (registry.view(for: Self.panelRestoreID) as? NSButton)?.isEnabled == false
+            }
+            let settled = try await client.waitForSettlement(of: client.tap.events.count)
+            #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")
+            print("PX-073-G03 native evidence: window \(window.frame.size); events sent \(client.tap.events.count), all processed")
+        }
+    }
+
+    /// PX-073-G03 on Linux: a device's own series through the controls, against srtop built for
+    /// Linux and run with `--live-source --dashboard` in a disposable container (real disks and
+    /// interfaces), reached by the client's unchanged SSH transport whose `ssh` binary is the
+    /// wrapper `PX073G03_LINUX_SSH` names. Keyboard: ⌥⌘I and ⌥⌘N focus the device tables and
+    /// the arrow key selects a row natively; the Show series button (its own action, as the space
+    /// bar's) then shows that device's two series in the panel's native graph, and Hide series
+    /// removes them. Opt-in: without the wrapper it is reported skipped, never passed.
+    @Test(
+        .timeLimit(.minutes(3)),
+        .enabled(if: ProcessInfo.processInfo.environment["PX073G03_LINUX_SSH"] != nil)
+    )
+    @MainActor
+    func dashboardDeviceSeriesOnLinuxThroughTheControls() async throws {
+        let wrapper = try #require(ProcessInfo.processInfo.environment["PX073G03_LINUX_SSH"])
+        _ = NSApplication.shared
+        let configuration = SSHConfiguration(host: "px073g03-linux", batchMode: true, sshBinaryPath: wrapper)
+        let client = AutomationClient(transport: SSHTransport(configuration: configuration))
+        var failure: (any Error)?
+        do {
+            try await client.controller.start()
+            try await Self.exerciseDeviceSeries(client)
+        } catch {
+            failure = error
+        }
+        client.tap.releaseInbound()
+        await client.controller.stop()
+        client.closeWindows()
+        if let failure { throw failure }
+    }
+
+    @MainActor
+    fileprivate static func exerciseDeviceSeries(_ client: AutomationClient) async throws {
+        try await client.waitUntilReady(NodeId(5), Self.diskSeriesID, Self.networkSeriesID, Self.diskTableID)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let registry = client.renderer.registry
+        let window = try #require(registry.allHandles.compactMap(\.window).first)
+        SurfacePresentation.forHostApplication().present(window)
+        let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+        Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
+        client.renderer.layoutRenderer.shortcutRouter.isWindowKey = { $0 === window }
+        var evidence: [String] = []
+        for (panel, toggle, table, button, graph, key, keyCode, noun, words) in [
+            ("Disk", Self.panelToggleIDs[2], Self.diskTableID, Self.diskSeriesID, Self.dashboardDiskGraphID,
+             "i", UInt16(34), "disk", ["read", "write"]),
+            ("Network", Self.panelToggleIDs[3], Self.networkTableID, Self.networkSeriesID, Self.dashboardNetworkGraphID,
+             "n", UInt16(45), "interface", ["rx", "tx"]),
+        ] {
+            NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
+            try await client.waitForLabel(toggle, "Compact \(panel) panel")
+            let native = try #require((registry.view(for: table) as? NSScrollView)?.documentView as? NSTableView)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel) rows") {
+                native.numberOfRows > 0
+            }
+            let rows = try client.semanticRows(of: table)
+            let name = try #require(rows.first?.cells.first, "\(panel): a first row")
+            // Keyboard: the table's focus shortcut, then the arrow key selects the first row.
+            #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(key, [.command, .option], keyCode: keyCode, in: window)))
+            #expect(window.firstResponder === native)
+            native.keyDown(with: try Self.dashboardKeyEvent(
+                String(Character(UnicodeScalar(UInt32(NSDownArrowFunctionKey))!)), [.numericPad, .function],
+                keyCode: 125, in: window))
+            try await client.waitForLabel(button, "Show series of \(noun) \(name)")
+            let control = try #require(registry.view(for: button) as? NSButton)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "\(panel) button enabled") {
+                control.isEnabled && control.accessibilityLabel() == "Show series of \(noun) \(name)"
+            }
+            #expect(window.makeFirstResponder(control))
+            NativeActivation.click(control)
+            try await client.waitForLabel(button, "Hide series of \(noun) \(name)")
+            let labels = words.map { "\($0) \(name)" }
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel): \(labels) hold samples") {
+                let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
+                return labels.allSatisfy { label in series.contains { $0.label == label && !$0.samples.isEmpty } }
+            }
+            let shown = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series.map(\.label) ?? []
+            evidence.append("\(panel): selected \(name) with the keyboard; graph series \(shown)")
+            // Hide series: the device's series leave the graph.
+            NativeActivation.click(control)
+            try await client.waitForLabel(button, "Show series of \(noun) \(name)")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel): \(labels) removed") {
+                let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
+                return labels.allSatisfy { label in !series.contains { $0.label == label } }
+            }
+        }
+        let settled = try await client.waitForSettlement(of: client.tap.events.count)
+        #expect(settled.allSatisfy { $0.ack.status == .processed })
+        print("PX-073-G03 Linux device series evidence:\n" + evidence.joined(separator: "\n")
+            + "\nevents \(settled.count), all processed")
+    }
+
+    /// A real key event for the dashboard tests (the shell tests' helper is file-private).
+    @MainActor
+    fileprivate static func dashboardKeyEvent(
+        _ characters: String, _ modifiers: NSEvent.ModifierFlags = [], keyCode: UInt16, in window: NSWindow
+    ) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode
+        ))
+    }
+
     /// Asks for a window size and prints what the window and the split actually got: a screen
     /// smaller than the request clamps the window, and the checks that follow use the actual
     /// geometry rather than the requested one.

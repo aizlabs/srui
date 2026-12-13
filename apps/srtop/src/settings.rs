@@ -18,6 +18,10 @@
 //! * no meter definition or figure: a view stores its meter *layout* (PX-070)
 //!   — which meters, in which group and order, bar or text, and whether the
 //!   meters are shown — never a value, a position, a size or a colour.
+//! * no dashboard geometry: a view stores its panel *layout* (PX-073-G03) —
+//!   the panels' order, which are shown, compact or expanded, and the series
+//!   keys of the devices an expanded panel shows — never a window size, a
+//!   divider position, a colour or a theme.
 //!
 //! **The format.** UTF-8 text, one `key value` per line, every value escaped
 //! ([`escape`]) so no byte outside printable ASCII, no space and no line break
@@ -31,7 +35,7 @@
 //! is an integrity check against accidents, not a signature: the file is the
 //! user's own.
 //!
-//! **Versions and migration.** [`CURRENT_VERSION`] is 3. Version 1 is the
+//! **Versions and migration.** [`CURRENT_VERSION`] is 4. Version 1 is the
 //! minimal layout record (columns and sort per view, no active view), kept
 //! readable so the migration path is exercised from the first release: a
 //! version 1 file is read, migrated in memory ([`Parsed::version`] says
@@ -41,7 +45,13 @@
 //! controls: `meters on|off` and one `meter-group` line per group
 //! ([`MAX_METER_GROUPS`]), each a comma-separated list of
 //! `<meter key>:<bar|text>` or `-` for an empty group. A version 1 or 2
-//! view migrates to the default meter layout.
+//! view migrates to the default meter layout. Version 4 (PX-073-G03) adds
+//! three lines after the meter groups: `panels`, the four panels in order,
+//! each `<panel key>:<compact|expanded>:<shown|hidden>`, then `disk-series`
+//! and `network-series`, each `-` or a comma-separated list of at most
+//! [`MAX_EXPANDED_DEVICES`] device series keys
+//! ([`crate::panel_layout::is_series_key`]). A version 1, 2 or 3 view
+//! migrates to the default panel layout.
 //! A version above [`CURRENT_VERSION`] is never interpreted past its first
 //! line ([`Problem::NewerVersion`]); the store treats it as read-only and
 //! never overwrites it. The first line's shape is frozen for every version,
@@ -64,13 +74,20 @@
 //! or sort key the catalogue does not hold, a duplicate column, a meter this
 //! build does not have, a meter placed twice, or a presentation this build
 //! cannot show (that meter is shown as text, which every meter supports). A
-//! view with no recognised column gets the default layout. Nothing a file says can crash
+//! view with no recognised column gets the default layout. Likewise a panel
+//! this build does not have or one listed twice is dropped, a panel not
+//! listed is appended in default order, shown, in its default presentation,
+//! a presentation this build does not have is the panel's default, a device
+//! listed twice is kept once, and the devices of a compact panel are
+//! dropped; each is explained. Nothing a file says can crash
 //! the parser: every path returns a [`Problem`].
 
 use crate::catalogue::{ColumnLayout, ProcessField, SortDirection, PROCESS_LIST};
+use crate::dashboard::{Panel, MAX_EXPANDED_DEVICES};
 use crate::filter::MAX_FILTER_QUERY_BYTES;
 use crate::meters::{Meter, MeterLayout, Placement, Presentation, MAX_METER_GROUPS, METERS};
 use crate::owner::MAX_OWNER_INPUT_BYTES;
+use crate::panel_layout::{is_series_key, PanelLayout};
 use crate::sort::SortOrder;
 use crate::source::DisplayName;
 use crate::threads::ThreadSettings;
@@ -81,7 +98,7 @@ pub const MAGIC: &str = "srtop-settings";
 /// The application a settings file belongs to.
 pub const APP: &str = "srtop";
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 /// The oldest version this build reads (and migrates).
 pub const OLDEST_VERSION: u32 = 1;
 /// The most bytes a settings file may hold. Bounded reads stop one byte past
@@ -104,6 +121,9 @@ pub const MAX_KEY_BYTES: usize = 64;
 /// The most meter entries one `meter-group` line may list, recognised or
 /// not (PX-070).
 pub const MAX_METER_ENTRIES: usize = 32;
+/// The most entries one `panels` line may list, recognised or not
+/// (PX-073-G03).
+pub const MAX_PANEL_ENTRIES: usize = 16;
 /// The most compatibility notes kept from one read.
 pub const MAX_NOTES: usize = 8;
 /// The name of the one view of the default settings.
@@ -189,6 +209,8 @@ pub struct SavedView {
     pub threads: ThreadSettings,
     /// The meter layout (PX-070).
     pub meters: MeterLayout,
+    /// The dashboard's panel layout (PX-073-G03).
+    pub panels: PanelLayout,
 }
 
 impl SavedView {
@@ -208,6 +230,7 @@ impl SavedView {
             tree: false,
             threads: ThreadSettings::default(),
             meters: MeterLayout::default(),
+            panels: PanelLayout::default(),
         }
     }
 }
@@ -337,6 +360,15 @@ impl Settings {
             for group in view.meters.groups() {
                 line("meter-group", &meter_group_value(group));
             }
+            line("panels", &panels_value(&view.panels));
+            line(
+                "disk-series",
+                &series_value(view.panels.devices(Panel::Disk)),
+            );
+            line(
+                "network-series",
+                &series_value(view.panels.devices(Panel::Network)),
+            );
             line("end-view", "-");
         }
         let checksum = fnv1a64(body.as_bytes());
@@ -370,6 +402,44 @@ fn meter_group_value(group: &[Placement]) -> String {
         .map(|placement| format!("{}:{}", placement.meter.key(), placement.presentation.key()))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The `panels` value (PX-073-G03): every panel in order,
+/// `key:presentation:visibility`.
+fn panels_value(layout: &PanelLayout) -> String {
+    layout
+        .order()
+        .iter()
+        .map(|panel| {
+            format!(
+                "{}:{}:{}",
+                panel.key(),
+                panel_presentation_key(layout.presentation(*panel)),
+                if layout.is_shown(*panel) {
+                    "shown"
+                } else {
+                    "hidden"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn panel_presentation_key(presentation: crate::dashboard::Presentation) -> &'static str {
+    match presentation {
+        crate::dashboard::Presentation::Compact => "compact",
+        crate::dashboard::Presentation::Expanded => "expanded",
+    }
+}
+
+/// A device panel's series keys, or `-` for none (PX-073-G03).
+fn series_value(keys: &[String]) -> String {
+    if keys.is_empty() {
+        "-".to_string()
+    } else {
+        keys.join(",")
+    }
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -766,6 +836,7 @@ impl<'a> Body<'a> {
             tree: false,
             threads: ThreadSettings::default(),
             meters: MeterLayout::default(),
+            panels: PanelLayout::default(),
         };
         if self.version >= 2 {
             view.filter = self.text("filter")?;
@@ -781,6 +852,9 @@ impl<'a> Body<'a> {
         }
         if self.version >= 3 {
             view.meters = self.meters(&view.name)?;
+        }
+        if self.version >= 4 {
+            view.panels = self.panels(&view.name)?;
         }
         let line = self.line_number();
         if self.value("end-view")? != "-" {
@@ -907,6 +981,118 @@ impl<'a> Body<'a> {
         MeterLayout::new(header, groups).map_err(|_| malformed(0, "meters"))
     }
 
+    /// A view's panel layout (version 4, PX-073-G03): `panels`, then
+    /// `disk-series` and `network-series`. Each panel entry is
+    /// `<key>:<presentation>:<shown|hidden>`, the key and presentation
+    /// key-shaped; more than [`MAX_PANEL_ENTRIES`] refuses the file. A panel
+    /// this build does not have or one listed twice is dropped, one not
+    /// listed is appended (shown, default presentation), an unknown
+    /// presentation is the default, and each is explained. Each series line
+    /// is `-` or at most [`MAX_EXPANDED_DEVICES`] series keys of its panel
+    /// (any other shape refuses the file); a key listed twice is kept once,
+    /// and a compact panel's keys are dropped, explained.
+    fn panels(&mut self, name: &ViewName) -> Result<PanelLayout, Problem> {
+        use crate::dashboard::Presentation as Shown;
+        let line = self.line_number();
+        let value = self.value("panels")?;
+        let entries: Vec<&str> = value.split(',').collect();
+        if entries.len() > MAX_PANEL_ENTRIES {
+            return Err(Problem::Bound("panels"));
+        }
+        let mut order: Vec<Panel> = Vec::new();
+        let mut hidden = [false; 4];
+        let mut presentation = Panel::ALL.map(Panel::default_presentation);
+        for entry in entries {
+            let mut parts = entry.split(':');
+            let (Some(key), Some(mode), Some(visibility), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(malformed(line, "panels"));
+            };
+            if !is_key(key) || !is_key(mode) {
+                return Err(malformed(line, "panels"));
+            }
+            let shown = match visibility {
+                "shown" => true,
+                "hidden" => false,
+                _ => return Err(malformed(line, "panels")),
+            };
+            let Some(panel) = Panel::of_key(key) else {
+                self.note(format!(
+                    "view “{name}”: panel {key} is not in this srtop and was dropped"
+                ));
+                continue;
+            };
+            if order.contains(&panel) {
+                self.note(format!(
+                    "view “{name}”: panel {key} listed twice; kept once"
+                ));
+                continue;
+            }
+            presentation[panel.index()] = match mode {
+                "compact" => Shown::Compact,
+                "expanded" => Shown::Expanded,
+                _ => {
+                    self.note(format!(
+                        "view “{name}”: panel {key} cannot be shown {mode}; it is shown as by default"
+                    ));
+                    panel.default_presentation()
+                }
+            };
+            hidden[panel.index()] = !shown;
+            order.push(panel);
+        }
+        for panel in Panel::ALL {
+            if !order.contains(&panel) {
+                self.note(format!(
+                    "view “{name}”: panel {} was not listed; it is shown last",
+                    panel.key()
+                ));
+                order.push(panel);
+            }
+        }
+        let mut devices = [Vec::new(), Vec::new()];
+        for (slot, (panel, key)) in [
+            (Panel::Disk, "disk-series"),
+            (Panel::Network, "network-series"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = self.line_number();
+            let value = self.value(key)?;
+            if value == "-" {
+                continue;
+            }
+            let entries: Vec<&str> = value.split(',').collect();
+            if entries.len() > MAX_EXPANDED_DEVICES {
+                return Err(Problem::Bound("panel series"));
+            }
+            for entry in entries {
+                if !is_series_key(panel, entry) {
+                    return Err(malformed(line, key));
+                }
+                if devices[slot].iter().any(|held: &String| held == entry) {
+                    self.note(format!(
+                        "view “{name}”: device {entry} listed twice; kept once"
+                    ));
+                    continue;
+                }
+                devices[slot].push(entry.to_string());
+            }
+            if !devices[slot].is_empty() && presentation[panel.index()] == Shown::Compact {
+                self.note(format!(
+                    "view “{name}”: the {} panel is compact, so its device series were dropped",
+                    panel.key()
+                ));
+                devices[slot].clear();
+            }
+        }
+        let order: [Panel; 4] = order.try_into().map_err(|_| malformed(line, "panels"))?;
+        PanelLayout::new(order, hidden, presentation, devices)
+            .map_err(|_| malformed(line, "panels"))
+    }
+
     fn owner(&mut self) -> Result<SavedOwner, Problem> {
         let line = self.line_number();
         let value = self.value("owner")?;
@@ -965,6 +1151,15 @@ mod tests {
                 .switching(Meter::Memory)
                 .toggling(Meter::Swap)
                 .toggling_header(),
+            // PX-073-G03: panels reordered, one hidden, the disk panel
+            // expanded with two devices' series.
+            panels: PanelLayout::default()
+                .moving_later(Panel::Cpu)
+                .toggling_shown(Panel::Network)
+                .presenting(Panel::Disk)
+                .with_device(Panel::Disk, "disk:8:16:3")
+                .and_then(|layout| layout.with_device(Panel::Disk, "disk:259:0"))
+                .unwrap(),
         });
         settings.active = Some(1);
         settings
@@ -974,15 +1169,22 @@ mod tests {
     fn settings_round_trip_through_the_current_format() {
         let settings = sample();
         let text = settings.encode().unwrap();
-        assert!(text.starts_with("srtop-settings 3\napp srtop\n"));
+        assert!(text.starts_with("srtop-settings 4\napp srtop\n"));
         assert!(
             text.contains(
                 "\nmeters off\nmeter-group system.cpu_busy:bar,system.memory_used:text,\
                            system.load_average:text\nmeter-group system.uptime:text,\
-                           system.process_count:text\nend-view -\n"
+                           system.process_count:text\npanels memory:expanded:shown,\
+                           cpu:expanded:shown,disk:expanded:shown,network:compact:hidden\n\
+                           disk-series disk:259:0,disk:8:16:3\nnetwork-series -\nend-view -\n"
             ),
             "{text}"
         );
+        // The default view's panel lines.
+        assert!(text.contains(
+            "\npanels cpu:expanded:shown,memory:expanded:shown,disk:compact:shown,\
+             network:compact:shown\ndisk-series -\nnetwork-series -\nend-view -\n"
+        ));
         assert!(text.is_ascii(), "every value is escaped: {text}");
         let parsed = parse(text.as_bytes()).unwrap();
         assert_eq!(parsed.settings, settings);
@@ -1081,10 +1283,10 @@ mod tests {
             assert_eq!(parse(unknown), Err(Problem::UnknownFormat), "{unknown:?}");
         }
         for newer in [
-            &b"srtop-settings 4\r\n"[..],
-            b"srtop-settings 4 \n",
-            b"srtop-settings 4.0\n",
-            b"srtop-settings 04\n",
+            &b"srtop-settings 5\r\n"[..],
+            b"srtop-settings 5 \n",
+            b"srtop-settings 5.0\n",
+            b"srtop-settings 05\n",
             b"srtop-settings 999999999\n",
         ] {
             assert!(
@@ -1140,7 +1342,8 @@ mod tests {
     }
 
     /// A version 2 file (PX-069) holds no meter layout: each view migrates to
-    /// the default one, and the next save writes version 3 (PX-070).
+    /// the default one, and the next save writes the current version (PX-070;
+    /// version 4 since PX-073-G03).
     #[test]
     fn a_version_2_view_migrates_to_the_default_meter_layout() {
         let body = "srtop-settings 2\napp srtop\nsource s\nactive 0\nview V\n\
@@ -1151,7 +1354,7 @@ mod tests {
         assert_eq!(parsed.version, 2);
         assert_eq!(parsed.settings.views[0].meters, MeterLayout::default());
         let rewritten = parsed.settings.encode().unwrap();
-        assert!(rewritten.starts_with("srtop-settings 3\n"));
+        assert!(rewritten.starts_with("srtop-settings 4\n"));
         assert_eq!(
             parse(rewritten.as_bytes()).unwrap().settings,
             parsed.settings
@@ -1166,6 +1369,127 @@ mod tests {
             parse(file.as_bytes()),
             Err(Problem::Malformed { .. })
         ));
+    }
+
+    /// A version 3 file (PX-070) holds no panel layout: each view migrates
+    /// to the default one, and the next save writes version 4 (PX-073-G03).
+    #[test]
+    fn a_version_3_view_migrates_to_the_default_panel_layout() {
+        let file = version_3("meters on\nmeter-group system.cpu_busy:bar\nmeter-group -\n");
+        let parsed = parse(&file).unwrap();
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.settings.views[0].panels, PanelLayout::default());
+        assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
+        let rewritten = parsed.settings.encode().unwrap();
+        assert!(rewritten.starts_with("srtop-settings 4\n"));
+        assert_eq!(
+            parse(rewritten.as_bytes()).unwrap().settings,
+            parsed.settings
+        );
+        // A version 3 file that already holds panel lines is not version 3.
+        let ahead = version_3(
+            "meters on\nmeter-group -\nmeter-group -\npanels cpu:expanded:shown\n\
+             disk-series -\nnetwork-series -\n",
+        );
+        assert!(matches!(parse(&ahead), Err(Problem::Malformed { .. })));
+    }
+
+    fn version_4(panel_lines: &str) -> Vec<u8> {
+        let body = format!(
+            "srtop-settings 4\napp srtop\nsource s\nactive 0\nview V\ncolumns process.pid\n\
+             sort none\nfilter -\nowner all\ntree off\nuser-threads off\nkernel-threads on\n\
+             meters on\nmeter-group -\nmeter-group -\n{panel_lines}end-view -\n"
+        );
+        format!("{body}checksum {:016x}\n", fnv1a64(body.as_bytes())).into_bytes()
+    }
+
+    /// Panel values this build cannot honour are dropped, completed or set
+    /// to the default and explained; the structure stays strict and every
+    /// count is bounded (PX-073-G03).
+    #[test]
+    fn panel_values_this_build_cannot_honour_are_explained_while_structure_stays_strict() {
+        let parsed = parse(&version_4(
+            "panels gpu:expanded:shown,network:sparkline:hidden,disk:compact:shown,\
+             disk:expanded:shown\ndisk-series disk:8:0\nnetwork-series net:if2:7,net:if2:7\n",
+        ))
+        .unwrap();
+        let panels = &parsed.settings.views[0].panels;
+        assert_eq!(
+            panels.order(),
+            [Panel::Network, Panel::Disk, Panel::Cpu, Panel::Memory]
+        );
+        assert!(!panels.is_shown(Panel::Network));
+        // The unknown presentation is the network panel's default: compact,
+        // so its devices are dropped too; the disk panel is compact and so
+        // are its.
+        assert_eq!(
+            panels.presentation(Panel::Network),
+            crate::dashboard::Presentation::Compact
+        );
+        assert!(panels.devices(Panel::Disk).is_empty());
+        assert!(panels.devices(Panel::Network).is_empty());
+        // gpu dropped, sparkline defaulted, disk twice, cpu and memory
+        // appended, the duplicate device, and the two compact panels' devices.
+        assert_eq!(parsed.notes.len(), MAX_NOTES, "{:?}", parsed.notes);
+        let kept = parse(&version_4(
+            "panels cpu:compact:hidden,memory:expanded:shown,disk:expanded:shown,\
+             network:expanded:shown\ndisk-series disk:8:0:1,disk:8:16\n\
+             network-series net:if2:7\n",
+        ))
+        .unwrap();
+        let panels = &kept.settings.views[0].panels;
+        assert!(kept.notes.is_empty(), "{:?}", kept.notes);
+        assert_eq!(panels.devices(Panel::Disk), ["disk:8:0:1", "disk:8:16"]);
+        assert_eq!(panels.devices(Panel::Network), ["net:if2:7"]);
+        assert_eq!(panels.groups()[0], [Panel::Memory, Panel::Disk]);
+        for malformed in [
+            "panels cpu:expanded\ndisk-series -\nnetwork-series -\n",
+            "panels cpu:expanded:visible\ndisk-series -\nnetwork-series -\n",
+            "panels CPU:expanded:shown\ndisk-series -\nnetwork-series -\n",
+            "panels cpu:expanded:shown:x\ndisk-series -\nnetwork-series -\n",
+            "panels \ndisk-series -\nnetwork-series -\n",
+            "panels cpu:expanded:shown\ndisk-series sda\nnetwork-series -\n",
+            "panels cpu:expanded:shown\ndisk-series net:if2\nnetwork-series -\n",
+            "panels cpu:expanded:shown\ndisk-series -\nnetwork-series eth0\n",
+            "panels cpu:expanded:shown\ndisk-series disk:8:0,\nnetwork-series -\n",
+            "panels cpu:expanded:shown\nnetwork-series -\n",
+            "panels cpu:expanded:shown\ndisk-series -\n",
+            "",
+        ] {
+            assert!(
+                matches!(parse(&version_4(malformed)), Err(Problem::Malformed { .. })),
+                "{malformed:?}"
+            );
+        }
+        let many = vec!["x:compact:shown"; MAX_PANEL_ENTRIES + 1].join(",");
+        assert_eq!(
+            parse(&version_4(&format!(
+                "panels {many}\ndisk-series -\nnetwork-series -\n"
+            ))),
+            Err(Problem::Bound("panels"))
+        );
+        let devices = |count: usize| {
+            (0..count)
+                .map(|index| format!("disk:8:{index}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let at_bound = parse(&version_4(&format!(
+            "panels disk:expanded:shown\ndisk-series {}\nnetwork-series -\n",
+            devices(MAX_EXPANDED_DEVICES)
+        )))
+        .unwrap();
+        assert_eq!(
+            at_bound.settings.views[0].panels.devices(Panel::Disk).len(),
+            MAX_EXPANDED_DEVICES
+        );
+        assert_eq!(
+            parse(&version_4(&format!(
+                "panels disk:expanded:shown\ndisk-series {}\nnetwork-series -\n",
+                devices(MAX_EXPANDED_DEVICES + 1)
+            ))),
+            Err(Problem::Bound("panel series"))
+        );
     }
 
     fn version_3(meter_lines: &str) -> Vec<u8> {
@@ -1258,6 +1582,27 @@ mod tests {
             view.filter = "\u{20000}".repeat(MAX_FILTER_QUERY_BYTES / 4);
             view.columns = ColumnLayout::default();
             view.meters = MeterLayout::default().moving_later(Meter::Processes);
+            // Every panel expanded and every device panel at its bound, with
+            // the longest series keys.
+            let mut panels = PanelLayout::default()
+                .presenting(Panel::Disk)
+                .presenting(Panel::Network)
+                .toggling_shown(Panel::Cpu);
+            for device in 0..MAX_EXPANDED_DEVICES as u32 {
+                panels = panels
+                    .with_device(
+                        Panel::Disk,
+                        &format!("disk:{}:{}:{}", u32::MAX, u32::MAX - device, u64::MAX),
+                    )
+                    .and_then(|panels| {
+                        panels.with_device(
+                            Panel::Network,
+                            &format!("net:if{}:{}", u32::MAX - device, u64::MAX),
+                        )
+                    })
+                    .unwrap();
+            }
+            view.panels = panels;
             settings.views.push(view);
         }
         let text = settings.encode().unwrap();

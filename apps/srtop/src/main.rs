@@ -32,7 +32,10 @@
 //! the opt-in history of the selected and followed processes and a limited
 //! host summary, keeping at most SECONDS (1 to 900) of samples in memory. It
 //! is a new recording on every start: nothing is written or restored.
-//! Without the option nothing is recorded and the inspector says so.
+//! Without the option nothing is recorded and the inspector says so. With it
+//! srtop also installs the Live/History view (PX-091): Live and History
+//! buttons, a time selection and a read-only table of what was recorded at
+//! the chosen time, which turns every process action off while it is shown.
 //!
 //! `--dashboard` (PX-073-G01, only with a process source) installs the host
 //! dashboard: a stacked split of the host panels (CPU, memory and swap, disk,
@@ -47,8 +50,8 @@ use srui_process_explorer::{
     },
     history::{HistoryConfig, HISTORY_OPTION},
     initialize, install_actions, install_column_handlers, install_dashboard,
-    install_filter_handlers, install_follow_handlers, install_inspector, install_meter_handlers,
-    install_owner_handlers, install_sampling_handlers, install_saved_views,
+    install_filter_handlers, install_follow_handlers, install_history_view, install_inspector,
+    install_meter_handlers, install_owner_handlers, install_sampling_handlers, install_saved_views,
     install_search_handlers, install_sort_handlers, install_tag_handlers, install_thread_handlers,
     install_view_handlers,
     procfs::ProcFsSource,
@@ -218,6 +221,11 @@ where
             )
             .with_support_chain(Arc::clone(&actions.support) as _);
         install_actions(session, &view, &Arc::new(Mutex::new(gate)))?;
+    }
+    // The Live/History view (PX-091) comes with the process history, after
+    // the action controls, which History disables.
+    if history.is_some() {
+        install_history_view(session, &view)?;
     }
     let session = Arc::clone(session);
     let shutdown = shutdown.child_token();

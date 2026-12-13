@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-091",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "An explicit Live/History view for srtop's opt-in process history (PX-090): with --process-history, standard Live and History buttons, a source-label status line, Oldest/Earlier/Later/Newest sample buttons and a read-only standard Table (its own model) show, for a chosen recorded time, each recorded process instance's and the host summary's sampled values with units, the time each was taken, the instance and recording, and gaps with reasons, never zeros; History is a separate projection published in new authoritative commits (never a rewound revision or a replayed journal entry), the live collection keeps sampling, every process action is refused and published disabled while History is shown (a pending intent is withdrawn), every recorded history is kept while inspected, and the choice is the instance's so every client and reconnect holds the same label; no protocol, registry, renderer, SDK, client product code, dependency or CLI flag change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "M1": "docs/process-explorer/design/metrics-profile.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX091-001",
+      "feature": "With --process-history srtop installs an explicit Live/History view in the process region, in Live: a labelled Column of a Row holding Live and History Buttons (the shown one disabled) and a status Text that is the view's source label (\"Showing: Live · …\" or \"Showing: History · recording <id> at <time> · read-only: …\"), a Row of Oldest sample, Earlier sample, Later sample and Newest sample Buttons, each enabled only when it leads to another recorded time, and a read-only standard Table over its own model; the time row and table are collapsed in Live; History starts at the newest recorded time and the chosen time stays as samples arrive; a choice or step that changes nothing commits nothing and every change is one transaction of the view's own nodes and model",
+      "scope": "PX-091/apps/srtop src/history_view.rs HistoryView, Mode, Step, step_target, shown, plan; src/lib.rs install_history_view; src/main.rs collect; src/refresh.rs install_history_view, choose_history_mode, step_history, publish_history_view; src/history.rs Series::at_or_before, offset_before, offset_after; tests/history_view_test.rs a_choice_or_step_that_changes_nothing_commits_nothing, an_unchanging_host_stays_an_idle_wire_while_history_is_shown, a_pause_is_a_recorded_time_the_view_reaches_at_once; src/history_view.rs tests the_time_steps_reach_every_recorded_instant_and_stop_at_the_ends, choosing_and_stepping_changes_state_only_when_something_changes",
+      "source_refs": [
+        "D1",
+        "DB"
+      ],
+      "owner": "PX-091",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-091.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX091-002",
+      "feature": "The history table shows, for the chosen time, one row per recorded process instance and the host summary when kept: the subject, the instance (a fixed label of the whole ProcessKey, when it was recorded, and whether a scan found it exited, read-only), the time the value shown was taken, CPU and memory as a value with its unit or a gap with its reason and start (began before the window when kept at its edge), never a zero, and the source recording; a process not recorded yet or already exited at that time says so; a PID or TID reused by another recorded instance is two rows with different instance labels and \"PID reused: instance N of M recorded under it\"; a chosen time older than the window shows no rows and says its samples were evicted; cells at most 192 bytes and the status 512, cut mark included",
+      "scope": "PX-091/apps/srtop src/history_view.rs rows, reading_cell, instance_tag, reuse_identity, MAX_CELL_BYTES, MAX_STATUS_BYTES; src/history_view.rs tests a_chosen_time_shows_values_times_sources_and_gaps_never_zero, every_unread_figure_is_named_and_never_a_number, a_time_older_than_the_window_shows_no_record_and_says_why, cells_and_status_stay_within_their_bounds; tests/history_view_test.rs a_reused_pid_is_two_distinct_rows_and_the_inspected_history_is_kept, history_never_offers_a_time_older_than_the_window_while_paused",
+      "source_refs": [
+        "D1",
+        "M1"
+      ],
+      "owner": "PX-091",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-091.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX091-003",
+      "feature": "History is a separate read-only projection that never rewinds live authority: every History change is a new authoritative commit (new revision = base + 1) touching only the view's nodes and model and the action controls, never a live row, the inspector or a panel; the live collection keeps sampling, publishing and recording under its policy while History is shown; choosing Live empties and collapses the history table and replays nothing; while History is shown no recorded history is dropped for being unwatched (within PX-090's 4-process and 256 KiB bounds), and back in Live PX-090's rule applies again; choosing History or stepping ages the history to the window first, so a pause never offers a time older than the window; a refused commit puts the earlier choice back",
+      "scope": "PX-091/apps/srtop src/refresh.rs history_watched, choose_history_mode, step_history, apply, pause_view, resume_view; tests/history_view_test.rs choosing_past_samples_never_rewinds_the_live_revision_or_touches_the_live_view, a_reused_pid_is_two_distinct_rows_and_the_inspected_history_is_kept, a_refused_commit_puts_the_earlier_choice_back, history_never_offers_a_time_older_than_the_window_while_paused",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-091",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-091.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX091-004",
+      "feature": "While History is shown every process action is off: the action gate's gate_of refuses Prepare and Confirm with Refusal::History and publishes them disabled, a pending intent is withdrawn rather than held so returning to Live never brings it back, a forged Prepare or Confirm reaching the gate is refused and nothing reaches the executor, observation of a sent request continues because the rows are still the latest scan, and the history table has no handler so no recorded sample is a target",
+      "scope": "PX-091/apps/srtop src/actions.rs ActionTargets::inspecting_history, Refusal::History, gate_of, hold_for, prepare_intent, authorize, withdrawal; src/refresh.rs ActionTargets for ProcessView; src/actions.rs tests history_withdraws_the_pending_intent_and_refuses_every_action; tests/history_view_test.rs history_takes_every_process_action_off_and_live_brings_none_back; tests/no_process_control_test.rs HISTORY_VIEW_BUTTON_CONSTANTS",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-091",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-091.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX091-005",
+      "feature": "The Live/History choice and chosen time are the srtop instance's, so every client holds the same source label and rows whatever continuity decision brought it there: a client attaching while History is shown gets it by its snapshot, a client resuming (RESUME_OK) after another chose an earlier time or Live while it was detached replays to that state, and a restarted instance (REPLACED) starts in Live under a new recording; a client that does not offer the metrics profile gets the same standard table, and with --dashboard its drill-down and panels as their fallback tables; the view's widest snapshot (8,111 bytes) fits the 12,288-byte reserve the row ceiling charges once it is installed",
+      "scope": "PX-091/apps/srtop tests/continuity_test.rs live_and_history_labels_follow_every_continuity_decision_and_every_client; src/history_view.rs tests the_widest_history_view_fits_its_reserve; src/refresh.rs HISTORY_VIEW_RESERVE_BYTES, dashboard_reserve; client-macos/Tests/SRUITests/ProcessExplorerAutomationTests.swift historyViewInspectsRecordedSamplesReadOnlyAndLiveGivesActionsBack, historyViewWorksForAClientWithoutTheMetricsProfileThroughTables",
+      "source_refs": [
+        "D1",
+        "M1"
+      ],
+      "owner": "PX-091",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-091.md"
+      ]
+    }
+  ]
+}

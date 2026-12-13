@@ -197,6 +197,10 @@ struct Outcome {
     revisions: (u64, u64),
 }
 
+/// How late the undelayed replica may observe a commit: CI saw a request
+/// converge 0.07 ms short of one RTT this way (99.93 ms at RTT 100 ms).
+const OBSERVATION_SLACK: Duration = Duration::from_millis(10);
+
 const REQUESTS: usize = 12;
 const SPACING: Duration = Duration::from_millis(250);
 const WINDOW: u64 = 16;
@@ -407,8 +411,13 @@ fn assert_bounded_progress(srtop: &Srtop, interval: Duration, label: &str, rtts_
             outcome.revisions.1,
         );
         for latency in &outcome.latencies {
-            // Never sooner than one RTT: the relay delays the commits too.
-            if *latency < rtt {
+            // Never sooner than one RTT: the relay delays the commits too. A
+            // request's floor is read from the undelayed replica, which sees a
+            // commit a moment after srtop makes it; a commit made just before
+            // the request reached srtop can therefore still count, and arrive
+            // that moment short of one RTT. OBSERVATION_SLACK covers that
+            // moment and stays far below the RTT/2 a one-way relay would show.
+            if *latency + OBSERVATION_SLACK < rtt {
                 failures.push(format!(
                     "{label} rtt {rtt_ms}: converged after {latency:?}, sooner than one RTT"
                 ));

@@ -42,6 +42,17 @@
 //!   handler is installed, and the drill-down binds to the inspector's
 //!   server-resolved `ProcessKey`. Host disk and network figures never name a
 //!   process.
+//! * **Configuration (PX-073-G03).** Per panel Show/Hide, Move earlier and
+//!   Move later, Restore default panels, and per device panel a Show
+//!   series/Hide series button for the device selected in its table. Every
+//!   control and every saved-view apply goes through one path,
+//!   [`Dashboard::set_layout`]: one transaction of `MOVE_NODE`s into the two
+//!   panel groups and a collapsed container ([`PANELS_HIDDEN`]), visibility,
+//!   label and enablement sets and series added or removed, never a node
+//!   created or deleted after the shell. A control that would change
+//!   nothing is published disabled, so event validation refuses it. A saved
+//!   device is named by its series key and shown again only when a sample
+//!   lists that same instance ([`crate::panel_layout`]).
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -57,8 +68,9 @@ use srui_sdk::metrics::{
     STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
-    Button, Column, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row, Scroll, SpacingRole,
-    Split, SplitAxis, Text, TextRole, UiTransaction, Value, Visibility, LABEL,
+    Button, Column, EnumToken, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row, Scroll,
+    SelectionMode, SpacingRole, Split, SplitAxis, Text, TextRole, TypeRef, UiTransaction, Value,
+    Visibility, LABEL,
 };
 use srui_semantic_tree::{SemanticStore, StoreError};
 use srui_sessiond::{Session, SessionError};
@@ -66,6 +78,7 @@ use srui_sessiond::{Session, SessionError};
 use crate::disks::DeviceKey;
 use crate::history::{History, ProcessSeries};
 use crate::network::{Identity, InterfaceKey};
+use crate::panel_layout::{device_slot, PanelAction, PanelLayout};
 use crate::source::{
     DiskFigure, DiskRate, NetFigure, NetRate, ProcessKey, SwapFigures, SystemSample,
 };
@@ -99,19 +112,109 @@ pub const PANEL_TOGGLE_NETWORK: NodeId = Panel::Network.ids().toggle;
 pub const DRILL_GRAPH: NodeId = NodeId::new(180);
 /// The drill-down graph's fallback table.
 pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
-/// Every node the dashboard adds, numbered consecutively from [`SPLIT`].
-pub const NODE_COUNT: usize = 33;
+/// Every node the dashboard adds, numbered consecutively from [`SPLIT`]:
+/// PX-073-G01's 33 and PX-073-G03's 21 panel layout controls.
+pub const NODE_COUNT: usize = 54;
 /// The process pane's content column: the process controls, the table (at
 /// least [`PROCESS_TABLE_MIN_HEIGHT`] tall), the tree, the inspector and the
 /// action and saved-view controls, each as wide as the column.
 pub const PROCESS_COLUMN: NodeId = NodeId::new(182);
+/// The panel layout controls (PX-073-G03): a `Column` in the panel pane right
+/// before the panel groups, of one `Row` per panel (its Show/Hide, Move
+/// earlier and Move later buttons), in panel order, then Restore default
+/// panels.
+pub const PANEL_LAYOUT: NodeId = NodeId::new(183);
+/// The first panel's controls `Row`; each panel has one ([`Panel::controls`]).
+const PANEL_CONTROL_ROW_BASE: u64 = 184;
+/// The first panel's Show/Hide button; each panel has three.
+const PANEL_CONTROL_BUTTON_BASE: u64 = 188;
+pub const PANEL_VISIBILITY_CPU: NodeId = Panel::Cpu.controls().visibility;
+pub const PANEL_EARLIER_CPU: NodeId = Panel::Cpu.controls().earlier;
+pub const PANEL_LATER_CPU: NodeId = Panel::Cpu.controls().later;
+pub const PANEL_VISIBILITY_MEMORY: NodeId = Panel::Memory.controls().visibility;
+pub const PANEL_EARLIER_MEMORY: NodeId = Panel::Memory.controls().earlier;
+pub const PANEL_LATER_MEMORY: NodeId = Panel::Memory.controls().later;
+pub const PANEL_VISIBILITY_DISK: NodeId = Panel::Disk.controls().visibility;
+pub const PANEL_EARLIER_DISK: NodeId = Panel::Disk.controls().earlier;
+pub const PANEL_LATER_DISK: NodeId = Panel::Disk.controls().later;
+pub const PANEL_VISIBILITY_NETWORK: NodeId = Panel::Network.controls().visibility;
+pub const PANEL_EARLIER_NETWORK: NodeId = Panel::Network.controls().earlier;
+pub const PANEL_LATER_NETWORK: NodeId = Panel::Network.controls().later;
+/// Restore default panels.
+pub const PANELS_RESTORE: NodeId = NodeId::new(200);
+/// The collapsed container hidden panels are moved into (the PX-070
+/// `METER_HIDDEN` pattern): no node is created or deleted to hide one.
+pub const PANELS_HIDDEN: NodeId = NodeId::new(201);
+/// The Disk panel's Show series/Hide series button, in its body.
+pub const DISK_SERIES: NodeId = NodeId::new(202);
+/// The Network panel's Show series/Hide series button, in its body.
+pub const NETWORK_SERIES: NodeId = NodeId::new(203);
 const _: () = assert!(
     PANEL_BASE + 4 * NODES_PER_PANEL == DRILL_GRAPH.get()
         && PROCESS_COLUMN.get() == DRILL_FALLBACK.get() + 1
-        && PROCESS_COLUMN.get() - SPLIT.get() + 1 == NODE_COUNT as u64
+        && PANEL_LAYOUT.get() == PROCESS_COLUMN.get() + 1
+        && PANEL_CONTROL_ROW_BASE == PANEL_LAYOUT.get() + 1
+        && PANEL_CONTROL_BUTTON_BASE == PANEL_CONTROL_ROW_BASE + 4
+        && PANELS_RESTORE.get() == PANEL_CONTROL_BUTTON_BASE + 12
+        && NETWORK_SERIES.get() - SPLIT.get() + 1 == NODE_COUNT as u64
         && SPLIT.get() == crate::INSPECTOR_HISTORY.get() + 1
-        && PROCESS_COLUMN.get() < crate::actions::PANEL_RANGE_START
+        && NETWORK_SERIES.get() < crate::actions::PANEL_RANGE_START
 );
+
+/// Every panel layout button and the action it takes (PX-073-G03), with
+/// PX-073-G01's presentation buttons: each `ACTIVATE` handler is bound to
+/// its action when it is installed ([`crate::install_dashboard`]), and each
+/// button's label and enablement follow the layout the server holds.
+pub const PANEL_BUTTONS: [(NodeId, PanelAction); 17] = [
+    (PANEL_VISIBILITY_CPU, PanelAction::Visibility(Panel::Cpu)),
+    (PANEL_EARLIER_CPU, PanelAction::Earlier(Panel::Cpu)),
+    (PANEL_LATER_CPU, PanelAction::Later(Panel::Cpu)),
+    (
+        PANEL_VISIBILITY_MEMORY,
+        PanelAction::Visibility(Panel::Memory),
+    ),
+    (PANEL_EARLIER_MEMORY, PanelAction::Earlier(Panel::Memory)),
+    (PANEL_LATER_MEMORY, PanelAction::Later(Panel::Memory)),
+    (PANEL_VISIBILITY_DISK, PanelAction::Visibility(Panel::Disk)),
+    (PANEL_EARLIER_DISK, PanelAction::Earlier(Panel::Disk)),
+    (PANEL_LATER_DISK, PanelAction::Later(Panel::Disk)),
+    (
+        PANEL_VISIBILITY_NETWORK,
+        PanelAction::Visibility(Panel::Network),
+    ),
+    (PANEL_EARLIER_NETWORK, PanelAction::Earlier(Panel::Network)),
+    (PANEL_LATER_NETWORK, PanelAction::Later(Panel::Network)),
+    (PANELS_RESTORE, PanelAction::RestoreDefaults),
+    (PANEL_TOGGLE_CPU, PanelAction::Presentation(Panel::Cpu)),
+    (
+        PANEL_TOGGLE_MEMORY,
+        PanelAction::Presentation(Panel::Memory),
+    ),
+    (PANEL_TOGGLE_DISK, PanelAction::Presentation(Panel::Disk)),
+    (
+        PANEL_TOGGLE_NETWORK,
+        PanelAction::Presentation(Panel::Network),
+    ),
+];
+
+/// The focus shortcuts of the device tables (PX-073-G03; PX-016-G01's
+/// grammar, `primary` required for a printable key): each only moves local
+/// focus to its table and sends nothing (§22.5). Set while the dashboard is
+/// installed, so srtop without `--dashboard` publishes the shortcuts it
+/// always did.
+pub const DEVICE_TABLE_SHORTCUTS: [(NodeId, &str); 2] = [
+    (crate::disks::DISK_TABLE, "primary+alt+i"),
+    (crate::network::NETWORK_TABLE, "primary+alt+n"),
+];
+
+/// What a device panel's Show series/Hide series button says to assistive
+/// technology.
+pub const DEVICE_SERIES_DESCRIPTION: &str = "Shows the own series of the device selected in \
+     the device table (read and write for a disk, receive and transmit for an interface) in \
+     this panel's graph from the next sample, or hides them; at most 8 devices per panel. \
+     Changes nothing on the host.";
+/// The most bytes of a device name a Show series/Hide series label quotes.
+const MAX_LABEL_DEVICE_NAME_BYTES: usize = 64;
 
 /// The first model the dashboard's graphs use; each graph takes
 /// [`MODELS_PER_GRAPH`] (its `SeriesSet`, 18 slots and fallback model).
@@ -294,6 +397,247 @@ impl Panel {
             Presentation::Compact => format!("Expand {} panel", self.name()),
             Presentation::Expanded => format!("Compact {} panel", self.name()),
         }
+    }
+
+    /// The panel's key in a settings file (PX-073-G03).
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Network => "network",
+        }
+    }
+
+    /// The panel a settings key names.
+    pub fn of_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|panel| panel.key() == key)
+    }
+
+    /// The panel's layout controls (PX-073-G03).
+    pub const fn controls(self) -> PanelControlIds {
+        let button = PANEL_CONTROL_BUTTON_BASE + 3 * self.index() as u64;
+        PanelControlIds {
+            row: NodeId::new(PANEL_CONTROL_ROW_BASE + self.index() as u64),
+            visibility: NodeId::new(button),
+            earlier: NodeId::new(button + 1),
+            later: NodeId::new(button + 2),
+        }
+    }
+
+    /// The panel's Show series/Hide series button: the Disk and Network
+    /// panels' only (PX-073-G03).
+    pub const fn device_button(self) -> Option<NodeId> {
+        match self {
+            Self::Disk => Some(DISK_SERIES),
+            Self::Network => Some(NETWORK_SERIES),
+            Self::Cpu | Self::Memory => None,
+        }
+    }
+
+    /// The panel's word in a group's label.
+    fn group_word(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Network => "network",
+        }
+    }
+
+    /// What one of the panel's devices is called.
+    fn device_noun(self) -> &'static str {
+        match self {
+            Self::Network => "interface",
+            Self::Cpu | Self::Memory | Self::Disk => "disk",
+        }
+    }
+
+    /// The label of the table the panel's devices are selected in.
+    fn device_table_label(self) -> &'static str {
+        match self {
+            Self::Network => crate::network::TABLE_LABEL,
+            Self::Cpu | Self::Memory | Self::Disk => crate::disks::TABLE_LABEL,
+        }
+    }
+}
+
+/// A panel's layout controls (PX-073-G03): its `Row` in [`PANEL_LAYOUT`] and
+/// its Show/Hide, Move earlier and Move later buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelControlIds {
+    pub row: NodeId,
+    pub visibility: NodeId,
+    pub earlier: NodeId,
+    pub later: NodeId,
+}
+
+/// A panel group's label: the panels it holds, in order.
+fn group_label(panels: &[Panel]) -> String {
+    let text = match panels {
+        [] => "No panels".to_string(),
+        [one] => format!("{} panel", one.group_word()),
+        many => format!(
+            "{} panels",
+            many.iter()
+                .map(|panel| panel.group_word())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => text,
+    }
+}
+
+/// What a device panel's Show series/Hide series button shows and does
+/// (PX-073-G03): a refusal is worded in its label and the button is
+/// disabled, so event validation refuses a click on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceControl {
+    pub label: String,
+    pub enabled: bool,
+    pub change: Option<DeviceChange>,
+}
+
+/// The change an enabled Show series/Hide series button makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceChange {
+    /// Show the series of the device with this series key.
+    Show(String),
+    /// Hide them.
+    Hide(String),
+}
+
+/// The device control of `panel` for its layout state and the device
+/// selected in its table: hidden or compact, nothing selected, no stable
+/// identity, at the bound, or Show/Hide for the selected device. `keys` are
+/// the series keys the panel shows or waits for, `waiting` how many of them
+/// wait for their device to be listed (verification round 1, B1: a refusal
+/// never says a waiting device is shown).
+fn device_control_of(
+    panel: Panel,
+    shown: bool,
+    presentation: Presentation,
+    keys: &[String],
+    waiting: usize,
+    selected: Option<&DeviceRef>,
+) -> DeviceControl {
+    let noun = panel.device_noun();
+    let a_noun = match noun {
+        "interface" => "an interface",
+        _ => "a disk",
+    };
+    let disabled = |label: String| DeviceControl {
+        label,
+        enabled: false,
+        change: None,
+    };
+    if !shown {
+        return disabled(format!(
+            "Show the {} panel to show {a_noun}'s own series",
+            panel.name()
+        ));
+    }
+    if presentation == Presentation::Compact {
+        return disabled(format!(
+            "Expand the {} panel to show {a_noun}'s own series",
+            panel.name()
+        ));
+    }
+    let Some(device) = selected.filter(|device| device.panel() == panel) else {
+        return disabled(format!(
+            "Select {a_noun} in {} to show its own series",
+            panel.device_table_label()
+        ));
+    };
+    let name = crate::bounded(device.name(), MAX_LABEL_DEVICE_NAME_BYTES);
+    let Some(key) = device.subject_key() else {
+        return disabled(format!(
+            "Interface {name} has no stable identity: its series cannot be shown"
+        ));
+    };
+    if keys.contains(&key) {
+        return DeviceControl {
+            label: format!("Hide series of {noun} {name}"),
+            enabled: true,
+            change: Some(DeviceChange::Hide(key)),
+        };
+    }
+    if keys.len() >= MAX_EXPANDED_DEVICES {
+        return disabled(if waiting == 0 {
+            format!(
+                "Series of {name} not shown: {MAX_EXPANDED_DEVICES} {noun}s already show theirs; \
+                 hide one first"
+            )
+        } else {
+            format!(
+                "Series of {name} not shown: {MAX_EXPANDED_DEVICES} {noun}s already show theirs \
+                 or wait to be listed ({waiting} waiting); hide one or compact the panel first"
+            )
+        });
+    }
+    DeviceControl {
+        label: format!("Show series of {noun} {name}"),
+        enabled: true,
+        change: Some(DeviceChange::Show(key)),
+    }
+}
+
+/// Where a saved device's series key stands in one sample (PX-073-G03).
+enum Lookup {
+    /// Listed: the device and its current name.
+    Listed(DeviceRef, String),
+    /// The listing failed or is incomplete: it may still be there.
+    Unread,
+    /// A complete listing does not hold that instance.
+    Gone,
+}
+
+/// The device of `panel` whose series key is `key` in `system`.
+fn lookup(panel: Panel, key: &str, system: &SystemSample) -> Lookup {
+    let matches = |device: &DeviceRef| device.subject_key().as_deref() == Some(key);
+    let (found, complete) = match panel {
+        Panel::Disk => match &system.disks {
+            Err(_) => return Lookup::Unread,
+            Ok(activity) => (
+                activity
+                    .devices
+                    .iter()
+                    .map(|device| {
+                        (
+                            DeviceRef::Disk(crate::disks::device_key(device)),
+                            device.counters.name.clone(),
+                        )
+                    })
+                    .find(|(device, _)| matches(device)),
+                activity.complete(),
+            ),
+        },
+        Panel::Network => match &system.network {
+            Err(_) => return Lookup::Unread,
+            Ok(activity) => (
+                activity
+                    .interfaces
+                    .iter()
+                    .map(|interface| {
+                        (
+                            DeviceRef::Interface(crate::network::interface_key(interface)),
+                            interface.counters.name.clone(),
+                        )
+                    })
+                    .find(|(device, _)| matches(device)),
+                activity.complete(),
+            ),
+        },
+        Panel::Cpu | Panel::Memory => return Lookup::Gone,
+    };
+    match found {
+        Some((device, name)) => Lookup::Listed(device, name),
+        None if complete => Lookup::Gone,
+        None => Lookup::Unread,
     }
 }
 
@@ -530,6 +874,8 @@ enum DeviceRead {
 pub enum DeviceRefusal {
     /// The panel is compact: expand it first.
     PanelCompact,
+    /// The panel is hidden: show it first (PX-073-G03).
+    PanelHidden,
     /// [`MAX_EXPANDED_DEVICES`] devices already show series in this panel.
     Limit,
     /// The latest sample does not list this device instance.
@@ -711,6 +1057,25 @@ pub struct Dashboard {
     /// Set by a pause: the next accepted read of every rate series is a new
     /// baseline, never a mean across the pause (metrics-profile.md §5.2).
     rebaseline: bool,
+    /// The panels in order, hidden ones where they stand (PX-073-G03).
+    order: [Panel; 4],
+    /// Which panels are in the collapsed container, by [`Panel::index`].
+    hidden: [bool; 4],
+    /// Per device panel ([`device_slot`]): the series keys a layout asked
+    /// for that no sample has listed yet, nor a complete listing ruled out.
+    /// Shown when a sample lists the same instance, dropped when a complete
+    /// listing does not hold it; with the shown devices, at most
+    /// [`MAX_EXPANDED_DEVICES`].
+    pending: [Vec<String>; 2],
+    /// The device panels' Show series/Hide series buttons as published.
+    controls: [DeviceControl; 2],
+    /// The label and enablement of every [`PANEL_BUTTONS`] button as
+    /// published, in that order: brought to the layout the dashboard holds
+    /// on every path that changes it, a sample included.
+    buttons: Vec<(String, bool)>,
+    /// [`PANEL_LAYOUT`]'s accessible description as published: the layout
+    /// shown ([`Self::description`]), never the one requested.
+    description: String,
 }
 
 /// The node the process region's controls are created under: the process
@@ -766,6 +1131,20 @@ impl Dashboard {
             panels: Vec::with_capacity(Panel::ALL.len()),
             drill: None,
             rebaseline: false,
+            order: Panel::ALL,
+            hidden: [false; 4],
+            pending: [Vec::new(), Vec::new()],
+            controls: [Panel::Disk, Panel::Network].map(|panel| {
+                device_control_of(panel, true, panel.default_presentation(), &[], 0, None)
+            }),
+            buttons: PANEL_BUTTONS
+                .iter()
+                .map(|(_, action)| {
+                    let layout = PanelLayout::default();
+                    (action.label(&layout), action.enabled(&layout))
+                })
+                .collect(),
+            description: PanelLayout::default().describe(),
         };
         let mut staged = dashboard.clone();
         session.transaction(|ui| staged.create(ui, history))?;
@@ -903,16 +1282,35 @@ impl Dashboard {
         {
             ui.apply_op(&Operation::move_node(*node, Some(PANELS), None))?;
         }
-        for (group, label) in [
-            (PANEL_GROUP_1, "CPU and memory panels"),
-            (PANEL_GROUP_2, "Disk and network panels"),
-        ] {
+        // The panel layout controls (PX-073-G03), right before the panels.
+        let layout = PanelLayout::default();
+        for operation in create_layout_controls(&layout) {
+            ui.apply_op(&operation)?;
+        }
+        for (group, panels) in [PANEL_GROUP_1, PANEL_GROUP_2]
+            .into_iter()
+            .zip(layout.groups())
+        {
             Row::builder(group)
                 .parent(PANELS)
                 .spacing_role(SpacingRole::Normal)
                 .create(ui)?;
-            ui.set(group, LABEL, label)?;
+            ui.set(group, LABEL, group_label(&panels))?;
         }
+        // Hidden panels are moved here, never deleted (§6.2).
+        ui.apply_op(&Operation::create_node(
+            PANELS_HIDDEN,
+            TypeRef::COLUMN,
+            Some(PANELS),
+            None,
+            [
+                (PropertyRef::LABEL, Value::from("Hidden panels")),
+                (
+                    PropertyRef::VISIBILITY,
+                    Value::from(EnumToken::from(Visibility::Collapsed)),
+                ),
+            ],
+        ))?;
         for panel in Panel::ALL {
             let ids = panel.ids();
             let presentation = panel.default_presentation();
@@ -939,6 +1337,26 @@ impl Dashboard {
                 .horizontal_alignment(srui_sdk::HorizontalAlignment::Fill)
                 .create(ui)?;
             ui.set(ids.body, LABEL, panel.graph_label())?;
+            // A device panel's Show series/Hide series button (PX-073-G03),
+            // in the body above the graph: shown only while expanded.
+            if let Some(button) = panel.device_button() {
+                let slot = device_slot(panel).expect("a device panel");
+                let control = &self.controls[slot];
+                ui.apply_op(&Operation::create_node(
+                    button,
+                    TypeRef::BUTTON,
+                    Some(ids.body),
+                    None,
+                    [
+                        (PropertyRef::LABEL, Value::String(control.label.clone())),
+                        (PropertyRef::ENABLED, Value::Bool(control.enabled)),
+                        (
+                            PropertyRef::ACCESSIBLE_DESCRIPTION,
+                            Value::from(DEVICE_SERIES_DESCRIPTION),
+                        ),
+                    ],
+                ))?;
+            }
             // Layout hints only (§10): a graph has no natural width, so its body asks
             // for one; the client may give it more or clip it.
             ui.apply_op(&Column::op_set_minimum_size_for(
@@ -965,6 +1383,18 @@ impl Dashboard {
             PROCESS_PANE,
             srui_sdk::Size::new(0.0, PROCESS_PANE_MIN_HEIGHT),
         ))?;
+        // A device is selected in its table for its panel's Show series
+        // button, and each table has a focus shortcut (PX-073-G03). The
+        // selection is local presentation state the client reports (§22.5);
+        // the server resolves it against the rows it published.
+        for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
+            ui.set(
+                table,
+                PropertyRef::SELECTION_MODE,
+                Value::from(EnumToken::from(SelectionMode::Single)),
+            )?;
+            ui.set(table, PropertyRef::SHORTCUT, shortcut)?;
+        }
         // The device tables keep a bounded height inside the scrolling panel pane.
         for table in [crate::disks::DISK_TABLE, crate::network::NETWORK_TABLE] {
             ui.apply_op(&Column::op_set_minimum_size_for(
@@ -1115,8 +1545,11 @@ impl Dashboard {
     }
 
     /// Removes every series of the panel (its history is discarded) and its
-    /// devices.
+    /// devices, shown or pending.
     fn compact(&mut self, m: &mut MetricsTxn<'_>, panel: Panel) -> Result<(), StoreError> {
+        if let Some(slot) = device_slot(panel) {
+            self.pending[slot].clear();
+        }
         let state = &mut self.panels[panel.index()];
         for tracked in state.series.drain(..) {
             m.remove_series(&state.graph, tracked.id)?;
@@ -1127,60 +1560,387 @@ impl Dashboard {
         m.set_value_description(&state.graph, state.summary.clone())
     }
 
-    /// Switches `panel` between compact and expanded in one transaction:
-    /// the body's visibility, the button's label and the panel's series.
-    pub fn toggle(
+    /// Republishes `panel`'s summary when it changed: after an expansion it
+    /// says the panel is expanded and not read yet, never the compact text
+    /// (audit, Codex review of PR #139).
+    fn refresh_summary(&mut self, m: &mut MetricsTxn<'_>, panel: Panel) -> Result<(), StoreError> {
+        let (epoch, interval_ms) = (self.epoch_unix_ms, self.interval_ms);
+        let state = &mut self.panels[panel.index()];
+        let summary = panel_summary(state, epoch, interval_ms);
+        if summary != state.summary {
+            m.set_value_description(&state.graph, summary.clone())?;
+            state.summary = summary;
+        }
+        Ok(())
+    }
+
+    /// The layout the dashboard holds (PX-073-G03): the panels' order,
+    /// visibility and presentation, and the series keys of the devices each
+    /// device panel shows or waits to show. What a saved view keeps, and
+    /// what the controls act on.
+    pub fn layout(&self) -> PanelLayout {
+        let presentation = Panel::ALL.map(|panel| self.panels[panel.index()].presentation);
+        let devices = [Panel::Disk, Panel::Network].map(|panel| self.device_keys(panel));
+        PanelLayout::assembled(self.order, self.hidden, presentation, devices)
+    }
+
+    /// The layout the dashboard shows: [`Self::layout`] without the devices
+    /// that wait to be listed, so its device keys are exactly the device
+    /// series the graphs hold.
+    pub fn shown_layout(&self) -> PanelLayout {
+        let presentation = Panel::ALL.map(|panel| self.panels[panel.index()].presentation);
+        let devices = [Panel::Disk, Panel::Network].map(|panel| {
+            self.panels[panel.index()]
+                .devices
+                .iter()
+                .filter_map(DeviceRef::subject_key)
+                .collect()
+        });
+        PanelLayout::assembled(self.order, self.hidden, presentation, devices)
+    }
+
+    /// What [`PANEL_LAYOUT`]'s accessible description says: the layout shown,
+    /// and how many device series wait for their device to be listed
+    /// (verification round 1, B1).
+    pub fn description(&self) -> String {
+        let mut text = self.shown_layout().describe();
+        let waiting: usize = self.pending.iter().map(Vec::len).sum();
+        if waiting > 0 {
+            text.push_str(&format!(
+                "; {waiting} device series wait for their device to be listed"
+            ));
+        }
+        text
+    }
+
+    /// `target` as it can be shown now: without the device keys `system`'s
+    /// complete listing does not hold and the dashboard does not already show
+    /// or wait for, which would only be dropped (verification round 1, B1:
+    /// a request naming a gone device is the layout it leads to, so applying
+    /// it again commits nothing).
+    fn reachable(&self, target: &PanelLayout, system: Option<&SystemSample>) -> PanelLayout {
+        let Some(system) = system else {
+            return target.clone();
+        };
+        let mut reachable = target.clone();
+        for panel in [Panel::Disk, Panel::Network] {
+            let held = self.device_keys(panel);
+            for key in target.devices(panel) {
+                if !held.contains(key) && matches!(lookup(panel, key, system), Lookup::Gone) {
+                    reachable = reachable.without_device(panel, key);
+                }
+            }
+        }
+        reachable
+    }
+
+    /// The series keys of the devices `panel` shows, then those it waits
+    /// for.
+    fn device_keys(&self, panel: Panel) -> Vec<String> {
+        let shown = self.panels[panel.index()]
+            .devices
+            .iter()
+            .filter_map(DeviceRef::subject_key);
+        let pending = device_slot(panel)
+            .map(|slot| self.pending[slot].clone())
+            .unwrap_or_default();
+        shown.chain(pending).collect()
+    }
+
+    /// Whether `panel` is shown (not in the collapsed container).
+    pub fn is_shown(&self, panel: Panel) -> bool {
+        !self.hidden[panel.index()]
+    }
+
+    /// The series keys a layout asked `panel` to show that no sample has
+    /// listed yet (PX-073-G03).
+    pub fn pending_devices(&self, panel: Panel) -> &[String] {
+        device_slot(panel).map_or(&[], |slot| self.pending[slot].as_slice())
+    }
+
+    /// Makes `target` the layout (PX-073-G03): the one path every panel
+    /// control, every device control and every saved-view apply takes. One
+    /// transaction of the panels' and their control rows' `MOVE_NODE`s into
+    /// the two groups and the collapsed container, the groups', bodies' and
+    /// buttons' visibility, label and enablement, and the series a
+    /// presentation or device change adds or removes; never a node created
+    /// or deleted, and nothing about the selection, the filter, the rows or
+    /// any series another panel shows. A device `target` names is shown when
+    /// `system` (the latest accepted sample) lists that instance, waits for
+    /// a sample when the listing failed or none was taken yet, and is
+    /// dropped when a complete listing does not hold it. Returns whether
+    /// anything was committed: a target that leads to the layout already
+    /// held (a gone device's key dropped) commits nothing.
+    pub fn set_layout(
         &mut self,
         session: &Session,
-        panel: Panel,
-    ) -> Result<Presentation, SessionError> {
+        target: &PanelLayout,
+        system: Option<&SystemSample>,
+        selected: &[Option<DeviceRef>; 2],
+    ) -> Result<bool, SessionError> {
+        let from = self.layout();
+        let target = self.reachable(target, system);
+        if target == from {
+            return Ok(false);
+        }
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
-        let presentation = session.transaction(|ui| {
-            let next = match staged.presentation(panel) {
-                Presentation::Compact => Presentation::Expanded,
-                Presentation::Expanded => Presentation::Compact,
-            };
-            let ids = panel.ids();
-            ui.apply_op(&Column::op_set_visibility_for(ids.body, visibility(next)))?;
-            ui.set(ids.toggle, LABEL, panel.toggle_label(next))?;
-            profile.transaction(ui, |m| match next {
-                Presentation::Expanded => {
-                    staged.expand(m, panel)?;
-                    // The summary says the panel is expanded and not read
-                    // yet, never the compact text (audit, Codex review of
-                    // PR #139).
-                    let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
-                    let state = &mut staged.panels[panel.index()];
-                    let summary = panel_summary(state, epoch, interval_ms);
-                    if summary != state.summary {
-                        m.set_value_description(&state.graph, summary.clone())?;
-                        state.summary = summary;
+        session.transaction(|ui| {
+            arrange(ui, &from, &target)?;
+            staged.order = target.order();
+            staged.hidden = Panel::ALL.map(|panel| !target.is_shown(panel));
+            profile.transaction(ui, |m| {
+                for panel in Panel::ALL {
+                    match (staged.presentation(panel), target.presentation(panel)) {
+                        (Presentation::Compact, Presentation::Expanded) => {
+                            staged.expand(m, panel)?;
+                            staged.refresh_summary(m, panel)?;
+                        }
+                        (Presentation::Expanded, Presentation::Compact) => {
+                            staged.compact(m, panel)?;
+                        }
+                        _ => {}
                     }
-                    Ok(())
                 }
-                Presentation::Compact => staged.compact(m, panel),
-            })?;
-            Ok(next)
+                for panel in [Panel::Disk, Panel::Network] {
+                    staged.adopt_devices(m, panel, target.devices(panel), system)?;
+                }
+                // The buttons and the description follow the layout now
+                // held and shown, after the devices were adopted.
+                for operation in staged.control_operations(selected) {
+                    m.apply(operation)?;
+                }
+                Ok(())
+            })
         })?;
         *self = staged;
-        Ok(presentation)
+        Ok(true)
+    }
+
+    /// Makes `panel` show exactly the devices `wanted` names: releases the
+    /// others, shows each listed one, and waits for the rest (see
+    /// [`Self::set_layout`]).
+    fn adopt_devices(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        panel: Panel,
+        wanted: &[String],
+        system: Option<&SystemSample>,
+    ) -> Result<(), StoreError> {
+        let slot = device_slot(panel).expect("a device panel");
+        let unwanted: Vec<DeviceRef> = self.panels[panel.index()]
+            .devices
+            .iter()
+            .filter(|device| {
+                device
+                    .subject_key()
+                    .is_none_or(|key| !wanted.contains(&key))
+            })
+            .cloned()
+            .collect();
+        for device in &unwanted {
+            self.release(m, panel, device)?;
+        }
+        self.pending[slot].retain(|key| wanted.contains(key));
+        for key in wanted {
+            if self.device_keys(panel).contains(key) {
+                continue;
+            }
+            match system.map(|system| lookup(panel, key, system)) {
+                Some(Lookup::Listed(device, name)) => self.add_device(m, device, &name)?,
+                Some(Lookup::Gone) => {}
+                Some(Lookup::Unread) | None => self.pending[slot].push(key.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows the devices a layout is waiting for that `system` lists, and
+    /// forgets those a complete listing does not hold (PX-073-G03): a saved
+    /// device is restored only when the same instance is listed again.
+    fn resolve_pending(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        system: &SystemSample,
+    ) -> Result<(), StoreError> {
+        for panel in [Panel::Disk, Panel::Network] {
+            let slot = device_slot(panel).expect("a device panel");
+            if self.pending[slot].is_empty() {
+                continue;
+            }
+            for key in std::mem::take(&mut self.pending[slot]) {
+                match lookup(panel, &key, system) {
+                    Lookup::Listed(device, name) => self.add_device(m, device, &name)?,
+                    Lookup::Gone => {}
+                    Lookup::Unread => self.pending[slot].push(key),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds `device`'s two series (named `name` now) to its panel's graph.
+    /// Labels whose fallback cells would read like another series' are told
+    /// apart by a tag from the device's identity, as a rename's are
+    /// ([`free_label`]; Codex review of PR #139).
+    fn add_device(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        device: DeviceRef,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        let panel = device.panel();
+        let subject_key = device
+            .subject_key()
+            .ok_or_else(|| inconsistent("a device series without a stable identity"))?;
+        let interval_ms = self.interval_ms;
+        let state = &mut self.panels[panel.index()];
+        let mut taken: HashSet<String> = state
+            .series
+            .iter()
+            .map(|tracked| series_cell(&tracked.spec.label))
+            .collect();
+        for (direction, word) in device.direction_words().into_iter().enumerate() {
+            let spec = SeriesSpec {
+                key: format!("{subject_key}/{word}"),
+                label: free_label(word, name, &subject_key, &mut taken),
+                axis: SeriesAxis::Primary,
+                kind: SampleKind::Interval,
+                interval_ms,
+                subject_key: subject_key.clone(),
+                subject_label: subject_label_of(name, &subject_key),
+                unit: Unit::BytesPerSecond,
+                denominator: None,
+            };
+            let id = m.add_series(&state.graph, spec.clone())?;
+            state.series.push(Tracked::new(
+                id,
+                Source::Device(device.clone(), direction),
+                spec,
+            ));
+        }
+        state.devices.push(device);
+        Ok(())
+    }
+
+    /// What `panel`'s Show series/Hide series button shows and does for the
+    /// device `selected` in its table (PX-073-G03).
+    pub fn device_control(&self, panel: Panel, selected: Option<&DeviceRef>) -> DeviceControl {
+        device_control_of(
+            panel,
+            self.is_shown(panel),
+            self.presentation(panel),
+            &self.device_keys(panel),
+            self.pending_devices(panel).len(),
+            selected,
+        )
+    }
+
+    /// The label, enablement and description sets that bring every control
+    /// to the layout the dashboard holds and shows now, and both device
+    /// buttons to the devices `selected` (by [`device_slot`]); nothing when
+    /// they already say it. Every path that changes the layout held or shown
+    /// (a control, a saved view, a sample that shows a waiting device or
+    /// releases one, the safety net, the server API) ends with these, in its
+    /// own transaction (verification round 1, B1).
+    fn control_operations(&mut self, selected: &[Option<DeviceRef>; 2]) -> Vec<Operation> {
+        let mut operations = Vec::new();
+        let layout = self.layout();
+        for ((node, action), published) in PANEL_BUTTONS.iter().zip(self.buttons.iter_mut()) {
+            let label = action.label(&layout);
+            if label != published.0 {
+                operations.push(Operation::set_property(
+                    *node,
+                    PropertyRef::LABEL,
+                    label.clone(),
+                ));
+            }
+            let enabled = action.enabled(&layout);
+            if enabled != published.1 {
+                operations.push(Operation::set_property(
+                    *node,
+                    PropertyRef::ENABLED,
+                    enabled,
+                ));
+            }
+            *published = (label, enabled);
+        }
+        let description = self.description();
+        if description != self.description {
+            operations.push(Operation::set_property(
+                PANEL_LAYOUT,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                description.clone(),
+            ));
+            self.description = description;
+        }
+        for panel in [Panel::Disk, Panel::Network] {
+            let slot = device_slot(panel).expect("a device panel");
+            let node = panel.device_button().expect("a device panel");
+            let control = self.device_control(panel, selected[slot].as_ref());
+            let published = &self.controls[slot];
+            if control.label != published.label {
+                operations.push(Operation::set_property(
+                    node,
+                    PropertyRef::LABEL,
+                    control.label.clone(),
+                ));
+            }
+            if control.enabled != published.enabled {
+                operations.push(Operation::set_property(
+                    node,
+                    PropertyRef::ENABLED,
+                    control.enabled,
+                ));
+            }
+            self.controls[slot] = control;
+        }
+        operations
+    }
+
+    /// Brings both device buttons to the device now `selected` in each
+    /// table, in their own transaction (after a selection report); commits
+    /// nothing when they already show it.
+    pub fn publish_device_controls(
+        &mut self,
+        session: &Session,
+        selected: &[Option<DeviceRef>; 2],
+    ) -> Result<bool, SessionError> {
+        let mut staged = self.clone();
+        let operations = staged.control_operations(selected);
+        if operations.is_empty() {
+            return Ok(false);
+        }
+        session.transaction(|ui| {
+            for operation in &operations {
+                ui.apply_op(operation)?;
+            }
+            Ok(())
+        })?;
+        *self = staged;
+        Ok(true)
     }
 
     /// Shows `device`'s own two series in its panel, from the next sample,
     /// bounded by [`MAX_EXPANDED_DEVICES`]; `system` is the latest accepted
     /// sample, which must list the device. A refusal changes nothing and
-    /// commits nothing.
+    /// commits nothing. The user's control is the device button, through
+    /// [`Self::set_layout`]; this names the refusal for a server caller.
     pub fn show_device(
         &mut self,
         session: &Session,
         device: DeviceRef,
         system: Option<&SystemSample>,
+        selected: &[Option<DeviceRef>; 2],
     ) -> Result<Result<(), DeviceRefusal>, SessionError> {
         let panel = device.panel();
+        let slot = device_slot(panel).expect("a device panel");
         let state = &self.panels[panel.index()];
         if state.presentation == Presentation::Compact {
             return Ok(Err(DeviceRefusal::PanelCompact));
+        }
+        if !self.is_shown(panel) {
+            return Ok(Err(DeviceRefusal::PanelHidden));
         }
         // The same instance under another name (a renamed interface, or a
         // row from before the rename) is the same series key (D1).
@@ -1191,7 +1951,10 @@ impl Dashboard {
         {
             return Ok(Err(DeviceRefusal::AlreadyShown));
         }
-        if state.devices.len() >= MAX_EXPANDED_DEVICES {
+        let waiting = device
+            .subject_key()
+            .is_some_and(|key| self.pending[slot].contains(&key));
+        if !waiting && state.devices.len() + self.pending[slot].len() >= MAX_EXPANDED_DEVICES {
             return Ok(Err(DeviceRefusal::Limit));
         }
         let Some(subject_key) = device.subject_key() else {
@@ -1200,43 +1963,15 @@ impl Dashboard {
         let Some((name, _)) = system.and_then(|system| device.readings(system)) else {
             return Ok(Err(DeviceRefusal::NotListed));
         };
-        // Labels whose fallback cells would read like another series' are
-        // told apart by a tag from the device's identity, as a rename's are
-        // ([`free_label`]; Codex review of PR #139).
-        let mut taken: HashSet<String> = state
-            .series
-            .iter()
-            .map(|tracked| series_cell(&tracked.spec.label))
-            .collect();
-        let specs: Vec<SeriesSpec> = device
-            .direction_words()
-            .iter()
-            .map(|word| SeriesSpec {
-                key: format!("{subject_key}/{word}"),
-                label: free_label(word, &name, &subject_key, &mut taken),
-                axis: SeriesAxis::Primary,
-                kind: SampleKind::Interval,
-                interval_ms: self.interval_ms,
-                subject_key: subject_key.clone(),
-                subject_label: subject_label_of(&name, &subject_key),
-                unit: Unit::BytesPerSecond,
-                denominator: None,
-            })
-            .collect();
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
         session.transaction(|ui| {
             profile.transaction(ui, |m| {
-                let state = &mut staged.panels[panel.index()];
-                for (direction, spec) in specs.into_iter().enumerate() {
-                    let id = m.add_series(&state.graph, spec.clone())?;
-                    state.series.push(Tracked::new(
-                        id,
-                        Source::Device(device.clone(), direction),
-                        spec,
-                    ));
+                staged.pending[slot].retain(|key| *key != subject_key);
+                staged.add_device(m, device.clone(), &name)?;
+                for operation in staged.control_operations(selected) {
+                    m.apply(operation)?;
                 }
-                state.devices.push(device.clone());
                 Ok(())
             })
         })?;
@@ -1250,6 +1985,7 @@ impl Dashboard {
         &mut self,
         session: &Session,
         device: &DeviceRef,
+        selected: &[Option<DeviceRef>; 2],
     ) -> Result<bool, SessionError> {
         let panel = device.panel();
         if !self.panels[panel.index()].devices.contains(device) {
@@ -1257,11 +1993,18 @@ impl Dashboard {
         }
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
-        session.transaction(|ui| profile.transaction(ui, |m| staged.release(m, panel, device)))?;
+        session.transaction(|ui| {
+            profile.transaction(ui, |m| {
+                staged.release(m, panel, device)?;
+                for operation in staged.control_operations(selected) {
+                    m.apply(operation)?;
+                }
+                Ok(())
+            })
+        })?;
         *self = staged;
         Ok(true)
     }
-
     fn release(
         &mut self,
         m: &mut MetricsTxn<'_>,
@@ -1285,7 +2028,9 @@ impl Dashboard {
 
     /// Applies one read of the host taken at `now` (`system` is `None` for a
     /// scan that produced no sample: a collector error for every series) in
-    /// one transaction, with the drill-down brought up to `history`.
+    /// one transaction, with the drill-down brought up to `history` and the
+    /// device buttons to the devices `selected` in their tables.
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_sample(
         &mut self,
         session: &Session,
@@ -1294,6 +2039,7 @@ impl Dashboard {
         system: Option<&SystemSample>,
         history: Option<&History>,
         target: Option<DrillTarget<'_>>,
+        selected: &[Option<DeviceRef>; 2],
     ) -> Result<(), SessionError> {
         let profile = Arc::clone(&self.profile);
         let attempt = |staged: &mut Self, release_devices: bool| {
@@ -1305,9 +2051,16 @@ impl Dashboard {
                                 staged.release(m, panel, &device)?;
                             }
                         }
+                        staged.pending = [Vec::new(), Vec::new()];
                     }
                     staged.record(m, now, interval, system)?;
-                    staged.sync_drill(m, interval, history, target)
+                    staged.sync_drill(m, interval, history, target)?;
+                    // The device buttons follow the devices the sample
+                    // listed, showed or released (PX-073-G03).
+                    for operation in staged.control_operations(selected) {
+                        m.apply(operation)?;
+                    }
+                    Ok(())
                 })
             })
         };
@@ -1323,10 +2076,22 @@ impl Dashboard {
             // so this is the net, not the mechanism.
             // lc-debt: sheds every device series, not only the offending
             // one; narrow it if a refusal is ever traced to one device.
-            Err(error) if self.panels.iter().any(|state| !state.devices.is_empty()) => {
-                eprintln!("srtop: device series released after a refused sample: {error}");
+            Err(error)
+                if self.panels.iter().any(|state| !state.devices.is_empty())
+                    || self.pending.iter().any(|keys| !keys.is_empty()) =>
+            {
                 staged = self.clone();
-                attempt(&mut staged, true)?;
+                match attempt(&mut staged, true) {
+                    // Said only once the retry committed (PX-073-G01
+                    // verification round 3, W1).
+                    Ok(()) => {
+                        eprintln!("srtop: device series released after a refused sample: {error}")
+                    }
+                    Err(retry) => {
+                        eprintln!("srtop: sample refused even without device series: {error}");
+                        return Err(retry);
+                    }
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1343,6 +2108,11 @@ impl Dashboard {
     ) -> Result<(), StoreError> {
         let offset = self.offset(now);
         self.retime(m, interval_ms(interval))?;
+        // A device a saved layout asked for is shown once a sample lists the
+        // same instance, and read from this sample on (PX-073-G03).
+        if let Some(system) = system {
+            self.resolve_pending(m, system)?;
+        }
         let rebaseline = self.rebaseline;
         let (epoch, interval_ms) = (self.epoch_unix_ms, self.interval_ms);
         for state in &mut self.panels {
@@ -2141,6 +2911,145 @@ fn net_total(network: &NetFigure, receive: bool) -> Reading {
     }
 }
 
+/// The operations that create the panel layout controls (PX-073-G03) at the
+/// end of the panel pane's column: [`PANEL_LAYOUT`], one `Row` per panel in
+/// `layout`'s order with its Show/Hide, Move earlier and Move later
+/// buttons, then Restore default panels; every label and enablement
+/// `layout`'s.
+fn create_layout_controls(layout: &PanelLayout) -> Vec<Operation> {
+    let button = |node: NodeId, parent: NodeId, action: PanelAction| {
+        Operation::create_node(
+            node,
+            TypeRef::BUTTON,
+            Some(parent),
+            None,
+            [
+                (PropertyRef::LABEL, Value::String(action.label(layout))),
+                (PropertyRef::ENABLED, Value::Bool(action.enabled(layout))),
+                (
+                    PropertyRef::ACCESSIBLE_DESCRIPTION,
+                    Value::from(action.description()),
+                ),
+            ],
+        )
+    };
+    let mut operations = vec![Operation::create_node(
+        PANEL_LAYOUT,
+        TypeRef::COLUMN,
+        Some(PANELS),
+        None,
+        [
+            (PropertyRef::LABEL, Value::from("Panel layout")),
+            (
+                PropertyRef::SPACING_ROLE,
+                Value::from(EnumToken::from(SpacingRole::Tight)),
+            ),
+            (
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                Value::String(layout.describe()),
+            ),
+        ],
+    )];
+    for panel in layout.order() {
+        let ids = panel.controls();
+        operations.push(Operation::create_node(
+            ids.row,
+            TypeRef::ROW,
+            Some(PANEL_LAYOUT),
+            None,
+            [
+                (
+                    PropertyRef::LABEL,
+                    Value::String(format!("{} panel layout", panel.name())),
+                ),
+                (
+                    PropertyRef::SPACING_ROLE,
+                    Value::from(EnumToken::from(SpacingRole::Normal)),
+                ),
+            ],
+        ));
+        for (node, action) in [
+            (ids.visibility, PanelAction::Visibility(panel)),
+            (ids.earlier, PanelAction::Earlier(panel)),
+            (ids.later, PanelAction::Later(panel)),
+        ] {
+            operations.push(button(node, ids.row, action));
+        }
+    }
+    operations.push(button(
+        PANELS_RESTORE,
+        PANEL_LAYOUT,
+        PanelAction::RestoreDefaults,
+    ));
+    operations
+}
+
+/// The structure and control properties that turn `from` into `to`
+/// (PX-073-G03): the panel columns moved into their groups (the first two
+/// shown panels, then the rest) and the hidden ones into [`PANELS_HIDDEN`],
+/// the control rows into panel order, and every group label and
+/// visibility, body visibility, button label and enablement, and the layout
+/// description that changes. Nothing already in place is moved or set.
+fn arrange(ui: &mut UiTransaction, from: &PanelLayout, to: &PanelLayout) -> Result<(), StoreError> {
+    let columns = |panels: &[Panel]| -> Vec<NodeId> {
+        panels.iter().map(|panel| panel.ids().column).collect()
+    };
+    let [first, second] = to.groups();
+    place(ui, PANEL_GROUP_1, &columns(&first))?;
+    place(ui, PANEL_GROUP_2, &columns(&second))?;
+    place(ui, PANELS_HIDDEN, &columns(&to.hidden()))?;
+    place(
+        ui,
+        PANEL_LAYOUT,
+        &to.order().map(|panel| panel.controls().row),
+    )?;
+    for ((group, now), before) in [PANEL_GROUP_1, PANEL_GROUP_2]
+        .into_iter()
+        .zip(to.groups())
+        .zip(from.groups())
+    {
+        let label = group_label(&now);
+        if label != group_label(&before) {
+            ui.set(group, LABEL, label)?;
+        }
+        if now.is_empty() != before.is_empty() {
+            let shown = if now.is_empty() {
+                Visibility::Collapsed
+            } else {
+                Visibility::Visible
+            };
+            ui.set(
+                group,
+                PropertyRef::VISIBILITY,
+                Value::from(EnumToken::from(shown)),
+            )?;
+        }
+    }
+    for panel in Panel::ALL {
+        if from.presentation(panel) != to.presentation(panel) {
+            ui.apply_op(&Column::op_set_visibility_for(
+                panel.ids().body,
+                visibility(to.presentation(panel)),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves `wanted` to the front of `container`'s children, in order, moving
+/// only a node that is not already where it belongs.
+fn place(ui: &mut UiTransaction, container: NodeId, wanted: &[NodeId]) -> Result<(), StoreError> {
+    for (index, node) in wanted.iter().enumerate() {
+        let here = ui
+            .children_of(container)
+            .and_then(|children| children.get(index).copied());
+        if here != Some(*node) {
+            ui.apply_op(&Operation::move_node(*node, Some(container), Some(index)))?;
+        }
+    }
+    Ok(())
+}
+
 fn visibility(presentation: Presentation) -> Visibility {
     match presentation {
         Presentation::Expanded => Visibility::Visible,
@@ -2576,7 +3485,11 @@ mod tests {
             }),
             ..SystemSample::not_provided()
         };
-        dashboard.toggle(&session, Panel::Network).unwrap();
+        let none: [Option<DeviceRef>; 2] = [None, None];
+        let expanded = PanelAction::Presentation(Panel::Network).apply(&dashboard.layout());
+        assert!(dashboard
+            .set_layout(&session, &expanded, None, &none)
+            .unwrap());
         let eth = DeviceRef::Interface(crate::network::InterfaceKey {
             identity: crate::network::Identity::Indexed {
                 ifindex: 2,
@@ -2586,7 +3499,9 @@ mod tests {
         });
         let first = system("eth0");
         assert_eq!(
-            dashboard.show_device(&session, eth, Some(&first)).unwrap(),
+            dashboard
+                .show_device(&session, eth, Some(&first), &none)
+                .unwrap(),
             Ok(())
         );
         dashboard
@@ -2597,6 +3512,7 @@ mod tests {
                 Some(&first),
                 None,
                 None,
+                &none,
             )
             .unwrap();
         // Corrupt the device's descriptor-to-be, then rename it so the
@@ -2617,6 +3533,7 @@ mod tests {
                 Some(&renamed),
                 None,
                 None,
+                &none,
             )
             .unwrap();
         assert!(
@@ -2631,6 +3548,41 @@ mod tests {
             Some(2000),
             "the CPU panel went on"
         );
+    }
+
+    /// Verification round 1, B1: a refusal at the bound never says that a
+    /// device waiting to be listed shows its series.
+    #[test]
+    fn the_refusal_at_the_bound_counts_waiting_devices_as_waiting() {
+        let keys: Vec<String> = (0..MAX_EXPANDED_DEVICES)
+            .map(|index| format!("disk:8:{index}"))
+            .collect();
+        let sdi = DeviceRef::Disk(DeviceKey {
+            name: "sdi".into(),
+            major: 8,
+            minor: 128,
+            diskseq: Some(9),
+        });
+        let at = |waiting| {
+            device_control_of(
+                Panel::Disk,
+                true,
+                Presentation::Expanded,
+                &keys,
+                waiting,
+                Some(&sdi),
+            )
+        };
+        assert_eq!(
+            at(0).label,
+            "Series of sdi not shown: 8 disks already show theirs; hide one first"
+        );
+        assert_eq!(
+            at(2).label,
+            "Series of sdi not shown: 8 disks already show theirs or wait to be listed \
+             (2 waiting); hide one or compact the panel first"
+        );
+        assert!(!at(2).enabled && at(2).change.is_none());
     }
 
     #[test]

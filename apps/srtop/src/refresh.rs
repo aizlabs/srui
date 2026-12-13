@@ -761,6 +761,15 @@ pub struct ProcessView {
     /// timer, so it can never spin, while any other deadline does
     /// (PX-073-G01, Codex review of PR #139).
     dashboard_quiet: Option<Duration>,
+    /// The device rows a client last reported selected in the disk and the
+    /// network tables (PX-073-G03), by [`crate::panel_layout::device_slot`]:
+    /// resolved against the rows this view published whenever they are
+    /// used, so a row that left selects nothing.
+    device_selection: [Option<ItemId>; 2],
+    /// The panel layout of the saved view applied last while no dashboard
+    /// is installed (PX-073-G03): what a view saved then keeps, so a run
+    /// without `--dashboard` never resets a saved layout to the default.
+    carried_panels: crate::panel_layout::PanelLayout,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1075,6 +1084,8 @@ impl ProcessView {
                 dashboard: None,
                 dashboard_due: None,
                 dashboard_quiet: None,
+                device_selection: [None, None],
+                carried_panels: crate::panel_layout::PanelLayout::default(),
             },
             snapshot,
         ))
@@ -4446,17 +4457,152 @@ impl ProcessView {
     }
 
     /// One click on a panel's presentation button (PX-073-G01): the panel
-    /// switches between compact and expanded. Touches no row, selection,
-    /// filter or process.
+    /// switches between compact and expanded, through the layout path every
+    /// panel control takes ([`Self::click_panel`]). Touches no row,
+    /// selection, filter or process. `None` without the dashboard.
     pub fn toggle_panel(
         &mut self,
         session: &Session,
         panel: crate::dashboard::Panel,
     ) -> Result<Option<crate::dashboard::Presentation>, SessionError> {
-        match &mut self.dashboard {
-            Some(dashboard) => dashboard.toggle(session, panel).map(Some),
-            None => Ok(None),
+        if self.dashboard.is_none() {
+            return Ok(None);
         }
+        self.click_panel(
+            session,
+            crate::panel_layout::PanelAction::Presentation(panel),
+        )?;
+        Ok(self
+            .dashboard
+            .as_ref()
+            .map(|dashboard| dashboard.presentation(panel)))
+    }
+
+    /// The panel layout (PX-073-G03): the dashboard's, or without one the
+    /// layout of the saved view applied last.
+    pub fn panel_layout(&self) -> crate::panel_layout::PanelLayout {
+        match &self.dashboard {
+            Some(dashboard) => dashboard.layout(),
+            None => self.carried_panels.clone(),
+        }
+    }
+
+    /// Makes `layout` the panel layout (PX-073-G03): what every panel
+    /// control, device control and saved-view apply calls, one transaction
+    /// ([`crate::dashboard::Dashboard::set_layout`]). Without the dashboard
+    /// it is only kept, for a view saved next. Returns whether anything was
+    /// committed.
+    pub fn set_panel_layout(
+        &mut self,
+        session: &Session,
+        layout: crate::panel_layout::PanelLayout,
+    ) -> Result<bool, SessionError> {
+        let selected = self.selected_devices();
+        let system = self.sample.as_ref().map(|sample| &sample.system);
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.set_layout(session, &layout, system, &selected),
+            None => {
+                self.carried_panels = layout;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Applies one click on a panel layout button (PX-073-G03), resolved
+    /// against the layout this view holds when the click is applied. A
+    /// button whose action would change nothing is published disabled, so
+    /// event validation refuses it; one that arrives all the same commits
+    /// nothing.
+    pub fn click_panel(
+        &mut self,
+        session: &Session,
+        action: crate::panel_layout::PanelAction,
+    ) -> Result<bool, SessionError> {
+        if self.dashboard.is_none() {
+            return Ok(false);
+        }
+        let layout = action.apply(&self.panel_layout());
+        self.set_panel_layout(session, layout)
+    }
+
+    /// The devices selected in the disk and network tables, resolved against
+    /// the rows this view published (PX-073-G03).
+    pub fn selected_devices(&self) -> [Option<crate::dashboard::DeviceRef>; 2] {
+        [
+            self.device_selection[0]
+                .and_then(|item| self.disks.key_of(item))
+                .map(|key| crate::dashboard::DeviceRef::Disk(key.clone())),
+            self.device_selection[1]
+                .and_then(|item| self.network.key_of(item))
+                .map(|key| crate::dashboard::DeviceRef::Interface(key.clone())),
+        ]
+    }
+
+    /// Records the row a client reported selected in a device table
+    /// (PX-073-G03): an item ID this view published in that table, or
+    /// nothing (`None`: cleared, or an item it does not hold). Moves the
+    /// device panel's Show series/Hide series button to it. Touches no row,
+    /// process or series.
+    pub fn select_device(
+        &mut self,
+        session: &Session,
+        table: NodeId,
+        item: Option<ItemId>,
+    ) -> Result<(), SessionError> {
+        if table == crate::disks::DISK_TABLE {
+            self.device_selection[0] = item.filter(|item| self.disks.key_of(*item).is_some());
+        } else if table == crate::network::NETWORK_TABLE {
+            self.device_selection[1] = item.filter(|item| self.network.key_of(*item).is_some());
+        } else {
+            return Ok(());
+        }
+        let selected = self.selected_devices();
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard
+                .publish_device_controls(session, &selected)
+                .map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// What `panel`'s Show series/Hide series button shows now (PX-073-G03).
+    pub fn device_control(
+        &self,
+        panel: crate::dashboard::Panel,
+    ) -> Option<crate::dashboard::DeviceControl> {
+        let slot = crate::panel_layout::device_slot(panel)?;
+        let selected = self.selected_devices();
+        self.dashboard
+            .as_ref()
+            .map(|dashboard| dashboard.device_control(panel, selected[slot].as_ref()))
+    }
+
+    /// One click on a device panel's Show series/Hide series button
+    /// (PX-073-G03): the selected device's series key added to or removed
+    /// from the panel's layout, through [`Self::set_panel_layout`]. A button
+    /// that would change nothing (nothing selected, compact or hidden, at
+    /// the bound) is published disabled; a click that arrives all the same
+    /// commits nothing. Returns whether anything was committed.
+    pub fn click_device_series(
+        &mut self,
+        session: &Session,
+        panel: crate::dashboard::Panel,
+    ) -> Result<bool, SessionError> {
+        let Some(control) = self.device_control(panel) else {
+            return Ok(false);
+        };
+        let layout = self.panel_layout();
+        let target = match control.change {
+            Some(crate::dashboard::DeviceChange::Show(key)) => {
+                match layout.with_device(panel, &key) {
+                    Ok(target) => target,
+                    Err(_) => return Ok(false),
+                }
+            }
+            Some(crate::dashboard::DeviceChange::Hide(key)) => layout.without_device(panel, &key),
+            None => return Ok(false),
+        };
+        self.set_panel_layout(session, target)
     }
 
     /// Shows a disk's or an interface's own series in its expanded panel,
@@ -4467,9 +4613,10 @@ impl ProcessView {
         session: &Session,
         device: crate::dashboard::DeviceRef,
     ) -> Result<Result<(), crate::dashboard::DeviceRefusal>, SessionError> {
+        let selected = self.selected_devices();
         let system = self.sample.as_ref().map(|sample| &sample.system);
         match &mut self.dashboard {
-            Some(dashboard) => dashboard.show_device(session, device, system),
+            Some(dashboard) => dashboard.show_device(session, device, system, &selected),
             None => Ok(Err(crate::dashboard::DeviceRefusal::PanelCompact)),
         }
     }
@@ -4480,8 +4627,9 @@ impl ProcessView {
         session: &Session,
         device: &crate::dashboard::DeviceRef,
     ) -> Result<bool, SessionError> {
+        let selected = self.selected_devices();
         match &mut self.dashboard {
-            Some(dashboard) => dashboard.hide_device(session, device),
+            Some(dashboard) => dashboard.hide_device(session, device, &selected),
             None => Ok(false),
         }
     }
@@ -4556,6 +4704,7 @@ impl ProcessView {
         let target = self.drill_subject();
         let now = self.clock.now();
         let interval = self.sampling.interval();
+        let selected = self.selected_devices();
         let system = if success {
             self.sample.as_ref().map(|sample| &sample.system)
         } else {
@@ -4573,6 +4722,7 @@ impl ProcessView {
             target
                 .as_ref()
                 .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
+            &selected,
         )
     }
 
@@ -4768,6 +4918,32 @@ pub fn selection_changed(
     };
     if let Err(error) = published {
         eprintln!("srtop: inspector not published: {error}");
+    }
+}
+
+/// Dispatches one `SELECTION_CHANGED` on the disk or the network table to
+/// the shared view (PX-073-G03): the row a client selected for its panel's
+/// Show series/Hide series button. Only the event's `ItemId` is read, and
+/// only a row this view published in that table is kept; a report whose
+/// arguments do not decode changes nothing.
+pub fn device_selected(
+    view: &std::sync::Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+) {
+    let node = NodeId::new(event.node_id);
+    let Some(change) = srui_semantic_tree::Event::try_from(event.clone())
+        .ok()
+        .and_then(|event| event.selection_change())
+    else {
+        return;
+    };
+    let item = match change {
+        srui_sdk::SelectionChange::Cleared => None,
+        srui_sdk::SelectionChange::Item(item) => Some(item),
+    };
+    if let Err(error) = lock_view(view).select_device(session, node, item) {
+        eprintln!("srtop: device control not published: {error}");
     }
 }
 

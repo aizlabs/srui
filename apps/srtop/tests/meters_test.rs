@@ -736,7 +736,8 @@ fn restart(store: &SettingsStore) -> (Session, ProcessView, SavedViews) {
 
 /// A view saved with a meter layout restores it after a restart, as
 /// structure; a version 2 file migrates to the default layout and is kept as
-/// the backup when the next save writes version 3.
+/// the backup when the next save writes the current version (4 since
+/// PX-073-G03).
 #[test]
 fn a_saved_view_restores_its_meter_layout_after_a_restart() {
     let dir = TempDir::new("saved");
@@ -752,7 +753,7 @@ fn a_saved_view_restores_its_meter_layout_after_a_restart() {
     views.create(&session, &view).unwrap();
     assert_eq!(views.settings().views.len(), 2, "{}", views.status());
     let saved = std::fs::read_to_string(store.path()).unwrap();
-    assert!(saved.starts_with("srtop-settings 3\n"), "{saved}");
+    assert!(saved.starts_with("srtop-settings 4\n"), "{saved}");
     assert!(
         saved.contains("meter-group system.process_count:text\n"),
         "{saved}"
@@ -798,7 +799,7 @@ fn a_saved_view_restores_its_meter_layout_after_a_restart() {
     views.create(&session, &view).unwrap();
     assert!(std::fs::read_to_string(store.path())
         .unwrap()
-        .starts_with("srtop-settings 3\n"));
+        .starts_with("srtop-settings 4\n"));
     assert_eq!(std::fs::read_to_string(store.backup_path()).unwrap(), v2);
     let (_, view, _) = restart(&store);
     assert!(!view.meter_layout().header());

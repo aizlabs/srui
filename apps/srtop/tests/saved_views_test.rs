@@ -392,6 +392,7 @@ fn view(name: &str, columns: &[ProcessField]) -> SavedView {
         tree: false,
         threads: ThreadSettings::default(),
         meters: srui_process_explorer::meters::MeterLayout::default(),
+        panels: srui_process_explorer::panel_layout::PanelLayout::default(),
     }
 }
 
@@ -1028,9 +1029,10 @@ fn an_unknown_first_line_shape_is_never_replaced() {
     let dir = TempDir::new("shape");
     let (store, old, _) = two_saves(&dir);
     for (head, reason) in [
-        ("srtop-settings 4\r\n", ReadOnly::NewerVersion(4)),
-        ("srtop-settings 4 \n", ReadOnly::NewerVersion(4)),
-        ("srtop-settings 4.0\n", ReadOnly::NewerVersion(4)),
+        ("srtop-settings 5\r\n", ReadOnly::NewerVersion(5)),
+        ("srtop-settings 5 \n", ReadOnly::NewerVersion(5)),
+        ("srtop-settings 5.0\n", ReadOnly::NewerVersion(5)),
+        ("srtop-settings 4\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 3\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 2\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 2.1\n", ReadOnly::UnknownFormat),
@@ -1618,6 +1620,10 @@ fn no_intent_confirmation_selection_or_process_identity_is_ever_saved() {
             // PX-070: the meter layout, never a figure.
             "meter-group",
             "meters",
+            // PX-073-G03: the panel layout, never geometry.
+            "disk-series",
+            "network-series",
+            "panels",
             "owner",
             "source",
             "sort",

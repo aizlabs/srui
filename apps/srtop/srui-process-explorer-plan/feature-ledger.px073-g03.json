@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G03",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop's dashboard configuration with --dashboard: per panel Show/Hide, Move earlier and Move later, Restore default panels and PX-073-G01's Compact/Expanded through one layout path (one transaction of MOVE_NODEs, visibility, label and enablement sets and series added or removed; never a node created or deleted after the shell; a control that would change nothing disabled and refused by event validation); a Show series/Hide series button per device panel for the device selected in its table, bounded at MAX_EXPANDED_DEVICES with the refusal worded; the panel layout saved in saved views through settings version 4 with migration from version 3, a device saved by its series key and restored only when the same instance is listed again; focus shortcuts for the device tables; no protocol, registry, renderer, generated-file or CLI change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G03-001",
+      "feature": "Panel layout controls: a labelled Column in the panel pane of one Row per panel, in panel order, holding that panel's Show/Hide, Move earlier and Move later standard Buttons (ACTIVATE only), then Restore default panels; the first two shown panels form the first group and the rest the second, and a hidden panel moves into a collapsed container keeping its presentation and series; a control whose action would change nothing (the first panel's Move earlier, the last one's Move later, a hidden panel's moves and presentation, Restore at the default) is published disabled and a forged click on it is refused by event validation",
+      "scope": "PX-073-G03/apps/srtop src/panel_layout.rs PanelLayout, PanelAction; src/dashboard.rs create_layout_controls, arrange, place, PANEL_BUTTONS; src/lib.rs install_dashboard; tests/dashboard_config_test.rs the_layout_controls_are_standard_buttons_disabled_where_they_would_change_nothing, without_the_dashboard_the_shell_is_unchanged; tests/no_process_control_test.rs DASHBOARD_BUTTON_CONSTANTS",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G03",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G03.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G03-002",
+      "feature": "Every panel control, every device control and every saved-view apply takes one path, Dashboard::set_layout: one transaction of MOVE_NODEs, visibility, label and enablement sets and the series a presentation or device change adds or removes, never a node created or deleted; the selection, the filter, the process collections and every series of a panel whose presentation the change keeps are untouched; the layout already shown commits nothing",
+      "scope": "PX-073-G03/apps/srtop src/dashboard.rs set_layout, adopt_devices, compact; src/refresh.rs set_panel_layout, click_panel, toggle_panel; tests/dashboard_config_test.rs every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_series",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G03",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G03.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G03-003",
+      "feature": "Device series through the controls: the disk and network tables take a single selection while the dashboard is installed and the server resolves the reported ItemId against the rows it published; each device panel's Show series/Hide series button acts on that device's series key, at most MAX_EXPANDED_DEVICES (8) per panel; the ninth is refused in words in the disabled button's label and its forged click by event validation; a compact or hidden panel, no selection and an interface known by name only are disabled with their reason",
+      "scope": "PX-073-G03/apps/srtop src/dashboard.rs device_control_of, DeviceControl, add_device, publish_device_controls; src/refresh.rs select_device, selected_devices, click_device_series, device_selected; src/devtable.rs key_of; tests/dashboard_config_test.rs device_series_through_the_controls_are_bounded_and_the_ninth_is_refused_in_words, an_interface_without_a_stable_identity_is_refused_in_words",
+      "source_refs": ["DB"],
+      "owner": "PX-073-G03",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G03.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G03-004",
+      "feature": "The panel layout is saved in saved views through settings version 4 (panels, disk-series, network-series lines), with version 1 to 3 files migrating to the default layout; a device is saved by its series key and restored only when the same instance is listed again (waiting while the listing fails, dropped when a complete listing does not hold it, a renamed interface the same, a recreated disk another); values this build cannot honour are dropped and explained, structure stays strict and every count is bounded; no window size, divider position, colour or theme is stored or sent",
+      "scope": "PX-073-G03/apps/srtop src/settings.rs Body::panels, panels_value, CURRENT_VERSION; src/saved_views.rs capture, apply; src/dashboard.rs resolve_pending, lookup; tests/dashboard_config_test.rs a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances, a_version_3_settings_file_opens_as_the_default_layout_and_round_trips_as_version_4; src/settings.rs tests",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G03",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G03.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G03-005",
+      "feature": "Keyboard and accessibility on a real window: the device tables' focus shortcuts (primary+alt+i, primary+alt+n) are bound, announced and only move focus; the key-view loop reaches, from the filter field, the search field, the process table, the inspector, the action controls, the panel layout controls in panel order, the panels' buttons in panel order and the device tables; every control is announced by label, enabled state and description; on Linux real devices' series are shown and hidden through a keyboard selection and the button; the fully expanded layout reached through the controls stays within dashboard.md section 7's 8 KiB/s (4,728 B/s)",
+      "scope": "PX-073-G03/apps/srtop src/dashboard.rs DEVICE_TABLE_SHORTCUTS; tests/dashboard_config_test.rs the_fully_expanded_layout_reached_through_the_controls_stays_within_the_bound; client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardPanelsAreConfiguredFromTheKeyboardAndTheAccessibilityAPI, dashboardDeviceSeriesOnLinuxThroughTheControls",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G03",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G03.md"]
+    }
+  ]
+}

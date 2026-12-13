@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G04",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic renderer prerequisite found by PX-073-G01: in client-macos RendererAppKit a Row or Column carrying a non-empty label is a native accessibility group (AXGroup) named by that label, with accessible_description as its help and its children inside it; an unlabelled or empty-labelled one stays ignored; set, emptied and cleared labels update the group in place; no protocol, registry, SDK, srtop or other node type change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G04-001",
+      "feature": "A Row or Column with a non-empty label is an accessibility element of role AXGroup with that label, its accessible_description as help and its children inside it; an unlabelled or empty-labelled one is not an element and reports AppKit's default stack-view role; a label set, emptied, cleared or added later (SET_PROPERTY, CLEAR_PROPERTY, BATCH_PROPERTY_SET) updates the same view in place and agrees with a remount; a moved (MOVE_NODE remount), collapsed and shown group keeps its grouping; the key-view order is unchanged; no other node type (Grid, an extension's fallback stack view) gains a group",
+      "scope": "PX-073-G04/client-macos RendererAppKit/ControlFactory.swift apply(property:value:to:store:) .label, applyContainerGrouping, ungroupedStackRole; Tests/RendererAppKitTests/ContainerAccessibilityGroupTests.swift",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G04",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G04.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G04-002",
+      "feature": "On a real window over the real localhost SSH subsystem, srtop's four dashboard panel columns are native groups named CPU panel, Memory and swap panel, Disk panel and Network panel, exposed in the window's accessibility tree with their shown children inside them, in the default layout, after Move CPU panel later, after Hide Memory and swap panel (still a group, absent from the tree while collapsed) and after Restore default panels; every Row and Column srtop publishes, with and without --dashboard, is a group exactly when labelled, and the labelled ones are listed in the completion note",
+      "scope": "PX-073-G04/client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardPanelsAreNativeAccessibilityGroups, shellLabelledRowsAndColumnsAreNativeAccessibilityGroups, expectPanelGroups, auditLabelledContainers; exerciseDashboard (dashboardRendersNativelyAndResizingSendsNoEvent) now asserts the CPU panel's grouping",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G04",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G04.md"]
+    }
+  ]
+}

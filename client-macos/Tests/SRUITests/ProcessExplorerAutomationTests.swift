@@ -496,6 +496,10 @@ extension ProcessExplorerShellTests {
         let grouping = "CPU panel column: isAccessibilityElement=\(panel.isAccessibilityElement()) "
             + "role=\(panel.accessibilityRole()?.rawValue ?? "nil") label=\(panel.accessibilityLabel() ?? "nil")"
         print("PX-073-G01 accessibility grouping: \(grouping)")
+        // PX-073-G04: the labelled panel column is a native accessibility group.
+        #expect(panel.isAccessibilityElement(), "\(grouping)")
+        #expect(panel.accessibilityRole() == .group, "\(grouping)")
+        #expect(panel.accessibilityLabel() == "CPU panel", "\(grouping)")
 
         // Expand the disk and network panels: two ordinary clicks.
         for (toggle, label) in [(Self.dashboardDiskToggleID, "Compact Disk panel"), (Self.dashboardNetworkToggleID, "Compact Network panel")] {
@@ -819,6 +823,219 @@ extension ProcessExplorerShellTests {
             #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")
             print("PX-073-G03 native evidence: window \(window.frame.size); events sent \(client.tap.events.count), all processed")
         }
+    }
+
+    /// PX-073-G04: the dashboard's accessibility names, by which VoiceOver announces each panel.
+    fileprivate static let panelGroupNames = ["CPU panel", "Memory and swap panel", "Disk panel", "Network panel"]
+
+    /// PX-073-G04 on a real window: srtop's four panel columns (with `--dashboard`) are native
+    /// accessibility groups (`AXGroup`) named `CPU panel`, `Memory and swap panel`, `Disk panel`
+    /// and `Network panel`, exposed in the window's accessibility tree with their children inside
+    /// them; after moving a panel (MOVE_NODE, a remount, and the group rows relabelled in place),
+    /// hiding one (it moves into the collapsed container and leaves the accessibility tree, still
+    /// a group) and restoring the defaults, every panel is still its group. At each step every
+    /// Row and Column the server publishes is audited: a native group exactly when it carries a
+    /// non-empty label, with that label; the labelled ones are listed in the evidence.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardPanelsAreNativeAccessibilityGroups() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
+        ) { client in
+            try await client.waitUntilReady(
+                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.dashboardCPUGraphID
+            )
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
+            var evidence: [String] = []
+
+            try Self.expectPanelGroups(client, hidden: [], when: "default layout")
+            evidence.append(try Self.auditLabelledContainers(client, when: "default layout"))
+
+            // Move the CPU panel later: a MOVE_NODE (remount) and the group rows relabelled.
+            var sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Move CPU panel later").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU panel moved later") {
+                client.tap.events.count == sent + 1
+                    && inspector.snapshot().node(Self.panelGroupIDs[0])?.childIDs == [Self.panelColumnIDs[1], Self.panelColumnIDs[0]]
+                    && (registry.view(for: Self.panelGroupIDs[0]) as? NSStackView)?.arrangedSubviews.first
+                        === registry.view(for: Self.panelColumnIDs[1])
+            }
+            try Self.expectPanelGroups(client, hidden: [], when: "CPU moved later")
+            evidence.append(try Self.auditLabelledContainers(client, when: "CPU moved later"))
+
+            // Hide the Memory and swap panel: into the collapsed container, out of the tree.
+            sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden") {
+                client.tap.events.count == sent + 1
+                    && inspector.snapshot().node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
+                    && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == true
+            }
+            try Self.expectPanelGroups(client, hidden: [Self.panelColumnIDs[1]], when: "Memory and swap hidden")
+            evidence.append(try Self.auditLabelledContainers(client, when: "Memory and swap hidden"))
+
+            // Restore the default panels: every panel shown in its group again.
+            sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Restore default panels").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default panels") {
+                let snapshot = inspector.snapshot()
+                return client.tap.events.count == sent + 1
+                    && snapshot.node(Self.panelGroupIDs[0])?.childIDs == Array(Self.panelColumnIDs[0...1])
+                    && snapshot.node(Self.panelGroupIDs[1])?.childIDs == Array(Self.panelColumnIDs[2...3])
+                    && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
+            }
+            try Self.expectPanelGroups(client, hidden: [], when: "restored")
+            evidence.append(try Self.auditLabelledContainers(client, when: "restored"))
+
+            let settled = try await client.waitForSettlement(of: client.tap.events.count)
+            #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")
+            try DashboardEvidence.write(evidence.joined(separator: "\n\n") + "\n", name: "px073g04-groups")
+            print("PX-073-G04 labelled Row/Column audit:\n" + evidence.joined(separator: "\n\n"))
+        }
+    }
+
+    /// PX-073-G04 without `--dashboard` (srtop's default shell): every Row and Column the server
+    /// publishes is a native group exactly when it carries a non-empty label; the labelled ones
+    /// are listed in the evidence.
+    @Test(.timeLimit(.minutes(2)))
+    @MainActor
+    func shellLabelledRowsAndColumnsAreNativeAccessibilityGroups() async throws {
+        try await Self.withAutomationExplorer(arguments: ["--fake-source", "--refresh-interval-ms", "250"]) { client in
+            try await client.waitUntilReady(NodeId(5), Self.automationPauseID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let audit = try Self.auditLabelledContainers(client, when: "default shell (no --dashboard)")
+            try DashboardEvidence.write(audit + "\n", name: "px073g04-shell-groups")
+            print("PX-073-G04 labelled Row/Column audit:\n" + audit)
+        }
+    }
+
+    /// The view an accessibility element stands for: itself, or the control whose cell it is.
+    @MainActor
+    fileprivate static func accessibilityView(_ element: Any) -> NSView? {
+        (element as? NSView) ?? (element as? NSCell)?.controlView
+    }
+
+    /// An accessibility element's children (views, cells and custom elements answer it).
+    @MainActor
+    fileprivate static func accessibilityChildren(of element: Any) -> [Any] {
+        if let view = element as? NSView { return view.accessibilityChildren() ?? [] }
+        if let cell = element as? NSCell { return cell.accessibilityChildren() ?? [] }
+        if let custom = element as? NSAccessibilityElement { return custom.accessibilityChildren() ?? [] }
+        return []
+    }
+
+    /// An accessibility element's parent, or `nil` at the window or an unknown element.
+    @MainActor
+    fileprivate static func accessibilityParent(of element: Any) -> Any? {
+        if let view = element as? NSView { return view.accessibilityParent() }
+        if let cell = element as? NSCell { return cell.accessibilityParent() }
+        if let custom = element as? NSAccessibilityElement { return custom.accessibilityParent() }
+        return nil
+    }
+
+    /// Every view the window exposes to assistive technology, walking `accessibilityChildren`
+    /// from its content view (bounded; collections and graphs are leaves here, their rows and
+    /// samples are not containers of panels).
+    @MainActor
+    fileprivate static func exposedViews(in window: NSWindow) throws -> [NSView] {
+        let root = try #require(window.contentView)
+        var queue: [Any] = root.accessibilityChildren() ?? []
+        var views: [NSView] = []
+        var visited = Set<ObjectIdentifier>()
+        while !queue.isEmpty, visited.count < 50_000 {
+            let element = queue.removeFirst()
+            guard visited.insert(ObjectIdentifier(element as AnyObject)).inserted else { continue }
+            if let view = accessibilityView(element) { views.append(view) }
+            if element is NSTableView || element is NSOutlineView || element is MetricsGraphView { continue }
+            queue.append(contentsOf: accessibilityChildren(of: element))
+        }
+        #expect(visited.count < 50_000, "the accessibility walk stayed within its bound")
+        return views
+    }
+
+    /// The four panel columns are native groups with their names, their semantic description
+    /// as help, and their shown children inside them; the ones in `hidden` keep their grouping
+    /// but are absent from the window's accessibility tree, the others present.
+    @MainActor
+    fileprivate static func expectPanelGroups(
+        _ client: AutomationClient, hidden: Set<NodeId>, when: String
+    ) throws {
+        let registry = client.renderer.registry
+        // A structural commit (MOVE_NODE) remounts and so replaces the Surface's window.
+        let window = try #require(registry.allHandles.compactMap(\.window).first, "\(when): the window")
+        let snapshot = try #require(client.inspector).snapshot()
+        window.contentView?.layoutSubtreeIfNeeded()
+        let exposed = try exposedViews(in: window)
+        for (id, name) in zip(panelColumnIDs, panelGroupNames) {
+            let node = try #require(snapshot.node(id), "\(when): #\(id.value)")
+            #expect(node.role == .column && node.label == name, "\(when): #\(id.value) is the Column \(name)")
+            let view = try #require(registry.view(for: id), "\(when): \(name) is mounted")
+            #expect(view.isAccessibilityElement(), "\(when): \(name) is an accessibility element")
+            #expect(view.accessibilityRole() == .group, "\(when): \(name) role \(view.accessibilityRole()?.rawValue ?? "nil")")
+            #expect(view.accessibilityLabel() == name, "\(when): \(name)")
+            #expect(view.accessibilityHelp() == node.accessibleDescription, "\(when): \(name) help")
+            let isExposed = exposed.contains { $0 === view }
+            if hidden.contains(id) {
+                #expect(view.isHiddenOrHasHiddenAncestor, "\(when): \(name) is hidden")
+                #expect(!isExposed, "\(when): hidden \(name) is not in the accessibility tree")
+                continue
+            }
+            #expect(isExposed, "\(when): \(name) is in the window's accessibility tree")
+            // Every shown child is inside the group: the group is its nearest grouped ancestor
+            // or an ancestor of that one.
+            var inside = 0
+            for childID in node.childIDs {
+                guard let child = registry.view(for: childID), !child.isHiddenOrHasHiddenAncestor else { continue }
+                var ancestors: [NSView] = []
+                var current: Any? = child.accessibilityParent()
+                while let element = current, ancestors.count < 64 {
+                    if let ancestor = accessibilityView(element) { ancestors.append(ancestor) }
+                    current = accessibilityParent(of: element)
+                }
+                #expect(ancestors.contains { $0 === view }, "\(when): #\(childID.value) is inside \(name)")
+                inside += 1
+            }
+            #expect(inside > 0, "\(when): \(name) shows a child")
+            let children = (view.accessibilityChildren() ?? []).count
+            #expect(children > 0, "\(when): \(name) has accessibility children")
+        }
+    }
+
+    /// Every Row and Column of the current tree: a native group with its label exactly when it
+    /// carries a non-empty label, otherwise not an accessibility element. Returns the labelled
+    /// ones, for the evidence.
+    @MainActor
+    fileprivate static func auditLabelledContainers(_ client: AutomationClient, when: String) throws -> String {
+        let registry = client.renderer.registry
+        let snapshot = try #require(client.inspector).snapshot()
+        var lines: [String] = []
+        var unlabelled = 0
+        for node in snapshot.nodes where node.role == .row || node.role == .column {
+            let view = try #require(registry.view(for: node.id), "\(when): #\(node.id.value) is mounted")
+            let label = node.label ?? ""
+            if label.isEmpty {
+                unlabelled += 1
+                #expect(!view.isAccessibilityElement(), "\(when): unlabelled #\(node.id.value) is not an element")
+                #expect(view.accessibilityRole() != .group, "\(when): unlabelled #\(node.id.value)")
+                continue
+            }
+            #expect(view.isAccessibilityElement(), "\(when): #\(node.id.value) \(label) is an element")
+            #expect(view.accessibilityRole() == .group, "\(when): #\(node.id.value) \(label)")
+            #expect(view.accessibilityLabel() == label, "\(when): #\(node.id.value)")
+            let type = node.role == .row ? "Row" : "Column"
+            let parent = node.parentID.map { "#\($0.value)" } ?? "root"
+            let quote = SemanticInspectionReport.quote
+            lines.append("#\(node.id.value) \(type) \(quote(label)) parent=\(parent) "
+                + "hidden=\(view.isHiddenOrHasHiddenAncestor) help=\(node.accessibleDescription.map(quote) ?? "none")")
+        }
+        return "\(when): \(lines.count) labelled Row/Column groups, \(unlabelled) unlabelled (not elements)\n"
+            + lines.joined(separator: "\n")
     }
 
     /// PX-073-G03 on Linux: a device's own series through the controls, against srtop built for

@@ -402,9 +402,12 @@ pub const SAVED_VIEWS_RESERVE_BYTES: usize = 6144;
 /// once it is installed: its column, rows, buttons with their labels and
 /// descriptions, the status at [`crate::history_view::MAX_STATUS_BYTES`],
 /// the table with its headings, and [`crate::history_view::MAX_ROWS`] rows
-/// of every cell at [`crate::history_view::MAX_CELL_BYTES`].
-/// `the_widest_history_view_fits_its_reserve` measures it on the encoder.
-pub const HISTORY_VIEW_RESERVE_BYTES: usize = 12_288;
+/// of every cell at [`crate::history_view::MAX_CELL_BYTES`]; and the
+/// comparison (PX-092): its row, two buttons, its status at the same bound,
+/// and its table with as many rows of as many cells at the same bound.
+/// `the_widest_history_view_fits_its_reserve` measures it on the encoder
+/// (15,748 bytes).
+pub const HISTORY_VIEW_RESERVE_BYTES: usize = 20_480;
 
 /// Bytes reserved for the meter layout controls in a catch-up snapshot
 /// (PX-070): their row, the twenty-three buttons with their widest labels and
@@ -4960,6 +4963,52 @@ impl ProcessView {
         history.expire(now);
         let before = view.choice();
         if !view.step(history, step) {
+            return Ok(false);
+        }
+        match self.publish_history_view(session) {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                if let Some(view) = &mut self.history_view {
+                    view.restore(before);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Compare from this time (PX-092): keeps History's chosen time for
+    /// comparison, in one transaction, or commits nothing in Live, at a
+    /// time older than the window or one already kept
+    /// ([`crate::history_view::can_mark`]). A failed publication keeps what
+    /// the client shows.
+    pub fn mark_comparison(&mut self, session: &Session) -> Result<bool, SessionError> {
+        self.change_comparison(session, true)
+    }
+
+    /// Clear comparison (PX-092): forgets the kept time, in one transaction,
+    /// or commits nothing in Live or when none is kept.
+    pub fn clear_comparison(&mut self, session: &Session) -> Result<bool, SessionError> {
+        self.change_comparison(session, false)
+    }
+
+    fn change_comparison(&mut self, session: &Session, mark: bool) -> Result<bool, SessionError> {
+        let now = self.clock.now();
+        let (Some(view), Some(history)) = (&mut self.history_view, &mut self.history) else {
+            return Ok(false);
+        };
+        if view.mode() != crate::history_view::Mode::History {
+            return Ok(false);
+        }
+        // Nothing older than the window is kept or compared (a pause keeps
+        // aged items until resume, PX-090).
+        history.expire(now);
+        let before = view.choice();
+        let changed = if mark {
+            view.mark(history, history.recording().offset_ms(now))
+        } else {
+            view.clear()
+        };
+        if !changed {
             return Ok(false);
         }
         match self.publish_history_view(session) {

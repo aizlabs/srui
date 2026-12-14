@@ -558,6 +558,163 @@ extension ProcessExplorerShellTests {
         print("PX-091 \(evidence): shown=\(shownAt) | earlier=\(earlierAt) | row=\(row.cells) | live=\(status())")
     }
 
+    // PX-092: the comparison's node identities (apps/srtop/src/history_view.rs).
+    fileprivate static let compareRowID = NodeId(215)
+    fileprivate static let compareMarkID = NodeId(216)
+    fileprivate static let compareClearID = NodeId(217)
+    fileprivate static let compareStatusID = NodeId(218)
+    fileprivate static let compareTableID = NodeId(219)
+
+    /// PX-092: in History, Compare from this time (a native click) keeps the chosen time, a
+    /// sample step (the accessibility API) chooses the other, and a read-only standard table in
+    /// the unchanged generic client compares the two: one row per recorded instance with its
+    /// change category, the formula of each difference and its coverage. Every process action
+    /// stays disabled; Clear comparison and Live collapse and empty the table.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func historyComparisonComparesTwoRecordedTimesAndActsOnNothing() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await Self.exerciseHistoryComparison(client, actions: true, evidence: "px092-comparison")
+        }
+    }
+
+    /// PX-092: the comparison is standard controls and a standard table, so a client that does
+    /// not offer the metrics profile (a base client for it, §11.1) gets exactly the same
+    /// comparison while the dashboard's panels arrive as their fallback tables.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func historyComparisonWorksForAClientWithoutTheMetricsProfile() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250",
+            ],
+            clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.compareTableID, Self.dashboardDrillGraphID)
+            #expect(!(client.renderer.registry.view(for: Self.dashboardDrillGraphID) is MetricsGraphView))
+            try await Self.exerciseHistoryComparison(client, actions: false, evidence: "px092-comparison-base-client")
+        }
+    }
+
+    @MainActor
+    fileprivate static func exerciseHistoryComparison(_ client: AutomationClient, actions: Bool, evidence: String) async throws {
+        try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.compareTableID)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let registry = client.renderer.registry
+        @MainActor func compareStatus() -> String { inspector.snapshot().node(Self.compareStatusID)?.text ?? "" }
+        @MainActor func rows() -> [[String]] {
+            ((try? client.semanticRows(of: Self.compareTableID)) ?? []).map(\.cells)
+        }
+        @MainActor func button(_ id: NodeId) throws -> NSButton {
+            try #require(registry.view(for: id) as? NSButton, "#\(id.value) is a native button")
+        }
+        @MainActor func hidden(_ id: NodeId) -> Bool { registry.view(for: id)?.isHiddenOrHasHiddenAncestor ?? true }
+        @MainActor func prepareOff() -> Bool {
+            (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == false
+                && inspector.snapshot().node(Self.historyPrepareID)?.state.enabled == false
+        }
+
+        // Live: both comparison buttons located semantically, disabled, their row collapsed.
+        let mark = try client.locate(role: .button, label: "Compare from this time")
+        let clear = try client.locate(role: .button, label: "Clear comparison")
+        #expect(mark.id == Self.compareMarkID && clear.id == Self.compareClearID)
+        #expect(!mark.node.state.enabled && !clear.node.state.enabled)
+        #expect(try !button(Self.compareMarkID).isEnabled && !button(Self.compareClearID).isEnabled)
+        #expect(hidden(Self.compareRowID) && hidden(Self.compareTableID), "collapsed in Live")
+
+        // Record a process for a few samples.
+        let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+        let processes = try client.semanticRows(of: table.id)
+        let worker = try #require(processes.first { $0.cells.first == "4102" }, "PID 4102: \(processes)")
+        _ = try await table.select(worker.itemID)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "PID 4102 recorded") {
+            inspector.snapshot().node(NodeId(149))?.text?.contains("PID 4102 · worker: recorded since ") == true
+        }
+        try await Task.sleep(for: .seconds(1.5))
+
+        // History (native click): the comparison row appears, its table not yet.
+        NativeActivation.click(try button(Self.historyShowID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "History with a comparison row") {
+            compareStatus().hasPrefix("Compare: none · ") && !hidden(Self.compareRowID)
+                && (try? button(Self.compareMarkID).isEnabled) == true
+        }
+        #expect(hidden(Self.compareTableID), "no table until a time is kept")
+        if actions {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare off") { prepareOff() }
+        }
+
+        // Earlier sample (accessibility API), then Compare from this time (native click).
+        _ = try await client.locate(role: .button, label: "Earlier sample").activate()
+        try await Task.sleep(for: .milliseconds(300))
+        NativeActivation.click(try button(Self.compareMarkID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a kept time") {
+            compareStatus().hasPrefix("Comparing from ") && !hidden(Self.compareTableID)
+                && (try? button(Self.compareClearID).isEnabled) == true
+        }
+        let kept = compareStatus()
+        #expect(try !button(Self.compareMarkID).isEnabled, "the kept time cannot be kept again")
+
+        // Newest sample (accessibility API), once a later sample makes it usable: the two times
+        // are compared.
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Newest sample usable") {
+            inspector.snapshot().node(NodeId(213))?.state.enabled == true
+        }
+        _ = try await client.locate(role: .button, label: "Newest sample").activate()
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a comparison") {
+            compareStatus().hasPrefix("Comparing recording ") && !rows().isEmpty
+        }
+        let status = compareStatus()
+        #expect(status.contains("aligned by process instance (its whole key), never by PID or name"), "\(status)")
+        #expect(status.contains("not its cause or a trend"), "\(status)")
+        let compareTable = try #require(inspector.findAll(role: .table, label: "Differences between two recorded times").first)
+        #expect(compareTable.id == Self.compareTableID)
+        let compared = rows()
+        let row = try #require(compared.first { $0.count > 1 && $0[1] == "PID 4102 · worker" }, "\(compared)")
+        #expect(row.count == 6)
+        let categories = ["added", "removed", "changed", "coverage changed", "unchanged", "not comparable", "not in either sample"]
+        #expect(categories.contains(row[0]), "\(row)")
+        #expect(row[2].hasPrefix("instance "), "\(row)")
+        for cell in row[3...4] {
+            #expect(
+                (cell.contains(" = ") && cell.contains(" UTC) - ") && cell.contains(" apart"))
+                    || cell.hasPrefix("not compared: "),
+                "a formula or a stated state: \(row)"
+            )
+        }
+        #expect(!row[5].isEmpty, "\(row)")
+        if actions { #expect(prepareOff(), "every process action stays off while comparing") }
+
+        // Clear comparison (accessibility API): the table empties and collapses.
+        _ = try await client.locate(role: .button, label: "Clear comparison").activate()
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "cleared") {
+            compareStatus().hasPrefix("Compare: none · ") && hidden(Self.compareTableID) && rows().isEmpty
+        }
+
+        // Kept again, then Live (native click): the comparison row collapses, nothing is kept.
+        NativeActivation.click(try button(Self.compareMarkID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "kept again") {
+            compareStatus().hasPrefix("Comparing from ")
+        }
+        NativeActivation.click(try button(Self.historyLiveID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live again") {
+            hidden(Self.compareRowID) && hidden(Self.compareTableID) && rows().isEmpty
+                && compareStatus() == "Compare: choose History to compare two recorded times"
+        }
+        #expect(try !button(Self.compareMarkID).isEnabled && !button(Self.compareClearID).isEnabled)
+        if actions {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare back in Live") {
+                (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == true
+            }
+        }
+        print("PX-092 \(evidence): kept=\(kept) | status=\(status) | row=\(row) | rows=\(compared.count)")
+    }
+
     // PX-073-G01: the dashboard's node identities (apps/srtop/src/dashboard.rs).
     fileprivate static let dashboardSplitID = NodeId(150)
     fileprivate static let dashboardCPUPanelID = NodeId(156)

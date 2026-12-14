@@ -1677,6 +1677,9 @@ const HISTORY_VIEW_BUTTON_CONSTANTS: &[&str] = &[
     "HISTORY_EARLIER",
     "HISTORY_LATER",
     "HISTORY_NEWEST",
+    // PX-092: the comparison's two buttons.
+    "COMPARE_MARK",
+    "COMPARE_CLEAR",
 ];
 
 /// The text inputs whose `TEXT_EDIT` handlers are allowed: the filter input

@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-092",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "A comparison of two recorded times in srtop's History view (PX-091), with --process-history: standard Compare from this time and Clear comparison buttons and a status Text in a Row, and a read-only standard Table over its own model, one row per recorded process instance aligned by its whole ProcessKey (never PID or name) plus the host summary when kept, with added/removed/changed/coverage changed/unchanged/not comparable/not in either sample categories, each difference stated as its formula (later minus earlier, both values, when each was taken, the time between them, in the figure's unit), gaps as missing data never exits or zeros, removed only on a scan-established exit, no cause, trend or leak claim; one commit per change, the state session-wide, released by Clear, Live, age-out (rows) and restart; no process action possible; no protocol, registry, renderer, SDK, client product code, dependency or CLI flag change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX092-001",
+      "feature": "In History, a Row holds Compare from this time (keeps the chosen recorded time, enabled only for a time within the window that is not already kept), Clear comparison (enabled only while a time is kept) and a status Text; the row is collapsed in Live and the comparison Table, over its own model, is collapsed until a time is kept; stepping to another time compares the kept time with it, earlier and later by time; each click or step is one transaction of the view's own nodes and models, and a click that changes nothing commits nothing",
+      "scope": "PX-092/apps/srtop src/history_view.rs COMPARE_ROW, COMPARE_MARK, COMPARE_CLEAR, COMPARE_STATUS, COMPARE_TABLE, COMPARE_MODEL, can_mark, HistoryView::mark, clear, baseline, plan_rows; src/refresh.rs mark_comparison, clear_comparison, change_comparison; src/lib.rs install_history_view; tests/history_view_test.rs comparing_two_recorded_times_is_one_read_only_commit_per_click, an_unchanging_host_stays_an_idle_wire_while_comparing, a_refused_comparison_commit_puts_the_kept_time_back; src/history_view.rs tests choosing_and_stepping_changes_state_only_when_something_changes",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092-002",
+      "feature": "The comparison has one row per recorded process instance, matched by its whole ProcessKey and never by PID or name, plus the host summary when the history keeps it: a PID reused by a newer process is the older instance removed and the newer added, each marked PID reused: instance N of M; two processes with one name are two rows; a process the history never recorded has no row",
+      "scope": "PX-092/apps/srtop src/history_compare.rs rows, Change; src/history_view.rs reuse_clause; src/history_compare.rs tests rows_are_matched_by_instance_never_by_pid_or_name, without_the_host_summary_there_is_no_host_row; tests/history_view_test.rs a_reused_pid_compares_as_one_removed_and_one_added_instance",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092-003",
+      "feature": "Each difference is computed only between two samples and stated as its formula in one unit at one precision fine enough to resolve it, the printed difference being the printed operands' difference (a change is one that prints): the signed difference, the later and earlier values each with the time it was taken, and the time between them (unequal sampling intervals shown as they were); a measured zero difference is stated with its operands; anything else is not compared with both states named; the status names the recording, both times and the time between them and says two observations show a difference, not its cause or a trend",
+      "scope": "PX-092/apps/srtop src/history_compare.rs figure_cell, state_text, compared; src/history_compare.rs tests a_difference_states_what_was_subtracted_and_over_what_interval, a_decrease_keeps_its_sign_and_unit, the_status_names_both_times_and_claims_no_cause; src/history_compare.rs formula, Formula; tests every_formula_is_self_consistent_arithmetic, a_difference_too_small_to_print_is_unchanged, the_widest_formula_fits_a_cell_uncut",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092-004",
+      "feature": "Actual absence is told from incomplete coverage: removed only when a scan established the exit between the two times (with what established it), including for a history kept only by History after the live selection moved; a gap (failed or unenumerable scan, permission denied, pause, warming up) is missing data, coverage changed or not comparable, never removed and never a zero; an instance first recorded after the earlier time is added with its earlier state stated unknown; one recorded only before, after or between the times says which",
+      "scope": "PX-092/apps/srtop src/history_compare.rs rows, both_times; src/history_compare.rs tests a_missing_sample_is_a_state_never_an_exit_or_a_zero, an_instance_recorded_at_neither_time_says_when_it_was, an_instance_recorded_only_between_the_two_times_is_neither_added_nor_removed; tests/history_view_test.rs an_incomplete_scan_compares_as_missing_data_never_as_removed, a_reused_pid_compares_as_one_removed_and_one_added_instance",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092-005",
+      "feature": "No comparison can act on a process: its buttons' handlers name only themselves, its table has no handler, disabled or forged clicks change nothing, and every process action stays disabled and refused in History; the kept time is the instance's, so every client and every continuity decision (snapshot, RESUME_OK, REPLACED) holds the same comparison; its state is bounded (one offset, at most 5 rows of 6 cells of 192 bytes, a 512-byte status, the widest view 15,748 bytes within a 20,480-byte reserve) and released by Clear, Live, age-out of a compared time (rows) and restart; a client without the metrics profile gets the same table natively",
+      "scope": "PX-092/apps/srtop tests/history_view_test.rs comparison_clicks_that_change_nothing_commit_nothing_and_act_on_nothing, a_kept_time_that_ages_out_releases_the_comparison; tests/continuity_test.rs a_comparison_follows_every_continuity_decision_and_every_client; tests/no_process_control_test.rs HISTORY_VIEW_BUTTON_CONSTANTS; src/history_view.rs tests the_widest_history_view_fits_its_reserve; src/refresh.rs HISTORY_VIEW_RESERVE_BYTES; client-macos/Tests/SRUITests/ProcessExplorerAutomationTests.swift historyComparisonComparesTwoRecordedTimesAndActsOnNothing, historyComparisonWorksForAClientWithoutTheMetricsProfile",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092.md"
+      ]
+    }
+  ]
+}

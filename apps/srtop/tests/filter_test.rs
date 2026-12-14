@@ -64,6 +64,7 @@ fn record(
         display_name = display_name.with_command(cmd_bytes);
     }
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
         lineage: srui_process_explorer::source::Lineage::NOT_COLLECTED,
         owner: srui_process_explorer::source::OWNER_NOT_COLLECTED,

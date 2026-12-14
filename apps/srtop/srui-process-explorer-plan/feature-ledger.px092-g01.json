@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-092-G01",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop's process history (PX-090) records each watched instance's run state from the scan's own stat read as a bounded change log within the store's bounds, the History view (PX-091) shows it at the chosen time with when it was read, and the comparison (PX-092) has a run state changed category naming both states and when each was read; unread states, failed or incomplete scans, pauses and unread spans are gaps; no protocol, registry, renderer, SDK, client product code, dependency or CLI flag change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX092G01-001",
+      "feature": "Each scanned record carries the run state its own /proc/<pid>/stat line gave (field 3, from the same pinned read as the identity; a field that is not one printable character is unread, never guessed; a source that does not read it says so with STATE_NOT_COLLECTED), and the history receives it for each watched instance found by its whole key",
+      "scope": "PX-092-G01/apps/srtop src/source.rs ProcessRecord::state, STATE_NOT_COLLECTED, fixture states; src/procfs.rs process and thread records; src/refresh.rs history_watched; tests/procfs_test.rs the_scan_reads_each_records_run_state_from_its_own_stat_line",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092G01-002",
+      "feature": "Each process history keeps a run-state change log (RunState, RunStateLog): an item only when a read states something different from the newest item, so an unchanging state appends nothing; an unread or denied state, a failed or incomplete scan and a pause are gaps with their reason, as is a span of STALE_AFTER_INTERVALS intervals no scan read while a state was in force; an established exit appends nothing and ends the log; two instances under one PID keep separate logs",
+      "scope": "PX-092-G01/apps/srtop src/history.rs RunState, StateItem, RunStateLog::push, ProcessHistory::record, pause, History::record; tests the_run_state_log_appends_only_changes_and_gaps_with_their_reason, a_state_no_scan_read_for_three_intervals_is_a_stale_gap, pid_reuse_keeps_separate_run_state_logs",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092G01-003",
+      "feature": "The run-state log is bounded like a series: at most MAX_HISTORY_SAMPLES (900) items preallocated and never reallocated, nothing older than the window, oldest evicted first, the item in force at the window's edge kept there and marked as begun before it, released once the history's end leaves the window; its allocation (9 bytes per item) is counted in History::bytes from the real capacity and in the admission check, so a full store refuses admission exactly as PX-090 does and nothing recorded is evicted for byte pressure; four histories at every bound with the host summary fit MAX_HISTORY_BYTES",
+      "scope": "PX-092-G01/apps/srtop src/history.rs RunStateLog::expire, push, heap_bytes, STATE_ITEM_BYTES, ProcessHistory::heap_bytes, expire; tests the_run_state_log_stays_within_its_bounds_and_evicts_oldest_first, the_byte_budget_refuses_a_history_that_would_not_fit, four_ordinary_histories_and_the_host_summary_fit_the_budget; tests/history_bytes_test.rs",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092G01-004",
+      "feature": "The History table has a Run state column: the state the latest scan up to the chosen time read, with when (or before the window for an edge-kept item), or a gap with its reason, never a state; an exited instance reads as its exit, never its last state; the host summary has none; the time steps reach every run-state item",
+      "scope": "PX-092-G01/apps/srtop src/history_view.rs COLUMNS, run_state_cell, state_words, state_read, state_gap, HOST_STATE, step_target, state_logs; tests the_run_state_column_shows_the_state_at_the_chosen_time_and_never_after_an_exit, the_time_steps_reach_a_run_state_change_no_figure_records; tests/history_view_test.rs a_stopped_and_continued_process_is_shown_and_compared_as_a_run_state_change, an_unread_run_state_is_shown_and_compared_as_a_gap",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092G01-005",
+      "feature": "The comparison has a Run state column and a run state changed category, ahead of changed: two different states read at the two times, named with when each was read (sleeping (S) at 08:00:02.000 UTC, then stopped (T) at 08:00:04.000 UTC); the same state at both is not a change; a state and a gap, or two gap reasons, are coverage changed; an exit is removed and a newer instance under the PID added, never a run state change; unchanged requires every figure and the run state read at both times and equal; PX-092's formulas and absence rules are unchanged",
+      "scope": "PX-092-G01/apps/srtop src/history_compare.rs Change::RunStateChanged, state_cell, state_text, both_times, rows; tests a_run_state_change_names_both_states_and_when_each_was_read, an_unread_run_state_is_a_gap_and_never_a_run_state_change, pid_reuse_and_exits_are_never_a_run_state_change, a_run_state_read_before_the_window_says_so, every_run_state_cell_fits_uncut; tests/continuity_test.rs live_procfs_comparison_shows_a_stopped_and_continued_worker_as_a_run_state_change (Linux)",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX092G01-006",
+      "feature": "Unchanged write paths and evidence: one commit per click or step, an unchanging host and state an idle wire, every process action refused in History, no protocol, registry, renderer, SDK, client product code, dependency or CLI flag change; the widest view (seven columns in both tables) fits HISTORY_VIEW_RESERVE_BYTES unchanged; the unchanged generic client over a real localhost SSH subsystem shows the Run state column in History and in the comparison, with and without the metrics profile",
+      "scope": "PX-092-G01/apps/srtop src/history_view.rs the_widest_history_view_fits_its_reserve; tests/history_view_test.rs; client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift historyView*, historyComparison*",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-092-G01",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-092-G01.md"
+      ]
+    }
+  ]
+}

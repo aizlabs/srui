@@ -48,6 +48,12 @@
 //!   time; one older than the window shows no rows. Its buttons name only
 //!   themselves, its table has no handler, and History keeps every process
 //!   action refused, so no comparison can act on a process.
+//! * **Run state (PX-092-G01).** The table's last column is the run state
+//!   the history's change log holds at the chosen time: the state with the
+//!   time of the scan that read it (every later scan up to the chosen time
+//!   read the same), or a gap with its reason, never a state. An instance
+//!   whose exit a scan established reads as that exit, never as its last
+//!   state. The time steps reach every run-state item too.
 //! * **Idle wire.** The status names the chosen time, not a sample count, so
 //!   while the chosen time stays within the window an unchanging host still
 //!   publishes nothing; a commit happens only when something shown changes
@@ -64,8 +70,10 @@ use srui_semantic_tree::ModelItem;
 use srui_sessiond::{Session, SessionError};
 
 use crate::history::{
-    gap_phrase, window_text, History, HostSeries, ProcessHistory, ProcessSeries, Series,
+    gap_phrase, window_text, History, HostSeries, ProcessHistory, ProcessSeries, RunState,
+    RunStateLog, Series,
 };
+use crate::inspector::ProcessState;
 use crate::source::{Observed, ProcessKey};
 
 /// The view's column.
@@ -121,17 +129,25 @@ pub const LIVE_DESCRIPTION: &str = "Shows the latest scan: the process table, in
 pub const HISTORY_LABEL: &str = "History";
 pub const HISTORY_DESCRIPTION: &str = "Shows what the process history recorded at a chosen time, in its own read-only table. Every process action is disabled while it is shown; the live table keeps updating.";
 pub const TABLE_LABEL: &str = "Recorded samples at the chosen time";
-pub const TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, with the value each series held at the chosen time, when it was taken, the instance and the recording. A gap is named with its reason, never shown as zero. Nothing here can be acted on.";
+pub const TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, with the value each series held at the chosen time, when it was taken, the instance and the recording, and the run state the latest scan up to then read, with when it was read. A gap is named with its reason, never shown as zero or as a state. Nothing here can be acted on.";
 pub const MARK_LABEL: &str = "Compare from this time";
 pub const MARK_DESCRIPTION: &str = "Keeps the chosen recorded time as one side of a comparison; then choose another recorded time to see what differs between the two. Nothing is acted on.";
 pub const CLEAR_LABEL: &str = "Clear comparison";
 pub const CLEAR_DESCRIPTION: &str =
     "Forgets the time kept for comparison and empties the comparison table.";
 pub const COMPARE_TABLE_LABEL: &str = "Differences between two recorded times";
-pub const COMPARE_TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, matched by the whole process key, never by PID or name: added, removed (a scan established its exit), changed, coverage changed, unchanged or not comparable. Each difference is the later reading minus the earlier, with when each was taken; a gap is missing data, never an exit or a zero. Two observations show no cause, trend or leak. Nothing here can be acted on.";
+pub const COMPARE_TABLE_DESCRIPTION: &str = "Read-only: one row per recorded process instance and the host summary, matched by the whole process key, never by PID or name: added, removed (a scan established its exit), run state changed (a state read at both times differs; both are named with when each was read), changed, coverage changed, unchanged or not comparable. Each difference is the later reading minus the earlier, with when each was taken; a gap is missing data, never an exit or a zero. Two observations show no cause, trend or leak. Nothing here can be acted on.";
 
 /// The table's headings.
-pub const COLUMNS: [&str; 6] = ["Process", "Instance", "Taken at", "CPU", "Memory", "Source"];
+pub const COLUMNS: [&str; 7] = [
+    "Process",
+    "Instance",
+    "Taken at",
+    "CPU",
+    "Memory",
+    "Source",
+    "Run state",
+];
 /// The most rows: every process history and the host summary.
 pub const MAX_ROWS: usize = crate::history::MAX_HISTORY_PROCESSES + 1;
 /// The longest cell, cut mark included.
@@ -233,18 +249,31 @@ fn series_of(history: &History) -> impl Iterator<Item = &Series> {
         .chain(HostSeries::ALL.into_iter().filter_map(|s| history.host(s)))
 }
 
+/// Every process history's run-state log (PX-092-G01).
+fn state_logs(history: &History) -> impl Iterator<Item = &RunStateLog> {
+    history.processes().iter().map(ProcessHistory::run_state)
+}
+
 /// The time `step` chooses from `at`, if there is one: always an offset at
-/// which some series holds an item.
+/// which some series or run-state log holds an item.
 pub fn step_target(history: &History, at: Option<u64>, step: Step) -> Option<u64> {
     match (step, at) {
         (Step::Oldest, _) => series_of(history)
             .filter_map(|s| s.first().map(|(o, _)| o))
+            .chain(state_logs(history).filter_map(|s| s.first().map(|(o, _)| o)))
             .min(),
         (Step::Newest, _) => series_of(history)
             .filter_map(|s| s.last().map(|(o, _)| o))
+            .chain(state_logs(history).filter_map(|s| s.last().map(|(o, _)| o)))
             .max(),
-        (Step::Earlier, Some(at)) => series_of(history).filter_map(|s| s.offset_before(at)).max(),
-        (Step::Later, Some(at)) => series_of(history).filter_map(|s| s.offset_after(at)).min(),
+        (Step::Earlier, Some(at)) => series_of(history)
+            .filter_map(|s| s.offset_before(at))
+            .chain(state_logs(history).filter_map(|s| s.offset_before(at)))
+            .max(),
+        (Step::Later, Some(at)) => series_of(history)
+            .filter_map(|s| s.offset_after(at))
+            .chain(state_logs(history).filter_map(|s| s.offset_after(at)))
+            .min(),
         (Step::Earlier | Step::Later, None) => None,
     }
 }
@@ -368,6 +397,9 @@ pub fn shown(
     }
 }
 
+/// The host summary's run-state cell: a host has none.
+pub(crate) const HOST_STATE: &str = "not recorded: a host has no run state";
+
 /// The comparison's status in Live, where its row is collapsed.
 const LIVE_COMPARE_STATUS: &str = "Compare: choose History to compare two recorded times";
 
@@ -461,6 +493,57 @@ fn reading_cell(
     }
 }
 
+/// A run state in words, with its code: `sleeping (S)`, `stopped (T)`, or
+/// `unrecognized state (Q)` for a code `proc_pid_stat(5)` does not
+/// document (PX-092-G01).
+pub(crate) fn state_words(state: ProcessState) -> String {
+    match state.meaning() {
+        Some(meaning) => format!("{meaning} ({})", state.code()),
+        None => format!("unrecognized state ({})", state.code()),
+    }
+}
+
+/// When a run-state item was read: `at 08:00:02.000 UTC`, or `before the
+/// window` for the item kept at the window's edge, whose read time is gone.
+pub(crate) fn state_read(history: &History, log: &RunStateLog, offset: u64) -> String {
+    if log.first().map(|(first, _)| first) == Some(offset) && log.began_before_window() {
+        "before the window".to_string()
+    } else {
+        format!("at {}", clock(history, offset, false))
+    }
+}
+
+/// A run-state gap with its reason and start, as a figure's gap reads.
+pub(crate) fn state_gap(
+    history: &History,
+    log: &RunStateLog,
+    offset: u64,
+    reason: srui_sdk::metrics::GapReason,
+) -> String {
+    let since = if log.first().map(|(first, _)| first) == Some(offset) && log.began_before_window()
+    {
+        "began before the window".to_string()
+    } else {
+        format!("since {}", clock(history, offset, false))
+    };
+    format!("gap: {}, {since}", gap_phrase(reason))
+}
+
+/// What the run-state log holds at `at`, in words (PX-092-G01): the state
+/// with when the scan that read it ran, or a gap with its reason, never a
+/// state.
+fn run_state_cell(history: &History, log: &RunStateLog, at: u64) -> String {
+    match log.at_or_before(at) {
+        Some((offset, RunState::Read(state))) => format!(
+            "{}: read {}; every later scan up to this time read the same",
+            state_words(state),
+            state_read(history, log, offset)
+        ),
+        Some((offset, RunState::Gap(reason))) => state_gap(history, log, offset, reason),
+        None => "no run state kept at this time".to_string(),
+    }
+}
+
 /// The table's rows at `at`: every process history in admission order, then
 /// the host summary when the history keeps it.
 fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
@@ -491,14 +574,17 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
                     text.clone(),
                     "not recorded yet".into(),
                     "not recorded yet".into(),
+                    "not recorded yet".into(),
                 ]
             }
+            // An established exit, never its last run state.
             Some((end, departure)) if at >= end => [
                 format!(
                     "after a scan at {} found it {}",
                     clock(history, end, false),
                     departure.verdict()
                 ),
+                departure.verdict().to_string(),
                 departure.verdict().to_string(),
                 departure.verdict().to_string(),
             ],
@@ -522,10 +608,15 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
                     .map_or("no sample kept at this time".to_string(), |offset| {
                         clock(history, offset, false)
                     });
-                [taken, cpu, memory]
+                [
+                    taken,
+                    cpu,
+                    memory,
+                    run_state_cell(history, entry.run_state(), at),
+                ]
             }
         };
-        let [taken, cpu, memory] = cells;
+        let [taken, cpu, memory, state] = cells;
         rows.push(vec![
             entry.subject().to_string(),
             instance,
@@ -533,6 +624,7 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
             cpu,
             memory,
             format!("recording {recording} · {}", key.source.0),
+            state,
         ]);
     }
     if let (Some(cpu), Some(memory)) = (
@@ -553,6 +645,7 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
             cpu,
             memory,
             format!("recording {recording} · host summary"),
+            HOST_STATE.to_string(),
         ]);
     }
     cut_rows(rows)
@@ -1037,6 +1130,9 @@ mod tests {
             observation: Observation::Read {
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
+                state: crate::history::RunState::Read(
+                    crate::inspector::ProcessState::from_code(b'S').unwrap(),
+                ),
             },
         }
     }
@@ -1208,6 +1304,7 @@ mod tests {
                     observation: Observation::Read {
                         cpu: Reading::Gap(reason),
                         resident: Reading::Gap(reason),
+                        state: crate::history::RunState::Gap(reason),
                     },
                 }],
             );
@@ -1442,5 +1539,59 @@ mod tests {
         assert!(!view.mark(&history, 5000));
         assert!(!view.clear());
         assert_eq!(view.baseline(), Some(0));
+    }
+
+    /// PX-092-G01: the run state column states what the latest scan up to
+    /// the chosen time read, with when; a pause is a gap; after an
+    /// established exit it is the exit, never the last state.
+    #[test]
+    fn the_run_state_column_shows_the_state_at_the_chosen_time_and_never_after_an_exit() {
+        let (history, _, _) = reused();
+        let rows_at = |at| shown(&history, Mode::History, Some(at), None, 5000).rows;
+        let at_1 = rows_at(1000);
+        assert_eq!(
+            at_1[0][6],
+            "sleeping (S): read at 08:00:00.000 UTC; every later scan up to this time read the same"
+        );
+        assert_eq!(at_1[1][6], "not recorded yet");
+        assert_eq!(at_1[2][6], HOST_STATE);
+        let at_3 = rows_at(3000);
+        assert_eq!(at_3[0][6], "exited", "never its last state");
+        assert!(at_3[1][6].starts_with("sleeping (S): read at 08:00:02.000 UTC"));
+        assert_eq!(rows_at(4000)[1][6], "gap: paused, since 08:00:03.500 UTC");
+        assert!(rows_at(5000)[1][6].starts_with("sleeping (S): read at 08:00:05.000 UTC"));
+    }
+
+    /// PX-092-G01: the time steps reach a run-state item even where no
+    /// series holds one (both figures a repeated gap, which a series does
+    /// not repeat), so every recorded state can be chosen.
+    #[test]
+    fn the_time_steps_reach_a_run_state_change_no_figure_records() {
+        let mut history = history(900).without_host_summary();
+        let pid = key(300, 7);
+        for (second, code) in [(0, b'S'), (1, b'S'), (2, b'T')] {
+            history.record(
+                at(second),
+                SECOND,
+                HOST,
+                &[Watched {
+                    key: pid.clone(),
+                    subject: "PID 300 · worker".into(),
+                    observation: Observation::Read {
+                        cpu: Reading::Gap(GapReason::Denied),
+                        resident: Reading::Gap(GapReason::Denied),
+                        state: RunState::Read(ProcessState::from_code(code).unwrap()),
+                    },
+                }],
+            );
+        }
+        assert_eq!(step_target(&history, Some(0), Step::Later), Some(2000));
+        assert_eq!(step_target(&history, None, Step::Newest), Some(2000));
+        assert_eq!(step_target(&history, Some(2000), Step::Earlier), Some(0));
+        let rows = shown(&history, Mode::History, Some(2000), None, 2000).rows;
+        assert!(
+            rows[0][6].starts_with("stopped (T): read at 08:00:02.000 UTC"),
+            "{rows:?}"
+        );
     }
 }

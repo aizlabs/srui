@@ -5085,6 +5085,8 @@ impl ProcessView {
                 Some(record) => Observation::Read {
                     cpu: crate::history::cpu_reading(&record.cpu),
                     resident: crate::history::resident_reading(&record.resident),
+                    // From the same scan's `stat` read (PX-092-G01).
+                    state: crate::history::RunState::of(&record.state),
                 },
                 None => match self.last_seen.get(key) {
                     Some(tombstone) if tombstone.departure().exited() => {
@@ -7951,6 +7953,7 @@ mod tests {
                 // The cells are the widest missing words, so the order values
                 // are missing in both metric columns (PX-009).
                 let record = ProcessRecord {
+                    state: crate::source::STATE_NOT_COLLECTED,
                     kind: crate::source::KIND_NOT_COLLECTED,
                     lineage: crate::source::Lineage::NOT_COLLECTED,
                     owner: crate::source::OWNER_NOT_COLLECTED,
@@ -8318,6 +8321,7 @@ mod tests {
             let mut snapshot = FakeProcessSource.snapshot();
             snapshot.records = (first..self.rows)
                 .map(|index| ProcessRecord {
+                    state: crate::source::STATE_NOT_COLLECTED,
                     kind: crate::source::KIND_NOT_COLLECTED,
                     lineage: crate::source::Lineage::NOT_COLLECTED,
                     owner: crate::source::OWNER_NOT_COLLECTED,
@@ -9624,6 +9628,7 @@ mod tests {
             let template = snapshot.records[0].clone();
             snapshot.records = (1..=self.0)
                 .map(|pid| ProcessRecord {
+                    state: crate::source::STATE_NOT_COLLECTED,
                     kind: crate::source::KIND_NOT_COLLECTED,
                     lineage: crate::source::Lineage::NOT_COLLECTED,
                     key: ProcessKey {
@@ -9794,6 +9799,7 @@ mod disclosure_commit_tests {
                 records
                     .iter()
                     .map(|&(pid, name, parent, started)| ProcessRecord {
+                        state: crate::source::STATE_NOT_COLLECTED,
                         lineage: Lineage::new(parent, started),
                         owner: OWNER_NOT_COLLECTED,
                         key: ProcessKey {
@@ -10319,6 +10325,7 @@ mod thread_commit_tests {
     impl Movable {
         fn process(pid: u32, name: &str, parent: u32) -> ProcessRecord {
             ProcessRecord {
+                state: crate::source::STATE_NOT_COLLECTED,
                 lineage: Lineage::new(parent, u64::from(pid)),
                 owner: OWNER_NOT_COLLECTED,
                 key: ProcessKey {
@@ -10351,6 +10358,7 @@ mod thread_commit_tests {
             read.records = [(20, "p"), (21, "p-worker")]
                 .into_iter()
                 .map(|(tid, name)| ProcessRecord {
+                    state: crate::source::STATE_NOT_COLLECTED,
                     key: ProcessKey {
                         thread: Some(ThreadIdentity {
                             tid,
@@ -10449,6 +10457,7 @@ mod tag_commit_tests {
                 records
                     .iter()
                     .map(|&(pid, name, parent, started)| ProcessRecord {
+                        state: crate::source::STATE_NOT_COLLECTED,
                         lineage: Lineage::new(parent, started),
                         owner: OWNER_NOT_COLLECTED,
                         key: ProcessKey {
@@ -10697,6 +10706,7 @@ mod retag_commit_tests {
 
     fn record(pid: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -10820,6 +10830,7 @@ mod follow_watch_tests {
 
     fn record(pid: u32, parent: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(parent, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -10972,6 +10983,7 @@ mod expiry_publish_tests {
 
     fn record(pid: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -11100,6 +11112,7 @@ mod tag_counts_commit_tests {
 
     fn record(pid: u32, parent: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(parent, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -11331,6 +11344,7 @@ mod failed_retire_tests {
 
     fn record(pid: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -11481,6 +11495,7 @@ mod forgotten_once_tests {
 
     fn record(pid: u32, parent: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(parent, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {
@@ -11819,6 +11834,7 @@ mod tag_accounting_tests {
 
     fn rec(pid: u32, parent: u32, token: &str, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             lineage: Lineage::new(parent, u64::from(pid)),
             owner: OWNER_NOT_COLLECTED,
             key: ProcessKey {

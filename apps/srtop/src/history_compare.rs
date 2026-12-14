@@ -22,6 +22,16 @@
 //!   difference, so the arithmetic can be checked from the cell; a change is
 //!   a difference that prints. Anything else is `not compared`, with both
 //!   states named.
+//! * **Run state (PX-092-G01).** The run state each time's latest scan read
+//!   ([`crate::history::RunStateLog`]) is compared too: two different states
+//!   read at the two times are `run state changed`, and the cell names both
+//!   states and when each was read (`sleeping (S) at 08:00:02.000 UTC, then
+//!   stopped (T) at 08:00:04.000 UTC`), claiming nothing about the time
+//!   between scans. It is listed before every other change: a stopped or
+//!   continued process usually changes its figures too. A state not read at
+//!   one of the times (a gap: unavailable, denied, failed or incomplete
+//!   scan, paused, stale) is never compared as a state; it counts toward
+//!   `coverage changed`, as a figure's gap does.
 //! * **No claims.** Two observations show a difference; they say nothing of
 //!   its cause, a trend or a leak, and the status line says so.
 //! * **Pure and bounded.** A function of the history, the two times and the
@@ -32,11 +42,23 @@
 
 use srui_sdk::metrics::{format_value, Reading, Unit};
 
-use crate::history::{gap_phrase, window_text, History, HostSeries, ProcessSeries, Series};
-use crate::history_view::{clock, instance_tag, reuse_clause};
+use crate::history::{
+    gap_phrase, window_text, History, HostSeries, ProcessSeries, RunState, RunStateLog, Series,
+};
+use crate::history_view::{
+    clock, instance_tag, reuse_clause, state_gap, state_read, state_words, HOST_STATE,
+};
 
 /// The comparison table's headings.
-pub const COLUMNS: [&str; 6] = ["Change", "Process", "Instance", "CPU", "Memory", "Coverage"];
+pub const COLUMNS: [&str; 7] = [
+    "Change",
+    "Process",
+    "Instance",
+    "CPU",
+    "Memory",
+    "Coverage",
+    "Run state",
+];
 
 /// What a row says changed between the two times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,14 +68,18 @@ pub enum Change {
     /// Recorded at the earlier time; a scan established its exit before the
     /// later one.
     Removed,
-    /// A figure read at both times differs.
+    /// The run states read at the two times differ (PX-092-G01).
+    RunStateChanged,
+    /// A figure read at both times differs, and the run state did not
+    /// change.
     Changed,
-    /// No figure read at both times differs, but whether a figure was read
-    /// does: a sample and a gap, two different gap reasons, or nothing kept
-    /// at one time. Not the process's run state (R/S/D/Z), which the
-    /// history does not record (PX-092-G01); an exit is [`Change::Removed`].
+    /// No figure or run state read at both times differs, but whether one
+    /// was read does: a sample (or state) and a gap, two different gap
+    /// reasons, or nothing kept at one time. An exit is
+    /// [`Change::Removed`].
     CoverageChanged,
-    /// Every figure was read at both times, with equal values.
+    /// Every figure and the run state were read at both times, with equal
+    /// values.
     Unchanged,
     /// Recorded at both times, no figure read at both, and nothing stated
     /// differently.
@@ -67,6 +93,7 @@ impl Change {
         match self {
             Self::Added => "added",
             Self::Removed => "removed",
+            Self::RunStateChanged => "run state changed",
             Self::Changed => "changed",
             Self::CoverageChanged => "coverage changed",
             Self::Unchanged => "unchanged",
@@ -117,7 +144,7 @@ fn span(ms: u64) -> String {
     format!("{}.{:03} s", ms / 1000, ms % 1000)
 }
 
-fn state_text(history: &History, figure: Figure<'_>, state: Stated) -> String {
+fn reading_text(history: &History, figure: Figure<'_>, state: Stated) -> String {
     match state {
         Stated::Sample(offset, value) => format!(
             "{} at {}",
@@ -263,38 +290,122 @@ fn figure_cell(
             !same_state(was, now),
             format!(
                 "not compared: {}, then {}",
-                state_text(history, figure, was),
-                state_text(history, figure, now)
+                reading_text(history, figure, was),
+                reading_text(history, figure, now)
             ),
         ),
     }
 }
 
-/// A row for a subject recorded at both times.
+/// The run state one time's latest scan read, from `log`, in words: the
+/// state and when it was read, a gap with its reason, or nothing kept.
+fn state_text(history: &History, log: &RunStateLog, at: u64) -> String {
+    match log.at_or_before(at) {
+        Some((offset, RunState::Read(state))) => format!(
+            "{} {}",
+            state_words(state),
+            state_read(history, log, offset)
+        ),
+        Some((offset, RunState::Gap(reason))) => state_gap(history, log, offset, reason),
+        None => "no run state kept".to_string(),
+    }
+}
+
+/// How the run state compares (PX-092-G01), as [`figure_cell`] does a
+/// figure: whether the states read at both times differ (`None` unless a
+/// state was read at both), whether what was read differs in kind (a state
+/// and a gap, two gap reasons, nothing kept at one), and its cell.
+fn state_cell(
+    history: &History,
+    log: &RunStateLog,
+    earlier: u64,
+    later: u64,
+) -> (Option<bool>, bool, String) {
+    let (was, now) = (log.at_or_before(earlier), log.at_or_before(later));
+    match (was, now) {
+        (Some((was_at, RunState::Read(was))), Some((now_at, RunState::Read(now)))) => {
+            let text = if was_at == now_at {
+                // One item in force at both: a single read.
+                format!(
+                    "{} {}; every later scan up to the later time read the same",
+                    state_words(was),
+                    state_read(history, log, was_at)
+                )
+            } else {
+                format!(
+                    "{} {}, then {} {}",
+                    state_words(was),
+                    state_read(history, log, was_at),
+                    state_words(now),
+                    state_read(history, log, now_at)
+                )
+            };
+            (Some(was != now), false, text)
+        }
+        _ => {
+            let kind = |stated: Option<(u64, RunState)>| match stated {
+                Some((_, RunState::Read(_))) => Some(None),
+                Some((_, RunState::Gap(reason))) => Some(Some(reason)),
+                None => None,
+            };
+            (
+                None,
+                kind(was) != kind(now),
+                format!(
+                    "not compared: {}, then {}",
+                    state_text(history, log, earlier),
+                    state_text(history, log, later)
+                ),
+            )
+        }
+    }
+}
+
+/// A row for a subject recorded at both times; `state` is a process's
+/// run-state log, `None` for the host summary.
 fn both_times(
     history: &History,
     figures: [Figure<'_>; 2],
+    state: Option<&RunStateLog>,
     earlier: u64,
     later: u64,
-) -> (Change, [String; 2], String) {
+) -> (Change, [String; 3], String) {
     let [cpu, memory] = figures.map(|figure| figure_cell(history, figure, earlier, later));
-    let compared = [cpu.0, memory.0];
-    let change = if compared.contains(&Some(true)) {
+    let state = state.map(|log| state_cell(history, log, earlier, later));
+    let mut compared = vec![cpu.0, memory.0];
+    let mut coverage_changed = cpu.1 || memory.1;
+    if let Some((changed, coverage, _)) = &state {
+        compared.push(*changed);
+        coverage_changed |= *coverage;
+    }
+    let change = if state
+        .as_ref()
+        .is_some_and(|(changed, ..)| *changed == Some(true))
+    {
+        Change::RunStateChanged
+    } else if compared.contains(&Some(true)) {
         Change::Changed
-    } else if cpu.1 || memory.1 {
+    } else if coverage_changed {
         Change::CoverageChanged
     } else if compared.iter().all(|c| *c == Some(false)) {
         Change::Unchanged
     } else {
         Change::NotComparable
     };
+    let what = if state.is_some() {
+        "a figure or run state"
+    } else {
+        "a figure"
+    };
     let coverage = if compared.iter().all(Option::is_some) {
         "read at both times".to_string()
     } else {
-        "recorded at both times; a figure not read at one of them is missing data, not an exit"
-            .to_string()
+        format!(
+            "recorded at both times; {what} not read at one of them is missing data, not an exit"
+        )
     };
-    (change, [cpu.2, memory.2], coverage)
+    let state = state.map_or_else(|| HOST_STATE.to_string(), |(_, _, text)| text);
+    (change, [cpu.2, memory.2, state], coverage)
 }
 
 /// The comparison's rows between `earlier` and `later` (`earlier < later`):
@@ -331,17 +442,25 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
         } else {
             "process"
         };
-        let (change, [cpu, memory], coverage) = match (alive(earlier), alive(later), end) {
-            (true, true, _) => both_times(history, figures, earlier, later),
+        let log = entry.run_state();
+        let (change, [cpu, memory, state], coverage) = match (alive(earlier), alive(later), end) {
+            (true, true, _) => both_times(history, figures, Some(log), earlier, later),
             (true, false, Some((end, departure))) => {
                 let exit = clock(history, end, false);
-                let cells = figures.map(|figure| {
+                let [cpu, memory] = figures.map(|figure| {
                     format!(
                         "not compared: {}, then a scan at {exit} found it {}",
-                        state_text(history, figure, stated(figure.series, earlier)),
+                        reading_text(history, figure, stated(figure.series, earlier)),
                         departure.verdict()
                     )
                 });
+                // An established exit, never a run state.
+                let state = format!(
+                    "not compared: {}, then a scan at {exit} found it {}",
+                    state_text(history, log, earlier),
+                    departure.verdict()
+                );
+                let cells = [cpu, memory, state];
                 (
                     Change::Removed,
                     cells,
@@ -352,12 +471,17 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
                 )
             }
             (false, true, _) => {
-                let cells = figures.map(|figure| {
+                let [cpu, memory] = figures.map(|figure| {
                     format!(
                         "not compared: not recorded at the earlier time, then {}",
-                        state_text(history, figure, stated(figure.series, later))
+                        reading_text(history, figure, stated(figure.series, later))
                     )
                 });
+                let state = format!(
+                    "not compared: not recorded at the earlier time, then {}",
+                    state_text(history, log, later)
+                );
+                let cells = [cpu, memory, state];
                 (
                     Change::Added,
                     cells,
@@ -390,7 +514,11 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
                     None => "not recorded at either time".to_string(),
                 };
                 let cell = "not recorded at either time".to_string();
-                (Change::Neither, [cell.clone(), cell], coverage)
+                (
+                    Change::Neither,
+                    [cell.clone(), cell.clone(), cell],
+                    coverage,
+                )
             }
         };
         rows.push(vec![
@@ -400,6 +528,7 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
             cpu,
             memory,
             coverage,
+            state,
         ]);
     }
     if let (Some(cpu), Some(memory)) = (
@@ -418,7 +547,8 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
                 noun: "used",
             },
         ];
-        let (change, [cpu, memory], coverage) = both_times(history, figures, earlier, later);
+        let (change, [cpu, memory, state], coverage) =
+            both_times(history, figures, None, earlier, later);
         rows.push(vec![
             change.label().to_string(),
             "Host summary".to_string(),
@@ -426,6 +556,7 @@ pub fn rows(history: &History, earlier: u64, later: u64) -> Vec<Vec<String>> {
             cpu,
             memory,
             coverage,
+            state,
         ]);
     }
     rows
@@ -546,6 +677,9 @@ mod tests {
             Observation::Read {
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
+                state: crate::history::RunState::Read(
+                    crate::inspector::ProcessState::from_code(b'S').unwrap(),
+                ),
             },
         )
     }
@@ -556,6 +690,7 @@ mod tests {
             Observation::Read {
                 cpu: Reading::Gap(GapReason::Denied),
                 resident: Reading::Gap(GapReason::Denied),
+                state: crate::history::RunState::Gap(GapReason::Denied),
             },
         )
     }
@@ -693,7 +828,13 @@ mod tests {
         );
         assert_eq!(
             other[5],
-            "recorded at both times; a figure not read at one of them is missing data, not an exit"
+            "recorded at both times; a figure or run state not read at one of them is missing data, not an exit"
+        );
+        // The run state read at 0 s is in force at 1 s; the failed scan is a
+        // gap, never a state.
+        assert_eq!(
+            other[6],
+            "not compared: sleeping (S) at 08:00:00.000 UTC, then gap: collector error, since 08:00:05.000 UTC"
         );
         // Never readable: recorded at both times, nothing to compare, and
         // nothing stated differently.
@@ -703,6 +844,7 @@ mod tests {
             hidden[3],
             "not compared: gap: permission denied, since 08:00:00.000 UTC, then gap: permission denied, since 08:00:00.000 UTC"
         );
+        assert_eq!(hidden[6], hidden[3], "an unread state is a gap");
         // No process row has a figure read at both times: nothing is
         // subtracted, so no difference (and no zero) is stated.
         for row in &rows[..4] {
@@ -865,6 +1007,7 @@ mod tests {
                 Observation::Read {
                     cpu: Reading::Gap(reason),
                     resident: Reading::Gap(reason),
+                    state: crate::history::RunState::Gap(reason),
                 },
             )
         };
@@ -1142,5 +1285,284 @@ mod tests {
             rows[1][4],
             "+1 B used = 9007199254740991 B (08:15:00.000 UTC) - 9007199254740990 B (08:00:00.000 UTC), taken 900.000 s apart"
         );
+    }
+
+    fn sleeping_or(key: &ProcessKey, code: u8, cpu: f64) -> Watched {
+        watched(
+            key,
+            Observation::Read {
+                cpu: Reading::Sample(cpu),
+                resident: Reading::Sample(4096.0),
+                state: crate::history::RunState::Read(
+                    crate::inspector::ProcessState::from_code(code).unwrap(),
+                ),
+            },
+        )
+    }
+
+    /// PX-092-G01: two different run states read at the two times are `run
+    /// state changed`, before any figure's change, and the cell names both
+    /// states and when each was read; the same state read at both is not,
+    /// whatever happened between the two times.
+    #[test]
+    fn a_run_state_change_names_both_states_and_when_each_was_read() {
+        let mut history = history(900);
+        let pid = key(800, 1);
+        // Unequal intervals: 0, 2, 4, 5, 9 s; a pause at 6 s.
+        let second = Duration::from_secs(1);
+        history.record(at(0), second, HOST, &[sleeping_or(&pid, b'S', 1.0)]);
+        history.record(
+            at(2),
+            Duration::from_secs(2),
+            HOST,
+            &[sleeping_or(&pid, b'S', 1.0)],
+        );
+        history.record(
+            at(4),
+            Duration::from_secs(2),
+            HOST,
+            &[sleeping_or(&pid, b'T', 0.0)],
+        );
+        history.record(at(5), second, HOST, &[sleeping_or(&pid, b'T', 0.0)]);
+        history.pause(at(6));
+        history.record(
+            at(9),
+            Duration::from_secs(3),
+            HOST,
+            &[sleeping_or(&pid, b'S', 0.0)],
+        );
+        // Sleeping, then stopped: the figure changed too, the state first.
+        let rows = super::rows(&history, 2000, 5000);
+        assert_eq!(rows[0][0], "run state changed");
+        assert_eq!(
+            rows[0][6],
+            "sleeping (S) at 08:00:00.000 UTC, then stopped (T) at 08:00:04.000 UTC"
+        );
+        assert!(
+            rows[0][3].starts_with("-1.0 percentage points"),
+            "{:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0][5], "read at both times");
+        // The same item in force at both times: one read, unchanged.
+        let rows = super::rows(&history, 4000, 5000);
+        assert_eq!(rows[0][0], "unchanged");
+        assert_eq!(
+            rows[0][6],
+            "stopped (T) at 08:00:04.000 UTC; every later scan up to the later time read the same"
+        );
+        // Sleeping at both, a stop and a pause between: two observations of
+        // one state, not a change.
+        let rows = super::rows(&history, 2000, 9000);
+        assert_eq!(rows[0][0], "changed", "only the CPU figure: {:?}", rows[0]);
+        assert_eq!(
+            rows[0][6],
+            "sleeping (S) at 08:00:00.000 UTC, then sleeping (S) at 08:00:09.000 UTC"
+        );
+        // Stopped, then the pause: a gap, never compared as a state.
+        let rows = super::rows(&history, 5000, 7000);
+        assert_eq!(rows[0][0], "coverage changed");
+        assert_eq!(
+            rows[0][6],
+            "not compared: stopped (T) at 08:00:04.000 UTC, then gap: paused, since 08:00:06.000 UTC"
+        );
+        // The host has no run state, and its category ignores it.
+        let rows = super::rows(&history, 2000, 5000);
+        let host = rows.last().unwrap();
+        assert_eq!(host[1], "Host summary");
+        assert_eq!(host[6], crate::history_view::HOST_STATE);
+        assert_eq!(host[5], "read at both times");
+    }
+
+    /// PX-092-G01: an unread (denied, unavailable) state, a failed or
+    /// incomplete scan and a pause are gaps: never compared as a state,
+    /// never `run state changed`, and a change between a state and a gap,
+    /// or between two gap reasons, is a change of coverage.
+    #[test]
+    fn an_unread_run_state_is_a_gap_and_never_a_run_state_change() {
+        let second = Duration::from_secs(1);
+        let unread = |key: &ProcessKey, reason| {
+            watched(
+                key,
+                Observation::Read {
+                    cpu: Reading::Sample(1.0),
+                    resident: Reading::Sample(4096.0),
+                    state: crate::history::RunState::Gap(reason),
+                },
+            )
+        };
+        let pid = key(900, 1);
+        for later in [
+            unread(&pid, GapReason::Denied),
+            unread(&pid, GapReason::Unavailable),
+            watched(&pid, Observation::Missing(GapReason::CollectorError)),
+            watched(&pid, Observation::Missing(GapReason::Unavailable)),
+            watched(
+                &pid,
+                Observation::Left(Departure::NotObserved(crate::lastseen::Unobserved::Evicted)),
+            ),
+        ] {
+            let mut history = history(900);
+            history.record(at(0), second, HOST, &[sleeping_or(&pid, b'R', 1.0)]);
+            history.record(at(1), second, HOST, std::slice::from_ref(&later));
+            let rows = super::rows(&history, 0, 1000);
+            assert_eq!(rows[0][0], "coverage changed", "{later:?}: {:?}", rows[0]);
+            assert!(
+                rows[0][6].starts_with("not compared: running (R) at 08:00:00.000 UTC, then gap: "),
+                "{:?}",
+                rows[0]
+            );
+            assert!(!rows[0][6].contains("then running"), "{:?}", rows[0]);
+        }
+        // The same gap at both times compares as nothing stated
+        // differently; a different one is a coverage change.
+        let mut history = history(900);
+        history.record(at(0), second, HOST, &[unread(&pid, GapReason::Denied)]);
+        history.record(at(1), second, HOST, &[unread(&pid, GapReason::Denied)]);
+        history.record(at(2), second, HOST, &[unread(&pid, GapReason::Unavailable)]);
+        let same = super::rows(&history, 0, 1000);
+        assert_eq!(same[0][0], "not comparable", "{:?}", same[0]);
+        assert_eq!(
+            same[0][5],
+            "recorded at both times; a figure or run state not read at one of them is missing data, not an exit"
+        );
+        let other = super::rows(&history, 0, 2000);
+        assert_eq!(other[0][0], "coverage changed");
+    }
+
+    /// PX-092-G01: two instances under one PID keep separate run states:
+    /// the older one stopped and exited, the newer one running, compare as
+    /// `removed` and `added`, never as a run state change; a zombie reads as
+    /// a zombie and an exited instance as its exit, never as running.
+    #[test]
+    fn pid_reuse_and_exits_are_never_a_run_state_change() {
+        let mut history = history(900);
+        let (old, new) = (key(300, 7), key(300, 99));
+        let second = Duration::from_secs(1);
+        history.record(at(0), second, HOST, &[sleeping_or(&old, b'T', 0.0)]);
+        history.record(at(1), second, HOST, &[sleeping_or(&old, b'Z', 0.0)]);
+        history.record(
+            at(2),
+            second,
+            HOST,
+            &[
+                watched(&old, Observation::Left(Departure::Exited(Exit::Replaced))),
+                sleeping_or(&new, b'R', 1.0),
+            ],
+        );
+        let rows = super::rows(&history, 1000, 2000);
+        let (old_row, new_row) = (row(&rows, &old), row(&rows, &new));
+        assert_eq!(old_row[0], "removed");
+        assert_eq!(
+            old_row[6],
+            "not compared: zombie (Z) at 08:00:01.000 UTC, then a scan at 08:00:02.000 UTC found it exited"
+        );
+        assert_eq!(new_row[0], "added");
+        assert_eq!(
+            new_row[6],
+            "not compared: not recorded at the earlier time, then running (R) at 08:00:02.000 UTC"
+        );
+        // Stopped then zombie: a run state change of one instance.
+        let rows = super::rows(&history, 0, 1000);
+        assert_eq!(row(&rows, &old)[0], "run state changed");
+        assert_eq!(
+            row(&rows, &old)[6],
+            "stopped (T) at 08:00:00.000 UTC, then zombie (Z) at 08:00:01.000 UTC"
+        );
+        for row in super::rows(&history, 0, 2000)
+            .iter()
+            .chain(&super::rows(&history, 1000, 2000))
+        {
+            if row[2].starts_with(&format!("instance {}", instance_tag(&old))) {
+                assert!(!row[6].contains("running"), "{row:?}");
+            }
+        }
+        // A code proc_pid_stat(5) does not document is named as such.
+        let mut history = super::tests::history(900);
+        history.record(at(0), second, HOST, &[sleeping_or(&new, b'Q', 1.0)]);
+        history.record(at(1), second, HOST, &[sleeping_or(&new, b'R', 1.0)]);
+        assert_eq!(
+            super::rows(&history, 0, 1000)[0][6],
+            "unrecognized state (Q) at 08:00:00.000 UTC, then running (R) at 08:00:01.000 UTC"
+        );
+    }
+
+    /// PX-092-G01: a state read before the window and kept at its edge
+    /// says so instead of a read time the window no longer holds.
+    #[test]
+    fn a_run_state_read_before_the_window_says_so() {
+        let mut history = history(60);
+        let pid = key(950, 1);
+        let second = Duration::from_secs(1);
+        for at_second in 0..=100 {
+            history.record(at(at_second), second, HOST, &[sleeping_or(&pid, b'S', 1.0)]);
+        }
+        history.record(at(101), second, HOST, &[sleeping_or(&pid, b'T', 1.0)]);
+        let rows = super::rows(&history, 41_000, 101_000);
+        assert_eq!(rows[0][0], "run state changed");
+        assert_eq!(
+            rows[0][6],
+            "sleeping (S) before the window, then stopped (T) at 08:01:41.000 UTC"
+        );
+    }
+
+    /// PX-092-G01: every run-state cell, for every documented state, an
+    /// undocumented one and every gap reason at either time, fits a cell
+    /// uncut, so both states and both times are always readable.
+    #[test]
+    fn every_run_state_cell_fits_uncut() {
+        let codes = b"RSDZTtXxKWPIQ";
+        let second = Duration::from_secs(1);
+        let mut stated: Vec<crate::history::RunState> = codes
+            .iter()
+            .map(|code| {
+                crate::history::RunState::Read(
+                    crate::inspector::ProcessState::from_code(*code).unwrap(),
+                )
+            })
+            .collect();
+        stated.extend(GapReason::ALL.map(crate::history::RunState::Gap));
+        let pid = key(990, 1);
+        let mut widest = 0;
+        for earlier in &stated {
+            for later in &stated {
+                let mut history = history(900);
+                for (at_second, state) in [(0, *earlier), (1, *later)] {
+                    history.record(
+                        at(at_second),
+                        second,
+                        HOST,
+                        &[watched(
+                            &pid,
+                            Observation::Read {
+                                cpu: Reading::Sample(1.0),
+                                resident: Reading::Sample(1.0),
+                                state,
+                            },
+                        )],
+                    );
+                }
+                for (from, to) in [(0, 1000), (1000, 1000), (0, 0)] {
+                    for row in super::rows(&history, from, to) {
+                        widest = widest.max(row[6].len());
+                        assert!(
+                            row[6].len() <= crate::history_view::MAX_CELL_BYTES,
+                            "{row:?}"
+                        );
+                    }
+                }
+                let shown = crate::history_view::shown(
+                    &history,
+                    crate::history_view::Mode::History,
+                    Some(1000),
+                    None,
+                    1000,
+                );
+                for row in &shown.rows {
+                    assert!(!row[6].ends_with('…'), "{row:?}");
+                }
+            }
+        }
+        println!("PX-092-G01 widest run-state cell: {widest} bytes");
     }
 }

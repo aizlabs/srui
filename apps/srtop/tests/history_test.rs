@@ -65,8 +65,14 @@ fn measured() -> CpuUsage {
     })
 }
 
+/// A scanned run state (PX-092-G01): the `/proc/<pid>/stat` code `code`.
+fn run_state(code: u8) -> Observed<srui_process_explorer::inspector::ProcessState> {
+    Observed::Known(srui_process_explorer::inspector::ProcessState::from_code(code).unwrap())
+}
+
 fn record(pid: u32, token: &str, name: &str) -> ProcessRecord {
     ProcessRecord {
+        state: run_state(b'S'),
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
         owner: OWNER_NOT_COLLECTED,

@@ -49,6 +49,7 @@ const SOURCE: &str = "tags-fixture-v1";
 /// process instance.
 fn record(pid: u32, name: &str, parent: u32, started: u64) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(parent, started),
         owner: OWNER_NOT_COLLECTED,

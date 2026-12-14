@@ -1568,3 +1568,161 @@ fn live_procfs_comparison_shows_an_established_exit_as_removed() {
     drop(client);
     server.stop();
 }
+
+/// PX-092-G01 on Linux, live: a disposable `sleep` child this test owns is
+/// recorded while sleeping and a time kept; the test stops it (`SIGSTOP`)
+/// and the comparison with a later time is `run state changed`, naming
+/// both states and when each scan read them; that stopped time is kept,
+/// the test continues it (`SIGCONT`), and the next comparison is again a
+/// run state change, from stopped back to sleeping. Only the test's own
+/// child is signalled, after its `comm` is checked.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_procfs_comparison_shows_a_stopped_and_continued_worker_as_a_run_state_change() {
+    use srui_process_explorer::history_view::{
+        COMPARE_CLEAR, COMPARE_MARK, HISTORY_NEWEST, HISTORY_SHOW,
+    };
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let server = Server::start(
+        &socket,
+        &[
+            "--live-source",
+            "--no-settings",
+            "--refresh-interval-ms",
+            "200",
+            "--process-history",
+            "60",
+        ],
+    );
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("a disposable child");
+    let pid = u64::from(child.id());
+    let state_of = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after = &stat[stat.rfind(')').unwrap() + 2..];
+        after.chars().next().unwrap()
+    };
+    let signal = |name: &str, wanted: char| {
+        assert_eq!(
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap()
+                .trim(),
+            "sleep",
+            "the child is ours"
+        );
+        let status = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill runs");
+        assert!(status.success(), "kill -{name} {pid}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state_of() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "the child never reached {wanted}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut client = Client::hello(&socket);
+    client.until("the child's row", |client| client.item_of(pid).is_some());
+    let item = client.item_of(pid).unwrap();
+    client.select(item);
+    client.until("the child recorded", |client| {
+        client.text(INSPECTOR_HISTORY).contains("recorded since")
+    });
+    let enabled = |client: &Client, node| {
+        client.property(node, srui_sdk::ENABLED) != Some(Value::Bool(false))
+    };
+    let recorded_at = client.revision();
+    client.until("a few samples", |client| {
+        client.revision() >= recorded_at + 4
+    });
+    let effect = client.click(HISTORY_SHOW);
+    client.until("History", |client| client.revision() >= effect);
+    let child_row = |client: &Client| {
+        comparison_of(client).1.into_iter().find(|row| {
+            matches!(&row[1], Value::String(subject) if subject.starts_with(&format!("PID {pid} ")))
+        })
+    };
+    // Compares the kept time with each newer time until the child's row is a
+    // run state change, and returns it.
+    let changed = |client: &mut Client| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "no run state change: {:?}",
+                comparison_of(client)
+            );
+            client.until("a later sample", |client| enabled(client, HISTORY_NEWEST));
+            let effect = client.click(HISTORY_NEWEST);
+            client.until("the newest time", |client| client.revision() >= effect);
+            if let Some(row) =
+                child_row(client).filter(|row| row[0] == Value::from("run state changed"))
+            {
+                break row;
+            }
+        }
+    };
+    let keep_newest = |client: &mut Client| {
+        client.until("a later sample", |client| enabled(client, HISTORY_NEWEST));
+        let effect = client.click(HISTORY_NEWEST);
+        client.until("the newest time", |client| client.revision() >= effect);
+        let effect = client.click(COMPARE_MARK);
+        client.until("a kept time", |client| {
+            client.revision() >= effect && comparison_of(client).0.starts_with("Comparing from ")
+        });
+    };
+    let cell = |row: &Vec<Value>, index: usize| match &row[index] {
+        Value::String(text) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    // Kept while sleeping.
+    assert_eq!(state_of(), 'S');
+    keep_newest(&mut client);
+    signal("STOP", 'T');
+    let stopped = changed(&mut client);
+    let state = cell(&stopped, 6);
+    assert!(
+        state.starts_with("sleeping (S) at ") && state.contains(", then stopped (T) at "),
+        "{stopped:?}"
+    );
+    assert!(state.ends_with(" UTC"), "{state}");
+    // The History table shows it stopped at the chosen time.
+    let (_, rows) = history_view_of(&client);
+    let shown = rows
+        .iter()
+        .find(|row| matches!(&row[0], Value::String(subject) if subject.starts_with(&format!("PID {pid} "))))
+        .unwrap_or_else(|| panic!("the child's history row: {rows:?}"));
+    assert!(
+        cell(shown, 6).starts_with("stopped (T): read at "),
+        "{shown:?}"
+    );
+    // Kept while stopped, then continued.
+    let effect = client.click(COMPARE_CLEAR);
+    client.until("cleared", |client| client.revision() >= effect);
+    keep_newest(&mut client);
+    signal("CONT", 'S');
+    let continued = changed(&mut client);
+    let state = cell(&continued, 6);
+    assert!(
+        state.starts_with("stopped (T) at ") && state.contains(", then sleeping (S) at "),
+        "{continued:?}"
+    );
+    println!("PX-092-G01 live run state: stopped {stopped:?} | continued {continued:?} | history {shown:?}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(client);
+    server.stop();
+}

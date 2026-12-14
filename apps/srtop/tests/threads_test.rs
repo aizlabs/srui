@@ -1625,6 +1625,7 @@ impl TwoInstances {
 
     fn process(pid: u32, token: &str, name: &str, parent: u32, started: u64) -> ProcessRecord {
         ProcessRecord {
+            state: srui_process_explorer::source::STATE_NOT_COLLECTED,
             key: Self::key(pid, token),
             display_name: DisplayName::from(name),
             resident: Observed::Known(4096),
@@ -1639,6 +1640,7 @@ impl TwoInstances {
 
     fn thread(process: &ProcessRecord, tid: u32, name: &str) -> ProcessRecord {
         ProcessRecord {
+            state: srui_process_explorer::source::STATE_NOT_COLLECTED,
             key: ProcessKey {
                 thread: Some(ThreadIdentity {
                     tid,
@@ -1981,6 +1983,7 @@ impl Movable {
 
     fn process(pid: u32, name: &str, parent: u32) -> ProcessRecord {
         ProcessRecord {
+            state: srui_process_explorer::source::STATE_NOT_COLLECTED,
             key: ProcessKey {
                 source: SourceId(TwoInstances::SOURCE.into()),
                 ..Self::key(pid)

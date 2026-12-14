@@ -16,6 +16,8 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
+use crate::inspector::ProcessState;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceId(pub String);
 
@@ -1227,6 +1229,15 @@ pub struct ProcessRecord {
     /// that cannot tell a kernel thread from a user process says so with
     /// [`KIND_NOT_COLLECTED`], never by calling every record a user process.
     pub kind: Observed<TaskKind>,
+    /// The scheduling state this scan read for the record (PX-092-G01): on
+    /// Linux `/proc/<pid>/stat` field 3, from the same line, read through the
+    /// same pinned directory, as the identity, so a recycled PID never lends
+    /// its state to the instance `stat` identified. It is what the process
+    /// history records as the instance's run state. A field that is not one
+    /// printable character is [`Observed::Missing`], never guessed, and a
+    /// source that does not read it says so with [`STATE_NOT_COLLECTED`].
+    /// Per field, like `owner`: never a [`Completeness`] degradation.
+    pub state: Observed<ProcessState>,
 }
 
 /// What kind of task one record describes (PX-019).
@@ -1250,6 +1261,16 @@ pub enum TaskKind {
 /// The kind of a record whose source does not say whether it is a kernel
 /// thread or a user process (PX-019).
 pub const KIND_NOT_COLLECTED: Observed<TaskKind> = Observed::Missing(MissingReason::Unavailable);
+
+/// The run state of a record whose source does not read one (PX-092-G01):
+/// unread, never a state.
+pub const STATE_NOT_COLLECTED: Observed<ProcessState> =
+    Observed::Missing(MissingReason::Unavailable);
+
+/// A fixture's run state: the `/proc/<pid>/stat` code `code`.
+fn fixture_state(code: u8) -> Observed<ProcessState> {
+    ProcessState::from_code(code).map_or(STATE_NOT_COLLECTED, Observed::Known)
+}
 
 /// Where one process instance says it sits in its host's process tree, as one
 /// scan read it (PX-018): its parent's PID and its own start time.
@@ -2027,6 +2048,8 @@ impl ProcessSource for FakeProcessSource {
                 // A value whose fraction is truncated rather than rounded, and a
                 // multithreaded process using two and a half logical CPUs.
                 ProcessRecord {
+                    // The fixture's details say it sleeps (PX-013).
+                    state: fixture_state(b'S'),
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage::new(1, 4_000 * 100),
                     owner: Observed::Known(Self::CURRENT_UID),
@@ -2041,6 +2064,8 @@ impl ProcessSource for FakeProcessSource {
                 },
                 // Known zeros, which must survive as zeros.
                 ProcessRecord {
+                    // The fixture's details say it runs (PX-013).
+                    state: fixture_state(b'R'),
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage::new(4101, 9_000 * 100),
                     owner: Observed::Known(Self::OTHER_UID),
@@ -2056,6 +2081,7 @@ impl ProcessSource for FakeProcessSource {
                 // Every field unread or not yet measurable, for different
                 // reasons: the states are per field, not per record.
                 ProcessRecord {
+                    state: Observed::Missing(MissingReason::Denied),
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage {
                         parent: Observed::Missing(MissingReason::Denied),
@@ -2115,6 +2141,7 @@ impl ProcessSource for RepeatedNamesSource {
                     (name.clone(), name)
                 };
                 ProcessRecord {
+                    state: STATE_NOT_COLLECTED,
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage::NOT_COLLECTED,
                     owner: OWNER_NOT_COLLECTED,
@@ -2229,6 +2256,7 @@ impl FollowSource {
                     )
                 };
                 ProcessRecord {
+                    state: STATE_NOT_COLLECTED,
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage::NOT_COLLECTED,
                     owner: OWNER_NOT_COLLECTED,
@@ -2341,6 +2369,7 @@ impl TreeSource {
                     parent
                 };
                 ProcessRecord {
+                    state: STATE_NOT_COLLECTED,
                     kind: KIND_NOT_COLLECTED,
                     lineage: Lineage::new(parent, started),
                     owner: OWNER_NOT_COLLECTED,
@@ -2494,6 +2523,7 @@ impl ThreadsSource {
                     Kind::Kernel => (TaskKind::KernelThread, 0),
                 };
                 ProcessRecord {
+                    state: STATE_NOT_COLLECTED,
                     key: Self::process_key(pid, name),
                     display_name: DisplayName::from(name),
                     resident: if matches!(kind, TaskKind::KernelThread) {
@@ -2518,6 +2548,7 @@ impl ThreadsSource {
         read.records = Self::server_threads(step)
             .iter()
             .map(|&(tid, name, started, ticks)| ProcessRecord {
+                state: STATE_NOT_COLLECTED,
                 key: ProcessKey {
                     thread: Some(ThreadIdentity {
                         tid,
@@ -2736,6 +2767,8 @@ impl ScriptedFakeSource {
         cpu: CpuUsage,
     ) -> ProcessRecord {
         ProcessRecord {
+            // One fixed state per process, like its CPU value.
+            state: fixture_state(b'S'),
             kind: KIND_NOT_COLLECTED,
             lineage: Lineage::NOT_COLLECTED,
             owner: OWNER_NOT_COLLECTED,
@@ -3001,6 +3034,7 @@ impl SyntheticProcessInstance {
             }
         };
         ProcessRecord {
+            state: STATE_NOT_COLLECTED,
             // The kernel threads among the daemons say so (PX-019); the
             // fixture states no thread count.
             kind: Observed::Known(if self.is_kernel_thread {

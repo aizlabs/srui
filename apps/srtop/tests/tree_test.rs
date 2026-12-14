@@ -423,6 +423,7 @@ impl ProcessSource for Fixed {
 
 fn record(pid: u32, name: &str, lineage: Lineage, ticks: u64) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
         lineage,
         owner: OWNER_NOT_COLLECTED,

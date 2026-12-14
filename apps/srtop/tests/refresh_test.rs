@@ -514,6 +514,7 @@ impl ProcessSource for Widest {
             .map(|index| {
                 let pid = self.first_pid + index;
                 ProcessRecord {
+                    state: srui_process_explorer::source::STATE_NOT_COLLECTED,
                     kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
                     lineage: srui_process_explorer::source::Lineage::NOT_COLLECTED,
                     owner: srui_process_explorer::source::OWNER_NOT_COLLECTED,
@@ -1077,6 +1078,7 @@ fn a_refresh_beyond_the_transaction_bound_is_published_whole() {
             let records = (0..self.rows)
                 .filter(|index| index % self.stride == 0)
                 .map(|index| ProcessRecord {
+                    state: srui_process_explorer::source::STATE_NOT_COLLECTED,
                     kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
                     lineage: srui_process_explorer::source::Lineage::NOT_COLLECTED,
                     owner: srui_process_explorer::source::OWNER_NOT_COLLECTED,

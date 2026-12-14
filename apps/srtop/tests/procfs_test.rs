@@ -5494,3 +5494,35 @@ mod live {
         })
     }
 }
+
+/// PX-092-G01: the scan carries each record's run state from the same `stat`
+/// line it reads the record's identity from; a state field that is not one
+/// printable character is unread, never guessed.
+#[test]
+fn the_scan_reads_each_records_run_state_from_its_own_stat_line() {
+    let fixture = ProcFixture::new();
+    fixture
+        .identity("fixture-host", "boot-a", "pid:[4026531836]")
+        .host()
+        .raw(1, &stat_line_with_state(1, b"init", "S", "0", 1))
+        .raw(100, &stat_line_with_state(100, b"stopped", "T", "1", 100))
+        .raw(200, &stat_line_with_state(200, b"zombie", "Z", "1", 200))
+        .raw(300, &stat_line_with_state(300, b"two", "RS", "1", 300));
+    let snapshot = fixture.source().snapshot();
+    let state = |pid: u32| {
+        snapshot
+            .records
+            .iter()
+            .find(|record| record.key.pid == Observed::Known(pid))
+            .map(|record| record.state.clone())
+            .unwrap_or_else(|| panic!("PID {pid}: {:?}", snapshot.records))
+    };
+    let code = |pid: u32| match state(pid) {
+        Observed::Known(state) => Some(state.code()),
+        Observed::Missing(_) => None,
+    };
+    assert_eq!(code(1), Some('S'));
+    assert_eq!(code(100), Some('T'));
+    assert_eq!(code(200), Some('Z'));
+    assert_eq!(state(300), Observed::Missing(MissingReason::Unavailable));
+}

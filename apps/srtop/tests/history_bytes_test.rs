@@ -7,9 +7,10 @@
 //! it measures.
 
 use srui_process_explorer::history::{
-    History, HistoryConfig, Observation, Recording, RecordingId, Refusal, Watched,
+    History, HistoryConfig, Observation, Recording, RecordingId, Refusal, RunState, Watched,
     MAX_HISTORY_BYTES, MAX_HISTORY_SAMPLES,
 };
+use srui_process_explorer::inspector::ProcessState;
 use srui_process_explorer::source::{
     BootId, CreationToken, HostId, Observed, PidNamespaceId, ProcessKey, SourceId, ThreadIdentity,
 };
@@ -82,6 +83,7 @@ fn read(key: &ProcessKey, subject: &str, value: f64) -> Watched {
         observation: Observation::Read {
             cpu: Reading::Sample(value),
             resident: Reading::Sample(value * 4096.0),
+            state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
         },
     }
 }

@@ -61,6 +61,25 @@
 //!   says so) — no history is evicted to make room for another. Each append
 //!   costs O(1) amortized: series are preallocated at their bound and never
 //!   reallocate, and eviction pops from the front.
+//! * **Run state** (PX-092-G01). Each process history also keeps a change
+//!   log of the run state the scans read (`/proc/<pid>/stat` field 3, from
+//!   the scan's own `stat` read: [`RunState`], [`RunStateLog`]). An item is
+//!   appended only when a read states something different from the newest
+//!   item, so an unchanging state appends nothing; an item is in force from
+//!   the scan that read it until the next item, and claims nothing about the
+//!   time between scans. A state the scan could not read (unavailable,
+//!   denied), a failed or incomplete scan and a pause are gaps with their
+//!   reason, never a state; so is a span of `STALE_AFTER_INTERVALS`
+//!   intervals in which no scan read the process at all (`stale`, written
+//!   when the next read arrives). An exit appends nothing: the history ends.
+//!   The log has the series' bounds — at most [`MAX_HISTORY_SAMPLES`] items,
+//!   nothing older than the window, oldest evicted first, an item that lasts
+//!   into the window (a state or a gap: every item lasts until the next)
+//!   kept at the window's edge and marked as begun before it — and is
+//!   preallocated at its bound with [`STATE_ITEM_BYTES`] per item, counted
+//!   in [`History::bytes`] and in the admission check, so a full store
+//!   refuses admission exactly as before and nothing is ever evicted for
+//!   byte pressure.
 //! * **Privacy.** The store keeps a key, a subject (PID or TID and the
 //!   sanitized process name, at most [`MAX_SUBJECT_BYTES`]) and numbers.
 //!   Arguments, environment, command text and trace payloads never enter it,
@@ -80,6 +99,7 @@ use srui_sdk::metrics::{
     STALE_AFTER_INTERVALS,
 };
 
+use crate::inspector::ProcessState;
 use crate::lastseen::Departure;
 use crate::source::{
     CpuUsage, CreationToken, FigureGap, MissingReason, Observed, ProcessKey, SystemCpu,
@@ -100,8 +120,9 @@ pub const MAX_HISTORY_SERIES_PER_PROCESS: usize = 4;
 pub const MAX_HISTORY_SAMPLES: usize = MAX_SAMPLES_PER_SERIES as usize;
 /// Everything one [`History`] owns, inline and on the heap, at most: the
 /// host summary and four process histories at their sample bound take about
-/// 218 KiB, so this leaves room for ordinary keys and subjects and refuses a
-/// history whose key alone would not fit.
+/// 218 KiB, and their run-state logs (PX-092-G01) about 32 KiB more, so this
+/// leaves room for ordinary keys and subjects and refuses a history whose key
+/// alone would not fit.
 pub const MAX_HISTORY_BYTES: usize = 256 * 1024;
 /// The longest subject a history keeps (a PID or TID and the process name).
 pub const MAX_SUBJECT_BYTES: usize = 160;
@@ -111,6 +132,10 @@ pub const MAX_REFUSED: usize = 4;
 pub const MAX_HISTORY_LINE_BYTES: usize = 512;
 /// The bytes one retained sample occupies.
 pub const SAMPLE_BYTES: usize = size_of::<(u64, Reading)>();
+/// The bytes one retained run-state item occupies (PX-092-G01): its offset
+/// and a one-byte code, packed.
+pub const STATE_ITEM_BYTES: usize = size_of::<StateItem>();
+const _: () = assert!(STATE_ITEM_BYTES == 9);
 /// The option that turns the history on.
 pub const HISTORY_OPTION: &str = "--process-history";
 /// The inspector line of an instance that records nothing.
@@ -561,6 +586,217 @@ impl Series {
     }
 }
 
+/// A process instance's run state as one scan read it, or why the scan read
+/// none (PX-092-G01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// The state the scan read (`/proc/<pid>/stat` field 3).
+    Read(ProcessState),
+    /// No state: why none was read. Never shown or compared as a state.
+    Gap(GapReason),
+}
+
+impl RunState {
+    /// The run state of a record's scanned state: an unread one is a gap
+    /// with its reason.
+    pub fn of(state: &Observed<ProcessState>) -> Self {
+        match state {
+            Observed::Known(state) => Self::Read(*state),
+            Observed::Missing(reason) => Self::Gap(missing_gap(*reason)),
+        }
+    }
+
+    /// One byte: a state's printable ASCII code (below 0x80), or 0x80 plus a
+    /// gap's profile code (1–8).
+    fn code(self) -> u8 {
+        match self {
+            // A printable ASCII character by construction.
+            Self::Read(state) => state.code() as u8,
+            Self::Gap(reason) => 0x80 | reason.code() as u8,
+        }
+    }
+
+    /// The inverse of [`RunState::code`]. A byte it never writes reads as an
+    /// `unavailable` gap, never as a state.
+    fn from_code(code: u8) -> Self {
+        if code & 0x80 != 0 {
+            Self::Gap(
+                GapReason::from_code(u64::from(code & 0x7f)).unwrap_or(GapReason::Unavailable),
+            )
+        } else {
+            ProcessState::from_code(code).map_or(Self::Gap(GapReason::Unavailable), Self::Read)
+        }
+    }
+}
+
+/// One run-state item: where it was read (8 bytes, little-endian) and its
+/// [`RunState::code`], in [`STATE_ITEM_BYTES`] with no padding, so four logs
+/// at their bound fit the byte budget beside the series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StateItem([u8; 9]);
+
+impl StateItem {
+    fn new(offset: u64, state: RunState) -> Self {
+        let mut bytes = [0; 9];
+        bytes[..8].copy_from_slice(&offset.to_le_bytes());
+        bytes[8] = state.code();
+        Self(bytes)
+    }
+
+    fn offset(self) -> u64 {
+        let mut offset = [0; 8];
+        offset.copy_from_slice(&self.0[..8]);
+        u64::from_le_bytes(offset)
+    }
+
+    fn get(self) -> (u64, RunState) {
+        (self.offset(), RunState::from_code(self.0[8]))
+    }
+
+    fn with_offset(self, offset: u64) -> Self {
+        Self::new(offset, RunState::from_code(self.0[8]))
+    }
+}
+
+/// One process history's run-state change log (PX-092-G01): items in offset
+/// order, each in force from the scan that read it until the next item. The
+/// same bounds and eviction order as a [`Series`]: at most
+/// [`MAX_HISTORY_SAMPLES`] items, preallocated and never reallocated; nothing
+/// older than the window, except the item in force at the window's edge,
+/// which is kept there and marked as begun before it.
+#[derive(Debug, Clone)]
+pub struct RunStateLog {
+    items: VecDeque<StateItem>,
+    evicted: u64,
+    /// Whether the oldest item was read before the window and re-anchored
+    /// at its edge: its offset is then the edge, not when it was read.
+    clipped: bool,
+}
+
+impl RunStateLog {
+    fn new() -> Self {
+        Self {
+            items: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
+            evicted: 0,
+            clipped: false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Every item, oldest first.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (u64, RunState)> + '_ {
+        self.items.iter().map(|item| item.get())
+    }
+
+    pub fn first(&self) -> Option<(u64, RunState)> {
+        self.items.front().map(|item| item.get())
+    }
+
+    pub fn last(&self) -> Option<(u64, RunState)> {
+        self.items.back().map(|item| item.get())
+    }
+
+    /// Items evicted by age or by the item bound, ever; an item cut at the
+    /// window's edge counts once.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// Whether the oldest item was read before the window: kept,
+    /// re-anchored at the window's edge, because it lasts into the window.
+    pub fn began_before_window(&self) -> bool {
+        self.clipped
+    }
+
+    /// The newest item at or before `offset`: the run state the latest scan
+    /// up to then read (a state or a gap). O(log n).
+    pub fn at_or_before(&self, offset: u64) -> Option<(u64, RunState)> {
+        let after = self.items.partition_point(|item| item.offset() <= offset);
+        after.checked_sub(1).map(|index| self.items[index].get())
+    }
+
+    /// The offset of the newest item strictly before `offset`.
+    pub fn offset_before(&self, offset: u64) -> Option<u64> {
+        let at = self.items.partition_point(|item| item.offset() < offset);
+        at.checked_sub(1).map(|index| self.items[index].offset())
+    }
+
+    /// The offset of the oldest item strictly after `offset`.
+    pub fn offset_after(&self, offset: u64) -> Option<u64> {
+        let at = self.items.partition_point(|item| item.offset() <= offset);
+        self.items.get(at).map(|item| item.offset())
+    }
+
+    /// The allocation this log owns: preallocated at the item bound.
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.items.capacity() * STATE_ITEM_BYTES
+    }
+
+    /// Drops every item older than `cutoff`, oldest first, except the one
+    /// still in force at `cutoff`: one whose next item, or the log's `end`
+    /// when it is the last (`None` while the history still records), is
+    /// after `cutoff`. In a change log every item lasts until the next, so
+    /// dropping it would leave the window's start with no state or gap at
+    /// all while the same state is read at every scan. It is kept,
+    /// re-anchored at `cutoff`, and marked as begun before the window.
+    fn expire(&mut self, cutoff: u64, end: Option<u64>) {
+        while let Some(front) = self.items.front().copied() {
+            if front.offset() >= cutoff {
+                break;
+            }
+            let until = self.items.get(1).map(|next| next.offset()).or(end);
+            if until.is_none_or(|until| until > cutoff) {
+                self.items[0] = front.with_offset(cutoff);
+                if !self.clipped {
+                    self.clipped = true;
+                    self.evicted += 1;
+                }
+                break;
+            }
+            self.items.pop_front();
+            self.evicted += 1;
+            self.clipped = false;
+        }
+    }
+
+    /// Appends `state` read at `offset`, only when it differs from the
+    /// newest item: an unchanging state, or a repeated gap, appends nothing.
+    fn push(&mut self, offset: u64, state: RunState, window_ms: u64) -> Pushed {
+        if let Some((last, previous)) = self.last() {
+            if offset <= last {
+                return Pushed::Refused;
+            }
+            if previous == state {
+                return Pushed::Suppressed;
+            }
+        }
+        self.expire(offset.saturating_sub(window_ms), None);
+        if self.items.len() >= MAX_HISTORY_SAMPLES {
+            self.items.pop_front();
+            self.evicted += 1;
+            self.clipped = false;
+        }
+        self.items.push_back(StateItem::new(offset, state));
+        Pushed::Appended
+    }
+
+    /// Whether `reason` is among the kept items.
+    fn holds_gap(&self, reason: GapReason) -> bool {
+        self.iter().any(|(_, state)| state == RunState::Gap(reason))
+    }
+}
+
 /// The series of one subject and when it was last read.
 #[derive(Debug, Clone)]
 struct Track {
@@ -646,8 +882,12 @@ impl Track {
 /// What a sample says of one watched process.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Observation {
-    /// The scan read its record.
-    Read { cpu: Reading, resident: Reading },
+    /// The scan read its record: its figures and its run state (PX-092-G01).
+    Read {
+        cpu: Reading,
+        resident: Reading,
+        state: RunState,
+    },
     /// The scan did not read it, for this reason (a failed scan: collector
     /// error; a record the scan could not account for: unavailable).
     Missing(GapReason),
@@ -682,6 +922,8 @@ pub struct ProcessHistory {
     since_ms: u64,
     ended: Option<(u64, Departure)>,
     track: Track,
+    /// Its run state (PX-092-G01).
+    state: RunStateLog,
 }
 
 impl ProcessHistory {
@@ -692,7 +934,69 @@ impl ProcessHistory {
             since_ms: now,
             ended: None,
             track: Track::new(),
+            state: RunStateLog::new(),
         }
+    }
+
+    /// Its run-state change log (PX-092-G01).
+    pub fn run_state(&self) -> &RunStateLog {
+        &self.state
+    }
+
+    /// Appends one read at `now` to the series ([`Track::record`]) and the
+    /// run-state log, or nothing at all when it is not after everything
+    /// kept (returns false). Before the state, a `stale` gap when no scan
+    /// read the process for `STALE_AFTER_INTERVALS` intervals (the longer of
+    /// the interval at the previous read and now) while a state was in force,
+    /// at that deadline: a read state never stands for a span no scan read.
+    fn record(
+        &mut self,
+        now: u64,
+        interval_ms: u64,
+        readings: [Reading; 2],
+        state: RunState,
+        window_ms: u64,
+    ) -> bool {
+        if self.state.last().is_some_and(|(last, _)| now <= last) {
+            return false;
+        }
+        let previous_read = self.track.last_read;
+        let previous_interval = self.track.last_interval_ms;
+        if !self.track.record(now, interval_ms, readings, window_ms) {
+            return false;
+        }
+        if let (Some(read), Some((last, RunState::Read(_)))) = (previous_read, self.state.last()) {
+            let after =
+                STALE_AFTER_INTERVALS.saturating_mul(interval_ms.max(previous_interval).max(1));
+            let due = read.saturating_add(after).max(last + 1);
+            if due < now {
+                self.state
+                    .push(due, RunState::Gap(GapReason::Stale), window_ms);
+            }
+        }
+        self.state.push(now, state, window_ms);
+        true
+    }
+
+    /// A `paused` gap in every series and the run-state log: after the
+    /// newest item and after the last read, so a state read in the
+    /// millisecond of the pause stays in force at that read.
+    fn pause(&mut self, now: u64, window_ms: u64) {
+        self.track.pause(now, window_ms);
+        let at = self.state.last().map_or(now, |(last, _)| now.max(last + 1));
+        let at = match self.track.last_read {
+            Some(read) if read >= at => read + 1,
+            _ => at,
+        };
+        self.state
+            .push(at, RunState::Gap(GapReason::Paused), window_ms);
+    }
+
+    /// Age eviction at `now` of the series and the run-state log.
+    fn expire(&mut self, now: u64, window_ms: u64) {
+        let end = self.ended.map(|(at, _)| at);
+        self.track.expire(now, window_ms, end);
+        self.state.expire(now.saturating_sub(window_ms), end);
     }
 
     pub fn key(&self) -> &ProcessKey {
@@ -719,17 +1023,26 @@ impl ProcessHistory {
         &self.track.series[series.index()]
     }
 
-    /// The gap reasons among the kept items of every series, in code order.
+    /// The gap reasons among the kept items of every series and the
+    /// run-state log, in code order.
     pub fn gap_reasons(&self) -> Vec<GapReason> {
         GapReason::ALL
             .into_iter()
-            .filter(|reason| self.track.series.iter().any(|s| s.holds_gap(*reason)))
+            .filter(|reason| {
+                self.track.series.iter().any(|s| s.holds_gap(*reason))
+                    || self.state.holds_gap(*reason)
+            })
             .collect()
     }
 
-    /// The most items any of its series evicted.
+    /// The most items any of its series or its run-state log evicted.
     pub fn evicted(&self) -> u64 {
-        self.track.evicted()
+        self.track.evicted().max(self.state.evicted())
+    }
+
+    /// Whether nothing is kept: no series item and no run-state item.
+    pub fn is_empty(&self) -> bool {
+        self.track.series.iter().all(Series::is_empty) && self.state.is_empty()
     }
 
     /// Where a `stale` gap of `series` is due on the recording's timeline,
@@ -756,14 +1069,19 @@ impl ProcessHistory {
         Some(kept.last_success?.saturating_add(after).max(last + 1))
     }
 
-    /// Whether a series' oldest kept item is a gap that began before the
-    /// window (re-anchored at its edge).
+    /// Whether a series' or the run-state log's oldest kept item is a gap
+    /// that began before the window (re-anchored at its edge).
     pub fn gap_began_before_window(&self) -> bool {
         self.track.series.iter().any(Series::began_before_window)
+            || (self.state.began_before_window()
+                && matches!(self.state.first(), Some((_, RunState::Gap(_)))))
     }
 
     fn heap_bytes(&self) -> usize {
-        key_heap_bytes(&self.key) + self.subject.capacity() + self.track.heap_bytes()
+        key_heap_bytes(&self.key)
+            + self.subject.capacity()
+            + self.track.heap_bytes()
+            + self.state.heap_bytes()
     }
 }
 
@@ -902,29 +1220,33 @@ impl History {
                 .find(|watched| watched.key == entry.key)
                 .map(|watched| watched.observation);
             if entry.ended.is_none() {
-                let readings = match observation {
-                    Some(Observation::Read { cpu, resident }) => Some([cpu, resident]),
+                let gap = |reason| {
+                    Some((
+                        [Reading::Gap(reason), Reading::Gap(reason)],
+                        RunState::Gap(reason),
+                    ))
+                };
+                let read = match observation {
+                    Some(Observation::Read {
+                        cpu,
+                        resident,
+                        state,
+                    }) => Some(([cpu, resident], state)),
                     Some(Observation::Left(departure)) if departure.exited() => {
                         entry.ended = Some((now, departure));
                         None
                     }
-                    Some(Observation::Missing(reason)) => {
-                        Some([Reading::Gap(reason), Reading::Gap(reason)])
-                    }
+                    Some(Observation::Missing(reason)) => gap(reason),
                     // Not established as an exit: unknown, not ended.
-                    Some(Observation::Left(_)) | None => Some([
-                        Reading::Gap(GapReason::Unavailable),
-                        Reading::Gap(GapReason::Unavailable),
-                    ]),
+                    Some(Observation::Left(_)) | None => gap(GapReason::Unavailable),
                 };
-                if let Some(readings) = readings {
-                    if !entry.track.record(now, interval_ms, readings, window_ms) {
+                if let Some((readings, state)) = read {
+                    if !entry.record(now, interval_ms, readings, state, window_ms) {
                         self.counters.not_after += 1;
                     }
                 }
             }
-            let end = entry.ended.map(|(at, _)| at);
-            entry.track.expire(now, window_ms, end);
+            entry.expire(now, window_ms);
         }
         if let Some(track) = &mut self.host {
             track.expire(now, window_ms, None);
@@ -941,7 +1263,7 @@ impl History {
         }
         for entry in &mut self.processes {
             if entry.ended.is_none() {
-                entry.track.pause(now, window_ms);
+                entry.pause(now, window_ms);
             }
         }
     }
@@ -955,8 +1277,7 @@ impl History {
             track.expire(now, window_ms, None);
         }
         for entry in &mut self.processes {
-            let end = entry.ended.map(|(at, _)| at);
-            entry.track.expire(now, window_ms, end);
+            entry.expire(now, window_ms);
         }
     }
 
@@ -1185,10 +1506,7 @@ pub fn line(history: Option<&History>, target: Option<LineTarget<'_>>, paused: b
                 None => format!("recorded since {since}"),
             };
             let gaps = entry.gap_reasons();
-            let empty = ProcessSeries::ALL
-                .iter()
-                .all(|series| entry.series(*series).is_empty());
-            if empty {
+            if entry.is_empty() {
                 // An ended history whose every item aged out: nothing is
                 // left to say whether there were gaps.
                 text.push_str("; no sample or gap remains within the window");
@@ -1288,6 +1606,7 @@ mod tests {
             observation: Observation::Read {
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
+                state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
             },
         }
     }
@@ -1490,6 +1809,7 @@ mod tests {
                 Observation::Read {
                     cpu: Reading::Gap(GapReason::WarmingUp),
                     resident: Reading::Sample(5.0),
+                    state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
                 },
             )],
         );
@@ -1751,9 +2071,11 @@ mod tests {
         // A key whose source string alone is larger than what is left.
         let room = MAX_HISTORY_BYTES - used;
         // Everything a new history allocates but its source string: two
-        // series at their bound, the host and boot strings, the subject.
+        // series and the run-state log (PX-092-G01) at their bound, the host
+        // and boot strings, the subject.
         let subject_bytes = "PID 1 · w".len();
         let fixed = 2 * MAX_HISTORY_SAMPLES * SAMPLE_BYTES
+            + MAX_HISTORY_SAMPLES * STATE_ITEM_BYTES
             + "host-a".len()
             + "boot-a".len()
             + subject_bytes;
@@ -2187,6 +2509,7 @@ mod tests {
                 Observation::Read {
                     cpu: Reading::Gap(GapReason::WarmingUp),
                     resident: Reading::Sample(1.0),
+                    state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
                 },
             )],
         );
@@ -2227,6 +2550,7 @@ mod tests {
                     Observation::Read {
                         cpu: Reading::Gap(GapReason::WarmingUp),
                         resident: Reading::Sample(1.0),
+                        state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
                     },
                 )],
             );
@@ -2397,5 +2721,339 @@ mod tests {
         // probability below 1e-6.
         assert_eq!(ids.len(), 64);
         assert_eq!(RecordingId::new(0xab).to_string(), "000000ab");
+    }
+
+    fn state(code: u8) -> RunState {
+        RunState::Read(ProcessState::from_code(code).unwrap())
+    }
+
+    /// A read of `key` in run state `code`, with constant figures.
+    fn in_state(key: &ProcessKey, code: u8) -> Watched {
+        observed(
+            key,
+            Observation::Read {
+                cpu: Reading::Sample(1.0),
+                resident: Reading::Sample(4096.0),
+                state: state(code),
+            },
+        )
+    }
+
+    fn states(history: &History, key: &ProcessKey) -> Vec<(u64, RunState)> {
+        history.get(key).unwrap().run_state().iter().collect()
+    }
+
+    /// PX-092-G01: one item per change of what the scans read, never per
+    /// scan; an unread state, a failed or incomplete scan and a pause are
+    /// gaps with their reason, a repeated gap is not repeated, and an exit
+    /// appends nothing and ends the log.
+    #[test]
+    fn the_run_state_log_appends_only_changes_and_gaps_with_their_reason() {
+        let mut history = history(900);
+        let worker = key(300, 7);
+        let unread = |reason| {
+            observed(
+                &worker,
+                Observation::Read {
+                    cpu: Reading::Sample(1.0),
+                    resident: Reading::Sample(4096.0),
+                    state: RunState::Gap(reason),
+                },
+            )
+        };
+        let steps: Vec<(u64, Watched)> = vec![
+            (0, in_state(&worker, b'S')),
+            (1000, in_state(&worker, b'S')),
+            (2000, in_state(&worker, b'S')),
+            (3000, in_state(&worker, b'R')),
+            (4000, unread(GapReason::Denied)),
+            (5000, unread(GapReason::Denied)),
+            (6000, unread(GapReason::Unavailable)),
+            (
+                7000,
+                observed(&worker, Observation::Missing(GapReason::CollectorError)),
+            ),
+            (
+                8000,
+                observed(&worker, Observation::Missing(GapReason::Unavailable)),
+            ),
+            (9000, in_state(&worker, b'T')),
+            (10_000, in_state(&worker, b'T')),
+        ];
+        for (ms, watched) in &steps {
+            history.record(at_ms(*ms), SECOND, HOST, std::slice::from_ref(watched));
+        }
+        history.pause(at_ms(10_000));
+        history.record(at_ms(11_000), SECOND, HOST, &[in_state(&worker, b'T')]);
+        history.record(at_ms(12_000), SECOND, HOST, &[in_state(&worker, b'Z')]);
+        let expected = vec![
+            (0, state(b'S')),
+            (3000, state(b'R')),
+            (4000, RunState::Gap(GapReason::Denied)),
+            (6000, RunState::Gap(GapReason::Unavailable)),
+            (7000, RunState::Gap(GapReason::CollectorError)),
+            (8000, RunState::Gap(GapReason::Unavailable)),
+            (9000, state(b'T')),
+            // The pause in the millisecond of the read at 10 s follows it.
+            (10_001, RunState::Gap(GapReason::Paused)),
+            (11_000, state(b'T')),
+            (12_000, state(b'Z')),
+        ];
+        assert_eq!(states(&history, &worker), expected);
+        // The read at 10 s stays in force at 10 s.
+        let log = history.get(&worker).unwrap().run_state();
+        assert_eq!(log.at_or_before(10_000), Some((9000, state(b'T'))));
+        assert_eq!(log.at_or_before(2999), Some((0, state(b'S'))));
+        assert_eq!(
+            log.at_or_before(5500),
+            Some((4000, RunState::Gap(GapReason::Denied)))
+        );
+        // A process that is not in the scan and whose exit is not
+        // established is a gap, never its last state.
+        history.record(
+            at_ms(13_000),
+            SECOND,
+            HOST,
+            &[observed(
+                &worker,
+                Observation::Left(Departure::NotObserved(Unobserved::Evicted)),
+            )],
+        );
+        assert_eq!(
+            states(&history, &worker).last(),
+            Some(&(13_000, RunState::Gap(GapReason::Unavailable)))
+        );
+        // An established exit appends nothing and ends the log.
+        let before = states(&history, &worker);
+        let exit = observed(
+            &worker,
+            Observation::Left(Departure::Exited(Exit::Unlisted)),
+        );
+        history.record(at_ms(14_000), SECOND, HOST, std::slice::from_ref(&exit));
+        history.record(at_ms(15_000), SECOND, HOST, &[exit]);
+        history.pause(at_ms(15_500));
+        assert_eq!(states(&history, &worker), before);
+        assert_eq!(
+            history.get(&worker).unwrap().ended().map(|(at, _)| at),
+            Some(14_000)
+        );
+        // Every gap of the log is named on the inspector line.
+        let reasons = history.get(&worker).unwrap().gap_reasons();
+        for reason in [
+            GapReason::Denied,
+            GapReason::CollectorError,
+            GapReason::Paused,
+        ] {
+            assert!(reasons.contains(&reason), "{reason:?}: {reasons:?}");
+        }
+        // A byte the log never writes reads as a gap, never as a state.
+        assert_eq!(
+            RunState::from_code(0x80),
+            RunState::Gap(GapReason::Unavailable)
+        );
+        assert_eq!(
+            RunState::from_code(b' '),
+            RunState::Gap(GapReason::Unavailable)
+        );
+        for code in 0x21..=0x7e_u8 {
+            assert_eq!(RunState::from_code(state(code).code()), state(code));
+        }
+        for reason in GapReason::ALL {
+            let gap = RunState::Gap(reason);
+            assert_eq!(RunState::from_code(gap.code()), gap);
+        }
+    }
+
+    /// PX-092-G01: when no scan read the process for three intervals, a
+    /// read state does not stand for that span: a `stale` gap at the
+    /// deadline, written when the next read arrives. Not after a pause or a
+    /// gap, which already say the state was not read.
+    #[test]
+    fn a_state_no_scan_read_for_three_intervals_is_a_stale_gap() {
+        let mut history = history(900);
+        let worker = key(300, 7);
+        history.record(at(0), SECOND, HOST, &[in_state(&worker, b'S')]);
+        history.record(at(1), SECOND, HOST, &[in_state(&worker, b'S')]);
+        // Exactly three intervals: not stale.
+        history.record(at(4), SECOND, HOST, &[in_state(&worker, b'S')]);
+        assert_eq!(states(&history, &worker), vec![(0, state(b'S'))]);
+        // More than three: stale at the deadline, then the read state again.
+        history.record(at(10), SECOND, HOST, &[in_state(&worker, b'S')]);
+        assert_eq!(
+            states(&history, &worker),
+            vec![
+                (0, state(b'S')),
+                (7000, RunState::Gap(GapReason::Stale)),
+                (10_000, state(b'S')),
+            ]
+        );
+        // After a pause, nothing stale: the pause says so already.
+        history.pause(at(11));
+        history.record(at(30), SECOND, HOST, &[in_state(&worker, b'S')]);
+        assert_eq!(
+            states(&history, &worker)[3..],
+            [
+                (11_000, RunState::Gap(GapReason::Paused)),
+                (30_000, state(b'S'))
+            ]
+        );
+    }
+
+    /// PX-092-G01, the bounds: at most 900 items, nothing older than the
+    /// window, oldest first, never reallocated, preallocated within the
+    /// byte budget; a state lasting into the window is kept at its edge,
+    /// marked as begun before it, and released once the history's end
+    /// leaves the window.
+    #[test]
+    fn the_run_state_log_stays_within_its_bounds_and_evicts_oldest_first() {
+        // At and past the item bound: a state flipping at every read.
+        let mut history = history(900);
+        let worker = key(300, 7);
+        let capacity = {
+            history.record(at_ms(0), SECOND, HOST, &[in_state(&worker, b'S')]);
+            history.get(&worker).unwrap().run_state().capacity()
+        };
+        assert_eq!(capacity, MAX_HISTORY_SAMPLES);
+        for read in 1..=(MAX_HISTORY_SAMPLES as u64 + 5) {
+            let code = if read % 2 == 0 { b'S' } else { b'R' };
+            history.record(at_ms(read * 100), SECOND, HOST, &[in_state(&worker, code)]);
+            let log = history.get(&worker).unwrap().run_state();
+            assert!(log.len() <= MAX_HISTORY_SAMPLES);
+            assert_eq!(log.capacity(), capacity, "never reallocated");
+        }
+        let log = history.get(&worker).unwrap().run_state();
+        assert_eq!(log.len(), MAX_HISTORY_SAMPLES);
+        assert_eq!(log.evicted(), 6, "the six oldest");
+        assert_eq!(log.first().map(|(at, _)| at), Some(600));
+        assert_eq!(log.last().map(|(at, _)| at), Some(90_500));
+        assert!(!log.began_before_window());
+
+        // By age: a 60 s window, a change every 10 s, then one state for
+        // longer than the window.
+        let mut history = super::tests::history(60);
+        for (second, code) in [(0, b'S'), (10, b'R'), (20, b'S')] {
+            let interval = Duration::from_secs(10);
+            history.record(at(second), interval, HOST, &[in_state(&worker, code)]);
+        }
+        for second in 21..=79 {
+            history.record(at(second), SECOND, HOST, &[in_state(&worker, b'S')]);
+        }
+        // At 79 s the window starts at 19 s: the item at 10 s is in force
+        // there until 20 s, so it is kept at the edge.
+        assert_eq!(
+            states(&history, &worker),
+            vec![(19_000, state(b'R')), (20_000, state(b'S'))]
+        );
+        assert!(history
+            .get(&worker)
+            .unwrap()
+            .run_state()
+            .began_before_window());
+        // At 80 s the window starts exactly at 20 s: the older one goes.
+        history.record(at(80), SECOND, HOST, &[in_state(&worker, b'S')]);
+        assert_eq!(states(&history, &worker), vec![(20_000, state(b'S'))]);
+        // Unchanging past the window: kept at the edge, never emptied, and
+        // never claimed as a gap.
+        for second in 81..=200 {
+            history.record(at(second), SECOND, HOST, &[in_state(&worker, b'S')]);
+            let log = history.get(&worker).unwrap().run_state();
+            assert_eq!(log.len(), 1, "{second} s");
+            assert!(log
+                .iter()
+                .all(|(offset, _)| offset + 60_000 >= second * 1000));
+        }
+        let entry = history.get(&worker).unwrap();
+        assert_eq!(states(&history, &worker), vec![(140_000, state(b'S'))]);
+        assert!(entry.run_state().began_before_window());
+        assert!(!entry.gap_began_before_window(), "a state, not a gap");
+        // As a series counts: each item once as it is cut at the edge, and
+        // once more as it is dropped (0 s and 10 s).
+        assert_eq!(entry.run_state().evicted(), 5);
+        // A new state ends the clip at the next eviction; an exit ends the
+        // log, which empties once the exit leaves the window.
+        history.record(at(201), SECOND, HOST, &[in_state(&worker, b'T')]);
+        history.record(
+            at(202),
+            SECOND,
+            HOST,
+            &[observed(
+                &worker,
+                Observation::Left(Departure::Exited(Exit::Unlisted)),
+            )],
+        );
+        history.expire(at(261));
+        assert_eq!(
+            states(&history, &worker),
+            vec![(201_000, state(b'T'))],
+            "in force until the exit at 202 s, after the edge at 201 s"
+        );
+        history.expire(at(262));
+        assert!(states(&history, &worker).is_empty());
+        assert!(history.get(&worker).unwrap().is_empty());
+    }
+
+    /// PX-092-G01, PID reuse: two instances under one PID keep separate
+    /// run-state logs; the newer one inherits nothing.
+    #[test]
+    fn pid_reuse_keeps_separate_run_state_logs() {
+        let mut history = history(900);
+        let (old, new) = (key(300, 7), key(300, 99));
+        history.record(at(0), SECOND, HOST, &[in_state(&old, b'T')]);
+        history.record(
+            at(1),
+            SECOND,
+            HOST,
+            &[
+                observed(&old, Observation::Left(Departure::Exited(Exit::Replaced))),
+                in_state(&new, b'R'),
+            ],
+        );
+        assert_eq!(states(&history, &old), vec![(0, state(b'T'))]);
+        assert_eq!(states(&history, &new), vec![(1000, state(b'R'))]);
+    }
+
+    /// PX-092-G01 (Mutation testing, G10): a read not after the run-state
+    /// log's newest item records nothing at all, so the series and the log
+    /// never disagree about a read. A pause in the millisecond of a read
+    /// whose figures were both a repeated (unwritten) gap puts the series'
+    /// `paused` at the read and the log's 1 ms after it; a read in that next
+    /// millisecond is then refused and counted, never half recorded.
+    #[test]
+    fn a_read_not_after_the_run_state_log_records_nothing() {
+        // No host summary: only the worker's refusal is counted.
+        let mut history = history(900).without_host_summary();
+        let worker = key(300, 7);
+        let denied = |code| {
+            observed(
+                &worker,
+                Observation::Read {
+                    cpu: Reading::Gap(GapReason::Denied),
+                    resident: Reading::Gap(GapReason::Denied),
+                    state: state(code),
+                },
+            )
+        };
+        history.record(at_ms(1000), SECOND, HOST, &[denied(b'S')]);
+        history.record(at_ms(2000), SECOND, HOST, &[denied(b'S')]);
+        history.pause(at_ms(2000));
+        assert_eq!(
+            cpu(&history, &worker).last(),
+            Some(&(2000, Reading::Gap(GapReason::Paused)))
+        );
+        assert_eq!(
+            states(&history, &worker).last(),
+            Some(&(2001, RunState::Gap(GapReason::Paused)))
+        );
+        let refused = history.counters().not_after;
+        history.record(at_ms(2001), SECOND, HOST, &[denied(b'T')]);
+        assert_eq!(history.counters().not_after, refused + 1);
+        assert_eq!(
+            cpu(&history, &worker).last(),
+            Some(&(2000, Reading::Gap(GapReason::Paused))),
+            "the series took nothing"
+        );
+        assert!(!states(&history, &worker).contains(&(2001, state(b'T'))));
+        history.record(at_ms(2002), SECOND, HOST, &[denied(b'T')]);
+        assert_eq!(states(&history, &worker).last(), Some(&(2002, state(b'T'))));
     }
 }

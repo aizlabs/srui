@@ -50,6 +50,7 @@ const SETTLE: Duration = Duration::from_secs(10);
 
 fn record(pid: u32, name: &str, owner: Observed<u32>) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
         lineage: srui_process_explorer::source::Lineage::NOT_COLLECTED,
         key: ProcessKey {

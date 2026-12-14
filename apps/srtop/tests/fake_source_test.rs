@@ -153,6 +153,7 @@ fn a_snapshot_larger_than_one_model_batch_is_published_whole() {
             let template = snapshot.records[0].key.clone();
             snapshot.records = (0..self.0)
                 .map(|index| ProcessRecord {
+                    state: srui_process_explorer::source::STATE_NOT_COLLECTED,
                     kind: srui_process_explorer::source::KIND_NOT_COLLECTED,
                     lineage: srui_process_explorer::source::Lineage::NOT_COLLECTED,
                     owner: srui_process_explorer::source::OWNER_NOT_COLLECTED,

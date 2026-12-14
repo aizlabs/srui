@@ -55,6 +55,7 @@ fn record(pid: u32, token: &str, name: &str) -> ProcessRecord {
 
 fn record_on(pid: u32, token: &str, name: &str, host: Observed<HostId>) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
         owner: OWNER_NOT_COLLECTED,

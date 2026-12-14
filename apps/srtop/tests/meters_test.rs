@@ -88,6 +88,7 @@ fn record(pid: u32, wide: bool) -> ProcessRecord {
         format!("worker-{pid}")
     };
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::NOT_COLLECTED,
         owner: OWNER_NOT_COLLECTED,

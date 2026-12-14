@@ -71,6 +71,7 @@ fn key(pid: u32, token: &str) -> ProcessKey {
 /// with other ticks is a telemetry-only change).
 fn record(pid: u32, token: &str, owner: u32, ticks: u64) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(1, 100),
         owner: Observed::Known(owner),

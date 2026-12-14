@@ -587,6 +587,7 @@ mod tests {
 
     fn record(pid: u32, parent: u32, started: u64) -> ProcessRecord {
         ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             kind: crate::source::KIND_NOT_COLLECTED,
             lineage: Lineage::new(parent, started),
             owner: OWNER_NOT_COLLECTED,

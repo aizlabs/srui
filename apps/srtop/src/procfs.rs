@@ -1488,6 +1488,9 @@ impl ProcessSource for ProcFsSource {
                             Observed::Missing(reason) => Observed::Missing(reason),
                         };
                         let record = ProcessRecord {
+                            // From the same `stat` read as the identity
+                            // (PX-092-G01).
+                            state: stat.state.clone(),
                             kind,
                             // The parent and the start time come from the
                             // same `stat` read as the identity (PX-018), so
@@ -3281,6 +3284,8 @@ fn read_threads(
             None => CpuUsage::Missing(MissingReason::Unavailable),
         };
         read.records.push(ProcessRecord {
+            // The thread's own state, from its own `stat` (PX-092-G01).
+            state: stat.state.clone(),
             key: ProcessKey {
                 thread: Some(ThreadIdentity {
                     tid,

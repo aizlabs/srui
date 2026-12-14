@@ -301,6 +301,7 @@ mod tests {
     ) -> Row {
         let key = key(pid, token);
         let record = ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             kind: crate::source::KIND_NOT_COLLECTED,
             lineage: crate::source::Lineage::NOT_COLLECTED,
             owner: crate::source::OWNER_NOT_COLLECTED,
@@ -364,6 +365,7 @@ mod tests {
         // present.
         let missing = row(2, None, "u", "name", None, CpuUsage::WarmingUp);
         let record = ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
             kind: crate::source::KIND_NOT_COLLECTED,
             lineage: crate::source::Lineage::NOT_COLLECTED,
             owner: crate::source::OWNER_NOT_COLLECTED,

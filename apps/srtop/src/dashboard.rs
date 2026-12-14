@@ -3370,6 +3370,9 @@ mod tests {
             observation: Observation::Read {
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(4096.0),
+                state: crate::history::RunState::Read(
+                    crate::inspector::ProcessState::from_code(b'S').unwrap(),
+                ),
             },
         };
         for second in 1..=3 {

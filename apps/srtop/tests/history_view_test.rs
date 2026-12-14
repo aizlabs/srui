@@ -64,10 +64,16 @@ fn key(pid: u32, token: &str) -> ProcessKey {
     }
 }
 
+/// A scanned run state (PX-092-G01): the `/proc/<pid>/stat` code `code`.
+fn run_state(code: u8) -> Observed<srui_process_explorer::inspector::ProcessState> {
+    Observed::Known(srui_process_explorer::inspector::ProcessState::from_code(code).unwrap())
+}
+
 /// One record of mine; `ticks` of CPU in the source's one-second interval
 /// (so 10 ticks at 100 per second is 10% of one CPU).
 fn record(pid: u32, token: &str, name: &str, ticks: u64) -> ProcessRecord {
     ProcessRecord {
+        state: run_state(b'S'),
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(1, u64::from(pid)),
         owner: Observed::Known(ME),
@@ -1315,7 +1321,14 @@ fn an_incomplete_scan_compares_as_missing_data_never_as_removed() {
     );
     assert_eq!(
         worker[5],
-        "recorded at both times; a figure not read at one of them is missing data, not an exit"
+        "recorded at both times; a figure or run state not read at one of them is missing data, not an exit"
+    );
+    // The run state too: the incomplete scan is a gap, never a state, and
+    // never an exit.
+    assert!(
+        worker[6].starts_with("not compared: sleeping (S) at ")
+            && worker[6].ends_with(", then gap: unavailable, since 08:00:03.000 UTC"),
+        "{worker:?}"
     );
     assert!(rows.iter().all(|row| row[0] != "removed"), "{rows:?}");
 }
@@ -1426,5 +1439,154 @@ fn a_refused_comparison_commit_puts_the_kept_time_back() {
     assert_eq!(
         lock_view(&h.view).history_view().unwrap().baseline(),
         Some(2 * SECOND)
+    );
+}
+
+/// One worker record in run state `code` (PX-092-G01).
+fn worker_in(code: u8, ticks: u64) -> Vec<ProcessRecord> {
+    let mut worker = record(300, "w", "worker", ticks);
+    worker.state = run_state(code);
+    vec![record(1, "i", "init", 1), worker]
+}
+
+/// PX-092-G01 in process: the scans' run state is recorded, shown in History
+/// with when it was read, and compared as `run state changed` naming both
+/// states and when each was read, one commit per click; an unchanging state
+/// adds nothing and a sample of it commits nothing; every process action
+/// stays refused.
+#[test]
+fn a_stopped_and_continued_process_is_shown_and_compared_as_a_run_state_change() {
+    // The scans at 0–2 s read it sleeping, 3–4 s stopped, 5 s sleeping.
+    let mut h = Harness::new(vec![
+        worker_in(b'S', 10),
+        worker_in(b'S', 10),
+        worker_in(b'S', 10),
+        worker_in(b'T', 10),
+        worker_in(b'T', 10),
+        worker_in(b'S', 10),
+    ]);
+    h.select("worker");
+    for second in 1..=4 {
+        h.refresh_at(second * SECOND);
+    }
+    {
+        let view = lock_view(&h.view);
+        let history = view.history().unwrap();
+        let key = history.processes()[0].key().clone();
+        let log: Vec<_> = history.get(&key).unwrap().run_state().iter().collect();
+        assert_eq!(log.len(), 2, "one item per change, never per scan: {log:?}");
+        assert_eq!(log[1].0, 3 * SECOND);
+    }
+    h.processed(HISTORY_SHOW);
+    let rows = h.history_rows();
+    assert_eq!(rows[0].len(), 7, "{rows:?}");
+    assert_eq!(
+        rows[0][6],
+        "stopped (T): read at 08:00:03.000 UTC; every later scan up to this time read the same"
+    );
+    assert_eq!(
+        rows[1][6], "not recorded: a host has no run state",
+        "{rows:?}"
+    );
+    h.processed(HISTORY_EARLIER);
+    h.processed(HISTORY_EARLIER);
+    assert!(
+        h.history_rows()[0][6].starts_with("sleeping (S): read at 08:00:01.000 UTC; "),
+        "{:?}",
+        h.history_rows()
+    );
+    let before = h.revision();
+    h.processed(COMPARE_MARK);
+    assert_eq!(h.revision(), before + 1);
+    let before = h.revision();
+    h.processed(HISTORY_NEWEST);
+    assert_eq!(
+        h.revision(),
+        before + 1,
+        "a step and its comparison: one commit"
+    );
+    let worker = h.compare_rows()[0].clone();
+    assert_eq!(worker[0], "run state changed");
+    assert_eq!(
+        worker[6],
+        "sleeping (S) at 08:00:01.000 UTC, then stopped (T) at 08:00:03.000 UTC"
+    );
+    assert_eq!(worker[5], "read at both times");
+    // Every process action stays off while a run state change is shown.
+    assert!(!h.enabled(ACTION_PREPARE));
+    h.session
+        .transaction(|ui| ui.set(ACTION_PREPARE, ENABLED, true))
+        .unwrap();
+    h.sync();
+    h.processed(ACTION_PREPARE);
+    assert!(lock_actions(&h.gate).pending().is_none());
+    assert_eq!(h.reached(), 0);
+    // Continued: the scan at 5 s reads it sleeping again. Keeping the
+    // stopped time and choosing the newest compares stopped with sleeping.
+    h.refresh_at(5 * SECOND);
+    h.processed(COMPARE_CLEAR);
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_NEWEST);
+    let worker = h.compare_rows()[0].clone();
+    assert_eq!(worker[0], "run state changed");
+    assert_eq!(
+        worker[6],
+        "stopped (T) at 08:00:03.000 UTC, then sleeping (S) at 08:00:05.000 UTC"
+    );
+    // An unchanging state from here on: every sample commits nothing new
+    // beyond what makes a later time usable, and the log does not grow.
+    let revision = h.revision();
+    h.refresh_at(6 * SECOND);
+    for op in h.operations_since(revision) {
+        assert!(
+            matches!(op, Operation::SetProperty { id, property, .. }
+                if (id == HISTORY_LATER || id == HISTORY_NEWEST) && property == ENABLED),
+            "{op:?}"
+        );
+    }
+    let revision = h.revision();
+    for second in 7..=12 {
+        h.refresh_at(second * SECOND);
+        assert_eq!(h.revision(), revision, "sample {second}");
+    }
+    let view = lock_view(&h.view);
+    let history = view.history().unwrap();
+    assert_eq!(history.processes()[0].run_state().len(), 3);
+    assert_eq!(h.reached(), 0);
+}
+
+/// PX-092-G01: a run state the scan could not read is a gap with its
+/// reason in History and in the comparison, never a state.
+#[test]
+fn an_unread_run_state_is_shown_and_compared_as_a_gap() {
+    let denied = || {
+        let mut worker = record(300, "w", "worker", 10);
+        worker.state = Observed::Missing(MissingReason::Denied);
+        vec![record(1, "i", "init", 1), worker]
+    };
+    let mut h = Harness::new(vec![
+        worker_in(b'R', 10),
+        worker_in(b'R', 10),
+        denied(),
+        denied(),
+    ]);
+    h.select("worker");
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    h.processed(HISTORY_SHOW);
+    assert_eq!(
+        h.history_rows()[0][6],
+        "gap: permission denied, since 08:00:02.000 UTC"
+    );
+    h.processed(HISTORY_EARLIER);
+    h.processed(HISTORY_EARLIER);
+    h.processed(COMPARE_MARK);
+    h.processed(HISTORY_NEWEST);
+    let worker = h.compare_rows()[0].clone();
+    assert_eq!(worker[0], "coverage changed", "{worker:?}");
+    assert_eq!(
+        worker[6],
+        "not compared: running (R) at 08:00:01.000 UTC, then gap: permission denied, since 08:00:02.000 UTC"
     );
 }

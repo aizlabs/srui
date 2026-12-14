@@ -528,10 +528,20 @@ extension ProcessExplorerShellTests {
         }
         let recorded = try client.semanticRows(of: Self.historyTableID)
         let row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
-        #expect(row.cells.count == 6)
+        #expect(row.cells.count == 7)
         #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
         #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
         #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
+        // PX-092-G01: the run state the scans read, with when; the fixture's PID 4102 runs.
+        #expect(
+            row.cells[6].hasPrefix("running (R): read at ")
+                && row.cells[6].hasSuffix(" UTC; every later scan up to this time read the same"),
+            "run state: \(row.cells)"
+        )
+        // With `--dashboard` the history keeps no host summary (PX-090 hand-off (b)).
+        if let host = recorded.first(where: { $0.cells.first == "Host summary" }) {
+            #expect(host.cells[6] == "not recorded: a host has no run state", "\(host.cells)")
+        }
         let historyTable = try #require(inspector.findAll(role: .table, label: "Recorded samples at the chosen time").first)
         #expect(historyTable.id == Self.historyTableID)
 
@@ -676,8 +686,11 @@ extension ProcessExplorerShellTests {
         #expect(compareTable.id == Self.compareTableID)
         let compared = rows()
         let row = try #require(compared.first { $0.count > 1 && $0[1] == "PID 4102 · worker" }, "\(compared)")
-        #expect(row.count == 6)
-        let categories = ["added", "removed", "changed", "coverage changed", "unchanged", "not comparable", "not in either sample"]
+        #expect(row.count == 7)
+        let categories = [
+            "added", "removed", "run state changed", "changed", "coverage changed", "unchanged", "not comparable",
+            "not in either sample",
+        ]
         #expect(categories.contains(row[0]), "\(row)")
         #expect(row[2].hasPrefix("instance "), "\(row)")
         for cell in row[3...4] {
@@ -688,6 +701,18 @@ extension ProcessExplorerShellTests {
             )
         }
         #expect(!row[5].isEmpty, "\(row)")
+        // PX-092-G01: the run state at both times, with when each was read. The fixture's PID 4102
+        // runs at every scan, so the row is no run state change: one read in force at both times,
+        // two reads of the same state (a `stale` gap between them when a loaded machine delayed
+        // three scans), or a gap at one time, which is never compared as a state.
+        #expect(
+            (row[6].hasPrefix("running (R) at ")
+                && (row[6].hasSuffix(" UTC; every later scan up to the later time read the same")
+                    || row[6].contains(" UTC, then running (R) at ")))
+                || row[6].hasPrefix("not compared: "),
+            "run state: \(row)"
+        )
+        #expect(row[0] != "run state changed", "\(row)")
         if actions { #expect(prepareOff(), "every process action stays off while comparing") }
 
         // Clear comparison (accessibility API): the table empties and collapses.

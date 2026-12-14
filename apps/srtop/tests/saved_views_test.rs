@@ -102,6 +102,7 @@ fn key(pid: u32, token: &str) -> ProcessKey {
 
 fn record(pid: u32, name: &str, resident: u64, ticks: u64) -> ProcessRecord {
     ProcessRecord {
+        state: srui_process_explorer::source::STATE_NOT_COLLECTED,
         kind: KIND_NOT_COLLECTED,
         lineage: Lineage::new(1, 100),
         owner: Observed::Known(ME),

@@ -65,7 +65,7 @@ PX-035-G01 resolves advanced-action feasibility before enabling those operations
 - `EXECUTION_TIMELINE.md`: approximate effort, assumptions, and re-estimation points.
 - `TASK_INDEX.md`: priority queue and dependency catalogue.
 - `task-index.json`: structured specification, dependency graph, and execution order.
-- `tickets/`: 140 original IDs plus 19 suffixed tickets, each self-contained.
+- `tickets/`: 140 original IDs plus 24 suffixed tickets, each self-contained.
 - `feature-ledger.seed.json`: 48 planning families with zero verified parity claims.
 - `feature-ledger.px000.json`: ten individually scoped htop 3.5.3 entries for R0/R1 and safe termination; all remain planned until evidence is attached.
 - `feature-ledger.px001.json`: individually scoped empty-shell implementation evidence against the SRUI design; no htop parity claim.

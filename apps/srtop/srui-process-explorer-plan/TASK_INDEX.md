@@ -74,101 +74,102 @@ This priority order keeps R1 and safe termination first, then the later dashboar
 66. [PX-092](tickets/PX-092-snapshotdiff.md) — Compare two recorded samples
 67. [PX-092-G01](tickets/PX-092-G01-runstate.md) — Record process run state in the history and compare it
 68. [PX-093](tickets/PX-093-alerts.md) — Add user-defined threshold observations without automatic remediation
-69. [PX-094](tickets/PX-094-export.md) — Export an explicitly selected diagnostic snapshot
-70. [PX-096](tickets/PX-096-guided.md) — Add evidence-based explanations and a guided demo
-71. [PX-097](tickets/PX-097-beyondgate.md) — Release gate: demonstrate concrete advantages beyond parity
-72. [PX-032](tickets/PX-032-stopresume.md) — Add explicit Stop and Continue actions
-73. [PX-033](tickets/PX-033-force.md) — Add explicit force termination without automatic escalation
-74. [PX-034](tickets/PX-034-signals.md) — Add an advanced signal chooser
-75. [PX-035](tickets/PX-035-bulk.md) — Apply actions to a frozen tagged target set
-76. [PX-035-G01](tickets/PX-035-G01-action-feasibility.md) — Resolve identity-safe targeting feasibility for advanced controls
-77. [PX-036](tickets/PX-036-nice.md) — Read and change nice values with operation-specific safety
-78. [PX-037](tickets/PX-037-affinity.md) — Inspect and edit CPU affinity
-79. [PX-038](tickets/PX-038-ioprio.md) — Inspect and edit I/O scheduling priority
-80. [PX-039](tickets/PX-039-scheduling.md) — Inspect and edit scheduler policy safely
-81. [PX-040](tickets/PX-040-autogroup.md) — Expose autogroup identity and priority changes
-82. [PX-041](tickets/PX-041-controlgate.md) — Release gate: an everyday process explorer with safe controls
-83. [PX-084](tickets/PX-084-virtualization.md) — Make live sorted and filtered collections range-safe
-84. [PX-074](tickets/PX-074-displayprefs.md) — Add display preferences and remaining navigation modes
-85. [PX-075](tickets/PX-075-startup.md) — Add validated startup options and configuration import
-86. [PX-076](tickets/PX-076-runner.md) — Add a bounded server-side diagnostic job runner
-87. [PX-057](tickets/PX-057-psi.md) — Add pressure-stall indicators
-88. [PX-093-G01](tickets/PX-093-G01-pressurealerts.md) — Add pressure threshold rules once pressure-stall data exists
-89. [PX-058](tickets/PX-058-hostextras.md) — Add host identity, task, descriptor, clock, and uptime meter variants
-90. [PX-059](tickets/PX-059-battery.md) — Add optional battery and power-source meters
-91. [PX-060](tickets/PX-060-gpu.md) — Add optional host GPU monitoring
-92. [PX-061](tickets/PX-061-processgpu.md) — Add supported per-process GPU accounting
-93. [PX-062](tickets/PX-062-zram.md) — Add zram meters
-94. [PX-063](tickets/PX-063-zswap.md) — Add zswap meters
-95. [PX-064](tickets/PX-064-zfs.md) — Add ZFS ARC and compressed-ARC meters
-96. [PX-065](tickets/PX-065-systemd.md) — Add read-only systemd status and service-count meters
-97. [PX-066](tickets/PX-066-openrc.md) — Add read-only OpenRC status meters
-98. [PX-067](tickets/PX-067-selinux.md) — Add SELinux state and complete optional-meter registration
-99. [PX-085](tickets/PX-085-budgets.md) — Enforce application memory, history, collection, and traffic budgets
-100. [PX-077](tickets/PX-077-fds.md) — Inspect open descriptors and file information
-101. [PX-078](tickets/PX-078-locks.md) — Inspect active file locks
-102. [PX-079](tickets/PX-079-env.md) — Add opt-in environment inspection with privacy controls
-103. [PX-080](tickets/PX-080-maps.md) — Inspect memory mappings and related details
-104. [PX-081](tickets/PX-081-trace.md) — Launch and stop a process system-call trace
-105. [PX-082](tickets/PX-082-traceview.md) — Render bounded trace output and add an optional terminal island
-106. [PX-083](tickets/PX-083-backtrace.md) — Collect and display opt-in process/thread backtraces
-107. [PX-086](tickets/PX-086-chaos.md) — Run application-specific reconnect and stale-intent fault tests
-108. [PX-087](tickets/PX-087-privacy.md) — Audit sensitive data, parsing, and accessibility end to end
-109. [PX-088](tickets/PX-088-parity.md) — Close the pinned Linux htop feature ledger
-110. [PX-089](tickets/PX-089-package.md) — Package and document the verified Linux/macOS release
-111. [PX-043](tickets/PX-043-processfields.md) — Add process identity, timing, and scheduling columns
-112. [PX-044](tickets/PX-044-faults.md) — Add faults and context-switch accounting
-113. [PX-045](tickets/PX-045-memoryfields.md) — Add detailed low-cost memory columns
-114. [PX-046](tickets/PX-046-pss.md) — Add on-demand proportional memory accounting
-115. [PX-047](tickets/PX-047-processio.md) — Add per-process I/O counters and rates
-116. [PX-048](tickets/PX-048-cgroups.md) — Expose cgroups, namespaces, and container visibility
-117. [PX-049](tickets/PX-049-securityfields.md) — Expose OOM, elevated privileges, and security context
-118. [PX-050](tickets/PX-050-staleexe.md) — Show command variants and replaced executable/library warnings
-119. [PX-051](tickets/PX-051-delayacct.md) — Add optional delay-accounting metrics
-120. [PX-052](tickets/PX-052-cpudetail.md) — Add per-CPU usage classes and topology
-121. [PX-053](tickets/PX-053-sensors.md) — Add CPU frequency and temperature readings
-122. [PX-098](tickets/PX-098-adminspec.md) — Design an optional narrowly privileged remote helper
-123. [PX-099](tickets/PX-099-admintransport.md) — Implement the reviewed helper boundary without process-changing operations
-124. [PX-100](tickets/PX-100-adminops.md) — Add privileged operations one reviewed operation at a time
-125. [PX-101](tickets/PX-101-pcpmetadata.md) — Add a read-only PCP metric catalogue adapter
-126. [PX-102](tickets/PX-102-pcpsamples.md) — Fetch and display bounded PCP metric instances
-127. [PX-103](tickets/PX-103-pcpscreens.md) — Add declarative dynamic metric views and PCP parity closure
-128. [PX-104](tickets/PX-104-portcontract.md) — Freeze the portable collector/action conformance contract
-129. [PX-105](tickets/PX-105-darwinbasic.md) — macOS/Darwin: implement the basic read-only collector
-130. [PX-106](tickets/PX-106-darwinmetrics.md) — macOS/Darwin: add extended fields and meter families
-131. [PX-107](tickets/PX-107-darwinactions.md) — macOS/Darwin: add reviewed process actions and diagnostics
-132. [PX-108](tickets/PX-108-darwingate.md) — macOS/Darwin: close the platform feature ledger and release gate
-133. [PX-109](tickets/PX-109-freebsdbasic.md) — FreeBSD: implement the basic read-only collector
-134. [PX-110](tickets/PX-110-freebsdmetrics.md) — FreeBSD: add extended fields and meter families
-135. [PX-111](tickets/PX-111-freebsdactions.md) — FreeBSD: add reviewed process actions and diagnostics
-136. [PX-112](tickets/PX-112-freebsdgate.md) — FreeBSD: close the platform feature ledger and release gate
-137. [PX-113](tickets/PX-113-netbsdbasic.md) — NetBSD: implement the basic read-only collector
-138. [PX-114](tickets/PX-114-netbsdmetrics.md) — NetBSD: add extended fields and meter families
-139. [PX-115](tickets/PX-115-netbsdactions.md) — NetBSD: add reviewed process actions and diagnostics
-140. [PX-116](tickets/PX-116-netbsdgate.md) — NetBSD: close the platform feature ledger and release gate
-141. [PX-117](tickets/PX-117-openbsdbasic.md) — OpenBSD: implement the basic read-only collector
-142. [PX-118](tickets/PX-118-openbsdmetrics.md) — OpenBSD: add extended fields and meter families
-143. [PX-119](tickets/PX-119-openbsdactions.md) — OpenBSD: add reviewed process actions and diagnostics
-144. [PX-120](tickets/PX-120-openbsdgate.md) — OpenBSD: close the platform feature ledger and release gate
-145. [PX-121](tickets/PX-121-dragonflybasic.md) — DragonFly BSD: implement the basic read-only collector
-146. [PX-122](tickets/PX-122-dragonflymetrics.md) — DragonFly BSD: add extended fields and meter families
-147. [PX-123](tickets/PX-123-dragonflyactions.md) — DragonFly BSD: add reviewed process actions and diagnostics
-148. [PX-124](tickets/PX-124-dragonflygate.md) — DragonFly BSD: close the platform feature ledger and release gate
-149. [PX-125](tickets/PX-125-solarisbasic.md) — Solaris: implement the basic read-only collector
-150. [PX-126](tickets/PX-126-solarismetrics.md) — Solaris: add extended fields and meter families
-151. [PX-127](tickets/PX-127-solarisactions.md) — Solaris: add reviewed process actions and diagnostics
-152. [PX-128](tickets/PX-128-solarisgate.md) — Solaris: close the platform feature ledger and release gate
-153. [PX-129](tickets/PX-129-illumosbasic.md) — illumos: implement the basic read-only collector
-154. [PX-130](tickets/PX-130-illumosmetrics.md) — illumos: add extended fields and meter families
-155. [PX-131](tickets/PX-131-illumosactions.md) — illumos: add reviewed process actions and diagnostics
-156. [PX-132](tickets/PX-132-illumosgate.md) — illumos: close the platform feature ledger and release gate
-157. [PX-133](tickets/PX-133-tuicore.md) — Build a minimal terminal-only SRUI replica client
-158. [PX-134](tickets/PX-134-tuirender.md) — Render the explorer's read-only views in a terminal
-159. [PX-135](tickets/PX-135-tuiinput.md) — Add terminal-client semantic editing and safe actions
-160. [PX-136](tickets/PX-136-tuigate.md) — Close terminal-only deployment parity
-161. [PX-137](tickets/PX-137-ipcspec.md) — Design a permission model for external local automation
-162. [PX-138](tickets/PX-138-ipcread.md) — Expose reviewed, opt-in read-only semantic inspection
-163. [PX-139](tickets/PX-139-ipcactions.md) — Expose scoped semantic actions to trusted local automation
+69. [PX-094-G01](tickets/PX-094-G01-column-semantics.md) — Declare collection column units and sensitivity for local export
+70. [PX-094](tickets/PX-094-export.md) — Export an explicitly selected diagnostic snapshot
+71. [PX-096](tickets/PX-096-guided.md) — Add evidence-based explanations and a guided demo
+72. [PX-097](tickets/PX-097-beyondgate.md) — Release gate: demonstrate concrete advantages beyond parity
+73. [PX-032](tickets/PX-032-stopresume.md) — Add explicit Stop and Continue actions
+74. [PX-033](tickets/PX-033-force.md) — Add explicit force termination without automatic escalation
+75. [PX-034](tickets/PX-034-signals.md) — Add an advanced signal chooser
+76. [PX-035](tickets/PX-035-bulk.md) — Apply actions to a frozen tagged target set
+77. [PX-035-G01](tickets/PX-035-G01-action-feasibility.md) — Resolve identity-safe targeting feasibility for advanced controls
+78. [PX-036](tickets/PX-036-nice.md) — Read and change nice values with operation-specific safety
+79. [PX-037](tickets/PX-037-affinity.md) — Inspect and edit CPU affinity
+80. [PX-038](tickets/PX-038-ioprio.md) — Inspect and edit I/O scheduling priority
+81. [PX-039](tickets/PX-039-scheduling.md) — Inspect and edit scheduler policy safely
+82. [PX-040](tickets/PX-040-autogroup.md) — Expose autogroup identity and priority changes
+83. [PX-041](tickets/PX-041-controlgate.md) — Release gate: an everyday process explorer with safe controls
+84. [PX-084](tickets/PX-084-virtualization.md) — Make live sorted and filtered collections range-safe
+85. [PX-074](tickets/PX-074-displayprefs.md) — Add display preferences and remaining navigation modes
+86. [PX-075](tickets/PX-075-startup.md) — Add validated startup options and configuration import
+87. [PX-076](tickets/PX-076-runner.md) — Add a bounded server-side diagnostic job runner
+88. [PX-057](tickets/PX-057-psi.md) — Add pressure-stall indicators
+89. [PX-093-G01](tickets/PX-093-G01-pressurealerts.md) — Add pressure threshold rules once pressure-stall data exists
+90. [PX-058](tickets/PX-058-hostextras.md) — Add host identity, task, descriptor, clock, and uptime meter variants
+91. [PX-059](tickets/PX-059-battery.md) — Add optional battery and power-source meters
+92. [PX-060](tickets/PX-060-gpu.md) — Add optional host GPU monitoring
+93. [PX-061](tickets/PX-061-processgpu.md) — Add supported per-process GPU accounting
+94. [PX-062](tickets/PX-062-zram.md) — Add zram meters
+95. [PX-063](tickets/PX-063-zswap.md) — Add zswap meters
+96. [PX-064](tickets/PX-064-zfs.md) — Add ZFS ARC and compressed-ARC meters
+97. [PX-065](tickets/PX-065-systemd.md) — Add read-only systemd status and service-count meters
+98. [PX-066](tickets/PX-066-openrc.md) — Add read-only OpenRC status meters
+99. [PX-067](tickets/PX-067-selinux.md) — Add SELinux state and complete optional-meter registration
+100. [PX-085](tickets/PX-085-budgets.md) — Enforce application memory, history, collection, and traffic budgets
+101. [PX-077](tickets/PX-077-fds.md) — Inspect open descriptors and file information
+102. [PX-078](tickets/PX-078-locks.md) — Inspect active file locks
+103. [PX-079](tickets/PX-079-env.md) — Add opt-in environment inspection with privacy controls
+104. [PX-080](tickets/PX-080-maps.md) — Inspect memory mappings and related details
+105. [PX-081](tickets/PX-081-trace.md) — Launch and stop a process system-call trace
+106. [PX-082](tickets/PX-082-traceview.md) — Render bounded trace output and add an optional terminal island
+107. [PX-083](tickets/PX-083-backtrace.md) — Collect and display opt-in process/thread backtraces
+108. [PX-086](tickets/PX-086-chaos.md) — Run application-specific reconnect and stale-intent fault tests
+109. [PX-087](tickets/PX-087-privacy.md) — Audit sensitive data, parsing, and accessibility end to end
+110. [PX-088](tickets/PX-088-parity.md) — Close the pinned Linux htop feature ledger
+111. [PX-089](tickets/PX-089-package.md) — Package and document the verified Linux/macOS release
+112. [PX-043](tickets/PX-043-processfields.md) — Add process identity, timing, and scheduling columns
+113. [PX-044](tickets/PX-044-faults.md) — Add faults and context-switch accounting
+114. [PX-045](tickets/PX-045-memoryfields.md) — Add detailed low-cost memory columns
+115. [PX-046](tickets/PX-046-pss.md) — Add on-demand proportional memory accounting
+116. [PX-047](tickets/PX-047-processio.md) — Add per-process I/O counters and rates
+117. [PX-048](tickets/PX-048-cgroups.md) — Expose cgroups, namespaces, and container visibility
+118. [PX-049](tickets/PX-049-securityfields.md) — Expose OOM, elevated privileges, and security context
+119. [PX-050](tickets/PX-050-staleexe.md) — Show command variants and replaced executable/library warnings
+120. [PX-051](tickets/PX-051-delayacct.md) — Add optional delay-accounting metrics
+121. [PX-052](tickets/PX-052-cpudetail.md) — Add per-CPU usage classes and topology
+122. [PX-053](tickets/PX-053-sensors.md) — Add CPU frequency and temperature readings
+123. [PX-098](tickets/PX-098-adminspec.md) — Design an optional narrowly privileged remote helper
+124. [PX-099](tickets/PX-099-admintransport.md) — Implement the reviewed helper boundary without process-changing operations
+125. [PX-100](tickets/PX-100-adminops.md) — Add privileged operations one reviewed operation at a time
+126. [PX-101](tickets/PX-101-pcpmetadata.md) — Add a read-only PCP metric catalogue adapter
+127. [PX-102](tickets/PX-102-pcpsamples.md) — Fetch and display bounded PCP metric instances
+128. [PX-103](tickets/PX-103-pcpscreens.md) — Add declarative dynamic metric views and PCP parity closure
+129. [PX-104](tickets/PX-104-portcontract.md) — Freeze the portable collector/action conformance contract
+130. [PX-105](tickets/PX-105-darwinbasic.md) — macOS/Darwin: implement the basic read-only collector
+131. [PX-106](tickets/PX-106-darwinmetrics.md) — macOS/Darwin: add extended fields and meter families
+132. [PX-107](tickets/PX-107-darwinactions.md) — macOS/Darwin: add reviewed process actions and diagnostics
+133. [PX-108](tickets/PX-108-darwingate.md) — macOS/Darwin: close the platform feature ledger and release gate
+134. [PX-109](tickets/PX-109-freebsdbasic.md) — FreeBSD: implement the basic read-only collector
+135. [PX-110](tickets/PX-110-freebsdmetrics.md) — FreeBSD: add extended fields and meter families
+136. [PX-111](tickets/PX-111-freebsdactions.md) — FreeBSD: add reviewed process actions and diagnostics
+137. [PX-112](tickets/PX-112-freebsdgate.md) — FreeBSD: close the platform feature ledger and release gate
+138. [PX-113](tickets/PX-113-netbsdbasic.md) — NetBSD: implement the basic read-only collector
+139. [PX-114](tickets/PX-114-netbsdmetrics.md) — NetBSD: add extended fields and meter families
+140. [PX-115](tickets/PX-115-netbsdactions.md) — NetBSD: add reviewed process actions and diagnostics
+141. [PX-116](tickets/PX-116-netbsdgate.md) — NetBSD: close the platform feature ledger and release gate
+142. [PX-117](tickets/PX-117-openbsdbasic.md) — OpenBSD: implement the basic read-only collector
+143. [PX-118](tickets/PX-118-openbsdmetrics.md) — OpenBSD: add extended fields and meter families
+144. [PX-119](tickets/PX-119-openbsdactions.md) — OpenBSD: add reviewed process actions and diagnostics
+145. [PX-120](tickets/PX-120-openbsdgate.md) — OpenBSD: close the platform feature ledger and release gate
+146. [PX-121](tickets/PX-121-dragonflybasic.md) — DragonFly BSD: implement the basic read-only collector
+147. [PX-122](tickets/PX-122-dragonflymetrics.md) — DragonFly BSD: add extended fields and meter families
+148. [PX-123](tickets/PX-123-dragonflyactions.md) — DragonFly BSD: add reviewed process actions and diagnostics
+149. [PX-124](tickets/PX-124-dragonflygate.md) — DragonFly BSD: close the platform feature ledger and release gate
+150. [PX-125](tickets/PX-125-solarisbasic.md) — Solaris: implement the basic read-only collector
+151. [PX-126](tickets/PX-126-solarismetrics.md) — Solaris: add extended fields and meter families
+152. [PX-127](tickets/PX-127-solarisactions.md) — Solaris: add reviewed process actions and diagnostics
+153. [PX-128](tickets/PX-128-solarisgate.md) — Solaris: close the platform feature ledger and release gate
+154. [PX-129](tickets/PX-129-illumosbasic.md) — illumos: implement the basic read-only collector
+155. [PX-130](tickets/PX-130-illumosmetrics.md) — illumos: add extended fields and meter families
+156. [PX-131](tickets/PX-131-illumosactions.md) — illumos: add reviewed process actions and diagnostics
+157. [PX-132](tickets/PX-132-illumosgate.md) — illumos: close the platform feature ledger and release gate
+158. [PX-133](tickets/PX-133-tuicore.md) — Build a minimal terminal-only SRUI replica client
+159. [PX-134](tickets/PX-134-tuirender.md) — Render the explorer's read-only views in a terminal
+160. [PX-135](tickets/PX-135-tuiinput.md) — Add terminal-client semantic editing and safe actions
+161. [PX-136](tickets/PX-136-tuigate.md) — Close terminal-only deployment parity
+162. [PX-137](tickets/PX-137-ipcspec.md) — Design a permission model for external local automation
+163. [PX-138](tickets/PX-138-ipcread.md) — Expose reviewed, opt-in read-only semantic inspection
+164. [PX-139](tickets/PX-139-ipcactions.md) — Expose scoped semantic actions to trusted local automation
 
 ## Ticket catalogue
 
@@ -338,7 +339,8 @@ This priority order keeps R1 and safe termination first, then the later dashboar
 | [PX-092-G01](tickets/PX-092-G01-runstate.md) | Record process run state in the history and compare it | PX-092 | none |
 | [PX-093](tickets/PX-093-alerts.md) | Add user-defined threshold observations without automatic remediation | PX-092 | none |
 | [PX-093-G01](tickets/PX-093-G01-pressurealerts.md) | Add pressure threshold rules once pressure-stall data exists | PX-093, PX-057 | none |
-| [PX-094](tickets/PX-094-export.md) | Export an explicitly selected diagnostic snapshot | PX-093 | none |
+| [PX-094-G01](tickets/PX-094-G01-column-semantics.md) | Declare collection column units and sensitivity for local export | PX-093 | none |
+| [PX-094](tickets/PX-094-export.md) | Export an explicitly selected diagnostic snapshot | PX-093, PX-094-G01 | none |
 | [PX-095](tickets/PX-095-multihost.md) | Add multiple isolated host windows | PX-027, PX-031 | none |
 | [PX-096](tickets/PX-096-guided.md) | Add evidence-based explanations and a guided demo | PX-095, PX-094 | none |
 | [PX-097](tickets/PX-097-beyondgate.md) | Release gate: demonstrate concrete advantages beyond parity | PX-096, PX-073-G02 | R4 |

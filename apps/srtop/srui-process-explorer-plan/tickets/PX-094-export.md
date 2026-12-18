@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-094 — Export an explicitly selected diagnostic snapshot
 
 **Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-093
+**Dependencies:** PX-093, PX-094-G01
 **Read:** D1 §§6.3, 8, 26–27; D2 T32, T35
 
 ### Standing execution contract

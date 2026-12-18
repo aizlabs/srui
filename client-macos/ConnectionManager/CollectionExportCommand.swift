@@ -83,7 +83,8 @@ public enum CollectionExportCommand {
             let document = try CollectionExportDocument.make(
                 capture: capture,
                 selection: selection,
-                source: CollectionExportSource(endpoint: endpoint, sessionID: controller.sessionId),
+                // The session is the capture's pinned one, never read again here (verification F2).
+                source: CollectionExportSource(endpoint: endpoint),
                 capturedAt: now()
             )
             let data = try CollectionExportEncoding.encode(document, as: selection.format, maxBytes: limits.maxBytes)

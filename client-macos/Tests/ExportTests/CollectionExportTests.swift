@@ -107,7 +107,7 @@ private func fixtureStore(declaredItemCount: UInt64 = 3) throws -> SemanticStore
     return store
 }
 
-private let source = CollectionExportSource(endpoint: "alice@build-host:22", sessionID: "s-123")
+private let source = CollectionExportSource(endpoint: "alice@build-host:22")
 private let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
 
 private func export(
@@ -126,7 +126,7 @@ private func export(
     )
     let gatherer = try CollectionExportGatherer(
         store: store, revision: 7, nodeID: nodeID, scope: scope, limits: limits,
-        expectedColumns: selection.columnsSeen
+        expectedColumns: selection.columnsSeen, sessionID: "s-123"
     )
     let document = try CollectionExportDocument.make(
         capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate
@@ -397,11 +397,18 @@ struct CollectionExportTests {
 
     @Test("The source keeps a well-formed session ID only and bounds the endpoint")
     func sourceLabels() {
-        #expect(CollectionExportSource(endpoint: nil, sessionID: "=cmd|x").sessionID == nil)
-        #expect(CollectionExportSource(endpoint: nil, sessionID: "a\nb").sessionID == nil)
-        #expect(CollectionExportSource(endpoint: nil, sessionID: String(repeating: "a", count: 129)).sessionID == nil)
-        #expect(CollectionExportSource(endpoint: nil, sessionID: String(repeating: "a", count: 128)).sessionID?.count == 128)
-        #expect(CollectionExportSource(endpoint: String(repeating: "h", count: 600), sessionID: nil).endpoint?.count == 512)
+        #expect(CollectionExportSource.wellFormedSessionID("=cmd|x") == nil)
+        #expect(CollectionExportSource.wellFormedSessionID("a\nb") == nil)
+        #expect(CollectionExportSource.wellFormedSessionID(String(repeating: "a", count: 129)) == nil)
+        #expect(CollectionExportSource.wellFormedSessionID(String(repeating: "a", count: 128))?.count == 128)
+        #expect(CollectionExportSource(endpoint: String(repeating: "h", count: 600)).endpoint?.count == 512)
+        // A malformed pinned session ID never reaches the capture, so never the file.
+        let store = try? fixtureStore()
+        let gatherer = try? CollectionExportGatherer(
+            store: store!, revision: 1, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+            expectedColumns: nil, sessionID: "=cmd|x"
+        )
+        #expect(gatherer?.finish().sessionID == nil)
     }
 
     @Test("Columns that changed after the user chose them refuse the export")
@@ -463,14 +470,113 @@ struct CollectionExportTests {
             CollectionExportMissingRange(start: 9, count: 3, reason: .notDelivered),
             CollectionExportMissingRange(start: 12, count: 8, reason: .rowLimit),
         ])
-        // A row seen again at another index (the collection moved it between windows) is kept once.
+        // A row seen again at another index (the collection moved it between windows) is kept once,
+        // at its new index, and the index it left is missing as `structure_changed`.
         var moved = store
         try moved.modelResetRange(id: declaredModel, startIndex: 6, items: [
             row(70, [.unsignedInt(1), .string("x"), .string("y"), .float64(1)]),
             row(81, [.unsignedInt(2), .string("x"), .string("y"), .float64(1)]),
         ], totalCount: nil)
         try gatherer.absorb(store: moved, revision: 3, window: 6..<7)
-        #expect(gatherer.finish().duplicateRowsDropped == 1 && !gatherer.finish().isComplete)
+        let movedCapture = gatherer.finish()
+        #expect(movedCapture.structuralChanges == 1 && !movedCapture.isComplete)
+        #expect(movedCapture.rows.filter { $0.itemID == ItemId(70) }.map(\.index) == [6])
+        #expect(movedCapture.missing.first == CollectionExportMissingRange(start: 7, count: 1, reason: .structureChanged))
+    }
+
+    /// A small table (`Name`, public) whose model holds `count` rows and caches `rows` (index, item).
+    private func shiftStore(count: UInt64, rows: [(UInt64, UInt64)]) throws -> SemanticStore {
+        var store = SemanticStore()
+        try store.createNode(id: surfaceID, nodeType: .surface)
+        try store.createModel(id: declaredModel, modelType: .table, itemCount: count)
+        try store.createNode(id: declaredID, nodeType: .table, parentID: surfaceID, properties: [
+            (.modelRef, .unsignedInt(declaredModel.value)), headings(["Name"]), sensitivities([.public]),
+        ])
+        for (index, item) in rows {
+            try store.modelResetRange(id: declaredModel, startIndex: index, items: [row(item, [.string("n\(item)")])],
+                                      totalCount: nil)
+        }
+        return store
+    }
+
+    private static let shiftLimits = CollectionExportLimits(maxRows: 100, maxBytes: 1 << 20, pageSize: 3,
+                                                            pageTimeout: .seconds(1), totalTimeout: .seconds(1))
+
+    /// Verification probe P1: item 1 is deleted between window 1 (cached 0..<3) and window 2 (3..<6).
+    @Test("A row deleted between windows is never exported and the shifted row is missing until it is fetched again")
+    func deletionBetweenWindows() throws {
+        let before = try shiftStore(count: 6, rows: [(0, 1), (1, 2), (2, 3)])
+        var gatherer = try CollectionExportGatherer(store: before, revision: 1, nodeID: declaredID, scope: .allRows,
+                                                    limits: Self.shiftLimits, expectedColumns: nil)
+        let windowFound = gatherer.nextMissingWindow()
+        let window = try #require(windowFound)
+        #expect(window == 3..<6)
+        // The server deleted item 1; window 3..<6 answers items 5 and 6 at 3 and 4.
+        let after = try shiftStore(count: 5, rows: [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6)])
+        let shifted = try shiftStore(count: 5, rows: [(0, 2), (1, 3), (3, 5), (4, 6)])
+        try gatherer.absorb(store: shifted, revision: 2, window: window)
+        let partial = gatherer.finish()
+        #expect(!partial.isComplete && partial.structuralChanges == 1 && partial.itemCount == 5)
+        #expect(partial.rows.map(\.itemID.value) == [2, 3, 5, 6] && partial.rows.map(\.index) == [0, 1, 3, 4])
+        #expect(partial.missing == [CollectionExportMissingRange(start: 2, count: 1, reason: .structureChanged)])
+        // A second round asks for the index left empty and completes the set the server now holds.
+        gatherer.reconcile()
+        gatherer.startNextRound()
+        let retryFound = gatherer.nextMissingWindow()
+        let retry = try #require(retryFound)
+        #expect(retry == 2..<3)
+        try gatherer.absorb(store: after, revision: 3, window: retry)
+        let complete = gatherer.finish()
+        #expect(complete.isComplete && complete.rows.map(\.itemID.value) == [2, 3, 4, 5, 6])
+        #expect(complete.rows.map(\.index) == [0, 1, 2, 3, 4] && !complete.rows.contains { $0.itemID == ItemId(1) })
+    }
+
+    /// Verification probe P1b: the count shrinks after rows past the new count were gathered.
+    @Test("Rows past a shrunken count are never exported")
+    func countShrinks() throws {
+        let before = try shiftStore(count: 6, rows: (0..<6).map { (UInt64($0), UInt64($0) + 1) })
+        var gatherer = try CollectionExportGatherer(store: before, revision: 1, nodeID: declaredID, scope: .allRows,
+                                                    limits: Self.shiftLimits, expectedColumns: nil)
+        let after = try shiftStore(count: 2, rows: [(0, 1), (1, 2)])
+        try gatherer.absorb(store: after, revision: 2, window: 0..<2)
+        let capture = gatherer.finish()
+        #expect(capture.rows.map(\.itemID.value) == [1, 2] && capture.itemCount == 2)
+        #expect(capture.rows.count <= Int(capture.itemCount) && capture.structuralChanges == 1 && capture.isComplete)
+        // A count that shrinks while a gathered row stays at its index past the new end: dropped.
+        let kept = try shiftStore(count: 3, rows: [(0, 1), (1, 2), (2, 3)])
+        var other = try CollectionExportGatherer(store: before, revision: 1, nodeID: declaredID, scope: .allRows,
+                                                 limits: Self.shiftLimits, expectedColumns: nil)
+        try other.absorb(store: kept, revision: 2, window: 0..<0)
+        #expect(other.finish().rows.map(\.index) == [0, 1, 2])
+        // An insert at the top pushes a gathered row past the row bound: it is dropped, not exported.
+        let bounded = CollectionExportLimits(maxRows: 3, maxBytes: 1 << 20, pageSize: 3,
+                                             pageTimeout: .seconds(1), totalTimeout: .seconds(1))
+        let three = try shiftStore(count: 3, rows: [(0, 1), (1, 2), (2, 3)])
+        var top = try CollectionExportGatherer(store: three, revision: 1, nodeID: declaredID, scope: .allRows,
+                                               limits: bounded, expectedColumns: nil)
+        let inserted = try shiftStore(count: 4, rows: [(0, 10), (1, 1), (2, 2), (3, 3)])
+        try top.absorb(store: inserted, revision: 2, window: 0..<0)
+        let pushed = top.finish()
+        #expect(pushed.rows.map(\.itemID.value) == [1, 2] && pushed.rows.map(\.index) == [1, 2])
+        #expect(pushed.missing == [
+            CollectionExportMissingRange(start: 0, count: 1, reason: .structureChanged),
+            CollectionExportMissingRange(start: 3, count: 1, reason: .rowLimit),
+        ])
+    }
+
+    /// Verification probe P2: a replacement replica read at a lower revision is refused.
+    @Test("A replica read at a lower revision is refused as a session change")
+    func lowerRevisionIsRefused() throws {
+        let first = try shiftStore(count: 6, rows: [(0, 1), (1, 2), (2, 3)])
+        var gatherer = try CollectionExportGatherer(store: first, revision: 50, nodeID: declaredID, scope: .allRows,
+                                                    limits: Self.shiftLimits, expectedColumns: nil, sessionID: "old")
+        let windowFound = gatherer.nextMissingWindow()
+        let window = try #require(windowFound)
+        let replacement = try shiftStore(count: 6, rows: [(3, 901), (4, 902), (5, 903)])
+        #expect(throws: CollectionExportError.sessionChanged) {
+            try gatherer.absorb(store: replacement, revision: 3, window: window)
+        }
+        #expect(gatherer.finish().rows.map(\.itemID.value) == [1, 2, 3] && gatherer.finish().sessionID == "old")
     }
 
     @Test("No client environment variable or argument reaches an export")

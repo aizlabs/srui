@@ -469,6 +469,42 @@ private struct SemanticActionOwnership: Equatable, Sendable {
     var sessionIncarnation: EventOutboxSessionIncarnation
 }
 
+/// Resumes a bounded range-request send once: with its result, or with `nil` when its deadline
+/// passes first (PX-094).
+private final class ExportTransmissionRace<Result: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Result?, Never>?
+    private var timer: Task<Void, Never>?
+
+    func install(_ continuation: CheckedContinuation<Result?, Never>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func setTimer(_ task: Task<Void, Never>) {
+        lock.lock()
+        timer = task
+        lock.unlock()
+    }
+
+    func resume(with result: Result?) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: result)
+    }
+
+    func cancelTimer() {
+        lock.lock()
+        let task = timer
+        timer = nil
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
 private struct OwnedCollectionRangeRequest: Sendable {
     var request: CollectionRangeRequest
     var ownership: SemanticActionOwnership
@@ -1888,7 +1924,7 @@ public final class SessionController: @unchecked Sendable {
         }
     }
 
-    private enum CollectionRangeTransmission {
+    private enum CollectionRangeTransmission: Sendable {
         case sent
         case leaseUnavailable
         case notAllowed
@@ -1952,73 +1988,162 @@ public final class SessionController: @unchecked Sendable {
     /// Gathers the rows of `selection`'s collection for a local, user-initiated export (PX-094;
     /// §6.3, §8, §26). Only a local command calls this; nothing the server sends can.
     ///
+    /// The capture is pinned, when it starts, to the session ID, the inspection epoch and the
+    /// outbox ownership (binding and incarnation). Every snapshot it reads is checked against the
+    /// pin, and so is every window it sends; a replacement or full resync in between refuses the
+    /// export with `sessionChanged`, so nothing is written and no file mixes two sessions. The
+    /// capture's session ID, hence the file's identity scope, is the pinned one (verification F2).
+    ///
     /// Every row the replica already holds is copied from successive immutable snapshots. For
     /// `.allRows`, each window the cache lacks below `limits.maxRows` is requested, one at a time,
-    /// with the same `ClientModelRangeRequest` the adapters send, and copied when it arrives. A
-    /// window that does not arrive within `limits.pageTimeout` stops retrieval, and so does
-    /// `limits.totalTimeout`; what is left is listed as missing, never filled in. Refuses a
-    /// collection whose declared columns differ from `selection.columnsSeen`, before or during
-    /// retrieval.
+    /// with the same `ClientModelRangeRequest` the adapters send, and copied when it arrives. The
+    /// send and the wait share the window's bound (`limits.pageTimeout`, within
+    /// `limits.totalTimeout`); a window that does not arrive in time stops retrieval. After each
+    /// round the gatherer re-places every row by its item's index in the latest snapshot; if the
+    /// structure changed and indices are left without a row, another round requests them, at most
+    /// `limits.maxRounds` rounds (verification F1). What is left is listed as missing, never
+    /// filled in. Refuses a collection whose declared columns differ from `selection.columnsSeen`,
+    /// before or during retrieval.
     public func captureCollectionForExport(
         _ selection: CollectionExportSelection,
         limits: CollectionExportLimits = .standard
     ) async throws -> CollectionExportCapture {
-        let first = applier.currentSnapshot
+        let pin = exportSessionPin()
+        let first = try pinnedExportSnapshot(pin)
         var gatherer = try CollectionExportGatherer(
             store: first.store,
             revision: first.revision.value,
             nodeID: selection.nodeID,
             scope: selection.scope,
             limits: limits,
-            expectedColumns: selection.columnsSeen
+            expectedColumns: selection.columnsSeen,
+            sessionID: pin.sessionID
         )
         guard selection.scope == .allRows else {
             return gatherer.finish()
         }
+        guard let ownership = pin.ownership else {
+            throw CollectionExportError.sessionInactive
+        }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: limits.totalTimeout)
-        while let window = gatherer.nextMissingWindow() {
-            guard clock.now < deadline else {
-                gatherer.giveUp(on: window, reason: .timeLimit)
-                gatherer.giveUpRemaining(reason: .timeLimit)
-                break
-            }
-            guard let ownership = currentSharedOwnership() else {
-                throw CollectionExportError.sessionInactive
-            }
-            let request = CollectionRangeRequest(
-                nodeID: gatherer.collection.nodeID,
-                modelID: gatherer.collection.modelID,
-                startIndex: window.lowerBound,
-                count: UInt64(window.count)
-            )
-            guard case .sent = await transmitCollectionRangeRequest(request, ownership: ownership) else {
-                throw CollectionExportError.sessionInactive
-            }
-            let windowDeadline = min(deadline, clock.now.advanced(by: limits.pageTimeout))
-            var arrived = false
-            while true {
-                let snapshot = applier.currentSnapshot
-                try gatherer.absorb(store: snapshot.store, revision: snapshot.revision.value, window: window)
-                if gatherer.holds(window) {
-                    arrived = true
-                    break
+        var round = 1
+        rounds: while true {
+            while let window = gatherer.nextMissingWindow() {
+                guard clock.now < deadline else {
+                    gatherer.giveUp(on: window, reason: .timeLimit)
+                    gatherer.giveUpRemaining(reason: .timeLimit)
+                    break rounds
                 }
-                guard clock.now < windowDeadline else { break }
-                // lc-debt: polls the replica every 20 ms while a window is outstanding; an
-                // applier commit notification would wake on arrival instead.
-                try await Task.sleep(for: .milliseconds(20))
+                guard exportSessionPin() == pin else {
+                    throw CollectionExportError.sessionChanged
+                }
+                let request = CollectionRangeRequest(
+                    nodeID: gatherer.collection.nodeID,
+                    modelID: gatherer.collection.modelID,
+                    startIndex: window.lowerBound,
+                    count: UInt64(window.count)
+                )
+                let windowDeadline = min(deadline, clock.now.advanced(by: limits.pageTimeout))
+                var arrived = false
+                switch await transmitCollectionRangeRequest(request, ownership: ownership, until: windowDeadline) {
+                case .sent?:
+                    while true {
+                        let snapshot = try pinnedExportSnapshot(pin)
+                        try gatherer.absorb(store: snapshot.store, revision: snapshot.revision.value, window: window)
+                        if gatherer.holds(window) {
+                            arrived = true
+                            break
+                        }
+                        guard clock.now < windowDeadline else { break }
+                        // lc-debt: polls the replica every 20 ms while a window is outstanding;
+                        // an applier commit notification would wake on arrival instead.
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                case nil:
+                    // The send itself outlived the window's bound.
+                    break
+                case .leaseUnavailable?, .notAllowed?, .sendFailed?:
+                    throw exportSessionPin() == pin
+                        ? CollectionExportError.sessionInactive
+                        : CollectionExportError.sessionChanged
+                }
+                if !arrived {
+                    let reason: CollectionExportMissingRange.Reason = clock.now < deadline ? .notDelivered : .timeLimit
+                    gatherer.giveUp(on: window, reason: reason)
+                    gatherer.giveUpRemaining(reason: reason)
+                    break rounds
+                }
             }
-            if !arrived {
-                let reason: CollectionExportMissingRange.Reason = clock.now < deadline ? .notDelivered : .timeLimit
-                gatherer.giveUp(on: window, reason: reason)
-                gatherer.giveUpRemaining(reason: reason)
+            let changed = gatherer.reconcile()
+            guard changed, gatherer.hasMissingRows, round < limits.maxRounds, clock.now < deadline else {
                 break
             }
+            round += 1
+            gatherer.startNextRound()
         }
+        // One last read, so the rows are placed by the newest snapshot of the pinned session.
+        let last = try pinnedExportSnapshot(pin)
+        try gatherer.absorb(store: last.store, revision: last.revision.value, window: 0..<0)
         return gatherer.finish()
     }
 
+    /// What an export capture is pinned to (PX-094 verification F2).
+    private struct ExportSessionPin: Equatable {
+        let sessionID: String?
+        let epoch: SemanticInspectionEpoch
+        let ownership: SemanticActionOwnership?
+    }
+
+    private func exportSessionPin() -> ExportSessionPin {
+        withStateLock {
+            let ownership: SemanticActionOwnership?
+            if let binding = outboxConnectionBinding, let sessionIncarnation = outboxSessionIncarnation {
+                ownership = SemanticActionOwnership(binding: binding, sessionIncarnation: sessionIncarnation)
+            } else {
+                ownership = nil
+            }
+            return ExportSessionPin(
+                sessionID: currentSessionId,
+                epoch: semanticInspectionEpoch,
+                ownership: ownership
+            )
+        }
+    }
+
+    /// The current replica snapshot, if the session still matches `pin` before and after it is
+    /// read; otherwise `sessionChanged`.
+    private func pinnedExportSnapshot(_ pin: ExportSessionPin) throws -> TransactionSnapshot {
+        let before = exportSessionPin()
+        let snapshot = applier.currentSnapshot
+        guard before == pin, exportSessionPin() == pin else {
+            throw CollectionExportError.sessionChanged
+        }
+        return snapshot
+    }
+
+    /// `transmitCollectionRangeRequest`, or `nil` if it has not finished by `deadline` (PX-094
+    /// verification minor note: the send is bounded by the export's window). A send still running
+    /// then completes in the background; its rows, if any arrive, only fill the cache.
+    private func transmitCollectionRangeRequest(
+        _ request: CollectionRangeRequest,
+        ownership: SemanticActionOwnership,
+        until deadline: ContinuousClock.Instant
+    ) async -> CollectionRangeTransmission? {
+        let once = ExportTransmissionRace<CollectionRangeTransmission>()
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<CollectionRangeTransmission?, Never>) in
+            once.install(continuation)
+            Task {
+                once.resume(with: await self.transmitCollectionRangeRequest(request, ownership: ownership))
+            }
+            once.setTimer(Task {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                once.resume(with: nil)
+            })
+        }
+        once.cancelTimer()
+        return result
+    }
     private func noteDroppedCollectionRange(
         _ request: CollectionRangeRequest,
         ownership: SemanticActionOwnership

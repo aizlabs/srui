@@ -56,32 +56,39 @@ public struct CollectionExportLimits: Equatable, Sendable {
     /// How long one requested window may take to arrive. A window that does not arrive stops
     /// retrieval: it and every later window are listed as missing (`not_delivered`).
     public var pageTimeout: Duration
-    /// How long one all-rows retrieval may take in total. Windows not reached by then are listed
-    /// as missing (`time_limit`).
+    /// How long one all-rows retrieval may take in total, sends included. Windows not reached by
+    /// then are listed as missing (`time_limit`).
     public var totalTimeout: Duration
+    /// How many all-rows rounds may run: after a round in which the collection's structure
+    /// changed, the indices left without a row are requested again, at most this many rounds in
+    /// all (PX-094 verification F1).
+    public var maxRounds: Int
 
     public init(
         maxRows: Int,
         maxBytes: Int,
         pageSize: UInt64,
         pageTimeout: Duration,
-        totalTimeout: Duration
+        totalTimeout: Duration,
+        maxRounds: Int = 3
     ) {
         self.maxRows = max(0, maxRows)
         self.maxBytes = max(0, maxBytes)
         self.pageSize = max(1, pageSize)
         self.pageTimeout = pageTimeout
         self.totalTimeout = totalTimeout
+        self.maxRounds = max(1, maxRounds)
     }
 
     /// The bounds the export command uses: 100,000 rows, 64 MiB, 512-row windows, 3 s per window,
-    /// 60 s in total.
+    /// 60 s in total, 3 rounds.
     public static let standard = CollectionExportLimits(
         maxRows: 100_000,
         maxBytes: 64 * 1024 * 1024,
         pageSize: 512,
         pageTimeout: .seconds(3),
-        totalTimeout: .seconds(60)
+        totalTimeout: .seconds(60),
+        maxRounds: 3
     )
 }
 
@@ -102,6 +109,10 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
     case tooLarge(limit: Int)
     /// The session cannot send range requests now.
     case sessionInactive
+    /// The session was replaced or resynchronized while rows were being gathered (its ID,
+    /// incarnation or inspection epoch changed, or the revision went back), so the rows could
+    /// belong to two sessions (PX-094 verification F2).
+    case sessionChanged
     /// The destination is not a writable file location.
     case invalidDestination(String)
     /// Writing the file failed; nothing was left at the destination.
@@ -123,6 +134,8 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
             return "the export would be larger than \(limit) bytes; nothing was written"
         case .sessionInactive:
             return "the session is not connected, so no rows can be requested"
+        case .sessionChanged:
+            return "the session was replaced or resynchronized during the export; nothing was written"
         case .invalidDestination(let reason):
             return "the destination cannot be written: \(reason)"
         case .writeFailed(let reason):
@@ -364,6 +377,10 @@ public struct CollectionExportMissingRange: Codable, Equatable, Sendable {
         case rowLimit = "row_limit"
         /// Not reached within `CollectionExportLimits.totalTimeout`.
         case timeLimit = "time_limit"
+        /// The collection's structure changed while rows were gathered (a row inserted, removed
+        /// or moved, or a gathered row left the client cache) and no row could be confirmed at
+        /// this index within the rounds and time allowed (PX-094 verification F1).
+        case structureChanged = "structure_changed"
     }
 
     public let start: UInt64
@@ -398,7 +415,10 @@ public struct CollectionExportCapture: Equatable, Sendable {
     public let collection: ExportableCollection
     public let scope: CollectionExportScope
     public let rowLimit: Int
-    /// Rows in index order.
+    /// The session the capture was pinned to when it started (PX-094 verification F2), if it is a
+    /// well-formed ID. The file's source and identity scope name this session and no other.
+    public let sessionID: String?
+    /// Rows in index order, each at its item's index in the last replica snapshot read.
     public let rows: [CollectionExportRow]
     /// The model's row count at the last snapshot read.
     public let itemCount: UInt64
@@ -406,42 +426,62 @@ public struct CollectionExportCapture: Equatable, Sendable {
     public let lastRevision: UInt64
     /// Index ranges in `0..<itemCount` this capture does not hold.
     public let missing: [CollectionExportMissingRange]
-    /// Rows whose item had already been gathered at another index (the collection moved rows
-    /// between two windows); the first one is kept.
-    public let duplicateRowsDropped: Int
+    /// How many times a reconciliation found the collection's structure changed between windows:
+    /// a row inserted, removed or moved, the row count changed, or a gathered row left the client
+    /// cache (PX-094 verification F1).
+    public let structuralChanges: Int
 
-    /// Whether every row of the collection is held.
-    public var isComplete: Bool { missing.isEmpty && duplicateRowsDropped == 0 }
+    /// Whether every row of the collection is held. Every held row was re-placed by its item's
+    /// index in the last snapshot, so a complete capture is exactly that snapshot's rows.
+    public var isComplete: Bool { missing.isEmpty }
 }
 
 /// Gathers one collection's rows from successive replica snapshots (§6.3, §8).
 ///
-/// Rows are copied as each window is read, so a row the cache later evicts stays in the export.
+/// Rows are kept by item identity (`item_id`), never by index alone. Each window's rows are copied
+/// as they arrive; `reconcile()` then re-places every kept row at its item's index in the latest
+/// snapshot, the replica's own placement after every insert, delete and move it applied. A row
+/// whose item the replica no longer holds (deleted, or evicted from the cache, so unconfirmable)
+/// or that now sits at or past the row bound is dropped. So the rows a capture returns are one
+/// consistent set, the latest snapshot's, and an index they do not cover is listed as missing;
+/// an all-rows retrieval requests those again in a later round (`startNextRound`), within
+/// `CollectionExportLimits.maxRounds` and the overall deadline (PX-094 verification F1).
+///
 /// Every read checks that the collection still binds the same model and declares the same
-/// columns; otherwise the cells would no longer line up with the columns the user chose.
+/// columns, and that revisions only advance: a lower revision means the replica was replaced, and
+/// the capture is refused (`sessionChanged`, verification F2).
 public struct CollectionExportGatherer: Sendable {
     public let collection: ExportableCollection
     public let scope: CollectionExportScope
     public let limits: CollectionExportLimits
-    private var rowsByIndex: [UInt64: CollectionExportRow] = [:]
-    private var seenItems: Set<ItemId> = []
-    private var duplicates = 0
+    public let sessionID: String?
+    private var rowsByItem: [ItemId: CollectionExportRow] = [:]
+    private var itemAtIndex: [UInt64: ItemId] = [:]
     private var givenUp: [(range: Range<UInt64>, reason: CollectionExportMissingRange.Reason)] = []
-    /// The next index an all-rows retrieval considers.
+    /// The next index an all-rows retrieval considers in this round.
     private var cursor: UInt64 = 0
+    /// The latest snapshot read; `reconcile` and `finish` place rows by it.
+    private var latest: SemanticStore
+    /// The item count at the last reconciliation.
+    private var reconciledItemCount: UInt64
+    /// Whether a read found a gathered item at another index since the last reconciliation.
+    private var movedSinceReconcile = false
     public private(set) var itemCount: UInt64
     public private(set) var firstRevision: UInt64
     public private(set) var lastRevision: UInt64
+    public private(set) var structuralChanges = 0
 
     /// Starts from `store` at `revision`, refusing a node that is not a collection and, when
     /// `expectedColumns` is given, a collection whose declared columns differ from them.
+    /// `sessionID` is the session the caller pinned; it is kept only when well formed.
     public init(
         store: SemanticStore,
         revision: UInt64,
         nodeID: NodeId,
         scope: CollectionExportScope,
         limits: CollectionExportLimits,
-        expectedColumns: [CollectionExportColumn]?
+        expectedColumns: [CollectionExportColumn]?,
+        sessionID: String? = nil
     ) throws {
         let collection = try ExportableCollection.describe(nodeID, in: store)
         if let expectedColumns, expectedColumns != collection.columns {
@@ -450,9 +490,12 @@ public struct CollectionExportGatherer: Sendable {
         self.collection = collection
         self.scope = scope
         self.limits = limits
+        self.sessionID = sessionID.flatMap(CollectionExportSource.wellFormedSessionID)
         self.itemCount = collection.itemCount
+        self.reconciledItemCount = collection.itemCount
         self.firstRevision = revision
         self.lastRevision = revision
+        self.latest = store
         try absorb(store: store, revision: revision, window: nil)
     }
 
@@ -462,12 +505,18 @@ public struct CollectionExportGatherer: Sendable {
     }
 
     /// How many rows are gathered.
-    public var gatheredCount: Int { rowsByIndex.count }
+    public var gatheredCount: Int { rowsByItem.count }
+
+    /// Whether some index below the row bound holds no gathered row. Exact after `reconcile`.
+    public var hasMissingRows: Bool { UInt64(itemAtIndex.count) < rowBound }
 
     /// Copies the rows `store` holds in `window` (every cached row when `nil`) that are inside
-    /// `rowBound` and not yet gathered.
+    /// `rowBound`, keyed by their item. Refuses a lower revision than one already read.
     public mutating func absorb(store: SemanticStore, revision: UInt64, window: Range<UInt64>?) throws {
         let nodeID = collection.nodeID
+        guard revision >= lastRevision else {
+            throw CollectionExportError.sessionChanged
+        }
         guard let node = store.getNode(nodeID), node.nodeType == collection.nodeType,
               node.modelRef == collection.modelID,
               let model = store.getModel(collection.modelID) else {
@@ -477,7 +526,8 @@ public struct CollectionExportGatherer: Sendable {
             throw CollectionExportError.columnsChanged(nodeID)
         }
         itemCount = model.itemCount
-        lastRevision = max(lastRevision, revision)
+        lastRevision = revision
+        latest = store
         let bound = rowBound
         if let window {
             let lower = min(window.lowerBound, bound)
@@ -497,56 +547,60 @@ public struct CollectionExportGatherer: Sendable {
     }
 
     private mutating func take(index: UInt64, item: ModelItem) {
-        guard rowsByIndex[index] == nil else { return }
-        guard seenItems.insert(item.itemID).inserted else {
-            duplicates += 1
-            return
+        if let held = rowsByItem[item.itemID], held.index != index {
+            // The item moved between two reads: a structural change, counted at the next
+            // reconciliation.
+            movedSinceReconcile = true
+            if itemAtIndex[held.index] == item.itemID {
+                itemAtIndex[held.index] = nil
+            }
         }
-        rowsByIndex[index] = CollectionExportRow(
+        rowsByItem[item.itemID] = CollectionExportRow(
             index: index,
             itemID: item.itemID,
             value: item.value,
             depth: collection.nodeType == .tree ? item.getProperty(.treeDepth)?.asUnsignedInt : nil
         )
+        itemAtIndex[index] = item.itemID
     }
 
-    /// Whether every index of `window` inside `rowBound` is gathered.
+    /// Whether every index of `window` inside `rowBound` holds a gathered row.
     public func holds(_ window: Range<UInt64>) -> Bool {
         let upper = min(window.upperBound, rowBound)
         var index = window.lowerBound
         while index < upper {
-            if rowsByIndex[index] == nil { return false }
+            if itemAtIndex[index] == nil { return false }
             index += 1
         }
         return true
     }
 
-    /// The next window an all-rows retrieval requests: from the first index at or after the
-    /// cursor that is not gathered, up to `pageSize` rows, stopping before the next gathered row
-    /// or `rowBound`. `nil` when nothing is left to request. Advances the cursor past it, so each
-    /// window is requested at most once.
+    /// The next window an all-rows retrieval requests in this round: from the first index at or
+    /// after the cursor that holds no row, up to `pageSize` rows, stopping before the next held
+    /// row or `rowBound`. `nil` when nothing is left. Advances the cursor past it, so each window
+    /// is requested at most once per round.
     public mutating func nextMissingWindow() -> Range<UInt64>? {
         let bound = rowBound
-        while cursor < bound, rowsByIndex[cursor] != nil {
+        while cursor < bound, itemAtIndex[cursor] != nil {
             cursor += 1
         }
         guard cursor < bound else { return nil }
         let start = cursor
         let limit = min(bound, start &+ limits.pageSize)
         var end = start + 1
-        while end < limit, rowsByIndex[end] == nil {
+        while end < limit, itemAtIndex[end] == nil {
             end += 1
         }
         cursor = end
         return start..<end
     }
 
-    /// Records that `window`'s missing rows will not be gathered, and why.
+    /// Records that `window`'s missing rows will not be gathered this round, and why.
     public mutating func giveUp(on window: Range<UInt64>, reason: CollectionExportMissingRange.Reason) {
         givenUp.append((window, reason))
     }
 
-    /// Records that nothing from the cursor to `rowBound` will be gathered, and why.
+    /// Records that nothing from the cursor to `rowBound` will be gathered this round, and why.
     public mutating func giveUpRemaining(reason: CollectionExportMissingRange.Reason) {
         let bound = rowBound
         if cursor < bound {
@@ -555,9 +609,54 @@ public struct CollectionExportGatherer: Sendable {
         }
     }
 
-    /// The capture: gathered rows in index order and every index range of `0..<itemCount` they
-    /// do not cover, each with its reason.
+    /// Re-places every gathered row at its item's index in the latest snapshot and drops a row
+    /// whose item that snapshot does not hold or that sits at or past `rowBound`. Returns, and
+    /// counts in `structuralChanges`, whether any row moved or was dropped or the item count
+    /// changed since the last reconciliation.
+    @discardableResult
+    public mutating func reconcile() -> Bool {
+        // lc-debt: one pass over every gathered row (at most `maxRows`) per round, at most
+        // `maxRounds` times; a model-level structure generation would make the check O(1).
+        let model = latest.getModel(collection.modelID)
+        let bound = rowBound
+        var changed = itemCount != reconciledItemCount || movedSinceReconcile
+        movedSinceReconcile = false
+        var kept: [ItemId: CollectionExportRow] = [:]
+        var placed: [UInt64: ItemId] = [:]
+        kept.reserveCapacity(rowsByItem.count)
+        for (id, row) in rowsByItem {
+            guard let index = model?.indexOf(id), index < bound, placed[index] == nil else {
+                changed = true
+                continue
+            }
+            if index != row.index { changed = true }
+            kept[id] = CollectionExportRow(index: index, itemID: id, value: row.value, depth: row.depth)
+            placed[index] = id
+        }
+        if changed { structuralChanges += 1 }
+        rowsByItem = kept
+        itemAtIndex = placed
+        reconciledItemCount = itemCount
+        return changed
+    }
+
+    /// Starts another all-rows round over the indices still missing; the previous round's give-ups
+    /// no longer apply.
+    public mutating func startNextRound() {
+        cursor = 0
+        givenUp.removeAll()
+    }
+
+    /// The capture, reconciled with the latest snapshot: rows in index order and every index range
+    /// of `0..<itemCount` they do not cover, each with its reason. An index with no give-up reason
+    /// is `structure_changed` once the structure has changed during the capture.
     public func finish() -> CollectionExportCapture {
+        var settled = self
+        settled.reconcile()
+        return settled.capture()
+    }
+
+    private func capture() -> CollectionExportCapture {
         let bound = rowBound
         var missing: [CollectionExportMissingRange] = []
         func note(_ index: UInt64, _ reason: CollectionExportMissingRange.Reason) {
@@ -569,12 +668,14 @@ public struct CollectionExportGatherer: Sendable {
                 missing.append(CollectionExportMissingRange(start: index, count: 1, reason: reason))
             }
         }
-        let fallback: CollectionExportMissingRange.Reason = scope == .loadedRows ? .notLoaded : .notDelivered
+        let fallback: CollectionExportMissingRange.Reason = structuralChanges > 0
+            ? .structureChanged
+            : (scope == .loadedRows ? .notLoaded : .notDelivered)
         // lc-debt: one pass over every index below the row bound (at most `maxRows`, 100,000); a
         // sorted interval set would make it proportional to the gaps instead.
         var index: UInt64 = 0
         while index < bound {
-            if rowsByIndex[index] == nil {
+            if itemAtIndex[index] == nil {
                 let reason = givenUp.last(where: { $0.range.contains(index) })?.reason ?? fallback
                 note(index, reason)
             }
@@ -583,17 +684,18 @@ public struct CollectionExportGatherer: Sendable {
         if itemCount > bound {
             missing.append(CollectionExportMissingRange(start: bound, count: itemCount - bound, reason: .rowLimit))
         }
-        let rows = rowsByIndex.keys.sorted().compactMap { rowsByIndex[$0] }
+        let rows = itemAtIndex.keys.sorted().compactMap { rowsByItem[itemAtIndex[$0]!] }
         return CollectionExportCapture(
             collection: collection,
             scope: scope,
             rowLimit: limits.maxRows,
+            sessionID: sessionID,
             rows: rows,
             itemCount: itemCount,
             firstRevision: firstRevision,
             lastRevision: lastRevision,
             missing: missing,
-            duplicateRowsDropped: duplicates
+            structuralChanges: structuralChanges
         )
     }
 }

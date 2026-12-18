@@ -27,6 +27,8 @@ actor RangeAnsweringTransport: Transport {
     private(set) var requests: [SRUIClientModelRangeRequest] = []
     private(set) var uiFrames = 0
     private var answer: (@Sendable (SRUIClientModelRangeRequest) async -> Void)?
+    private var holdingUI = false
+    private var heldUI: [CheckedContinuation<Void, Never>] = []
 
     init(inner: PipeTransport) {
         self.inner = inner
@@ -37,7 +39,22 @@ actor RangeAnsweringTransport: Transport {
         self.answer = answer
     }
 
+    /// Every later `.ui` send blocks until `releaseUI()`, as a stalled transport would.
+    func holdUISends() {
+        holdingUI = true
+    }
+
+    func releaseUI() {
+        holdingUI = false
+        let held = heldUI
+        heldUI.removeAll()
+        for continuation in held { continuation.resume() }
+    }
+
     func send(data: Data, logicalClass: LogicalChannelClass) async throws {
+        if logicalClass == .ui, holdingUI {
+            await withCheckedContinuation { heldUI.append($0) }
+        }
         if logicalClass == .ui {
             uiFrames += 1
             if let message = try? SRUIFraming.decodeFramed(SRUIMessage.self, from: data),
@@ -56,6 +73,7 @@ actor RangeAnsweringTransport: Transport {
     }
 
     func close() async {
+        releaseUI()
         await inner.close()
     }
 }
@@ -99,8 +117,48 @@ struct CollectionExportSessionTests {
     static let modelID = ModelId(99)
     static let itemCount: UInt64 = 1_000
 
+    /// Set once, read many times, from the range-answering task.
+    final class DeletionFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var set = false
+
+        /// Sets the flag; `true` only for the call that set it.
+        func markOnce() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if set { return false }
+            set = true
+            return true
+        }
+
+        var isSet: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return set
+        }
+    }
+
     /// A session with one 1,000-row table (`Name`, public) whose replica holds no row.
     final class Fixture: @unchecked Sendable {
+        /// The surface, the 1,000-row model and the table, as the mount and a replacement send them.
+        static let mountOperations: [StoreOperation] = [
+            .createModel(id: CollectionExportSessionTests.modelID, modelType: .table,
+                         itemCount: CollectionExportSessionTests.itemCount),
+            .createNode(id: NodeId(1), nodeType: .surface),
+            .createNode(
+                id: CollectionExportSessionTests.tableID,
+                nodeType: .table,
+                parentID: NodeId(1),
+                properties: [
+                    Property(property: .label, value: .string("Rows")),
+                    Property(property: .modelRef, value: .unsignedInt(CollectionExportSessionTests.modelID.value)),
+                    Property(property: .columns, value: .list([.string("Name")])),
+                    Property(property: .columnSensitivities,
+                             value: .list([.enumToken(StandardColumnSensitivity.public.enumToken)])),
+                ]
+            ),
+        ]
+
         let server: PipeTransport
         let transport: RangeAnsweringTransport
         let applier = TransactionApplier()
@@ -124,23 +182,7 @@ struct CollectionExportSessionTests {
             let mount = Transaction(
                 baseRevision: .initial,
                 newRevision: Revision(1),
-                operations: [
-                    .createModel(id: CollectionExportSessionTests.modelID, modelType: .table,
-                                 itemCount: CollectionExportSessionTests.itemCount),
-                    .createNode(id: NodeId(1), nodeType: .surface),
-                    .createNode(
-                        id: CollectionExportSessionTests.tableID,
-                        nodeType: .table,
-                        parentID: NodeId(1),
-                        properties: [
-                            Property(property: .label, value: .string("Rows")),
-                            Property(property: .modelRef, value: .unsignedInt(CollectionExportSessionTests.modelID.value)),
-                            Property(property: .columns, value: .list([.string("Name")])),
-                            Property(property: .columnSensitivities,
-                                     value: .list([.enumToken(StandardColumnSensitivity.public.enumToken)])),
-                        ]
-                    ),
-                ]
+                operations: Self.mountOperations
             )
             var mountMessage = SRUIMessage()
             mountMessage.transaction = mount.toWire()
@@ -171,7 +213,17 @@ struct CollectionExportSessionTests {
             }
         }
 
-        private func nextRevision() -> UInt64 {
+        /// Sends one transaction at the next revision.
+        func commit(_ operations: [StoreOperation]) async {
+            let next = nextRevision()
+            var message = SRUIMessage()
+            message.transaction = Transaction(
+                baseRevision: Revision(next - 1), newRevision: Revision(next), operations: operations
+            ).toWire()
+            try? await server.send(data: try SRUIFraming.encodeFramed(message))
+        }
+
+        func nextRevision() -> UInt64 {
             lock.lock()
             defer { lock.unlock() }
             revision += 1
@@ -184,6 +236,7 @@ struct CollectionExportSessionTests {
         }
 
         func stop() async {
+            await transport.releaseUI()
             await controller.stop()
             await server.close()
         }
@@ -241,6 +294,117 @@ struct CollectionExportSessionTests {
         )
         #expect(await fixture.transport.requests.count == 1)
         #expect(timed.missing.first == CollectionExportMissingRange(start: 0, count: 600, reason: .timeLimit))
+        await fixture.stop()
+    }
+
+    /// Verification F1, end to end (the verifier's shift probe): the server deletes index 0 before
+    /// it answers the second window. The export re-places every row by its item, asks again for the
+    /// index left empty, and is complete with exactly the rows the server now holds.
+    @Test("A row deleted between windows is not exported and the shifted row is fetched again")
+    @MainActor
+    func deletionBetweenWindowsIsReconciled() async throws {
+        let fixture = try await Fixture()
+        let deleted = DeletionFlag()
+        await fixture.transport.onRangeRequest { [fixture] request in
+            if request.startIndex > 0, deleted.markOnce() {
+                await fixture.commit([.modelDelete(id: Self.modelID, index: 0, count: 1, itemIds: [])])
+            }
+            // Index i holds item i + 1 before the deletion and item i + 2 after it.
+            let offset: UInt64 = deleted.isSet ? 2 : 1
+            let total: UInt64 = deleted.isSet ? 999 : 1_000
+            let end = min(request.startIndex + request.count, total)
+            let items = (request.startIndex..<end).map { ModelItem(itemID: ItemId($0 + offset), value: .list([.string("row")])) }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        var limits = Self.answeredLimits
+        limits.maxRows = 2_000
+        let capture = try await fixture.controller.captureCollectionForExport(
+            try fixture.selection(scope: .allRows), limits: limits
+        )
+        let ids = capture.rows.map(\.itemID.value)
+        let requests = await fixture.transport.requests.map { [$0.startIndex, $0.count] }
+        #expect(capture.isComplete && capture.itemCount == 999 && capture.missing.isEmpty, "\(capture.missing)")
+        #expect(ids == Array(2...1_000), "deleted item 1 excluded, item 257 included")
+        #expect(capture.rows.map(\.index) == Array(0..<999))
+        #expect(capture.structuralChanges >= 1)
+        #expect(requests.last == [255, 1], "\(requests)")
+        await fixture.stop()
+    }
+
+    /// Verification F2 over the wire: a replacement resync during the export, with the same node and
+    /// model IDs and other items, refuses the export; the command writes nothing.
+    @Test("A replacement resync during an export refuses it and writes nothing")
+    @MainActor
+    func replacementDuringExportWritesNothing() async throws {
+        let fixture = try await Fixture()
+        let replaced = DeletionFlag()
+        await fixture.transport.onRangeRequest { [fixture] request in
+            // On the last window (512+88 of 600), so the pin on each snapshot read, not the check
+            // before the next send, is what must notice the replacement.
+            if request.startIndex >= 512, replaced.markOnce() {
+                var resync = SRUIServerResyncRequired()
+                resync.sessionID = "export-replacement"
+                // A revision above the old session's, so only the session pin can tell them apart.
+                resync.snapshotRevision = 50
+                resync.reason = "replacement during export"
+                resync.continuity = .replaced
+                resync.lastProcessedEventSeq = 0
+                resync.requiredProfiles = ["org.srui.standard-widgets/1"]
+                var resyncMessage = SRUIMessage()
+                resyncMessage.serverResyncRequired = resync
+                try? await fixture.server.send(data: try SRUIFraming.encodeFramed(resyncMessage))
+                var snapshot = SRUIMessage()
+                snapshot.transaction = Transaction(
+                    baseRevision: .initial, newRevision: Revision(50),
+                    operations: Fixture.mountOperations + [.modelResetRange(
+                        id: Self.modelID, startIndex: 0,
+                        // The same item IDs at the same indices, as a restarted deterministic app
+                        // (srtop) would publish: nothing structural tells the two sessions apart.
+                        items: (0..<1_000).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("other")])) },
+                        totalCount: nil
+                    )]
+                ).toWire()
+                try? await fixture.server.send(data: try SRUIFraming.encodeFramed(snapshot))
+                return
+            }
+            let end = request.startIndex + request.count
+            let items = (request.startIndex..<end).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("row")])) }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let selection = try fixture.selection(scope: .allRows)
+        let interaction = ScriptedExportInteraction(destination: folder.appendingPathComponent("rows.json")) { _ in selection }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(outcome == .failed(CollectionExportError.sessionChanged.description), "\(outcome)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "replacement adopted") {
+            fixture.controller.sessionId == "export-replacement"
+        }
+        // A capture started after the replacement is pinned to the new session.
+        let after = try await fixture.controller.captureCollectionForExport(
+            try fixture.selection(scope: .loadedRows), limits: Self.answeredLimits
+        )
+        #expect(after.sessionID == "export-replacement" && after.rows.first?.value == .list([.string("other")]))
+        await fixture.stop()
+    }
+
+    /// Verification minor note: a send that never completes is bounded by the window's bound.
+    @Test("A range request whose send stalls is bounded by the window bound", .timeLimit(.minutes(1)))
+    @MainActor
+    func stalledSendIsBounded() async throws {
+        let fixture = try await Fixture()
+        await fixture.transport.holdUISends()
+        let clock = ContinuousClock()
+        let started = clock.now
+        let capture = try await fixture.controller.captureCollectionForExport(
+            try fixture.selection(scope: .allRows), limits: Self.limits
+        )
+        let elapsed = clock.now - started
+        #expect(elapsed >= .milliseconds(500) && elapsed < .seconds(5), "\(elapsed)")
+        #expect(capture.missing.first == CollectionExportMissingRange(start: 0, count: 600, reason: .notDelivered))
         await fixture.stop()
     }
 

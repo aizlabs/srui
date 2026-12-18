@@ -69,7 +69,9 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
         public var itemCount: UInt64
         public var exportedRows: Int
         public var missingRanges: [CollectionExportMissingRange]
-        public var duplicateRowsDropped: Int
+        /// How often the collection's structure was found changed between windows; every row is
+        /// still placed by the last snapshot read, so `complete` stays exact.
+        public var structuralChanges: Int
 
         enum CodingKeys: String, CodingKey {
             case requested
@@ -78,7 +80,7 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
             case itemCount = "item_count"
             case exportedRows = "exported_rows"
             case missingRanges = "missing_ranges"
-            case duplicateRowsDropped = "duplicate_rows_dropped"
+            case structuralChanges = "structural_changes"
         }
     }
 
@@ -284,7 +286,9 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
             }
             return Row(index: row.index, itemID: String(row.itemID.value), depth: row.depth, cells: cells)
         }
-        let sessionID = source.sessionID
+        // The identity scope is the session the capture was pinned to, never one read afterwards
+        // (PX-094 verification F2).
+        let sessionID = capture.sessionID
         return CollectionExportDocument(
             schema: schemaName,
             schemaVersion: currentSchemaVersion,
@@ -295,7 +299,7 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
                 itemCount: capture.itemCount,
                 exportedRows: rows.count,
                 missingRanges: capture.missing,
-                duplicateRowsDropped: capture.duplicateRowsDropped
+                structuralChanges: capture.structuralChanges
             ),
             source: Source(
                 endpoint: source.endpoint,
@@ -337,7 +341,8 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
     }
 }
 
-/// Where an export came from, as the local client knows it (never a server property).
+/// Where an export came from, as the local client knows it (never a server property). The
+/// session comes from the capture, which pinned it when it started (`CollectionExportCapture`).
 public struct CollectionExportSource: Equatable, Sendable {
     /// The longest endpoint text written.
     public static let maxEndpointLength = 512
@@ -345,17 +350,16 @@ public struct CollectionExportSource: Equatable, Sendable {
     public static let maxSessionIDLength = 128
 
     public let endpoint: String?
-    public let sessionID: String?
 
     /// `endpoint` is the client's own connection (for example `user@host:22`), cut to
-    /// `maxEndpointLength` characters. `sessionID` is kept only when it is 1 to
-    /// `maxSessionIDLength` ASCII letters, digits, `-`, `_`, `.` or `:`.
-    public init(endpoint: String?, sessionID: String?) {
+    /// `maxEndpointLength` characters.
+    public init(endpoint: String?) {
         self.endpoint = endpoint.map { String($0.prefix(Self.maxEndpointLength)) }
-        self.sessionID = sessionID.flatMap(Self.wellFormedSessionID)
     }
 
-    static func wellFormedSessionID(_ id: String) -> String? {
+    /// `id` when it is 1 to `maxSessionIDLength` ASCII letters, digits, `-`, `_`, `.` or `:`,
+    /// else `nil`.
+    public static func wellFormedSessionID(_ id: String) -> String? {
         guard !id.isEmpty, id.utf8.count <= maxSessionIDLength else { return nil }
         let allowed = id.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || "-_.:".unicodeScalars.contains(scalar))
@@ -473,7 +477,7 @@ public enum CollectionExportEncoding {
             "#complete", scope.complete ? "true" : "false",
             "item_count", String(scope.itemCount),
             "exported_rows", String(scope.exportedRows),
-            "duplicate_rows_dropped", String(scope.duplicateRowsDropped),
+            "structural_changes", String(scope.structuralChanges),
         ])
         try record(["#missing_ranges"] + scope.missingRanges.map { "\($0.start)+\($0.count) \($0.reason.rawValue)" })
         try record(["#source_endpoint", source.endpoint ?? "unknown"])

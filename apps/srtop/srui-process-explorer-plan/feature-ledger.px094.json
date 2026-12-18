@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-094",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Local, user-initiated export of one explicitly selected collection (List, Table or Tree; never Text) as labelled CSV or structured JSON through a user-chosen Save destination (§6.3, §8, §22.9, §26, §27): undeclared columns excluded and sensitive ones redacted unless ticked for that export, from PX-094-G01's `column_units` and `column_sensitivities` only; bounded normal range retrieval for all rows; formula-neutralized CSV; a JSON round trip of units and identity scope; srtop declares both lists from its catalogue and restates them with every column change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX094-001",
+      "feature": "Generic export core (new AppKit-free `Export` target): only List, Table and Tree with a model are exportable and Text is refused; each column's unit and sensitivity come from `columnMetadata(of:)` only; a public column is included, a sensitive one redacted (heading kept, cells withheld) unless ticked for this export, an undeclared one (including every column of a collection without `column_sensitivities`, and a List's one column) excluded unless ticked and then recorded as included undeclared; the selection carries the columns the user saw and the export is refused (`columnsChanged`) when the declared columns differ at capture; a document labelled with schema `org.srui.collection-export` version 1, scope and row limit, completeness, item count, exported rows, missing index ranges with their reason (not_loaded, not_delivered, row_limit, time_limit), source (the client's endpoint, a well-formed session ID, node, type, label, model), capture time (UTC) and first and last revision, identity scope, each column's unit, sensitivity and disposition, and the redacted, included and excluded column lists",
+      "scope": "PX-094/client-macos/Export CollectionExport.swift, CollectionExportDocument.swift; client-macos/Package.swift; .github/workflows/ci.yml (toolkit-free grep); client-macos/Tests/ExportTests",
+      "source_refs": ["D1"],
+      "owner": "PX-094",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-094.md"]
+    },
+    {
+      "feature_id": "SRUI-PX094-002",
+      "feature": "Encodings and hostile input: CSV quotes every field (RFC 4180, CRLF) and prefixes with `'` any field whose first character after spaces, format and control characters is `=`, `+`, `-`, `@` or a full-width form, or that starts with a tab, CR or LF, keeping a plain decimal number as it is; JSON is written by JSONEncoder and reads back (`decodeJSON`) equal, with its units, sensitivities, identity scope and decimal-string item IDs, refusing another schema version or column lists that disagree with the columns; the suggested file name keeps only ASCII letters, digits and `_` from a label (never a separator, `..`, a leading dot, a colon or a control character); the writer accepts only a file URL in an existing folder that is not a folder itself, writes a new 0600 file exclusively in that folder and renames it over the destination, so a link there is replaced and never followed, and leaves nothing on failure; no client environment or argument reaches a file",
+      "scope": "PX-094/client-macos/Export CollectionExportDocument.swift, CollectionExportFile.swift; client-macos/Tests/ExportTests",
+      "source_refs": ["D1"],
+      "owner": "PX-094",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-094.md"]
+    },
+    {
+      "feature_id": "SRUI-PX094-003",
+      "feature": "Bounds and retrieval: at most 100,000 rows (rows past it are listed missing as row_limit and never requested) and 64 MiB per file (a larger file is refused and nothing is written, JSON refused before encoding when its cell text alone passes the bound); an all-rows export requests each missing window below the row bound with the normal `ClientModelRangeRequest` on the `.ui` lane through the one send path the adapters use, one 512-row window at a time, waits at most 3 s per window and 60 s in all, stops at the first window that does not arrive and lists the rest as missing; rows are copied from successive immutable snapshots as they arrive, a row seen again at another index is kept once and counted, and the capture states its first and last revision; a loaded-rows export sends nothing; each bound is tested at and past its value",
+      "scope": "PX-094/client-macos/Session/SessionController.swift (`exportableCollections`, `captureCollectionForExport`, `transmitCollectionRangeRequest`); client-macos/Export CollectionExport.swift (`CollectionExportGatherer`, `CollectionExportLimits`); client-macos/Tests/SRUITests/CollectionExportSessionTests.swift",
+      "source_refs": ["D1"],
+      "owner": "PX-094",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-094.md"]
+    },
+    {
+      "feature_id": "SRUI-PX094-004",
+      "feature": "The local command: File > Export Collection... (no key equivalent, sent to the first responder chain and answered by both application delegates) asks for the collection, scope, format and ticks in an options form whose sensitive and undeclared columns start unticked, then for a destination in an NSSavePanel; cancelling either step requests nothing and writes nothing; only then are rows gathered, labelled, encoded and written; ConnectionManager runs one export at a time for the session whose window is key and names the saved endpoint as source; the T35 path drives the same command in process through `CollectionExportInteraction` (no listener or IPC); nothing the server sends can start it or name a path",
+      "scope": "PX-094/client-macos/ConnectionManager CollectionExportCommand.swift, ApplicationMenu.swift, ConnectionManager.swift; client-macos/RendererDemoApp/main.swift; client-macos/Tests/SRUITests ApplicationMenuTests.swift, CollectionExportSessionTests.swift",
+      "source_refs": ["D1", "D2"],
+      "owner": "PX-094",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-094.md"]
+    },
+    {
+      "feature_id": "SRUI-PX094-005",
+      "feature": "srtop declares both lists server-side from its catalogue: the process table and tree get each chosen column's catalogued unit (PID and Name none, Resident bytes, CPU percent) and sensitivity (process content sensitive, host and process metadata public), then the tag and parent columns as none and public; the disk and network tables declare sensitivities only (their operation and packet rates have no exact unit token); an uncatalogued definition is declared sensitive, never public; the alert, rule, history and comparison tables declare nothing; a reorder, hide, show or restore (refresh.rs `Effect::Columns` and `Effect::TreeColumns`, PX-068) sets `columns`, `column_units` and `column_sensitivities` in one BATCH_PROPERTY_SET, so each column keeps its unit and sensitivity with its heading, and a headings-only change is refused with `column_metadata_not_restated`; end to end over real SSH the unchanged generic client exports the process table with those labels, excludes every alerts column by default, and after a native chooser reorder each unit follows its heading",
+      "scope": "PX-094/apps/srtop/src catalogue.rs, refresh.rs, lib.rs, devtable.rs, disks.rs, network.rs; apps/srtop/tests/export_columns_test.rs; client-macos/Tests/SRUITests/ProcessExplorerExportTests.swift; apps/srtop/README.md",
+      "source_refs": ["D1", "D2"],
+      "owner": "PX-094",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-094.md"]
+    }
+  ]
+}

@@ -122,7 +122,8 @@ struct RendererDemoApp {
 }
 
 @MainActor
-private final class ConnectionManagerApplicationDelegate: NSObject, NSApplicationDelegate {
+private final class ConnectionManagerApplicationDelegate: NSObject, NSApplicationDelegate,
+    CollectionExportMenuAction, NSMenuItemValidation {
     static var retained: ConnectionManagerApplicationDelegate?
 
     private let manager: ConnectionManager
@@ -175,6 +176,23 @@ private final class ConnectionManagerApplicationDelegate: NSObject, NSApplicatio
         true
     }
 
+    /// File > Export Collection… (PX-094): the local export command for the session whose window
+    /// is key.
+    @objc func exportCollection(_ sender: Any?) {
+        let window = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow
+        Task { @MainActor in
+            let outcome = await manager.exportCollection(
+                from: window,
+                interaction: AppKitCollectionExportInteraction()
+            )
+            CollectionExportCommand.present(outcome)
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action == #selector(exportCollection(_:)) ? !manager.isExporting : true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isStopping else { return .terminateNow }
         isStopping = true
@@ -192,12 +210,14 @@ private final class ConnectionManagerApplicationDelegate: NSObject, NSApplicatio
 }
 
 @MainActor
-private final class LiveApplicationDelegate: NSObject, NSApplicationDelegate {
+private final class LiveApplicationDelegate: NSObject, NSApplicationDelegate, CollectionExportMenuAction,
+    NSMenuItemValidation {
     static var retained: LiveApplicationDelegate?
 
     private let controller: SessionController
     private let renderer: AppKitRenderer
     private var isStopping = false
+    private var isExporting = false
 
     init(controller: SessionController, renderer: AppKitRenderer) {
         self.controller = controller
@@ -228,5 +248,24 @@ private final class LiveApplicationDelegate: NSObject, NSApplicationDelegate {
             NSApplication.shared.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// File > Export Collection… (PX-094): the local export command for this session.
+    @objc func exportCollection(_ sender: Any?) {
+        guard !isExporting else { return }
+        isExporting = true
+        Task { @MainActor in
+            let outcome = await CollectionExportCommand.run(
+                controller: controller,
+                endpoint: nil,
+                interaction: AppKitCollectionExportInteraction()
+            )
+            isExporting = false
+            CollectionExportCommand.present(outcome)
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action == #selector(exportCollection(_:)) ? !isExporting : true
     }
 }

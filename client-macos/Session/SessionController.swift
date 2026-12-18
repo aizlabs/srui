@@ -28,6 +28,9 @@
 //   are dispatched to `MainActor`.
 // - §8 / §22.7 Sparse collections: `ClientModelRangeRequest` is sent on the `.ui` lane and is
 //   not an Event. A copy arriving from the server is a protocol violation.
+// - §6.3 / §8 / §26 Local collection export (PX-094): `captureCollectionForExport` gathers a
+//   collection's rows for a local, user-initiated command, fetching missing windows only through
+//   the same bounded `ClientModelRangeRequest` send; nothing the server sends starts one.
 // - §4 inv. 13: unrecoverable divergence fails explicitly instead of degrading silently.
 // - §26 Client attack-surface controls: inbound transactions are metered by a token bucket on
 //   their own ordered lane, so a hostile update rate propagates backpressure through the
@@ -56,6 +59,7 @@ import Collections
 import Text
 import Terminal
 import Metrics
+import Export
 
 /// Reason a session stopped tracking the authoritative semantic stream (§4 inv. 13, §18).
 public enum SessionFailure: Error, Sendable, CustomStringConvertible {
@@ -1873,11 +1877,36 @@ public final class SessionController: @unchecked Sendable {
         defer { collectionRangeDispatchDidFinishForTesting?() }
         let request = ownedRequest.request
         let ownership = ownedRequest.ownership
+        switch await transmitCollectionRangeRequest(request, ownership: ownership) {
+        case .sent, .leaseUnavailable:
+            return
+        case .notAllowed:
+            await noteDroppedCollectionRange(request, ownership: ownership)
+        case .sendFailed(let error):
+            await noteDroppedCollectionRange(request, ownership: ownership)
+            SessionDiagnostics.error("Collection range request send failed: \(error)")
+        }
+    }
+
+    private enum CollectionRangeTransmission {
+        case sent
+        case leaseUnavailable
+        case notAllowed
+        case sendFailed(any Error)
+    }
+
+    /// Sends one `ClientModelRangeRequest` on the `.ui` lane for `ownership`'s session, if that
+    /// session is still the active one and may use the data plane (§8, §22.7). The one send path of
+    /// both the adapters' viewport requests and an export's window requests (PX-094).
+    private func transmitCollectionRangeRequest(
+        _ request: CollectionRangeRequest,
+        ownership: SemanticActionOwnership
+    ) async -> CollectionRangeTransmission {
         guard let lease = await acquireSharedMutationLease(
             binding: ownership.binding,
             sessionIncarnation: ownership.sessionIncarnation
         ) else {
-            return
+            return .leaseUnavailable
         }
         defer { continuityContext.releaseMutation(lease) }
 
@@ -1889,8 +1918,7 @@ public final class SessionController: @unchecked Sendable {
                 && outboxSessionIncarnation == ownership.sessionIncarnation
         }
         guard allowed else {
-            await noteDroppedCollectionRange(request, ownership: ownership)
-            return
+            return .notAllowed
         }
 
         var envelope = SRUIClientModelRangeRequest()
@@ -1907,10 +1935,88 @@ public final class SessionController: @unchecked Sendable {
                 data: try SRUIFraming.encodeFramed(message),
                 logicalClass: .ui
             )
+            return .sent
         } catch {
-            await noteDroppedCollectionRange(request, ownership: ownership)
-            SessionDiagnostics.error("Collection range request send failed: \(error)")
+            return .sendFailed(error)
         }
+    }
+
+    // MARK: - Local collection export (PX-094)
+
+    /// The collections (`List`, `Table`, `Tree` with a model) of the current replica, in tree
+    /// order, for a local export command to offer. `Text` and other nodes are never offered.
+    public func exportableCollections() -> [ExportableCollection] {
+        ExportableCollection.all(in: applier.currentSnapshot.store)
+    }
+
+    /// Gathers the rows of `selection`'s collection for a local, user-initiated export (PX-094;
+    /// §6.3, §8, §26). Only a local command calls this; nothing the server sends can.
+    ///
+    /// Every row the replica already holds is copied from successive immutable snapshots. For
+    /// `.allRows`, each window the cache lacks below `limits.maxRows` is requested, one at a time,
+    /// with the same `ClientModelRangeRequest` the adapters send, and copied when it arrives. A
+    /// window that does not arrive within `limits.pageTimeout` stops retrieval, and so does
+    /// `limits.totalTimeout`; what is left is listed as missing, never filled in. Refuses a
+    /// collection whose declared columns differ from `selection.columnsSeen`, before or during
+    /// retrieval.
+    public func captureCollectionForExport(
+        _ selection: CollectionExportSelection,
+        limits: CollectionExportLimits = .standard
+    ) async throws -> CollectionExportCapture {
+        let first = applier.currentSnapshot
+        var gatherer = try CollectionExportGatherer(
+            store: first.store,
+            revision: first.revision.value,
+            nodeID: selection.nodeID,
+            scope: selection.scope,
+            limits: limits,
+            expectedColumns: selection.columnsSeen
+        )
+        guard selection.scope == .allRows else {
+            return gatherer.finish()
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: limits.totalTimeout)
+        while let window = gatherer.nextMissingWindow() {
+            guard clock.now < deadline else {
+                gatherer.giveUp(on: window, reason: .timeLimit)
+                gatherer.giveUpRemaining(reason: .timeLimit)
+                break
+            }
+            guard let ownership = currentSharedOwnership() else {
+                throw CollectionExportError.sessionInactive
+            }
+            let request = CollectionRangeRequest(
+                nodeID: gatherer.collection.nodeID,
+                modelID: gatherer.collection.modelID,
+                startIndex: window.lowerBound,
+                count: UInt64(window.count)
+            )
+            guard case .sent = await transmitCollectionRangeRequest(request, ownership: ownership) else {
+                throw CollectionExportError.sessionInactive
+            }
+            let windowDeadline = min(deadline, clock.now.advanced(by: limits.pageTimeout))
+            var arrived = false
+            while true {
+                let snapshot = applier.currentSnapshot
+                try gatherer.absorb(store: snapshot.store, revision: snapshot.revision.value, window: window)
+                if gatherer.holds(window) {
+                    arrived = true
+                    break
+                }
+                guard clock.now < windowDeadline else { break }
+                // lc-debt: polls the replica every 20 ms while a window is outstanding; an
+                // applier commit notification would wake on arrival instead.
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            if !arrived {
+                let reason: CollectionExportMissingRange.Reason = clock.now < deadline ? .notDelivered : .timeLimit
+                gatherer.giveUp(on: window, reason: reason)
+                gatherer.giveUpRemaining(reason: reason)
+                break
+            }
+        }
+        return gatherer.finish()
     }
 
     private func noteDroppedCollectionRange(

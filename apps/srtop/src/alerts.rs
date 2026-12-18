@@ -54,7 +54,8 @@
 //!   per record. Nothing is persisted; a restarted srtop starts empty.
 //! * **Pressure.** Pressure-stall indicators are PX-057's and srtop does not
 //!   collect them yet, so `metric=pressure` is refused with that reason
-//!   rather than evaluated on figures that do not exist.
+//!   rather than evaluated on figures that do not exist; pressure rules are
+//!   the continuation PX-093-G01, after PX-057.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -145,7 +146,7 @@ impl std::fmt::Display for RuleError {
             Self::MissingThreshold => "a rule needs above=THRESHOLD",
             Self::Scope => "scope is host or process",
             Self::Metric => "metric is cpu or memory",
-            Self::Pressure => "pressure rules need pressure-stall indicators, which srtop does not collect yet (PX-057)",
+            Self::Pressure => "pressure rules need pressure-stall indicators, which srtop does not collect yet (PX-057; pressure rules are PX-093-G01)",
             Self::Threshold => "above is a CPU percentage with at most one decimal (above 0, at most 100 for the host, 102400 for a process) or a memory size in B, KiB, MiB, GiB or TiB (above 0, at most 1 PiB)",
             Self::Hysteresis => "hysteresis is in the threshold's unit and below the threshold",
             Self::Duration => "for and cooldown are whole seconds (s) or minutes (min), at most one hour",
@@ -1280,6 +1281,7 @@ mod tests {
             Err(RuleError::Pressure)
         );
         assert!(RuleError::Pressure.to_string().contains("PX-057"));
+        assert!(RuleError::Pressure.to_string().contains("PX-093-G01"));
         // Nine rules are refused, eight are not.
         let one = "scope=host,metric=cpu,above=50";
         assert_eq!(parse_rules([one; 8]).unwrap().len(), 8);

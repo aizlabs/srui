@@ -5135,19 +5135,25 @@ impl ProcessView {
     fn record_alerts(&mut self, scan: Option<(&ProcessSnapshot, &Evidence<'_>)>) {
         let now = self.clock.now();
         let interval = self.sampling.interval();
+        let ids = &self.ids;
         let Some(alerts) = &mut self.alerts else {
             return;
         };
         match scan {
             None => alerts.evaluate(now, interval, crate::alerts::Scan::Failed),
-            Some((snapshot, evidence)) => alerts.evaluate(
+            // Each record under the key the projection anchored for its row
+            // (PX-093, Codex review of PR #147): a scan that briefly could not
+            // read the host, boot or PID namespace names the same instances,
+            // and one that read a different value names different ones.
+            Some((snapshot, evidence)) => alerts.evaluate_keyed(
                 now,
                 interval,
-                crate::alerts::Scan::Read {
-                    host: crate::history::host_readings(&snapshot.system),
-                    records: &snapshot.records,
-                    departure: &|key| evidence.departure(key),
-                },
+                crate::history::host_readings(&snapshot.system),
+                snapshot
+                    .records
+                    .iter()
+                    .map(|record| (ids.anchored(&record.key), record)),
+                &|key| evidence.departure(key),
             ),
         }
     }

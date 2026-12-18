@@ -493,6 +493,85 @@ fn nothing_fires_or_resolves_while_a_subject_is_unknown() {
     );
 }
 
+/// `records` as a scan whose boot identity was `boot` for every record.
+fn with_boot(mut records: Vec<ProcessRecord>, boot: Observed<BootId>) -> Vec<ProcessRecord> {
+    for record in &mut records {
+        record.key.boot = boot.clone();
+    }
+    records
+}
+
+/// Codex review of PR #147: a scan that briefly cannot read the boot ID (or
+/// host or PID namespace) names the same instances under the identity the
+/// projection anchors for the table: a firing alert stays firing with no
+/// duplicate, and a pending breach keeps its start.
+#[test]
+fn a_scan_that_cannot_read_the_boot_id_keeps_every_alert_subject() {
+    let unread = || Observed::Missing(MissingReason::Unavailable);
+    let mut h = Harness::new(
+        &[
+            "scope=process,metric=cpu,above=50",
+            "scope=process,metric=cpu,above=50,for=2s",
+        ],
+        vec![
+            worker(10),
+            worker(90),
+            with_boot(worker(90), unread()),
+            worker(90),
+        ],
+    );
+    h.refresh_at(SECOND);
+    assert_eq!(h.alerts().len(), 1);
+    h.refresh_at(2 * SECOND);
+    let rows = h.alerts();
+    assert_eq!(rows.len(), 1, "no duplicate under a degraded key: {rows:?}");
+    assert_eq!(rows[0][4], "firing since 08:00:01.000 UTC");
+    assert_eq!(
+        rows[0][3],
+        format!("instance {}", instance_tag(&key(300, "w")))
+    );
+    h.refresh_at(3 * SECOND);
+    let rows = h.alerts();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][..2], ["#2", "R2"]);
+    assert_eq!(
+        rows[0][5], "90.0% at 08:00:03.000 UTC, above 50.0% since 08:00:01.000 UTC",
+        "the pending breach kept its start"
+    );
+    assert_eq!(rows[0][3], rows[1][3], "one instance");
+    assert_eq!(rows[1][4], "firing since 08:00:01.000 UTC");
+}
+
+/// The negative of the above: a boot ID read as a different value is a
+/// different source, so its records are different instances. The alert of
+/// the instance under the old boot is not resumed by them, and the newcomer
+/// fires as its own alert under its own instance.
+#[test]
+fn a_boot_id_that_changes_is_a_different_instance() {
+    let mut h = Harness::new(
+        &["scope=process,metric=cpu,above=50"],
+        vec![
+            worker(10),
+            worker(90),
+            with_boot(worker(90), Observed::Known(BootId("px093-boot-2".into()))),
+        ],
+    );
+    h.refresh_at(SECOND);
+    h.refresh_at(2 * SECOND);
+    let rows = h.alerts();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][4], "firing since 08:00:02.000 UTC");
+    assert_ne!(rows[0][3], rows[1][3], "two instances");
+    let mut rebooted = key(300, "w");
+    rebooted.boot = Observed::Known(BootId("px093-boot-2".into()));
+    assert_eq!(rows[0][3], format!("instance {}", instance_tag(&rebooted)));
+    assert!(
+        !rows[1][4].starts_with("firing"),
+        "the old instance's alert is not resumed: {}",
+        rows[1][4]
+    );
+}
+
 #[test]
 fn an_alert_never_attaches_to_a_pid_replacement() {
     // PID 300 is `w` at 1–2 s, then `w2`, a newer process, also above.

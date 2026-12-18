@@ -256,6 +256,30 @@ impl SessionItemIds {
         self.assigned.retain(|key, _| live.contains(key));
     }
 
+    /// `key` anchored to the identity the last accepted projection adopted
+    /// (PX-093): a host, boot or PID namespace the scan could not read takes
+    /// the value last observed, exactly as [`Self::project`] keys its rows;
+    /// a component that was read, the same or different, is kept as read,
+    /// and one never observed stays missing. Borrowed when nothing changes,
+    /// so an ordinary scan allocates nothing.
+    pub(crate) fn anchored<'k>(&self, key: &'k ProcessKey) -> std::borrow::Cow<'k, ProcessKey> {
+        let restores = |component: bool, remembered: bool| !component && remembered;
+        if restores(
+            matches!(key.host, Observed::Known(_)),
+            self.identity.host.is_some(),
+        ) || restores(
+            matches!(key.boot, Observed::Known(_)),
+            self.identity.boot.is_some(),
+        ) || restores(
+            matches!(key.pid_namespace, Observed::Known(_)),
+            self.identity.pid_namespace.is_some(),
+        ) {
+            std::borrow::Cow::Owned(self.identity.clone().anchor(key.clone()))
+        } else {
+            std::borrow::Cow::Borrowed(key)
+        }
+    }
+
     /// Number of identities currently holding an assignment.
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> usize {
@@ -403,6 +427,43 @@ mod tests {
             let recovered = ids.project(&base, &ColumnLayout::default()).unwrap();
             assert_eq!(recovered, original);
         }
+    }
+
+    /// PX-093 (Codex review of PR #147): the alerts key each record as the
+    /// projection keyed its row: an unread component restored, a read one
+    /// kept even when it differs, one never observed left missing, and an
+    /// ordinary key borrowed.
+    #[test]
+    fn anchored_keys_match_the_projected_rows() {
+        use crate::source::BootId;
+        let base = FakeProcessSource.snapshot();
+        let mut ids = SessionItemIds::default();
+        let unread =
+            |key: &mut ProcessKey| key.boot = Observed::Missing(MissingReason::Unavailable);
+        // Nothing observed yet: nothing is restored.
+        let mut lost = base.clone();
+        globally(&mut lost, unread);
+        let key = &lost.records[0].key;
+        assert!(matches!(ids.anchored(key), std::borrow::Cow::Borrowed(_)));
+        let original = ids.project(&base, &ColumnLayout::default()).unwrap();
+        let key = &base.records[0].key;
+        assert!(matches!(ids.anchored(key), std::borrow::Cow::Borrowed(_)));
+        // Unread after it was observed: the projected row's key.
+        let rows = ids.project(&lost, &ColumnLayout::default()).unwrap();
+        for (record, row) in lost.records.iter().zip(&rows) {
+            assert_eq!(ids.anchored(&record.key).as_ref(), &row.key);
+            assert_eq!(
+                row.key,
+                original[rows.iter().position(|r| r == row).unwrap()].key
+            );
+        }
+        // Read as a different value: kept as read.
+        let mut moved = base.clone();
+        globally(&mut moved, |key| {
+            key.boot = Observed::Known(BootId("other".into()))
+        });
+        let key = &moved.records[0].key;
+        assert_eq!(ids.anchored(key).as_ref(), key);
     }
 
     #[test]

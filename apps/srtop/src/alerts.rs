@@ -19,7 +19,10 @@
 //!   history's readings, [`crate::history::cpu_reading`],
 //!   [`crate::history::resident_reading`], [`crate::history::host_readings`]).
 //!   A rule applies to the host summary or to each process instance (threads
-//!   are not evaluated); a process instance is its whole [`ProcessKey`], so an
+//!   are not evaluated); a process instance is its whole [`ProcessKey`], as
+//!   the view's projection anchors it for the table's row (a host, boot or
+//!   PID namespace a scan briefly could not read keeps its last observed
+//!   value; one read as a different value is a different instance), so an
 //!   alert of one instance never attaches to a newer process under a reused
 //!   PID: that is a different key and a different subject.
 //! * **Duration, hysteresis, cooldown.** A breach is a read strictly above
@@ -40,7 +43,10 @@
 //!   and when, until a read says above (firing again, the unknown span
 //!   counted) or at or below the clear level (resolved). An instance whose
 //!   exit a scan established ends its alert; one not read for
-//!   [`UNKNOWN_LIMIT_MS`] ends it as not read, never as exited.
+//!   [`UNKNOWN_LIMIT_MS`] ends it as not read, never as exited, also when
+//!   the scan that reads it again finds the span that long (a stale span it
+//!   discovers included): such a read neither resumes nor resolves it, and a
+//!   breach then is a new one. Nothing unknown ends a cooldown early.
 //! * **Bounds.** At most [`MAX_TRACKED`] subjects are tracked at once (a
 //!   pending breach, a firing or unknown alert, or a cooldown); a breach past
 //!   that is counted as not tracked and said so, never silently dropped, and
@@ -57,6 +63,7 @@
 //!   rather than evaluated on figures that do not exist; pressure rules are
 //!   the continuation PX-093-G01, after PX-057.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -667,8 +674,8 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// `PID 300 · worker`: the sanitized name only, never command text.
-fn subject_name(record: &ProcessRecord) -> String {
-    let pid = match &record.key.pid {
+fn subject_name(key: &ProcessKey, record: &ProcessRecord) -> String {
+    let pid = match &key.pid {
         Observed::Known(pid) => format!("PID {pid}"),
         Observed::Missing(reason) => format!("PID {}", reason.describe()),
     };
@@ -742,99 +749,132 @@ impl Alerts {
     }
 
     /// Evaluates every rule on one scan taken at `now` (on the recording's
-    /// monotonic clock) with the sampling interval `interval`.
+    /// monotonic clock) with the sampling interval `interval`. Each record is
+    /// its own subject under the key it carries.
     pub fn evaluate(&mut self, now: Duration, interval: Duration, scan: Scan<'_>) {
-        let at = self.recording.offset_ms(now);
-        // The longer of the interval in force at the previous scan and now.
-        let interval_ms = millis(interval).max(self.interval_ms);
-        self.interval_ms = millis(interval);
-        let stale_after = interval_ms.saturating_mul(STALE_AFTER_INTERVALS);
-        self.paused = false;
-        self.counters.scans += 1;
-        for track in &mut self.tracks {
-            track.seen = false;
-        }
         match scan {
             Scan::Failed => {
+                let (at, _) = self.begin(now, interval);
                 self.evaluations.fill(Evaluation::Failed);
                 self.unknown_all(at, GapReason::CollectorError);
+                self.expire(at);
             }
             Scan::Read {
                 host,
                 records,
                 departure,
-            } => {
-                let mut tallies = [Tally::default(); MAX_ALERT_RULES];
-                let rule_count = self.rules.len();
+            } => self.evaluate_keyed(
+                now,
+                interval,
+                host,
+                records
+                    .iter()
+                    .map(|record| (Cow::Borrowed(&record.key), record)),
+                departure,
+            ),
+        }
+    }
+
+    /// Starts evaluating a scan taken at `now`: its offset and how long a
+    /// subject may go unread before the span is stale.
+    fn begin(&mut self, now: Duration, interval: Duration) -> (u64, u64) {
+        let at = self.recording.offset_ms(now);
+        // The longer of the interval in force at the previous scan and now.
+        let interval_ms = millis(interval).max(self.interval_ms);
+        self.interval_ms = millis(interval);
+        self.paused = false;
+        self.counters.scans += 1;
+        for track in &mut self.tracks {
+            track.seen = false;
+        }
+        (at, interval_ms.saturating_mul(STALE_AFTER_INTERVALS))
+    }
+
+    /// [`Self::evaluate`] of a scan that was read, with each record under
+    /// the key `records` pairs it with: the view passes the key its
+    /// projection anchored ([`crate::refresh`]), so a scan that briefly could
+    /// not read the host, boot or PID namespace names the same instances,
+    /// while a component that changed is still a different instance.
+    pub fn evaluate_keyed<'r>(
+        &mut self,
+        now: Duration,
+        interval: Duration,
+        host: [Reading; 2],
+        records: impl Iterator<Item = (Cow<'r, ProcessKey>, &'r ProcessRecord)>,
+        departure: &dyn Fn(&ProcessKey) -> Departure,
+    ) {
+        let (at, stale_after) = self.begin(now, interval);
+        let mut tallies = [Tally::default(); MAX_ALERT_RULES];
+        let rule_count = self.rules.len();
+        for (index, tally) in tallies.iter_mut().enumerate().take(rule_count) {
+            let rule = self.rules[index];
+            if rule.scope != Scope::Host {
+                continue;
+            }
+            let reading = match rule.metric {
+                Metric::Cpu => host[0],
+                Metric::Memory => host[1],
+            };
+            self.comparisons += 1;
+            let value = rule.value(reading);
+            tally.count(value);
+            self.observe(index, None, value, at, stale_after, tally);
+        }
+        if self.rules.iter().any(|rule| rule.scope == Scope::Process) {
+            self.tracked_pids.clear();
+            self.tracked_pids
+                .extend(self.tracks.iter().filter_map(|track| track.subject.pid()));
+            for (key, record) in records {
+                let key = key.as_ref();
+                let tracked = self.tracked_pids.contains(&key.pid);
+                // Each figure is read at most once per record.
+                let mut cpu = None;
+                let mut memory = None;
                 for (index, tally) in tallies.iter_mut().enumerate().take(rule_count) {
                     let rule = self.rules[index];
-                    if rule.scope != Scope::Host {
+                    if rule.scope != Scope::Process {
                         continue;
                     }
                     let reading = match rule.metric {
-                        Metric::Cpu => host[0],
-                        Metric::Memory => host[1],
+                        Metric::Cpu => *cpu.get_or_insert_with(|| cpu_reading(&record.cpu)),
+                        Metric::Memory => {
+                            *memory.get_or_insert_with(|| resident_reading(&record.resident))
+                        }
                     };
                     self.comparisons += 1;
                     let value = rule.value(reading);
                     tally.count(value);
-                    self.observe(index, None, value, at, stale_after, tally);
-                }
-                if self.rules.iter().any(|rule| rule.scope == Scope::Process) {
-                    self.tracked_pids.clear();
-                    self.tracked_pids
-                        .extend(self.tracks.iter().filter_map(|track| track.subject.pid()));
-                    for record in records {
-                        let tracked = self.tracked_pids.contains(&record.key.pid);
-                        // Each figure is read at most once per record.
-                        let mut cpu = None;
-                        let mut memory = None;
-                        for (index, tally) in tallies.iter_mut().enumerate().take(rule_count) {
-                            let rule = self.rules[index];
-                            if rule.scope != Scope::Process {
-                                continue;
-                            }
-                            let reading = match rule.metric {
-                                Metric::Cpu => *cpu.get_or_insert_with(|| cpu_reading(&record.cpu)),
-                                Metric::Memory => *memory
-                                    .get_or_insert_with(|| resident_reading(&record.resident)),
-                            };
-                            self.comparisons += 1;
-                            let value = rule.value(reading);
-                            tally.count(value);
-                            let breach = rule.breached(value);
-                            if !breach && !tracked {
-                                continue;
-                            }
-                            self.observe(index, Some(record), value, at, stale_after, tally);
-                        }
-                    }
-                }
-                // A tracked instance this scan did not list: an established
-                // exit ends it, anything else is unknown.
-                let mut index = 0;
-                while index < self.tracks.len() {
-                    let track = &self.tracks[index];
-                    let Subject::Process(key) = &track.subject else {
-                        index += 1;
-                        continue;
-                    };
-                    if track.seen {
-                        index += 1;
+                    let breach = rule.breached(value);
+                    if !breach && !tracked {
                         continue;
                     }
-                    if departure(key).exited() {
-                        self.end(index, at, Ending::Exited);
-                        continue;
-                    }
-                    if self.unknown(index, at, GapReason::Unavailable) {
-                        index += 1;
-                    }
-                }
-                for (index, evaluation) in self.evaluations.iter_mut().enumerate() {
-                    *evaluation = Evaluation::Read(tallies[index]);
+                    self.observe(index, Some((key, record)), value, at, stale_after, tally);
                 }
             }
+        }
+        // A tracked instance this scan did not list: an established
+        // exit ends it, anything else is unknown.
+        let mut index = 0;
+        while index < self.tracks.len() {
+            let track = &self.tracks[index];
+            let Subject::Process(key) = &track.subject else {
+                index += 1;
+                continue;
+            };
+            if track.seen {
+                index += 1;
+                continue;
+            }
+            if departure(key).exited() {
+                self.end(index, at, Ending::Exited);
+                continue;
+            }
+            if self.unknown(index, at, GapReason::Unavailable) {
+                index += 1;
+            }
+        }
+        for (index, evaluation) in self.evaluations.iter_mut().enumerate() {
+            *evaluation = Evaluation::Read(tallies[index]);
         }
         self.expire(at);
     }
@@ -859,7 +899,7 @@ impl Alerts {
     fn observe(
         &mut self,
         rule: usize,
-        record: Option<&ProcessRecord>,
+        record: Option<(&ProcessKey, &ProcessRecord)>,
         value: Result<u64, GapReason>,
         at: u64,
         stale_after: u64,
@@ -867,7 +907,7 @@ impl Alerts {
     ) {
         let settings = self.rules[rule];
         let breach = settings.breached(value);
-        let Some(index) = self.find(rule, record.map(|record| &record.key)) else {
+        let Some(index) = self.find(rule, record.map(|(key, _)| key)) else {
             if let (true, Ok(units)) = (breach, value) {
                 self.start(rule, record, units, at, tally);
             }
@@ -903,6 +943,17 @@ impl Alerts {
                 if stale {
                     self.alert_unknown(alert, stale_since, GapReason::Stale);
                 }
+                // Unknown for the limit or longer, a stale span this read
+                // discovered included: the alert ends as not read before
+                // the read is taken, so it neither resumes nor resolves, and
+                // a breach now is a new one that must last `for` again.
+                if self.overdue(alert, at) {
+                    self.end(index, at, Ending::NotRead);
+                    if let (true, Ok(units)) = (breach, value) {
+                        self.start(rule, record, units, at, tally);
+                    }
+                    return;
+                }
                 match value {
                     Err(reason) => self.alert_unknown(alert, at, reason),
                     Ok(units) if units <= settings.clear_level() => {
@@ -926,7 +977,7 @@ impl Alerts {
     fn start(
         &mut self,
         rule: usize,
-        record: Option<&ProcessRecord>,
+        record: Option<(&ProcessKey, &ProcessRecord)>,
         units: u64,
         at: u64,
         tally: &mut Tally,
@@ -938,7 +989,7 @@ impl Alerts {
         }
         let (subject, name) = match record {
             None => (Subject::Host, "this host".to_string()),
-            Some(record) => (Subject::Process(record.key.clone()), subject_name(record)),
+            Some((key, record)) => (Subject::Process(key.clone()), subject_name(key, record)),
         };
         self.tracks.push(Track {
             rule,
@@ -984,6 +1035,19 @@ impl Alerts {
             unknown_spans: 0,
             last_unknown: None,
         });
+    }
+
+    /// Whether an open alert has been unknown for [`UNKNOWN_LIMIT_MS`] or
+    /// longer at `at`.
+    fn overdue(&self, id: u64, at: u64) -> bool {
+        self.alerts
+            .iter()
+            .rev()
+            .find(|alert| alert.id == id)
+            .is_some_and(|alert| match alert.state {
+                AlertState::Unknown { since, .. } => at.saturating_sub(since) >= UNKNOWN_LIMIT_MS,
+                _ => false,
+            })
     }
 
     fn alert_mut(&mut self, id: u64) -> Option<&mut Alert> {
@@ -1076,20 +1140,9 @@ impl Alerts {
                     self.tracks.swap_remove(index);
                     continue;
                 }
-                Phase::Open { alert } => {
-                    let since =
-                        self.alerts
-                            .iter()
-                            .rev()
-                            .find(|a| a.id == alert)
-                            .and_then(|alert| match alert.state {
-                                AlertState::Unknown { since, .. } => Some(since),
-                                _ => None,
-                            });
-                    if since.is_some_and(|since| at.saturating_sub(since) >= UNKNOWN_LIMIT_MS) {
-                        self.end(index, at, Ending::NotRead);
-                        continue;
-                    }
+                Phase::Open { alert } if self.overdue(alert, at) => {
+                    self.end(index, at, Ending::NotRead);
+                    continue;
                 }
                 _ => {}
             }
@@ -1404,6 +1457,97 @@ mod tests {
         scan(&mut alerts, 5, &[record(&worker, 51, 0)]);
         assert_eq!(alerts.alerts().len(), 2);
         assert_eq!(alerts.tracked(), 1);
+    }
+
+    /// Codex review of PR #147: an alert unknown for the limit or longer
+    /// ends as not read at the recovering scan, before its reading is taken:
+    /// it neither resumes nor resolves, and a breach then must last `for`
+    /// again. A stale span the recovering scan discovers counts too; just
+    /// inside the limit the alert resumes, its span counted.
+    #[test]
+    fn an_alert_unknown_past_the_limit_ends_before_a_recovered_read() {
+        let worker = key(300, 1);
+        let limit = UNKNOWN_LIMIT_MS / 1000;
+        let firing = || {
+            let mut alerts = rules(&["scope=process,metric=cpu,above=50,for=2s"]);
+            for second in 0..=2 {
+                scan(&mut alerts, second, &[record(&worker, 90, 0)]);
+            }
+            assert_eq!(states(&alerts), [AlertState::Firing]);
+            alerts
+        };
+        // Resume path: unknown from 3 s, read above again at the limit.
+        let mut alerts = firing();
+        scan(&mut alerts, 3, &[warming(&worker)]);
+        scan(&mut alerts, 3 + limit, &[record(&worker, 90, 0)]);
+        let ended = AlertState::Ended {
+            at: (3 + limit) * 1000,
+            ending: Ending::NotRead,
+        };
+        assert_eq!(states(&alerts), [ended], "never resumed");
+        assert_eq!(alerts.tracked(), 1, "a new breach, pending");
+        scan(&mut alerts, 4 + limit, &[record(&worker, 90, 0)]);
+        assert_eq!(alerts.alerts().len(), 1, "the duration is met again");
+        scan(&mut alerts, 5 + limit, &[record(&worker, 90, 0)]);
+        let new = alerts.alerts().last().unwrap();
+        assert_eq!((new.id(), new.breached_since()), (2, (3 + limit) * 1000));
+        // Resolve path: read below at the limit: ended, never resolved.
+        let mut alerts = firing();
+        scan(&mut alerts, 3, &[warming(&worker)]);
+        scan(&mut alerts, 3 + limit, &[record(&worker, 10, 0)]);
+        assert_eq!(states(&alerts), [ended]);
+        assert_eq!(alerts.tracked(), 0);
+        // Just inside the limit the same read resumes the alert.
+        let mut alerts = firing();
+        scan(&mut alerts, 3, &[warming(&worker)]);
+        scan(&mut alerts, 2 + limit, &[record(&worker, 90, 0)]);
+        assert_eq!(states(&alerts), [AlertState::Firing]);
+        assert_eq!(alerts.alerts().next().unwrap().unknown_spans(), 1);
+        // A stale span the recovering scan discovers: last read at 2 s,
+        // stale from 5 s; at 5 s + the limit the alert ends, never resumes
+        // or resolves, and one second earlier it resumes.
+        for percent in [90, 10] {
+            let mut alerts = firing();
+            scan(&mut alerts, 5 + limit, &[record(&worker, percent, 0)]);
+            assert_eq!(
+                states(&alerts),
+                [AlertState::Ended {
+                    at: (5 + limit) * 1000,
+                    ending: Ending::NotRead
+                }],
+                "{percent}% after a stale span at the limit"
+            );
+        }
+        let mut alerts = firing();
+        scan(&mut alerts, 4 + limit, &[record(&worker, 90, 0)]);
+        assert_eq!(states(&alerts), [AlertState::Firing]);
+        assert_eq!(
+            alerts.alerts().next().unwrap().last_unknown(),
+            Some((5000, (4 + limit) * 1000, GapReason::Stale))
+        );
+    }
+
+    /// Verification F1: a gap (a failed scan, a pause, an unlisted
+    /// instance) never shortens a cooldown.
+    #[test]
+    fn a_gap_never_shortens_a_cooldown() {
+        let mut alerts = rules(&["scope=process,metric=cpu,above=50,cooldown=5s"]);
+        let worker = key(300, 1);
+        scan(&mut alerts, 0, &[record(&worker, 90, 0)]);
+        scan(&mut alerts, 1, &[record(&worker, 10, 0)]);
+        assert!(matches!(
+            states(&alerts)[..],
+            [AlertState::Resolved { at: 1000, .. }]
+        ));
+        alerts.evaluate(at(2), SECOND, Scan::Failed);
+        alerts.pause(at(3));
+        scan(&mut alerts, 4, &[]);
+        assert_eq!(alerts.tracked(), 1, "still cooling down");
+        scan(&mut alerts, 5, &[record(&worker, 90, 0)]);
+        assert_eq!(alerts.alerts().len(), 1, "5 s is inside the cooldown");
+        scan(&mut alerts, 6, &[record(&worker, 90, 0)]);
+        assert_eq!(alerts.alerts().len(), 2);
+        assert_eq!(alerts.alerts().last().unwrap().fired_at(), 6000);
     }
 
     #[test]

@@ -51,8 +51,8 @@
     },
     {
       "feature_id": "SRUI-PX093-004",
-      "feature": "An alert belongs to one process instance's whole ProcessKey: a newer process under a reused PID is a different subject whose breach is its own alert, and the old alert ends only when a scan establishes the exit (the same evidence PX-021 uses); an alert unknown for 15 minutes ends as not read, never as exited",
-      "scope": "PX-093/apps/srtop src/alerts.rs Subject, Alerts::end, expire, Scan::Read departure; src/refresh.rs apply_sample (Evidence); tests a_pid_replacement_never_inherits_an_alert; tests/alerts_test.rs an_alert_never_attaches_to_a_pid_replacement",
+      "feature": "An alert belongs to one process instance's whole ProcessKey, anchored as the projection keys the table's row (a host, boot or PID namespace a scan briefly could not read keeps its last observed value; one read as a different value is a different instance): a newer process under a reused PID is a different subject whose breach is its own alert, and the old alert ends only when a scan establishes the exit (the same evidence PX-021 uses); an alert unknown for 15 minutes ends as not read, never as exited, also at the scan that reads it again",
+      "scope": "PX-093/apps/srtop src/alerts.rs Subject, Alerts::end, expire, Scan::Read departure; src/refresh.rs apply_sample (Evidence); tests a_pid_replacement_never_inherits_an_alert, an_alert_unknown_past_the_limit_ends_before_a_recovered_read; src/projection.rs SessionItemIds::anchored; tests/alerts_test.rs an_alert_never_attaches_to_a_pid_replacement, a_scan_that_cannot_read_the_boot_id_keeps_every_alert_subject, a_boot_id_that_changes_is_a_different_instance",
       "source_refs": [
         "D1"
       ],

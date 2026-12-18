@@ -860,6 +860,44 @@ fn the_dashboard_reserves_lower_the_ceiling_only_once_installed() {
     assert!(frame <= DEFAULT_MAX_FRAME_SIZE, "{frame}");
 }
 
+/// PX-093: the alerts list's reserve (`ALERTS_VIEW_RESERVE_BYTES`) comes out
+/// of the row ceiling only once the list is installed (`--alert-rule`): past
+/// the ceiling, the widest rows are cut to a lower one at the next sample
+/// after it, by about the reserve's worth of rows, and a fresh client's
+/// snapshot still fits one frame.
+#[test]
+fn the_alerts_reserve_lowers_the_ceiling_only_once_installed() {
+    let rows = 30_000;
+    let ceiling = |alerts: bool| {
+        let session = Session::mint();
+        let mut source = Widest { rows, first_pid: 1 };
+        let (mut view, _) = start_from_source(&session, &mut source).unwrap();
+        if alerts {
+            view.install_alerts(
+                &session,
+                srui_process_explorer::alerts::parse_rules(["scope=host,metric=cpu,above=50"])
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        let outcome = view.refresh(&session, &mut source).unwrap();
+        let kept = published(&session).len();
+        assert_eq!(outcome.truncated, rows as usize - kept);
+        let frame = snapshot_frame_bytes(&session);
+        assert!(frame <= DEFAULT_MAX_FRAME_SIZE, "{frame}");
+        kept
+    };
+    let (without, with) = (ceiling(false), ceiling(true));
+    println!("PX-093 widest-row ceiling: {without} rows without the alerts list, {with} with it");
+    assert!(with < without, "the reserve is charged");
+    let reserve = srui_process_explorer::refresh::ALERTS_VIEW_RESERVE_BYTES;
+    let row = DEFAULT_MAX_FRAME_SIZE / without;
+    assert!(
+        without - with <= reserve / row + 2,
+        "about the reserve's worth: {without} - {with}"
+    );
+}
+
 #[test]
 fn a_collection_just_inside_the_snapshot_frame_is_published_whole() {
     let session = Session::mint();

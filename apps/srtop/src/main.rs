@@ -37,6 +37,14 @@
 //! buttons, a time selection and a read-only table of what was recorded at
 //! the chosen time, which turns every process action off while it is shown.
 //!
+//! `--alert-rule RULE` (PX-093, only with a process source, at most 8)
+//! adds a threshold rule, for example
+//! `scope=process,metric=cpu,above=80,for=10s,hysteresis=5,cooldown=1min`,
+//! evaluated on every scan; its alerts are listed in a read-only table. A
+//! rule is parsed into numbers before the socket is published, and anything
+//! outside its grammar is refused. Alerts are observations only: nothing is
+//! stopped, signalled, launched, sent or notified.
+//!
 //! `--dashboard` (PX-073-G01, only with a process source) installs the host
 //! dashboard: a stacked split of the host panels (CPU, memory and swap, disk,
 //! network, each with a metrics-profile history graph) above the process
@@ -48,8 +56,9 @@ use srui_process_explorer::{
         ActionGate, ActionMode, DryRunExecutor, ProcessActions, DEFAULT_PROTECTED_PIDS,
         MAX_CONFIGURED_PROTECTED_PIDS,
     },
+    alerts::{parse_rules, Rule, ALERT_RULE_OPTION, MAX_ALERT_RULES},
     history::{HistoryConfig, HISTORY_OPTION},
-    initialize, install_actions, install_column_handlers, install_dashboard,
+    initialize, install_actions, install_alerts, install_column_handlers, install_dashboard,
     install_filter_handlers, install_follow_handlers, install_history_view, install_inspector,
     install_meter_handlers, install_owner_handlers, install_sampling_handlers, install_saved_views,
     install_search_handlers, install_sort_handlers, install_tag_handlers, install_thread_handlers,
@@ -131,6 +140,8 @@ struct Features<'a> {
     /// The host dashboard (PX-073-G01), opt-in so the R1 package is
     /// unchanged.
     dashboard: bool,
+    /// The threshold rules (PX-093); none installs nothing.
+    alerts: &'a [Rule],
 }
 
 /// Publishes the first snapshot and starts the refresh loop for one source.
@@ -150,6 +161,7 @@ where
         actions,
         history,
         dashboard,
+        alerts,
     } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
@@ -227,6 +239,10 @@ where
     if history.is_some() {
         install_history_view(session, &view)?;
     }
+    // The threshold alerts list (PX-093): read-only, no handler.
+    if !alerts.is_empty() {
+        install_alerts(session, &view, alerts.to_vec())?;
+    }
     let session = Arc::clone(session);
     let shutdown = shutdown.child_token();
     connections.spawn(poll(view, source, session, interval, shutdown));
@@ -243,6 +259,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
              [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
+             [--alert-rule RULE]... \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
     }
@@ -255,6 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = SettingsChoice::Default;
     let mut history = None;
     let mut dashboard = false;
+    let mut alert_rules: Vec<String> = Vec::new();
     let mut protected: Vec<u32> = Vec::new();
     let mut args = args.peekable();
     while let Some(value) = args.next() {
@@ -333,6 +351,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })?;
                 history = Some(config);
             }
+            Some(ALERT_RULE_OPTION) => {
+                // Parsed into numbers below; the text is never kept
+                // (PX-093).
+                if alert_rules.len() >= MAX_ALERT_RULES {
+                    return Err(format!(
+                        "{ALERT_RULE_OPTION} may be given at most {MAX_ALERT_RULES} times"
+                    )
+                    .into());
+                }
+                let text = args
+                    .next()
+                    .ok_or("missing --alert-rule RULE")?
+                    .into_string()
+                    .map_err(|_| "--alert-rule RULE must be ASCII")?;
+                alert_rules.push(text);
+            }
             Some("--actions") if actions.is_none() => {
                 let mode = args
                     .next()
@@ -378,6 +412,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dashboard && collection == Collection::None {
         return Err("--dashboard needs a process source".into());
     }
+    // The rule arguments are dropped once parsed: only numbers remain.
+    let alert_rules = {
+        let texts = std::mem::take(&mut alert_rules);
+        parse_rules(texts.iter().map(String::as_str))
+            .map_err(|error| format!("{ALERT_RULE_OPTION}: {error}"))?
+    };
+    if !alert_rules.is_empty() && collection == Collection::None {
+        return Err("--alert-rule needs a process source".into());
+    }
     // Only the live source uses this user's own settings file by default; a
     // fixture keeps none unless a path is named (PX-069).
     let settings: Option<PathBuf> = match settings {
@@ -404,6 +447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         actions,
         history,
         dashboard,
+        alerts: &alert_rules,
     };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;

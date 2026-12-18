@@ -43,9 +43,12 @@
 //!   and when, until a read says above (firing again, the unknown span
 //!   counted) or at or below the clear level (resolved). An instance whose
 //!   exit a scan established ends its alert; one not read for
-//!   [`UNKNOWN_LIMIT_MS`] ends it as not read, never as exited, also when
-//!   the scan that reads it again finds the span that long (a stale span it
-//!   discovers included): such a read neither resumes nor resolves it, and a
+//!   [`UNKNOWN_LIMIT_MS`] ends it as not read, never as exited. A silence
+//!   longer than [`STALE_AFTER_INTERVALS`] intervals is a stale gap from its
+//!   deadline whatever event ends it (a read, a failed scan, a pause, a scan
+//!   that does not list the instance), so the limit counts from that
+//!   silence and is checked at that event, and before a recovering read is
+//!   taken: such a read neither resumes nor resolves an overdue alert, and a
 //!   breach then is a new one. Nothing unknown ends a cooldown early.
 //! * **Bounds.** At most [`MAX_TRACKED`] subjects are tracked at once (a
 //!   pending breach, a firing or unknown alert, or a cooldown); a breach past
@@ -754,9 +757,9 @@ impl Alerts {
     pub fn evaluate(&mut self, now: Duration, interval: Duration, scan: Scan<'_>) {
         match scan {
             Scan::Failed => {
-                let (at, _) = self.begin(now, interval);
+                let (at, stale_after) = self.begin(now, interval);
                 self.evaluations.fill(Evaluation::Failed);
-                self.unknown_all(at, GapReason::CollectorError);
+                self.unknown_all(at, GapReason::CollectorError, stale_after);
                 self.expire(at);
             }
             Scan::Read {
@@ -869,7 +872,7 @@ impl Alerts {
                 self.end(index, at, Ending::Exited);
                 continue;
             }
-            if self.unknown(index, at, GapReason::Unavailable) {
+            if self.unknown(index, at, GapReason::Unavailable, stale_after) {
                 index += 1;
             }
         }
@@ -880,12 +883,16 @@ impl Alerts {
     }
 
     /// The view was paused at `now`: every open alert is unknown (paused)
-    /// and no pending breach survives it.
+    /// and no pending breach survives it. A span no scan read before the
+    /// pause is stale first (by the interval in force at the last scan), and
+    /// an alert unknown for the limit by then ends here.
     pub fn pause(&mut self, now: Duration) {
         let at = self.recording.offset_ms(now);
         self.paused = true;
         self.evaluations.fill(Evaluation::Paused);
-        self.unknown_all(at, GapReason::Paused);
+        let stale_after = self.interval_ms.saturating_mul(STALE_AFTER_INTERVALS);
+        self.unknown_all(at, GapReason::Paused, stale_after);
+        self.expire(at);
     }
 
     fn find(&self, rule: usize, key: Option<&ProcessKey>) -> Option<usize> {
@@ -1104,10 +1111,16 @@ impl Alerts {
         }
     }
 
-    /// The subject at `index` was not read at `at`. Returns whether it is
-    /// still tracked.
-    fn unknown(&mut self, index: usize, at: u64, reason: GapReason) -> bool {
+    /// The subject at `index` was not read at `at` (a failed scan, a pause,
+    /// a scan that did not list it). Returns whether it is still tracked.
+    /// As in [`Self::observe`], a span of more than `stale_after` since the
+    /// last scan that read it is a stale gap first, from its deadline, so a
+    /// silence before this event is never lost and the unknown limit counts
+    /// from it (verification round 2, V2-F1).
+    fn unknown(&mut self, index: usize, at: u64, reason: GapReason, stale_after: u64) -> bool {
         let track = &mut self.tracks[index];
+        let stale = at.saturating_sub(track.last_read) > stale_after;
+        let stale_since = track.last_read.saturating_add(stale_after);
         track.last_read = at;
         match track.phase {
             Phase::Pending { .. } => {
@@ -1115,6 +1128,9 @@ impl Alerts {
                 false
             }
             Phase::Open { alert } => {
+                if stale {
+                    self.alert_unknown(alert, stale_since, GapReason::Stale);
+                }
                 self.alert_unknown(alert, at, reason);
                 true
             }
@@ -1122,10 +1138,10 @@ impl Alerts {
         }
     }
 
-    fn unknown_all(&mut self, at: u64, reason: GapReason) {
+    fn unknown_all(&mut self, at: u64, reason: GapReason, stale_after: u64) {
         let mut index = 0;
         while index < self.tracks.len() {
-            if self.unknown(index, at, reason) {
+            if self.unknown(index, at, reason, stale_after) {
                 index += 1;
             }
         }
@@ -1525,6 +1541,65 @@ mod tests {
             alerts.alerts().next().unwrap().last_unknown(),
             Some((5000, (4 + limit) * 1000, GapReason::Stale))
         );
+    }
+
+    /// Verification round 2, V2-F1: a silence longer than the unknown limit
+    /// whose first event is not a read (a failed scan, a pause, a scan that
+    /// does not list the instance; for the host, a failed scan) is stale from
+    /// its deadline, so the alert ends as not read at that event and the read
+    /// after it never resumes it. Just under the limit it resumes.
+    #[test]
+    fn a_silence_before_a_gap_counts_toward_the_unknown_limit() {
+        let worker = key(300, 1);
+        let limit = UNKNOWN_LIMIT_MS / 1000;
+        // Fires at 2 s; nothing read it until `event`; stale from 5 s.
+        let run = |gap: usize, event: u64, read: u64| {
+            let rule = if gap == 3 {
+                "scope=host,metric=cpu,above=5"
+            } else {
+                "scope=process,metric=cpu,above=50"
+            };
+            let mut alerts = rules(&[rule]);
+            scan(&mut alerts, 2, &[record(&worker, 90, 0)]);
+            match gap {
+                0 | 3 => alerts.evaluate(at(event), SECOND, Scan::Failed),
+                1 => alerts.pause(at(event)),
+                _ => scan(&mut alerts, event, &[]),
+            }
+            let after_gap = states(&alerts);
+            scan(&mut alerts, read, &[record(&worker, 90, 0)]);
+            (after_gap, alerts)
+        };
+        for gap in 0..4 {
+            let event = limit + 10;
+            let (after_gap, alerts) = run(gap, event, event + 1);
+            let ended = AlertState::Ended {
+                at: event * 1000,
+                ending: Ending::NotRead,
+            };
+            assert_eq!(after_gap, [ended], "gap {gap}: ended at the event");
+            let first = alerts.alerts().next().unwrap();
+            assert_eq!(first.state(), ended, "gap {gap}: never resumed");
+            // `for` is 0: the read is a new breach and a new alert.
+            let new = alerts.alerts().last().unwrap();
+            assert_eq!((new.id(), new.breached_since()), (2, (event + 1) * 1000));
+            // Control: just under the limit the gap records the stale span
+            // and the read resumes the same alert.
+            let (after_gap, alerts) = run(gap, limit + 3, limit + 4);
+            assert_eq!(
+                after_gap,
+                [AlertState::Unknown {
+                    since: 5000,
+                    reason: GapReason::Stale
+                }],
+                "gap {gap}: the silence is recorded, not restarted"
+            );
+            assert_eq!(states(&alerts), [AlertState::Firing], "gap {gap}");
+            assert_eq!(
+                alerts.alerts().next().unwrap().last_unknown(),
+                Some((5000, (limit + 4) * 1000, GapReason::Stale))
+            );
+        }
     }
 
     /// Verification F1: a gap (a failed scan, a pause, an unlisted

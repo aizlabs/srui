@@ -39,7 +39,7 @@
     {
       "feature_id": "SRUI-PX093-003",
       "feature": "Unknown is recorded across gaps and never fires or resolves: an unread figure, a failed scan, a pause, an instance an incomplete scan does not list and a span of STALE_AFTER_INTERVALS intervals no scan read drop a pending breach (its duration counts again from the next read above) and turn a firing alert unknown with its reason and start until a read says above (the unknown span counted and listed) or at or below the clear level; each rule says how many subjects the last scan could not read and why",
-      "scope": "PX-093/apps/srtop src/alerts.rs Alerts::unknown, unknown_all, pause, alert_unknown, close_unknown, Tally; src/refresh.rs pause_view, status-only path; tests no_alert_fires_during_an_unknown_gap, an_open_alert_is_unknown_across_a_gap_and_never_resolves_in_it; tests/alerts_test.rs nothing_fires_or_resolves_while_a_subject_is_unknown",
+      "scope": "PX-093/apps/srtop src/alerts.rs Alerts::unknown, unknown_all, pause, alert_unknown, close_unknown, Tally; src/refresh.rs pause_view, status-only path; tests no_alert_fires_during_an_unknown_gap, an_open_alert_is_unknown_across_a_gap_and_never_resolves_in_it, a_silence_before_a_gap_counts_toward_the_unknown_limit, a_gap_never_shortens_a_cooldown; tests/alerts_test.rs nothing_fires_or_resolves_while_a_subject_is_unknown",
       "source_refs": [
         "D1"
       ],
@@ -52,7 +52,7 @@
     {
       "feature_id": "SRUI-PX093-004",
       "feature": "An alert belongs to one process instance's whole ProcessKey, anchored as the projection keys the table's row (a host, boot or PID namespace a scan briefly could not read keeps its last observed value; one read as a different value is a different instance): a newer process under a reused PID is a different subject whose breach is its own alert, and the old alert ends only when a scan establishes the exit (the same evidence PX-021 uses); an alert unknown for 15 minutes ends as not read, never as exited, also at the scan that reads it again",
-      "scope": "PX-093/apps/srtop src/alerts.rs Subject, Alerts::end, expire, Scan::Read departure; src/refresh.rs apply_sample (Evidence); tests a_pid_replacement_never_inherits_an_alert, an_alert_unknown_past_the_limit_ends_before_a_recovered_read; src/projection.rs SessionItemIds::anchored; tests/alerts_test.rs an_alert_never_attaches_to_a_pid_replacement, a_scan_that_cannot_read_the_boot_id_keeps_every_alert_subject, a_boot_id_that_changes_is_a_different_instance",
+      "scope": "PX-093/apps/srtop src/alerts.rs Subject, Alerts::end, expire, Scan::Read departure; src/refresh.rs apply_sample (Evidence); tests a_pid_replacement_never_inherits_an_alert, an_alert_unknown_past_the_limit_ends_before_a_recovered_read; src/projection.rs SessionItemIds::anchored; tests/alerts_test.rs an_alert_never_attaches_to_a_pid_replacement, a_scan_that_cannot_read_a_global_identity_keeps_every_alert_subject, a_global_identity_that_changes_is_a_different_instance",
       "source_refs": [
         "D1"
       ],

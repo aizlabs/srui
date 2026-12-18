@@ -493,85 +493,132 @@ fn nothing_fires_or_resolves_while_a_subject_is_unknown() {
     );
 }
 
-/// `records` as a scan whose boot identity was `boot` for every record.
-fn with_boot(mut records: Vec<ProcessRecord>, boot: Observed<BootId>) -> Vec<ProcessRecord> {
-    for record in &mut records {
-        record.key.boot = boot.clone();
+/// One global identity component of a key: the host, the boot or the PID
+/// namespace.
+#[derive(Clone, Copy, Debug)]
+enum Component {
+    Host,
+    Boot,
+    Namespace,
+}
+
+const COMPONENTS: [Component; 3] = [Component::Host, Component::Boot, Component::Namespace];
+
+impl Component {
+    /// Sets this component of `key` to unread, or to a different value read.
+    fn set(self, key: &mut ProcessKey, read: bool) {
+        let reason = MissingReason::Unavailable;
+        match self {
+            Self::Host => {
+                key.host = if read {
+                    Observed::Known(HostId("px093-host-2".into()))
+                } else {
+                    Observed::Missing(reason)
+                }
+            }
+            Self::Boot => {
+                key.boot = if read {
+                    Observed::Known(BootId("px093-boot-2".into()))
+                } else {
+                    Observed::Missing(reason)
+                }
+            }
+            Self::Namespace => {
+                key.pid_namespace = if read {
+                    Observed::Known(PidNamespaceId(8))
+                } else {
+                    Observed::Missing(reason)
+                }
+            }
+        }
     }
-    records
+
+    /// `records` as a scan that could not read this component (`read`
+    /// false) or read a different value for it (`read` true).
+    fn scan(self, mut records: Vec<ProcessRecord>, read: bool) -> Vec<ProcessRecord> {
+        for record in &mut records {
+            self.set(&mut record.key, read);
+        }
+        records
+    }
 }
 
-/// Codex review of PR #147: a scan that briefly cannot read the boot ID (or
-/// host or PID namespace) names the same instances under the identity the
-/// projection anchors for the table: a firing alert stays firing with no
-/// duplicate, and a pending breach keeps its start.
+/// Codex review of PR #147 (and V2-F2 for the host and PID namespace): a
+/// scan that briefly cannot read the host, boot ID or PID namespace names
+/// the same instances under the identity the projection anchors for the
+/// table: a firing alert stays firing with no duplicate, and a pending
+/// breach keeps its start.
 #[test]
-fn a_scan_that_cannot_read_the_boot_id_keeps_every_alert_subject() {
-    let unread = || Observed::Missing(MissingReason::Unavailable);
-    let mut h = Harness::new(
-        &[
-            "scope=process,metric=cpu,above=50",
-            "scope=process,metric=cpu,above=50,for=2s",
-        ],
-        vec![
-            worker(10),
-            worker(90),
-            with_boot(worker(90), unread()),
-            worker(90),
-        ],
-    );
-    h.refresh_at(SECOND);
-    assert_eq!(h.alerts().len(), 1);
-    h.refresh_at(2 * SECOND);
-    let rows = h.alerts();
-    assert_eq!(rows.len(), 1, "no duplicate under a degraded key: {rows:?}");
-    assert_eq!(rows[0][4], "firing since 08:00:01.000 UTC");
-    assert_eq!(
-        rows[0][3],
-        format!("instance {}", instance_tag(&key(300, "w")))
-    );
-    h.refresh_at(3 * SECOND);
-    let rows = h.alerts();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0][..2], ["#2", "R2"]);
-    assert_eq!(
-        rows[0][5], "90.0% at 08:00:03.000 UTC, above 50.0% since 08:00:01.000 UTC",
-        "the pending breach kept its start"
-    );
-    assert_eq!(rows[0][3], rows[1][3], "one instance");
-    assert_eq!(rows[1][4], "firing since 08:00:01.000 UTC");
+fn a_scan_that_cannot_read_a_global_identity_keeps_every_alert_subject() {
+    for component in COMPONENTS {
+        let mut h = Harness::new(
+            &[
+                "scope=process,metric=cpu,above=50",
+                "scope=process,metric=cpu,above=50,for=2s",
+            ],
+            vec![
+                worker(10),
+                worker(90),
+                component.scan(worker(90), false),
+                worker(90),
+            ],
+        );
+        h.refresh_at(SECOND);
+        assert_eq!(h.alerts().len(), 1, "{component:?}");
+        h.refresh_at(2 * SECOND);
+        let rows = h.alerts();
+        assert_eq!(rows.len(), 1, "{component:?}: no duplicate: {rows:?}");
+        assert_eq!(rows[0][4], "firing since 08:00:01.000 UTC", "{component:?}");
+        assert_eq!(
+            rows[0][3],
+            format!("instance {}", instance_tag(&key(300, "w"))),
+            "{component:?}"
+        );
+        h.refresh_at(3 * SECOND);
+        let rows = h.alerts();
+        assert_eq!(rows.len(), 2, "{component:?}: {rows:?}");
+        assert_eq!(rows[0][..2], ["#2", "R2"], "{component:?}");
+        assert_eq!(
+            rows[0][5], "90.0% at 08:00:03.000 UTC, above 50.0% since 08:00:01.000 UTC",
+            "{component:?}: the pending breach kept its start"
+        );
+        assert_eq!(rows[0][3], rows[1][3], "{component:?}: one instance");
+        assert_eq!(rows[1][4], "firing since 08:00:01.000 UTC", "{component:?}");
+    }
 }
 
-/// The negative of the above: a boot ID read as a different value is a
-/// different source, so its records are different instances. The alert of
-/// the instance under the old boot is not resumed by them, and the newcomer
-/// fires as its own alert under its own instance.
+/// The negative of the above: a host, boot ID or PID namespace read as a
+/// different value is a different source, so its records are different
+/// instances. The alert of the instance under the old identity is not
+/// resumed by them, and the newcomer fires as its own alert under its own
+/// instance.
 #[test]
-fn a_boot_id_that_changes_is_a_different_instance() {
-    let mut h = Harness::new(
-        &["scope=process,metric=cpu,above=50"],
-        vec![
-            worker(10),
-            worker(90),
-            with_boot(worker(90), Observed::Known(BootId("px093-boot-2".into()))),
-        ],
-    );
-    h.refresh_at(SECOND);
-    h.refresh_at(2 * SECOND);
-    let rows = h.alerts();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0][4], "firing since 08:00:02.000 UTC");
-    assert_ne!(rows[0][3], rows[1][3], "two instances");
-    let mut rebooted = key(300, "w");
-    rebooted.boot = Observed::Known(BootId("px093-boot-2".into()));
-    assert_eq!(rows[0][3], format!("instance {}", instance_tag(&rebooted)));
-    assert!(
-        !rows[1][4].starts_with("firing"),
-        "the old instance's alert is not resumed: {}",
-        rows[1][4]
-    );
+fn a_global_identity_that_changes_is_a_different_instance() {
+    for component in COMPONENTS {
+        let mut h = Harness::new(
+            &["scope=process,metric=cpu,above=50"],
+            vec![worker(10), worker(90), component.scan(worker(90), true)],
+        );
+        h.refresh_at(SECOND);
+        h.refresh_at(2 * SECOND);
+        let rows = h.alerts();
+        assert_eq!(rows.len(), 2, "{component:?}: {rows:?}");
+        assert_eq!(rows[0][4], "firing since 08:00:02.000 UTC", "{component:?}");
+        assert_ne!(rows[0][3], rows[1][3], "{component:?}: two instances");
+        let mut moved = key(300, "w");
+        component.set(&mut moved, true);
+        assert_eq!(
+            rows[0][3],
+            format!("instance {}", instance_tag(&moved)),
+            "{component:?}"
+        );
+        assert!(
+            !rows[1][4].starts_with("firing"),
+            "{component:?}: the old instance's alert is not resumed: {}",
+            rows[1][4]
+        );
+    }
 }
-
 #[test]
 fn an_alert_never_attaches_to_a_pid_replacement() {
     // PID 300 is `w` at 1–2 s, then `w2`, a newer process, also above.

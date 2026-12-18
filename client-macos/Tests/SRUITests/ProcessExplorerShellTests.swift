@@ -4564,7 +4564,9 @@ fileprivate func runToCompletion(_ executable: String, _ arguments: [String]) as
     }
 }
 
-/// Where the devbox is, as `apps/srtop/devbox/r0-scenario.sh` exports it.
+/// Where the devbox is, as `apps/srtop/devbox/r0-scenario.sh` exports it. `SRTOP_R0_DEVBOX_HOST`
+/// (default 127.0.0.1, where the devbox publishes its port) points the same suites at an EC2 cloudbox, whose
+/// `apps/srtop/cloudbox/cloudbox.sh` stands in for `docker` (`exec`, `logs`).
 fileprivate struct DevboxScenario: Sendable {
     let configuration: SSHConfiguration
     let docker: String
@@ -4579,9 +4581,10 @@ fileprivate struct DevboxScenario: Sendable {
               let container = environment["SRTOP_R0_DEVBOX_CONTAINER"] else {
             return nil
         }
+        let host = environment["SRTOP_R0_DEVBOX_HOST"].flatMap { $0.isEmpty ? nil : $0 } ?? "127.0.0.1"
         return DevboxScenario(
             configuration: SSHConfiguration(
-                host: "127.0.0.1", port: port, user: "srui", subsystem: "srui", identityFile: key,
+                host: host, port: port, user: "srui", subsystem: "srui", identityFile: key,
                 knownHostsFile: knownHosts, strictHostKeyChecking: .yes, batchMode: true, connectTimeout: 10),
             docker: docker, container: container)
     }
@@ -4960,7 +4963,7 @@ struct ProcessExplorerR1DevboxTests {
                     transport: HandshakeRewritingTransport(
                         inner: SSHTransport(configuration: configuration), rewrite: rewrite))
             })
-        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: "127.0.0.1", port: String(configuration.port ?? 22), user: "srui")))
+        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: configuration.host, port: String(configuration.port ?? 22), user: "srui")))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the alert for \(rewrite)") {
             manager.alert != nil
         }
@@ -4976,7 +4979,7 @@ struct ProcessExplorerR1DevboxTests {
     /// The box with a known_hosts file and an identity of the test's choosing.
     private static func configuration(_ box: DevboxScenario, knownHosts: String, identity: String? = nil) -> SSHConfiguration {
         SSHConfiguration(
-            host: "127.0.0.1", port: box.configuration.port, user: "srui", subsystem: "srui",
+            host: box.configuration.host, port: box.configuration.port, user: "srui", subsystem: "srui",
             identityFile: identity ?? box.configuration.identityFile, knownHostsFile: knownHosts,
             strictHostKeyChecking: .yes, batchMode: true, connectTimeout: 10)
     }
@@ -4996,7 +4999,7 @@ struct ProcessExplorerR1DevboxTests {
                     generation: generation, recorder: recorder)
             })
         defer { recorder.closeWindows() }
-        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: "127.0.0.1", port: String(configuration.port ?? 22), user: "srui")))
+        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: configuration.host, port: String(configuration.port ?? 22), user: "srui")))
         try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "the attempt's alert") {
             manager.alert != nil
         }
@@ -5040,7 +5043,10 @@ struct ProcessExplorerR1DevboxTests {
         let otherPublic = try String(contentsOf: other.appendingPathExtension("pub"), encoding: .utf8)
             .split(separator: " ").prefix(2).joined(separator: " ")
         let changed = temp.appendingPathComponent("changed_known_hosts")
-        let changedBytes = Data("[127.0.0.1]:\(box.configuration.port ?? 22) \(otherPublic)\n".utf8)
+        // OpenSSH's own name for the box's key: bare on port 22 (a cloudbox), bracketed otherwise.
+        let boxPort = box.configuration.port ?? 22
+        let hostKeyName = boxPort == 22 ? box.configuration.host : "[\(box.configuration.host)]:\(boxPort)"
+        let changedBytes = Data("\(hostKeyName) \(otherPublic)\n".utf8)
         try changedBytes.write(to: changed)
         let changedResult = try await Self.managedAttempt(Self.configuration(box, knownHosts: changed.path), in: temp)
         #expect(changedResult.alert.title == "Connection Failed")
@@ -5143,7 +5149,7 @@ struct ProcessExplorerR1DevboxTests {
             }
         }
 
-        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: "127.0.0.1", port: String(configuration.port ?? 22), user: "srui")))
+        let id = try #require(manager.connect(ConnectDraft(label: "devbox", host: configuration.host, port: String(configuration.port ?? 22), user: "srui")))
         try await waitFor("the first connection") { status(id) == .connected && rows() > 0 }
         #expect(manager.open(id: id))
         let first = try #require(window())
@@ -5206,7 +5212,7 @@ struct ProcessExplorerR1DevboxTests {
             ((try? String(contentsOf: storeFile, encoding: .utf8)) ?? "").contains(replacement)
         }
         let stored = try String(contentsOf: storeFile, encoding: .utf8)
-        #expect(stored.contains("127.0.0.1") && stored.contains("\"srui\""), "\(stored)")
+        #expect(stored.contains(configuration.host) && stored.contains("\"srui\""), "\(stored)")
         if let evidence = ProcessInfo.processInfo.environment["PX026G01_EVIDENCE_DIR"] {
             let directory = URL(fileURLWithPath: evidence)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

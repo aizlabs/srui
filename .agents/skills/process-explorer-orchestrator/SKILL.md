@@ -47,7 +47,7 @@ For each ticket:
 2. Mark the ticket `implementing` in external run state with the commit, branch, worktree, and timestamp.
 3. Start one implementer context with only the ticket, required design sections, baseline, dependency completion notes, scoped verification profile, and worktree path.
 4. Wait for its bounded result. It must report changed files, commands, evidence, and blockers and normally commit only its ticket. If the user requires the final task commit after verification, preserve an immutable candidate snapshot for the clean verifier, then confirm the final commit has the same tree. Do not pass unstaged implementation state to the verifier.
-5. Start a fresh verifier context from the candidate commit with the ticket and scoped verification profile. Do not pass the implementer's conclusions as trusted evidence.
+5. Start a fresh verifier context from the candidate commit with the ticket and scoped verification profile, including its [Cloud VM evidence](#cloud-vm-evidence) step. Do not pass the implementer's conclusions as trusted evidence.
 6. Accept the ticket only when the verifier returns `pass`; record the verifier commit, commands, evidence, and report path. Accepting and delivering are one action, not two: unless delivery is suppressed, `git fetch origin` again, then push the task branch and open or update its pull request in the same step, so a passing ticket never waits on a later turn. Grant that authority to the verifier context itself when the orchestrator may not be live to act on the verdict.
 7. Honor an explicit stop-on-fail/blocked instruction when an agent returns that terminal result. Otherwise, on `fail`, preserve the candidate and send only the verifier findings back for a bounded correction; re-verify from a fresh context. On `blocked`, record the missing prerequisite and stop dependent scheduling. Ordinary implementation debugging and bounded setup recovery happen before a terminal verdict, unless the user explicitly requests stopping on the first unsuccessful command.
 8. Schedule the next ready ticket only after dependencies are verified. Do not implement follow-on tickets opportunistically.
@@ -80,6 +80,18 @@ Select checks from the ticket and repository guidance:
 - protocol: generation, registry validation, and conformance vectors
 - live process work: deterministic fixtures plus bounded disposable owned workers
 - release gates: clean install, reconnect, compatibility, privacy, accessibility, and measured evidence
+- cloud VM: the [Cloud VM evidence](#cloud-vm-evidence) step, in addition to the devbox
+
+## Cloud VM evidence
+
+`apps/srtop/cloudbox/cloudbox.sh` (see its README) is the EC2 counterpart of the Docker devbox and the "named VM" of dashboard design §11.1. It adds evidence; it never replaces the devbox or local checks.
+
+- Linux/live tickets: the verifier also runs the ticket's Linux/live acceptance checks on a fresh cloudbox deployed from the candidate commit (`up`, `SRTOP_CLOUDBOX_REV=<candidate> deploy`, then `SRTOP_BOX=cloudbox` with `r0-scenario.sh`, `live-checks.sh`, or the check pointed at `cloudbox.sh env`).
+- Fake-source-only tickets: a short live smoke of the new behavior on the cloudbox.
+- Release gates: the gate's measurement protocols run on the cloudbox as the named VM; two named boxes (`--name a`, `--name b`) for two-host isolation.
+- Boxes are spot by default. A spot interruption (`cloudbox.sh status` exits 2) makes the run incomplete: retry on a new box, never count it.
+- Always `cloudbox.sh down` every box, then `cloudbox.sh sweep`. The report records `cloudbox.sh info` (region, type, market, hourly price, AMI, kernel, CPUs, memory) and teardown proof: `aws ec2 describe-instances`, `describe-security-groups` and `describe-key-pairs` filtered on `tag:Project=srui-cloudbox` show nothing left.
+- An AWS outage, quota or credential failure makes the cloud step `blocked`, recorded separately with the failed command; never skip it silently and never count it as a pass. For a release gate that requires the named VM, the gate is `blocked`.
 
 Do not run a repository-wide hook merely because a ticket changes documentation. Use the narrow profile first; run broader checks when the ticket or release gate requires them. A hook failure is evidence to classify, not permission to weaken acceptance criteria. Prepare required delivery dependencies before pushing, and let configured hooks run. Diagnose and repair bounded local setup problems using the recovery reference; never bypass a required hook or change dependency pins merely to get a green result.
 

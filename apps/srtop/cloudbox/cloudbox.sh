@@ -127,6 +127,17 @@ state_set() { # FIELD VALUE
 KEY() { echo "$(box_dir)/id_ed25519"; }
 KNOWN_HOSTS() { echo "$(box_dir)/known_hosts"; }
 
+# Every command about an existing box talks to the region the box was created in, whatever
+# SRTOP_CLOUDBOX_REGION says now: a NotFound from the wrong region must never read as "gone".
+use_box_region() {
+  local saved
+  saved=$(state_get region)
+  [ -n "$saved" ] || return 0
+  [[ "$saved" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || die "box $NAME records an invalid region: $saved"
+  [ "$saved" = "$REGION" ] || note "box $NAME lives in $saved; using that region"
+  REGION=$saved
+}
+
 require_host() {
   HOST=$(state_get host)
   [[ "$HOST" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "box $NAME has no address; run: cloudbox.sh up --name $NAME"
@@ -440,6 +451,7 @@ cmd_exec() {
   [ $# -ge 2 ] || die "usage: cloudbox.sh exec [-d] [-u USER] NAME CMD..."
   NAME=$1; shift
   valid_name "$NAME" || die "bad box name: $NAME"
+  use_box_region
   case "$user" in ''|srui|root) ;; *) die "exec -u: only srui or root" ;; esac
   require_host
   args=$(state_get srtop_args)
@@ -457,6 +469,7 @@ cmd_exec() {
 
 cmd_logs() {
   [ $# -ge 1 ] && { NAME=$1; valid_name "$NAME" || die "bad box name"; }
+  use_box_region
   require_host
   box_ssh "$ADMIN" 'sudo -n journalctl -b -u ssh.service --no-pager -o short-iso' </dev/null
 }
@@ -727,6 +740,11 @@ cmd_sweep() {
       name=$(basename "$dir")
       valid_name "$name" || continue
       NAME=$name
+      # Only this region's boxes: a lookup here says nothing about a box elsewhere.
+      if [ "$(state_get region)" != "$REGION" ]; then
+        note "box $name lives in region $(state_get region); kept (sweep with SRTOP_CLOUDBOX_REGION set to it)"
+        continue
+      fi
       id=$(state_get instance_id)
       st=""
       if [ -n "$id" ]; then
@@ -754,6 +772,7 @@ case "$sub" in
   logs) NAME=${SRTOP_CLOUDBOX_NAME:-default}; cmd_logs "$@" ;;
   up|deploy|build|env|get|status|info|ssh|spawn|workers|restart-srtop|client|down|sweep|list)
     parse_name "$@"
+    case "$sub" in up|sweep|list) ;; *) use_box_region ;; esac
     case "$sub" in
       up) cmd_up ;;
       deploy|build) cmd_deploy ;;

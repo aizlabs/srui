@@ -80,6 +80,8 @@ price, AMI, kernel, CPUs, memory, package and binary versions.
   is terminated (or that no tagged instance by its ID exists) and its SG and key pair are gone.
   A lookup that fails (expired credentials, no network, throttling) is a failure, never "gone":
   `down`, `sweep` and `status` then exit non-zero and keep everything local.
+  Every command about an existing box uses the region recorded at `up`, whatever
+  `SRTOP_CLOUDBOX_REGION` says now, and `sweep` only judges local boxes of its own region.
   `apps/srtop/cloudbox/selftest.sh` checks this offline with an `aws` shim.
 - **Trust.** The host key reaches `known_hosts` through the authenticated EC2 API
   (`get-console-output`, where first boot prints it), never by `ssh-keyscan`. Every ssh runs with

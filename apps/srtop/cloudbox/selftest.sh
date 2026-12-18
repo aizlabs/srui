@@ -15,6 +15,9 @@
 #   sgfail     instance gone, SG lookup fails              -> down and sweep exit non-zero, state intact
 #   notfound   the API answers NotFound for the instance    -> down exits 0 and removes the state
 #              and SG, the key pair list is empty             (the positive control)
+#   regional   box x lives in us-west-2, where it runs;     -> sweep from us-east-1 keeps x; down
+#              us-east-1 answers NotFound for everything      talks to us-west-2 only, terminates,
+#                                                             then removes the state
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -47,6 +50,18 @@ case "$SHIM_MODE" in
       *" describe-security-groups "*) echo 'Could not connect to the endpoint URL: "https://ec2.us-east-1.amazonaws.com/"' >&2; exit 255 ;;
       *) exit 0 ;;
     esac ;;
+  regional)
+    case "$args" in
+      *" --region us-west-2 "*)
+        case "$args" in
+          *" describe-instances "*"--instance-ids"*) if [ -e "$SHIM_LOG.terminated" ]; then echo terminated; else echo running; fi ;;
+          *" terminate-instances "*) touch "$SHIM_LOG.terminated"; echo shutting-down ;;
+          *" describe-security-groups "*"--group-ids"*) notfound InvalidGroup.NotFound DescribeSecurityGroups ;;
+        esac ;;
+      *" describe-instances "*"--instance-ids"*) notfound InvalidInstanceID.NotFound DescribeInstances ;;
+      *" describe-security-groups "*"--group-ids"*) notfound InvalidGroup.NotFound DescribeSecurityGroups ;;
+    esac
+    exit 0 ;;
   notfound)
     case "$args" in
       *" describe-instances "*"--instance-ids"*) notfound InvalidInstanceID.NotFound DescribeInstances ;;
@@ -64,12 +79,12 @@ ok() { echo "PASS $*"; pass=$((pass + 1)); }
 bad() { echo "FAIL $*"; fail=$((fail + 1)); }
 
 # A fresh state root with box x; prints its digest (every file's name and content).
-fresh_state() { # ROOT
-  local dir=$1/x
-  rm -rf "$1"
+fresh_state() { # ROOT [REGION]
+  local dir=$1/x region=${2:-us-east-1}
+  rm -rf "$1" "$WORK/log.terminated"
   mkdir -p "$dir"
   chmod 700 "$1" "$dir"
-  printf '%s\n' name=x region=us-east-1 instance_id=i-0123456789abcdef0 sg_id=sg-0123456789abcdef0 \
+  printf '%s\n' name=x "region=$region" instance_id=i-0123456789abcdef0 sg_id=sg-0123456789abcdef0 \
     key_name=srui-cloudbox-x-deadbeef host=203.0.113.10 market=spot >"$dir/instance"
   printf 'not a real key, a placeholder for the selftest\n' >"$dir/id_ed25519"
   printf '203.0.113.10 ssh-ed25519 AAAAplaceholder\n' >"$dir/known_hosts"
@@ -118,6 +133,27 @@ printf '%s\n' "$OUT" | sed 's/^/    | /'
 fresh_state "$WORK/state"
 run notfound sweep
 if [ "$RC" -eq 0 ] && [ ! -e "$WORK/state/x" ]; then ok "sweep, AWS confirms gone: exit 0, state removed"; else bad "sweep, AWS confirms gone: exit $RC"; fi
+printf '%s\n' "$OUT" | sed 's/^/    | /'
+
+# A box in another region: sweep (default us-east-1) must keep it; down must use its region.
+fresh_state "$WORK/state" us-west-2
+before=$(digest "$WORK/state")
+run regional sweep
+after=$(digest "$WORK/state")
+if [ "$before" = "$after" ] && [ "$(deletions)" -eq 0 ] && [ "$(terminations)" -eq 0 ]; then
+  ok "sweep from us-east-1 keeps the us-west-2 box (exit $RC)"
+else
+  bad "sweep from us-east-1 touched the us-west-2 box (exit $RC)"
+fi
+printf '%s\n' "$OUT" | sed 's/^/    | /'
+fresh_state "$WORK/state" us-west-2
+run regional down --name x
+if [ "$RC" -eq 0 ] && [ ! -e "$WORK/state/x" ] && [ "$(terminations)" -eq 1 ] \
+  && ! grep -q -- '--region us-east-1 ' "$WORK/log"; then
+  ok "down uses the box's region: terminated in us-west-2, no us-east-1 call, state removed"
+else
+  bad "down with a us-west-2 box: exit $RC, terminations $(terminations), us-east-1 calls $(grep -c -- '--region us-east-1 ' "$WORK/log" || true)"
+fi
 printf '%s\n' "$OUT" | sed 's/^/    | /'
 
 echo "selftest: $pass passed, $fail failed"

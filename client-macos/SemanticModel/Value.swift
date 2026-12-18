@@ -149,6 +149,10 @@ public enum ValueConversionError: Error, Hashable, Equatable, Sendable, CustomSt
     case invalidShortcut(String)
     /// A standard `split_axis` value outside the `SplitAxis` enum (§4 inv. 13).
     case invalidSplitAxis(String)
+    /// A standard `column_units` value that is not a list of known unit tokens (§4 inv. 13).
+    case invalidColumnUnits(String)
+    /// A standard `column_sensitivities` value that is not a list of ColumnSensitivity values.
+    case invalidColumnSensitivities(String)
 
     public var description: String {
         switch self {
@@ -162,6 +166,10 @@ public enum ValueConversionError: Error, Hashable, Equatable, Sendable, CustomSt
             return "invalid shortcut: \(reason)"
         case .invalidSplitAxis(let reason):
             return "invalid split_axis: \(reason)"
+        case .invalidColumnUnits(let reason):
+            return "invalid column_units: \(reason)"
+        case .invalidColumnSensitivities(let reason):
+            return "invalid column_sensitivities: \(reason)"
         }
     }
 }

@@ -325,6 +325,13 @@ def test_expected_json_matches_fixtures_and_registry() -> None:
         # PX-070-G02: an unknown `split_axis` value (decode) and a ninth Split pane (apply).
         "malformed_split_axis_unknown_value",
         "malformed_split_ninth_pane",
+        # PX-094-G01: malformed column_units / column_sensitivities (decode) and a columns change
+        # that leaves column_units another length (apply).
+        "malformed_column_units_unknown_token",
+        "malformed_column_units_non_string_entry",
+        "malformed_column_sensitivities_unknown_value",
+        "malformed_column_sensitivities_not_a_list",
+        "malformed_column_units_length_mismatch",
     }
     assert required_malformed <= malformed.keys()
 

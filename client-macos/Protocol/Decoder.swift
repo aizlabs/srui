@@ -59,6 +59,10 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
     case invalidShortcut(String)
     /// A standard `split_axis` value is outside the `SplitAxis` enum (§4 inv. 13).
     case invalidSplitAxis(String)
+    /// A standard `column_units` value is not a list of known unit tokens (§4 inv. 13).
+    case invalidColumnUnits(String)
+    /// A standard `column_sensitivities` value is not a list of ColumnSensitivity values.
+    case invalidColumnSensitivities(String)
     /// General protocol decoding error.
     case custom(String)
 
@@ -96,6 +100,10 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
             return "invalid shortcut: \(reason)"
         case .invalidSplitAxis(let reason):
             return "invalid split_axis: \(reason)"
+        case .invalidColumnUnits(let reason):
+            return "invalid column_units: \(reason)"
+        case .invalidColumnSensitivities(let reason):
+            return "invalid column_sensitivities: \(reason)"
         case .custom(let msg):
             return "Protocol error: \(msg)"
         }
@@ -120,6 +128,8 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
         case .invalidOperation: return "invalid_operation"
         case .invalidShortcut: return "invalid_shortcut"
         case .invalidSplitAxis: return "invalid_split_axis"
+        case .invalidColumnUnits: return "invalid_column_units"
+        case .invalidColumnSensitivities: return "invalid_column_sensitivities"
         case .custom: return "custom_error"
         }
     }
@@ -611,10 +621,22 @@ public struct ProtocolDecoder: Sendable {
         }
     }
 
-    /// Every decode-time standard-property check: `shortcut` and `split_axis`.
+    /// Decode-time check of the standard `column_units` and `column_sensitivities` properties
+    /// (§4 inv. 13, §8), mirroring the Rust `validate_decoded_column_metadata`. The store repeats
+    /// it and adds node-type admission and the length check against `columns` at apply.
+    static func checkDecodedColumnMetadata(_ property: PropertyRef, _ value: Value) throws {
+        guard let reason = columnMetadataRefusal(property, value) else { return }
+        throw property == .columnUnits
+            ? ProtocolDecodeError.invalidColumnUnits(reason)
+            : ProtocolDecodeError.invalidColumnSensitivities(reason)
+    }
+
+    /// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
+    /// `column_sensitivities`.
     static func checkDecodedStandardProperty(_ property: PropertyRef, _ value: Value) throws {
         try checkDecodedShortcut(property, value)
         try checkDecodedSplitAxis(property, value)
+        try checkDecodedColumnMetadata(property, value)
     }
 
     // MARK: - Encode Operations (§16)

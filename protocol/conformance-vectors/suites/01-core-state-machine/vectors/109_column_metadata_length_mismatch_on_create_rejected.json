@@ -1,0 +1,71 @@
+{
+  "name": "column_metadata_length_mismatch_on_create_rejected",
+  "description": "A Tree created with three columns and two column_sensitivities is refused at the end of the commit, at the operation that last touched its column lists (§8, §12.1).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§8",
+    "§12.1"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "CREATE_NODE",
+        "node_id": 3,
+        "node_type": "Tree",
+        "parent_id": 1,
+        "child_index": null,
+        "properties": {
+          "columns": [
+            "A",
+            "B",
+            "C"
+          ],
+          "column_sensitivities": [
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            },
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            }
+          ]
+        }
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 1,
+        "property": "label",
+        "value": "Host"
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "column_metadata_length_mismatch",
+    "failed_op_index": 0,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

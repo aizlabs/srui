@@ -1,0 +1,93 @@
+{
+  "name": "column_sensitivities_wrong_enum_rejected",
+  "description": "A column_sensitivities entry from another enum (Visibility hidden) is refused at apply (§4 inv. 13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§8",
+    "§12.1"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Table",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "columns": [
+              "Command",
+              "PID",
+              "CPU"
+            ],
+            "column_units": [
+              "none",
+              "none",
+              "percent"
+            ],
+            "column_sensitivities": [
+              {
+                "enum": "ColumnSensitivity",
+                "value": "sensitive"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "column_sensitivities",
+        "value": [
+          {
+            "enum": "ColumnSensitivity",
+            "value": "public"
+          },
+          {
+            "enum": "ColumnSensitivity",
+            "value": "public"
+          },
+          {
+            "enum": "Visibility",
+            "value": "hidden"
+          }
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "invalid_column_sensitivities",
+    "failed_op_index": 0,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

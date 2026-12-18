@@ -8,6 +8,9 @@
 // platform-formatted text (PX-016-G01; §22.8, §22.9). A shortcut is not an action: automation
 // still acts only through `perform(_:)` and the normal event path.
 //
+// A Table or Tree snapshot also carries one declared unit and sensitivity per column, undeclared
+// where the collection declares none, never public (PX-094-G01; §8, §22.9).
+//
 
 import SemanticModel
 
@@ -177,6 +180,10 @@ public struct SemanticNodeSnapshot: Equatable, Sendable {
     /// The shortcut as this platform presents it, e.g. `⇧⌘R`; `nil` when there is none or the
     /// platform reserves the combination, so it is not bound (§22.8, §22.9).
     public let shortcutDisplay: String?
+    /// One entry per column of a Table or Tree: its declared `column_units` entry and
+    /// `column_sensitivities` entry, each `.undeclared` when the collection declares none (never
+    /// public). Empty for every other node type (PX-094-G01; §8).
+    public let columnMetadata: [ColumnMetadata]
 
     public init(
         id: NodeId,
@@ -197,7 +204,8 @@ public struct SemanticNodeSnapshot: Equatable, Sendable {
         supportedEventTypes: [TypeRef],
         properties: [PropertyRef: Value],
         shortcut: String? = nil,
-        shortcutDisplay: String? = nil
+        shortcutDisplay: String? = nil,
+        columnMetadata: [ColumnMetadata] = []
     ) {
         self.id = id
         self.role = role
@@ -218,6 +226,7 @@ public struct SemanticNodeSnapshot: Equatable, Sendable {
         self.properties = properties
         self.shortcut = shortcut
         self.shortcutDisplay = shortcutDisplay
+        self.columnMetadata = columnMetadata
     }
 }
 
@@ -489,7 +498,8 @@ public struct SemanticInspector: Sendable {
                     supportedEventTypes: standardEventsEmitted(by: node.nodeType),
                     properties: properties,
                     shortcut: shortcut,
-                    shortcutDisplay: shortcutDisplay
+                    shortcutDisplay: shortcutDisplay,
+                    columnMetadata: SemanticModel.columnMetadata(of: node)
                 )
             )
 

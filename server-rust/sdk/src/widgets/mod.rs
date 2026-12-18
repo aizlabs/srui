@@ -21,11 +21,12 @@ pub use srui_semantic_tree::{
 
 // Re-export standard enums with canonical, ergonomic names (§7.4, §7.5)
 pub use srui_semantic_tree::{
-    StandardActionRole as ActionRole, StandardHorizontalAlignment as HorizontalAlignment,
-    StandardImportance as Importance, StandardInputRole as InputRole,
-    StandardPaddingRole as PaddingRole, StandardSelectionMode as SelectionMode,
-    StandardSpacingRole as SpacingRole, StandardSplitAxis as SplitAxis,
-    StandardTextRole as TextRole, StandardTogglePresentationHint as TogglePresentationHint,
+    StandardActionRole as ActionRole, StandardColumnSensitivity as ColumnSensitivity,
+    StandardHorizontalAlignment as HorizontalAlignment, StandardImportance as Importance,
+    StandardInputRole as InputRole, StandardPaddingRole as PaddingRole,
+    StandardSelectionMode as SelectionMode, StandardSpacingRole as SpacingRole,
+    StandardSplitAxis as SplitAxis, StandardTextRole as TextRole,
+    StandardTogglePresentationHint as TogglePresentationHint,
     StandardValidationState as ValidationState, StandardVerticalAlignment as VerticalAlignment,
     StandardVisibility as Visibility,
 };

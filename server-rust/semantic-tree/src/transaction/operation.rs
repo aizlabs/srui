@@ -149,6 +149,25 @@ impl Operation {
         }
     }
 
+    /// The node whose `columns`, `column_units` or `column_sensitivities` this operation sets or
+    /// clears, if any (§8): the lengths are compared after its last such operation.
+    pub fn column_metadata_node(&self) -> Option<NodeId> {
+        use crate::columns::affects_column_metadata_length as affects;
+        match self {
+            Self::CreateNode { id, properties, .. } | Self::BatchPropertySet { id, properties }
+                if properties.iter().any(|(p, _)| affects(*p)) =>
+            {
+                Some(*id)
+            }
+            Self::SetProperty { id, property, .. } | Self::ClearProperty { id, property }
+                if affects(*property) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+
     /// Convenience constructor for [`Operation::CreateNode`].
     pub fn create_node(
         id: NodeId,

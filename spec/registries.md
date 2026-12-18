@@ -83,12 +83,12 @@ Design-doc tier groupings for reference:
 > **Admission Rule for Standard Widgets (§7.2)**: A widget belongs in the Standard Profile only if its meaning and state machine are stable across multiple major desktop toolkit families (AppKit, WinUI, GTK, SWT), its behavior is specified without reference to a particular drawing API, and it supports accessibility mapping.
 
 ### 4.2 Common Properties (§7.4, §8)
-The canonical registry defines 35 standard properties in five categories:
+The canonical registry defines 37 standard properties in five categories:
 1. **Identity & Accessibility** (§7.4)
 2. **Common State** (§7.4)
 3. **Content** (§7.4)
 4. **Layout Intent** (§7.4)
-5. **Control-Specific & Semantic Metadata** (§7.7, §8): `presentation_hint`, `action_key`, `columns`, `selection_mode`, `shortcut`, `keep_visible`, `split_axis`, and the model item properties `tree_depth`, `descendant_count`
+5. **Control-Specific & Semantic Metadata** (§7.7, §8): `presentation_hint`, `action_key`, `columns`, `selection_mode`, `shortcut`, `keep_visible`, `split_axis`, `column_units`, `column_sensitivities`, and the model item properties `tree_depth`, `descendant_count`
 
 Each property entry includes `value_type` metadata validated by the registry tool.
 
@@ -143,8 +143,18 @@ Each property entry includes `value_type` metadata validated by the registry too
 - **Divider positions are local interaction state (§7.6 "resize locally", §22.5):** no property carries one, the server never sets one, and the client sends no geometry and no event when the user drags a divider or adjusts it through accessibility. The optional `VALUE_CHANGED` the registry lists for `Split` is not originated by any client in this repository. A commit that keeps a `Split`'s panes keeps the user's divider positions; adding or removing a pane keeps the remaining panes' proportions; a remount restores the proportions when the pane set is unchanged.
 - **Compatibility:** no capability is negotiated per node type. A client built before this change refuses a `Split` (unsupported node type) and an unknown `split_axis` property id, explicitly (§4 inv. 13).
 
+**`column_units` and `column_sensitivities` — per-column units and sensitivity of a `Table` or `Tree` (properties 36 and 37, enum 14 `ColumnSensitivity`; §4 inv. 13, §6.3, §8, §12.1, §26; PX-094-G01, user decision 2026-12-18, option C).** Two optional lists parallel to `columns`, metadata that a local client command such as export reads; neither changes rendering:
+
+- **Values:** `column_units` is a list of unit tokens from the closed set `none` (text and identifiers), `count`, `bytes`, `bytes_per_second`, `percent`, `seconds`, `milliseconds`, `hertz`, `watts`, `degrees_celsius` — the metrics profile's spellings where they overlap, matched byte for byte, no free-text unit. `column_sensitivities` is a list of `ColumnSensitivity` values, `public` or `sensitive`. Each list is independently optional. A declared unit describes a cell's typed numeric value; a non-numeric cell in a unit column (an unavailable, denied or stale marker) stays display text and is never read as zero.
+- **Failure (§4 inv. 13):** a non-list value, a non-string unit entry or an unknown unit token is refused with `invalid_column_units`; a non-list value, a non-enum entry or a value outside `ColumnSensitivity` is refused with `invalid_column_sensitivities`, on every decode path (node records, `SET_PROPERTY`, `BATCH_PROPERTY_SET`; vectors `malformed_column_*.bin`) and again at apply, before admission is checked, as for `split_axis`. The reason names the first bad entry's index and never echoes the token. Both are admitted only on `Table` and `Tree`; any other node type is refused with `column_metadata_not_admitted`. Both are bounded by `max_list_elements`, as `columns` is (§26).
+- **Length (refused at apply, never invalidated):** while `columns` and a list are both present at the end of a commit, their lengths are equal. Every replica and the SDK compare them once after the commit's last operation, for each node whose `columns`, `column_units` or `column_sensitivities` the commit set or cleared, in the order of each node's last such operation, and refuse a mismatch with `column_metadata_length_mismatch` at that operation's index, discarding the whole transaction (`column_units` is compared first). So the three may change in separate operations of one commit, a commit that changes `columns` alone to another length is refused, and a list is never silently dropped or truncated. A collection whose `columns` is absent, or that the commit deletes, has nothing to compare. This follows the hierarchical-model precedent (judged after the edit as a whole) and the `keep_visible` precedent (a change that would break the rule is refused, not repaired).
+- **Client API:** a supporting client reports one entry per column (`columns`' length, or the longer list's without `columns`): the declared unit and sensitivity, each *undeclared* where the collection declares none — never `none`, never `public` (Rust `column_metadata`, Swift `columnMetadata(of:)`). The semantic inspection snapshot carries the same per column (`SemanticNodeSnapshot.columnMetadata`) and the raw lists in `properties`.
+- **Rendering:** none. Setting, changing or clearing either is classified `metadataOnly`: no view is rebuilt and no cell, heading, column, selection or scroll position changes.
+- **SDK:** `Table` and `Tree` builders `column_units(...)` and `column_sensitivities(...)`, handle `set_`/`clear_`/`op_set_`/`op_clear_` methods, typed as `ColumnUnit` and `ColumnSensitivity`; every commit path refuses a mismatched length at settlement.
+- **Fallback (§4 inv. 13 optional semantics):** an older client stores an unknown standard property id without refusing it and renders the table unchanged, so it ignores both.
+
 ### 4.3 Standard Enums (§7.5, §7.2, §7.4, §8)
-The canonical registry defines 13 standard enum types with monotonic type IDs ($1 \ldots 13$) and contiguous value IDs within each enum.
+The canonical registry defines 14 standard enum types with monotonic type IDs ($1 \ldots 14$) and contiguous value IDs within each enum.
 On the wire, enum values are represented by `EnumValue(enum_id, value_id)` where `enum_id` references the `StandardEnum` type ID (e.g. `ActionRole = 2`) and `value_id` references the value within that enum (e.g. `destructive = 3`).
 
 Standard enum types:
@@ -161,6 +171,7 @@ Standard enum types:
 11. `SelectionMode` (ID 11)
 12. `ValidationState` (ID 12)
 13. `SplitAxis` (ID 13)
+14. `ColumnSensitivity` (ID 14)
 
 ### 4.4 Standard Events (§7.6, §7.7)
 Semantic and coordinate pointer events are defined with `kind` metadata (`semantic` or `coordinate`) with monotonic IDs ($1 \ldots 11$).

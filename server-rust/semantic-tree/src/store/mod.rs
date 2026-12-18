@@ -33,6 +33,13 @@
 //! type (checked on `CREATE_NODE`, `SET_PROPERTY` and `BATCH_PROPERTY_SET`), and a `CREATE_NODE`
 //! or `MOVE_NODE` that would give a `Split` more than [`crate::MAX_SPLIT_PANES`] children is
 //! refused.
+//!
+//! Per-column metadata of a `Table` or `Tree` (§4 inv. 13, §8, §26; [`crate::columns`]):
+//! `column_units` and `column_sensitivities` must parse and are admitted on no other node type
+//! (checked on `CREATE_NODE`, `SET_PROPERTY` and `BATCH_PROPERTY_SET`, value first, then type).
+//! Their lengths against `columns` are checked by [`SemanticStore::validate_column_metadata_lengths`]
+//! after the last operation of a transaction that touches any of the three, so a commit that
+//! changes `columns` alone to another length is refused.
 
 pub mod error;
 pub mod limits;
@@ -45,6 +52,10 @@ pub use limits::{
 };
 pub use node::Node;
 
+use crate::columns::{
+    admits_column_metadata, check_column_metadata_value, column_metadata_property_name,
+    is_column_metadata_property,
+};
 use crate::ids::{ItemId, ModelId, NodeId, PropertyRef, StandardSelectionMode, TypeRef};
 use crate::model::{Model, ModelItem};
 use crate::shortcut::{shortcut_behavior, Shortcut, ShortcutError};
@@ -165,6 +176,35 @@ fn validate_split_axis_value(
     })?;
     if !is_split(node_type) {
         return Err(StoreError::SplitAxisNotAdmitted { node_id, node_type });
+    }
+    Ok(())
+}
+
+/// Validates one `column_units` or `column_sensitivities` value, then the node type's admission
+/// (§4 inv. 13, §8). Same order as `split_axis`, and as the Swift replica. Any other property is
+/// accepted.
+fn validate_column_metadata_value(
+    node_id: NodeId,
+    node_type: TypeRef,
+    prop: PropertyRef,
+    value: &Value,
+) -> Result<(), StoreError> {
+    if !is_column_metadata_property(prop) {
+        return Ok(());
+    }
+    if let Err(reason) = check_column_metadata_value(prop, value) {
+        return Err(if prop == PropertyRef::COLUMN_UNITS {
+            StoreError::InvalidColumnUnits { node_id, reason }
+        } else {
+            StoreError::InvalidColumnSensitivities { node_id, reason }
+        });
+    }
+    if !admits_column_metadata(node_type) {
+        return Err(StoreError::ColumnMetadataNotAdmitted {
+            node_id,
+            node_type,
+            property: column_metadata_property_name(prop),
+        });
     }
     Ok(())
 }
@@ -560,6 +600,7 @@ impl SemanticStore {
             if *prop == PropertyRef::SPLIT_AXIS {
                 validate_split_axis_value(id, node_type, val)?;
             }
+            validate_column_metadata_value(id, node_type, *prop, val)?;
         }
         for (prop, val) in &prop_list {
             if *prop == PropertyRef::SHORTCUT {
@@ -713,6 +754,14 @@ impl SemanticStore {
                 .node_type;
             validate_split_axis_value(id, node_type, &val)?;
         }
+        if is_column_metadata_property(prop) {
+            let node_type = self
+                .nodes
+                .get(&id)
+                .ok_or(StoreError::NodeNotFound(id))?
+                .node_type;
+            validate_column_metadata_value(id, node_type, prop, &val)?;
+        }
         let node = self
             .nodes
             .get_mut(&id)
@@ -776,6 +825,7 @@ impl SemanticStore {
                 if *prop == PropertyRef::SPLIT_AXIS {
                     validate_split_axis_value(id, node.node_type, val)?;
                 }
+                validate_column_metadata_value(id, node.node_type, *prop, val)?;
             }
             for (prop, val) in &prop_list {
                 if *prop == PropertyRef::SHORTCUT {
@@ -1037,6 +1087,39 @@ impl SemanticStore {
         }
     }
 
+    /// Checks that a `Table` or `Tree` whose `columns` is present holds `column_units` and
+    /// `column_sensitivities` of the same length, when present (§4 inv. 13, §8, §12.1).
+    ///
+    /// Transaction appliers call this after the last operation of a transaction that touches the
+    /// node's `columns`, `column_units` or `column_sensitivities`, so a commit may change all three
+    /// in separate operations and a commit that changes `columns` alone to another length is
+    /// refused. A node that no longer exists, or that holds no `columns` list, has nothing to
+    /// compare. `column_units` is compared first, as in the Swift replica.
+    pub fn validate_column_metadata_lengths(&self, id: NodeId) -> Result<(), StoreError> {
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(());
+        };
+        let Some(columns) = node
+            .get_property(PropertyRef::COLUMNS)
+            .and_then(Value::as_list)
+        else {
+            return Ok(());
+        };
+        for prop in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+            if let Some(list) = node.get_property(prop).and_then(Value::as_list) {
+                if list.len() != columns.len() {
+                    return Err(StoreError::ColumnMetadataLengthMismatch {
+                        node_id: id,
+                        property: column_metadata_property_name(prop),
+                        length: list.len(),
+                        columns: columns.len(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a new collection model in the store (§13 CREATE_MODEL, §8).
     pub fn create_model(
         &mut self,
@@ -1211,7 +1294,10 @@ impl SemanticStore {
         let op = Operation::try_from(op.clone())
             .map_err(|e| StoreError::OperationError(e.to_string()))?;
         op.apply(self)?;
-        // A lone operation is its own last touch of the model it edits (§8).
+        // A lone operation is its own last touch of the model or columns it edits (§8).
+        if let Some(node) = op.column_metadata_node() {
+            self.validate_column_metadata_lengths(node)?;
+        }
         match op.model_id() {
             Some(model) => self.validate_model_tree(model),
             None => Ok(()),

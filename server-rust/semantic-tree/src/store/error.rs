@@ -152,6 +152,25 @@ pub enum StoreError {
     SplitAxisNotAdmitted { node_id: NodeId, node_type: TypeRef },
     /// A `Split` already holds [`crate::MAX_SPLIT_PANES`] panes, so it cannot gain another (§26).
     MaxSplitPanesExceeded { split_id: NodeId, limit: usize },
+    /// A `column_units` value is not a list of unit tokens from the closed set (§4 inv. 13, §8).
+    InvalidColumnUnits { node_id: NodeId, reason: String },
+    /// A `column_sensitivities` value is not a list of `ColumnSensitivity` values (§4 inv. 13).
+    InvalidColumnSensitivities { node_id: NodeId, reason: String },
+    /// `column_units` or `column_sensitivities` was set on a node type other than `Table` or
+    /// `Tree` (§4 inv. 13, §8).
+    ColumnMetadataNotAdmitted {
+        node_id: NodeId,
+        node_type: TypeRef,
+        property: &'static str,
+    },
+    /// At the end of a commit, `column_units` or `column_sensitivities` has a length other than
+    /// that of `columns` (§4 inv. 13, §8, §12.1).
+    ColumnMetadataLengthMismatch {
+        node_id: NodeId,
+        property: &'static str,
+        length: usize,
+        columns: usize,
+    },
     /// A model item's `tree_depth` reaches the configured `max_model_tree_depth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     MaxModelTreeDepthExceeded {
@@ -306,6 +325,31 @@ impl fmt::Display for StoreError {
                 "split {} already holds {} panes, the most a Split admits (§26)",
                 split_id, limit
             ),
+            Self::InvalidColumnUnits { node_id, reason } => {
+                write!(f, "invalid column_units on node {}: {}", node_id, reason)
+            }
+            Self::InvalidColumnSensitivities { node_id, reason } => {
+                write!(f, "invalid column_sensitivities on node {}: {}", node_id, reason)
+            }
+            Self::ColumnMetadataNotAdmitted {
+                node_id,
+                node_type,
+                property,
+            } => write!(
+                f,
+                "node {} of type {} does not admit {}; only a Table or Tree does",
+                node_id, node_type, property
+            ),
+            Self::ColumnMetadataLengthMismatch {
+                node_id,
+                property,
+                length,
+                columns,
+            } => write!(
+                f,
+                "{} on node {} has {} entries but columns has {}",
+                property, node_id, length, columns
+            ),
             Self::MaxModelTreeDepthExceeded {
                 model_id,
                 index,
@@ -367,6 +411,10 @@ impl StoreError {
             Self::InvalidSplitAxis { .. } => "invalid_split_axis",
             Self::SplitAxisNotAdmitted { .. } => "split_axis_not_admitted",
             Self::MaxSplitPanesExceeded { .. } => "max_split_panes_exceeded",
+            Self::InvalidColumnUnits { .. } => "invalid_column_units",
+            Self::InvalidColumnSensitivities { .. } => "invalid_column_sensitivities",
+            Self::ColumnMetadataNotAdmitted { .. } => "column_metadata_not_admitted",
+            Self::ColumnMetadataLengthMismatch { .. } => "column_metadata_length_mismatch",
             Self::MaxModelTreeDepthExceeded { .. } => "max_model_tree_depth_exceeded",
             Self::InvalidModelTree { violation, .. } => violation.conformance_code(),
             Self::OperationError(_) => "operation_error",

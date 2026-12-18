@@ -26,8 +26,12 @@
 //! - §7.3, §10, §22.4: the standard `Split` container: its `split_axis` property
 //!   ([`StandardSplitAxis`], [`parse_split_axis`]), checked at decode and apply, and at most
 //!   [`MAX_SPLIT_PANES`] panes (§4 inv. 13, §26)
+//! - §8: per-column metadata of a `Table` or `Tree`, `column_units` ([`ColumnUnit`]) and
+//!   `column_sensitivities` ([`StandardColumnSensitivity`]), parallel to `columns`, checked at
+//!   decode and apply, undeclared when absent ([`column_metadata`]) (§4 inv. 13, §26)
 
 pub mod capability;
+pub mod columns;
 pub mod event;
 pub mod ids;
 pub mod model;
@@ -55,11 +59,17 @@ pub use ids::{
     resolve_standard_property, standard_enum_name, standard_enum_value_name, standard_event_name,
     standard_node_type_name, standard_operation_name, standard_property_name, ItemId, ModelId,
     NodeId, ParseResourceHashError, PropertyRef, RegistryLookupError, ResourceHash,
-    StandardActionRole, StandardHorizontalAlignment, StandardImportance, StandardInputRole,
-    StandardPaddingRole, StandardSelectionMode, StandardSpacingRole, StandardSplitAxis,
-    StandardTextRole, StandardTogglePresentationHint, StandardValidationState,
+    StandardActionRole, StandardColumnSensitivity, StandardHorizontalAlignment, StandardImportance,
+    StandardInputRole, StandardPaddingRole, StandardSelectionMode, StandardSpacingRole,
+    StandardSplitAxis, StandardTextRole, StandardTogglePresentationHint, StandardValidationState,
     StandardVerticalAlignment, StandardVisibility, TypeRef, STANDARD_ENUMS, STANDARD_EVENTS,
     STANDARD_NAMESPACE_ID, STANDARD_NODE_TYPES, STANDARD_OPERATIONS, STANDARD_PROPERTIES,
+};
+
+pub use columns::{
+    admits_column_metadata, column_metadata, parse_column_sensitivities, parse_column_units,
+    ColumnMetadata, ColumnSensitivitiesError, ColumnUnit, ColumnUnitsError,
+    COLUMN_SENSITIVITY_ENUM_ID,
 };
 
 pub use model::{Model, ModelItem};

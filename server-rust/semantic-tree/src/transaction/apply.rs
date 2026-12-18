@@ -17,7 +17,11 @@
 //!
 //! Every form checks each touched collection model's hierarchical shape (§8, §26) right after the
 //! last operation in the transaction that touches it ([`ModelTreeCheckpoints`]), so an edit inside
-//! a subtree is judged as a whole and a failure is reported at that operation's index.
+//! a subtree is judged as a whole and a failure is reported at that operation's index. After the
+//! last operation, the same checkpoints compare each touched `Table` or `Tree`'s `column_units`
+//! and `column_sensitivities` with its `columns` (§8, PX-094-G01), so a commit that changes
+//! `columns` alone to another length is refused rather than left mismatched; a failure is
+//! reported at the index of the last operation that touched that node's column lists.
 
 use std::collections::HashMap;
 
@@ -27,31 +31,50 @@ use super::kinds::{
 };
 use super::operation::{Operation, Revision};
 use super::record::Transaction;
-use crate::ids::ModelId;
+use crate::ids::{ModelId, NodeId};
 use crate::store::SemanticStore;
 
-/// Maps the index of the last operation touching each collection model to that model (§8, §12.1).
+/// Maps the index of the last operation touching each collection model to that model, and lists
+/// the nodes whose column lists the transaction touched by their last touching index (§8, §12.1).
 ///
 /// A model's `tree_depth`/`descendant_count` shape can only be judged once the transaction has
 /// finished editing it: inserting a child needs the `MODEL_INSERT` and the ancestors'
 /// `MODEL_UPDATE` together. Checking after that model's last operation, rather than once after
 /// all operations, keeps a deterministic `op_index` that the Swift replica reports identically.
-struct ModelTreeCheckpoints(HashMap<usize, ModelId>);
+///
+/// `columns`, `column_units` and `column_sensitivities` may be changed by separate operations of
+/// one commit, and the rule holds at the end of the commit, so they are compared once after the
+/// last operation ([`Self::finish`]), node by node in last-touch order; a refusal names the last
+/// operation that touched the node's column lists, as the Swift replica does.
+struct ModelTreeCheckpoints {
+    models: HashMap<usize, ModelId>,
+    columns: Vec<(usize, NodeId)>,
+}
 
 impl ModelTreeCheckpoints {
     fn new<'a>(ops: impl IntoIterator<Item = &'a Operation>) -> Self {
-        let mut last: HashMap<ModelId, usize> = HashMap::new();
+        let mut last_model: HashMap<ModelId, usize> = HashMap::new();
+        let mut last_columns: HashMap<NodeId, usize> = HashMap::new();
         for (idx, op) in ops.into_iter().enumerate() {
             if let Some(model) = op.model_id() {
-                last.insert(model, idx);
+                last_model.insert(model, idx);
+            }
+            if let Some(node) = op.column_metadata_node() {
+                last_columns.insert(node, idx);
             }
         }
-        Self(last.into_iter().map(|(model, idx)| (idx, model)).collect())
+        let mut columns: Vec<(usize, NodeId)> =
+            last_columns.into_iter().map(|(n, idx)| (idx, n)).collect();
+        columns.sort_unstable();
+        Self {
+            models: last_model.into_iter().map(|(m, idx)| (idx, m)).collect(),
+            columns,
+        }
     }
 
     /// Validates the model whose last touch is operation `idx`, if any.
     fn check(&self, staged: &SemanticStore, idx: usize) -> Result<(), TxnError> {
-        match self.0.get(&idx) {
+        match self.models.get(&idx) {
             Some(&model) => {
                 staged
                     .validate_model_tree(model)
@@ -62,6 +85,20 @@ impl ModelTreeCheckpoints {
             }
             None => Ok(()),
         }
+    }
+
+    /// After the last operation: validates each touched node's column lists against its
+    /// `columns`, in last-touch order (§8).
+    fn finish(&self, staged: &SemanticStore) -> Result<(), TxnError> {
+        for &(idx, node) in &self.columns {
+            staged
+                .validate_column_metadata_lengths(node)
+                .map_err(|source| TxnError::OpFailed {
+                    op_index: idx,
+                    source,
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -124,6 +161,7 @@ impl SemanticStore {
             }
             checkpoints.check(&staged, idx)?;
         }
+        checkpoints.finish(&staged)?;
 
         self.commit_staging(staged, new_revision);
         Ok(new_revision)
@@ -153,6 +191,7 @@ impl SemanticStore {
             }
             checkpoints.check(&staged, idx)?;
         }
+        checkpoints.finish(&staged)?;
 
         self.commit_staging(staged, new_revision);
         Ok(new_revision)
@@ -320,6 +359,7 @@ impl SemanticStore {
             })?;
             checkpoints.check(&staged, idx)?;
         }
+        checkpoints.finish(&staged)?;
 
         // Swapped in whole rather than merged: a snapshot also resets identity bookkeeping to the
         // tree it declares, which `commit_staging` on the live store would not do (§6.2).
@@ -359,6 +399,7 @@ impl SemanticStore {
             }
             checkpoints.check(&staged, idx)?;
         }
+        checkpoints.finish(&staged)?;
 
         Ok(StagedCommit {
             staged,

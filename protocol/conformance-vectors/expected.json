@@ -420,6 +420,44 @@
       "expected_error_code": "max_split_panes_exceeded",
       "failed_op_index": 10,
       "refused_at": "apply"
+    },
+    "malformed_column_units_unknown_token": {
+      "file": "malformed_column_units_unknown_token.bin",
+      "sha256": "b050518777629d6808f74181274c436d2786b82fd46554cc50b0a10e0e0d8510",
+      "hex": "30322e080710081a281a260802120210241a1e82011b0a0632046e6f6e650a11320f626974735f7065725f7365636f6e64",
+      "byte_length": 49,
+      "expected_error": "wire transaction error: invalid column_units: column_units entry 1 is not a unit token (none, count, bytes, bytes_per_second, percent, seconds, milliseconds, hertz, watts, degrees_celsius)"
+    },
+    "malformed_column_units_non_string_entry": {
+      "file": "malformed_column_units_non_string_entry.bin",
+      "sha256": "1f78cb3d704d8e6595d47cd3cca7d52fdad4f88e140a1e64d2e7be08cb208644",
+      "hex": "21321f080710081a191a170802120210241a0f82010c0a0632046e6f6e650a022003",
+      "byte_length": 34,
+      "expected_error": "wire transaction error: invalid column_units: column_units entry 1 must be a unit token string"
+    },
+    "malformed_column_sensitivities_unknown_value": {
+      "file": "malformed_column_sensitivities_unknown_value.bin",
+      "sha256": "9b4b9dd8db2b066c468412afe0aba4a7af0ffc7adb18f20e3ba65f83488cecc3",
+      "hex": "253223080710081a1d1a1b0802120210251a138201100a065204080e10010a065204080e1003",
+      "byte_length": 38,
+      "expected_error": "wire transaction error: invalid column_sensitivities: column_sensitivities entry 1 must be ColumnSensitivity public (14:1) or sensitive (14:2), got enum 14 value 3"
+    },
+    "malformed_column_sensitivities_not_a_list": {
+      "file": "malformed_column_sensitivities_not_a_list.bin",
+      "sha256": "9cb2e8fd72a5e0fcf7a8fc2129ae31355acb52668556d2af67125ec26af31c84",
+      "hex": "183216080710081a101a0e0802120210251a065204080e1002",
+      "byte_length": 25,
+      "expected_error": "wire transaction error: invalid column_sensitivities: column_sensitivities must be a list of ColumnSensitivity values, got a non-list value"
+    },
+    "malformed_column_units_length_mismatch": {
+      "file": "malformed_column_units_length_mismatch.bin",
+      "sha256": "87a608977623aac0444d8de18c3c413225e84b75e57daf3ce9c70505db4be522",
+      "hex": "960132930110011a100a0e0a0c08011202100120ffffffff0f1a5c0a5a0a58080212021012180120ffffffff0f2a220a02101d121c8201190a093207436f6d6d616e640a0532035049440a0532034350552a240a021024121e82011b0a0632046e6f6e650a0632046e6f6e650a09320770657263656e741a1f1a1d08021202101d1a158201120a093207436f6d6d616e640a053203504944",
+      "byte_length": 152,
+      "expected_error": "operation at index 2 failed: column_units on node NodeId(2) has 3 entries but columns has 2",
+      "expected_error_code": "column_metadata_length_mismatch",
+      "failed_op_index": 2,
+      "refused_at": "apply"
     }
   }
 }

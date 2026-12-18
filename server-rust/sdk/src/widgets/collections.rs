@@ -3,10 +3,15 @@
 //! `Tree` reads `columns` like `Table` (the outline column first) and reports local disclosure
 //! through [`Tree::on_expansion_changed`] (§7.6, §22.5); its model is built by
 //! [`crate::TreeModel`].
+//!
+//! `Table` and `Tree` declare per-column units and sensitivity (`column_units`,
+//! `column_sensitivities`; PX-094-G01, §8): lists parallel to `columns`, typed here as
+//! [`ColumnUnit`] and [`ColumnSensitivity`]. The store refuses an unknown token, a wrong kind,
+//! another node type and, at the end of a commit, a length other than that of `columns`.
 
 use crate::widgets::*;
 use crate::StoreMut;
-use srui_semantic_tree::EnumToken;
+use srui_semantic_tree::{column_metadata, ColumnMetadata, ColumnUnit, EnumToken};
 
 // =============================================================================
 // 1. List (§7.2, §7.3 Required Tier, TypeRef::LIST / id 17)
@@ -331,6 +336,142 @@ impl_shortcut_prop!(
 );
 impl_common_state_props!(Tree, TreeBuilder);
 impl_common_layout_props!(Tree, TreeBuilder);
+
+// =============================================================================
+// 3a. Per-column units and sensitivity (§4 inv. 13, §8; PX-094-G01)
+// =============================================================================
+
+fn column_units_value(units: impl IntoIterator<Item = ColumnUnit>) -> Value {
+    Value::List(units.into_iter().map(Value::from).collect())
+}
+
+fn column_sensitivities_value(sensitivities: impl IntoIterator<Item = ColumnSensitivity>) -> Value {
+    Value::List(
+        sensitivities
+            .into_iter()
+            .map(|s| Value::EnumToken(EnumToken::from(s)))
+            .collect(),
+    )
+}
+
+macro_rules! impl_column_metadata {
+    ($widget:ident, $builder:ident) => {
+        impl $widget {
+            /// One declared unit and sensitivity per column, `None` where undeclared (never
+            /// public); see [`column_metadata`].
+            pub fn column_metadata(&self, store: &SemanticStore) -> Vec<ColumnMetadata> {
+                store
+                    .get_node(self.id())
+                    .map(column_metadata)
+                    .unwrap_or_default()
+            }
+
+            /// Sets `column_units`, one unit per column (§13 SET_PROPERTY, §8).
+            pub fn set_column_units(
+                &self,
+                store: &mut impl StoreMut,
+                units: impl IntoIterator<Item = ColumnUnit>,
+            ) -> Result<Option<Value>, StoreError> {
+                store.set_property(
+                    self.id(),
+                    PropertyRef::COLUMN_UNITS,
+                    column_units_value(units),
+                )
+            }
+
+            /// Returns an operation setting `column_units` (§13).
+            pub fn op_set_column_units(
+                &self,
+                units: impl IntoIterator<Item = ColumnUnit>,
+            ) -> Operation {
+                Operation::set_property(
+                    self.id(),
+                    PropertyRef::COLUMN_UNITS,
+                    column_units_value(units),
+                )
+            }
+
+            /// Clears `column_units`: every column's unit becomes undeclared (§13 CLEAR_PROPERTY).
+            pub fn clear_column_units(
+                &self,
+                store: &mut impl StoreMut,
+            ) -> Result<Option<Value>, StoreError> {
+                store.clear_property(self.id(), PropertyRef::COLUMN_UNITS)
+            }
+
+            /// Returns an operation clearing `column_units` (§13).
+            pub fn op_clear_column_units(&self) -> Operation {
+                Operation::clear_property(self.id(), PropertyRef::COLUMN_UNITS)
+            }
+
+            /// Sets `column_sensitivities`, one value per column (§13 SET_PROPERTY, §8).
+            pub fn set_column_sensitivities(
+                &self,
+                store: &mut impl StoreMut,
+                sensitivities: impl IntoIterator<Item = ColumnSensitivity>,
+            ) -> Result<Option<Value>, StoreError> {
+                store.set_property(
+                    self.id(),
+                    PropertyRef::COLUMN_SENSITIVITIES,
+                    column_sensitivities_value(sensitivities),
+                )
+            }
+
+            /// Returns an operation setting `column_sensitivities` (§13).
+            pub fn op_set_column_sensitivities(
+                &self,
+                sensitivities: impl IntoIterator<Item = ColumnSensitivity>,
+            ) -> Operation {
+                Operation::set_property(
+                    self.id(),
+                    PropertyRef::COLUMN_SENSITIVITIES,
+                    column_sensitivities_value(sensitivities),
+                )
+            }
+
+            /// Clears `column_sensitivities`: every column becomes undeclared, never public
+            /// (§13 CLEAR_PROPERTY).
+            pub fn clear_column_sensitivities(
+                &self,
+                store: &mut impl StoreMut,
+            ) -> Result<Option<Value>, StoreError> {
+                store.clear_property(self.id(), PropertyRef::COLUMN_SENSITIVITIES)
+            }
+
+            /// Returns an operation clearing `column_sensitivities` (§13).
+            pub fn op_clear_column_sensitivities(&self) -> Operation {
+                Operation::clear_property(self.id(), PropertyRef::COLUMN_SENSITIVITIES)
+            }
+        }
+
+        impl $builder {
+            /// Declares one unit per column for the new widget, parallel to `columns` (§8).
+            #[must_use]
+            pub fn column_units(mut self, units: impl IntoIterator<Item = ColumnUnit>) -> Self {
+                self.properties
+                    .push((PropertyRef::COLUMN_UNITS, column_units_value(units)));
+                self
+            }
+
+            /// Declares one sensitivity per column for the new widget, parallel to `columns`
+            /// (§8).
+            #[must_use]
+            pub fn column_sensitivities(
+                mut self,
+                sensitivities: impl IntoIterator<Item = ColumnSensitivity>,
+            ) -> Self {
+                self.properties.push((
+                    PropertyRef::COLUMN_SENSITIVITIES,
+                    column_sensitivities_value(sensitivities),
+                ));
+                self
+            }
+        }
+    };
+}
+
+impl_column_metadata!(Table, TableBuilder);
+impl_column_metadata!(Tree, TreeBuilder);
 
 // =============================================================================
 // 4. Server-promoted selection (§6.3, §7.6, §8; see `crate::selection`)

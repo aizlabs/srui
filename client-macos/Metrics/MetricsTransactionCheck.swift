@@ -436,6 +436,10 @@ public struct MetricsTransactionCheck {
             for op in operations {
                 try check.apply(op, to: &store, checkpoints: checkpoints)
             }
+            // The end-of-commit column-list length check, as `TransactionApplier` runs it.
+            if let refusal = checkpoints.finish(store) {
+                return .failure(.generic(refusal.error, opIndex: refusal.opIndex))
+            }
             return .success(try check.finish(store))
         } catch let error as MetricsCheckError {
             return .failure(error)

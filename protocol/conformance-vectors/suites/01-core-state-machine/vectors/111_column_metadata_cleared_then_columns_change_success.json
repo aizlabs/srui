@@ -1,0 +1,110 @@
+{
+  "name": "column_metadata_cleared_then_columns_change_success",
+  "description": "Clearing both lists makes every column undeclared; columns may then change alone, since nothing is left to compare (§8).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§8",
+    "§12.1"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Table",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "columns": [
+              "Command",
+              "PID",
+              "CPU"
+            ],
+            "column_units": [
+              "none",
+              "none",
+              "percent"
+            ],
+            "column_sensitivities": [
+              {
+                "enum": "ColumnSensitivity",
+                "value": "sensitive"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 2,
+        "property": "column_units"
+      },
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 2,
+        "property": "column_sensitivities"
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "columns",
+        "value": [
+          "Command"
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 2,
+    "store_state": {
+      "node_count": 2,
+      "roots": [
+        1
+      ],
+      "nodes": {
+        "2": {
+          "node_id": 2,
+          "node_type": "Table",
+          "parent_id": 1,
+          "ordered_children": [],
+          "properties": {
+            "columns": [
+              "Command"
+            ]
+          }
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

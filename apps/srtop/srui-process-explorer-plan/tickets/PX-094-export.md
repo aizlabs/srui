@@ -38,6 +38,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 Add a trusted local client command that saves explicitly selected, already materialized semantic data through a user-chosen Save destination. Label export scope, source, capture time, missing ranges, schema version, and units; offer CSV and structured JSON. Requesting full data must use bounded normal range retrieval and explicit scope, not pretend the cache is complete.
 Redact sensitive fields by default and neutralize spreadsheet-formula prefixes in CSV. This is a local user-initiated operation; the server cannot choose a local path or trigger writes. No generic remote-file capability is implied.
+User decisions 2026-12-18 (recorded with PX-094-G01): units and sensitivity come only from the PX-094-G01 properties `column_units` and `column_sensitivities`, never from a heading or cell text. Undeclared columns (no `column_sensitivities` entry) are excluded from export unless the user ticks each one explicitly, and the file records that it was included undeclared. Sensitive columns are redacted unless the user ticks them for that export only, and the file header lists them. Export covers collections only (`Table`, `Tree`, `List`); `Text` nodes are never exported.
 
 ### Out of scope
 

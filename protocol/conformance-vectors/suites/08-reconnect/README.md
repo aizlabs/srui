@@ -32,6 +32,12 @@ The Rust and Swift replicas replay the same files. Wire encodings of the new fie
 the `golden_snapshot_parts_*` and `golden_handshake_refused` vectors in `expected.json`. The rest of
 the suite is code-driven.
 
+Column units and sensitivity (PX-094-G01): `column_metadata_reconnect_test` sets, changes and clears
+`column_units` and `column_sensitivities` on a `Table` and a `Tree` through the SDK, then rebuilds a
+replica from a same-session snapshot resync and from a journal replay; both match the authoritative
+properties and per-column metadata exactly. A commit that changes `columns` alone to another length
+is refused on the SDK and the wire path and is never journaled or replayed.
+
 ## Runners
 
 **Rust**
@@ -44,6 +50,7 @@ cargo test --manifest-path server-rust/Cargo.toml -p srui-sessiond --test text_e
 cargo test --manifest-path server-rust/Cargo.toml -p srui-sessiond --test event_delivery_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test conformance_snapshot_framing_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-sessiond --test snapshot_framing_test
+cargo test --manifest-path server-rust/Cargo.toml -p srui-sessiond --test column_metadata_reconnect_test
 ```
 
 **Swift**

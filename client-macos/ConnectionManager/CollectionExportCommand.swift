@@ -61,7 +61,19 @@ public enum CollectionExportCommand {
         limits: CollectionExportLimits = .standard,
         now: () -> Date = Date.init
     ) async -> CollectionExportOutcome {
+        // Bind the whole command to the replica the shared applier holds now, before the user's
+        // choices: a reconnect, replacement or stop while a choice is open refuses the export
+        // (PX-094 verification F2r).
+        let pin: CollectionExportSessionPin
+        do {
+            pin = try controller.pinForExport()
+        } catch {
+            return .failed(CollectionExportError.sessionInactive.description)
+        }
         let collections = controller.exportableCollections()
+        guard controller.isExportPinCurrent(pin) else {
+            return .failed(CollectionExportError.sessionChanged.description)
+        }
         guard !collections.isEmpty else { return .nothingToExport }
         guard let selection = await interaction.chooseSelection(from: collections, preferred: preferred) else {
             return .cancelled
@@ -79,7 +91,7 @@ public enum CollectionExportCommand {
             return .cancelled
         }
         do {
-            let capture = try await controller.captureCollectionForExport(selection, limits: limits)
+            let capture = try await controller.captureCollectionForExport(selection, pin: pin, limits: limits)
             let document = try CollectionExportDocument.make(
                 capture: capture,
                 selection: selection,
@@ -88,6 +100,10 @@ public enum CollectionExportCommand {
                 capturedAt: now()
             )
             let data = try CollectionExportEncoding.encode(document, as: selection.format, maxBytes: limits.maxBytes)
+            // Once more, immediately before the write: the replica is still the pinned session's.
+            guard controller.isExportPinCurrent(pin) else {
+                throw CollectionExportError.sessionChanged
+            }
             try CollectionExportFileWriter.write(data, to: destination)
             return .exported(
                 destination: destination,

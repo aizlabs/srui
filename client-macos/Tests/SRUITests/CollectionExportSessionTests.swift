@@ -408,6 +408,137 @@ struct CollectionExportSessionTests {
         await fixture.stop()
     }
 
+    /// Where the reconnect happens in the stale-controller tests.
+    enum ChoiceStep: String, CaseIterable, Sendable {
+        case options
+        case save
+        /// During the Save step, attempt B takes over the context while A is never stopped.
+        case saveTakeoverWithoutStop
+    }
+
+    /// The user, scripted, while the connection is replaced during one of the two choices.
+    @MainActor
+    final class ReconnectDuringChoice: CollectionExportInteraction {
+        let step: ChoiceStep
+        let destination: URL
+        let reconnect: @MainActor () async throws -> Void
+        private(set) var reconnectError: (any Error)?
+
+        init(step: ChoiceStep, destination: URL, reconnect: @escaping @MainActor () async throws -> Void) {
+            self.step = step
+            self.destination = destination
+            self.reconnect = reconnect
+        }
+
+        func chooseSelection(from collections: [ExportableCollection], preferred: NodeId?) async -> CollectionExportSelection? {
+            if step == .options { await run() }
+            return collections.first { $0.nodeID == CollectionExportSessionTests.tableID }.map {
+                CollectionExportSelection(collection: $0, scope: .loadedRows, format: .json)
+            }
+        }
+
+        func chooseDestination(suggestedName: String, format: CollectionExportFormat) async -> URL? {
+            if step != .options { await run() }
+            return destination
+        }
+
+        private func run() async {
+            do { try await reconnect() } catch { reconnectError = error }
+        }
+    }
+
+    /// A WELCOME for `sessionID` and a mount of the fixture's table with ten rows reading `text`,
+    /// items 1 to 10: a restarted app reusing every node, model and item ID.
+    static func welcomeAndMount(_ server: PipeTransport, sessionID: String, text: String) async throws {
+        var welcome = SRUIServerWelcome()
+        welcome.coreVersion = SRUICoreVersion
+        welcome.sessionID = sessionID
+        welcome.requiredProfiles = ["org.srui.standard-widgets/1"]
+        var welcomeMessage = SRUIMessage()
+        welcomeMessage.serverWelcome = welcome
+        try await server.send(data: try SRUIFraming.encodeFramed(welcomeMessage))
+        var mount = SRUIMessage()
+        mount.transaction = Transaction(
+            baseRevision: .initial, newRevision: Revision(1),
+            operations: Fixture.mountOperations + [.modelResetRange(
+                id: modelID, startIndex: 0,
+                items: (0..<10).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string(text)])) },
+                totalCount: nil
+            )]
+        ).toWire()
+        try await server.send(data: try SRUIFraming.encodeFramed(mount))
+    }
+
+    /// Verification F2r (the verifier's `staleControllerAfterReconnect` probe): the export starts
+    /// on attempt A's controller; while a choice is open, A stops and attempt B takes over the same
+    /// applier, outbox and continuity context with a fresh WELCOME for another session reusing every
+    /// ID. A's export is refused and writes nothing; B's own export names B's session.
+    @Test("A reconnect during a choice refuses the stale controller's export", arguments: ChoiceStep.allCases)
+    @MainActor
+    func staleControllerAfterReconnect(step: ChoiceStep) async throws {
+        let applier = TransactionApplier()
+        let outbox = EventOutbox()
+        let continuity = SessionContinuityContext()
+        let (clientA, serverA) = await PipeTransport.createPair()
+        let a = SessionController(transport: clientA, applier: applier, outbox: outbox, continuityContext: continuity)
+        try await a.start()
+        try await Self.welcomeAndMount(serverA, sessionID: "session-one", text: "one")
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "A mounted") {
+            applier.lastAppliedRevision == Revision(1) && a.isEventDispatchEnabled
+        }
+        var b: SessionController?
+        var serverB: PipeTransport?
+        let reconnect: @MainActor () async throws -> Void = {
+            if step != .saveTakeoverWithoutStop {
+                await a.stop()
+                await serverA.close()
+            }
+            let (clientB, newServer) = await PipeTransport.createPair()
+            let controller = SessionController(transport: clientB, applier: applier, outbox: outbox, continuityContext: continuity)
+            b = controller
+            serverB = newServer
+            try await controller.start()
+            try await Self.welcomeAndMount(newServer, sessionID: "session-two", text: "two")
+            try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "B mounted") {
+                controller.isEventDispatchEnabled && controller.sessionId == "session-two"
+                    && applier.currentSnapshot.store.getModel(Self.modelID)?.getItemByIndex(0)?.value
+                        == .list([.string("two")])
+            }
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let destination = folder.appendingPathComponent("rows.json")
+        let interaction = ReconnectDuringChoice(step: step, destination: destination, reconnect: reconnect)
+        let outcome = await CollectionExportCommand.run(
+            controller: a, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(interaction.reconnectError == nil, "\(String(describing: interaction.reconnectError))")
+        #expect(outcome == .failed(CollectionExportError.sessionChanged.description), "\(outcome)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        // The replaced controller can no longer pin or capture, in either scope.
+        #expect(throws: CollectionExportError.sessionInactive) { _ = try a.pinForExport() }
+        let table = try #require(a.exportableCollections().first { $0.nodeID == Self.tableID })
+        for scope in CollectionExportScope.allCases {
+            await #expect(throws: CollectionExportError.sessionInactive) {
+                _ = try await a.captureCollectionForExport(
+                    CollectionExportSelection(collection: table, scope: scope, format: .json), limits: Self.answeredLimits
+                )
+            }
+        }
+        // The current controller exports its own session.
+        let current = try #require(b)
+        let after = try await current.captureCollectionForExport(
+            CollectionExportSelection(collection: table, scope: .loadedRows, format: .json), limits: Self.answeredLimits
+        )
+        #expect(after.sessionID == "session-two" && after.rows.first?.value == .list([.string("two")]))
+        await current.stop()
+        await serverB?.close()
+        if step == .saveTakeoverWithoutStop {
+            await a.stop()
+            await serverA.close()
+        }
+    }
+
     @Test("A loaded-rows export sends nothing")
     @MainActor
     func loadedRowsSendNothing() async throws {

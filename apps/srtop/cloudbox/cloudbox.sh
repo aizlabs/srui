@@ -64,6 +64,45 @@ awsc() {
 }
 mask() { sed -E 's/arn:aws[A-Za-z0-9:/._+=,@-]*/<arn>/g; s/[0-9]{12}/<account>/g'; }
 
+# Teardown distinguishes "AWS says it is not there" from "AWS could not be asked": only the first
+# may ever lead to deleting local state or keys. aws_try runs one call, stdout passed through, and
+# returns 0 on success, 3 on the API's own NotFound codes, 1 on anything else (expired credentials,
+# no network, throttling, a denied call); the masked error text is left in AWS_ERR.
+AWS_ERR=""
+aws_try() {
+  local err rc=0
+  err=$(mktemp "${TMPDIR:-/tmp}/cloudbox-aws.XXXXXX")
+  aws --region "$REGION" --no-cli-pager "$@" 2>"$err" || rc=$?
+  AWS_ERR=$(mask <"$err")
+  rm -f "$err"
+  [ "$rc" -ne 0 ] || return 0
+  case "$AWS_ERR" in
+    *'(InvalidInstanceID.NotFound)'*|*'(InvalidGroup.NotFound)'*|*'(InvalidKeyPair.NotFound)'*|*'(InvalidSpotInstanceRequestID.NotFound)'*) return 3 ;;
+  esac
+  return 1
+}
+# A read-only lookup: prints the result ("None" and NotFound as nothing) and returns 0, or prints
+# the error and returns 1 when the lookup itself failed. Callers treat 1 as "unknown", never "gone".
+lookup() {
+  local outf out rc=0
+  outf=$(mktemp "${TMPDIR:-/tmp}/cloudbox-out.XXXXXX")
+  aws_try "$@" >"$outf" || rc=$?
+  out=$(cat "$outf")
+  rm -f "$outf"
+  case "$rc" in
+    0) ;;
+    3) out="" ;;
+    *) printf 'cloudbox: AWS lookup failed: %s\n' "${AWS_ERR:-aws exited $rc}" >&2; return 1 ;;
+  esac
+  [ "$out" != None ] || out=""
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+# Prints the state of the tagged instance ID (nothing if AWS has no tagged instance by that ID).
+tagged_instance_state() {
+  lookup ec2 describe-instances --instance-ids "$1" --filters "Name=tag:Project,Values=$PROJECT" \
+    --query 'Reservations[].Instances[].State.Name' --output text
+}
+
 valid_name() { case "$1" in ''|-*|*[!a-z0-9-]*) return 1 ;; esac; [ "${#1}" -le 24 ]; }
 
 # --- per-box state: KEY=VALUE lines, read with a parser, never sourced ---------------------------
@@ -451,19 +490,21 @@ cmd_get() {
   esac
 }
 
-# Prints "state reason lifecycle" for the box's instance, or nothing.
+# Prints "state reason lifecycle" for the box's instance, or nothing when AWS has no tagged
+# instance by that ID; returns 1 when the lookup failed.
 instance_state() {
   local id
   id=$(state_get instance_id)
   [ -n "$id" ] || return 0
-  awsc ec2 describe-instances --instance-ids "$id" --filters "Name=tag:Project,Values=$PROJECT" \
-    --query 'Reservations[0].Instances[0].[State.Name,StateReason.Code,InstanceLifecycle]' --output text 2>/dev/null || true
+  lookup ec2 describe-instances --instance-ids "$id" --filters "Name=tag:Project,Values=$PROJECT" \
+    --query 'Reservations[].Instances[].[State.Name,StateReason.Code,InstanceLifecycle]' --output text
 }
 
 cmd_status() {
-  local st reason lifecycle notice
+  local st reason lifecycle notice found
   [ -f "$(box_dir)/instance" ] || die "no box named $NAME"
-  read -r st reason lifecycle < <(instance_state; echo) || true
+  found=$(instance_state) || die "could not look up box $NAME's instance; its state is unknown (local state kept)"
+  read -r st reason lifecycle <<<"$found" || true
   [ "$lifecycle" != None ] || lifecycle=""
   echo "box: $NAME instance $(state_get instance_id) state ${st:-unknown} market $(state_get market) (lifecycle ${lifecycle:-normal}) type $(state_get type) az $(state_get az) expires $(state_get expires_at) revision $(state_get revision)"
   if [ "$reason" = Server.SpotInstanceTermination ]; then
@@ -531,69 +572,100 @@ cmd_client() {
     --identity "$(KEY)" --known-hosts "$(KNOWN_HOSTS)"
 }
 
-# True if instance ID still carries Project=srui-cloudbox (the only instances ever terminated).
-is_ours() {
-  [ -n "$(awsc ec2 describe-instances --instance-ids "$1" --filters "Name=tag:Project,Values=$PROJECT" \
-    --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null)" ]
-}
-
-delete_sg() { # SG: only one tagged Project=srui-cloudbox; retries while its ENI is released
-  local sg=$1 tagged
-  tagged=$(awsc ec2 describe-security-groups --group-ids "$sg" --filters "Name=tag:Project,Values=$PROJECT" \
-    --query 'SecurityGroups[].GroupId' --output text 2>/dev/null || true)
+# Returns 0 once the security group is deleted or AWS confirms no tagged group by that ID exists;
+# 1 when that cannot be established. Retries while its interface is still being released.
+delete_sg() { # SG
+  local sg=$1 tagged rc
+  tagged=$(lookup ec2 describe-security-groups --group-ids "$sg" --filters "Name=tag:Project,Values=$PROJECT" \
+    --query 'SecurityGroups[].GroupId' --output text) || { note "could not look up security group $sg; kept"; return 1; }
   [ "$tagged" = "$sg" ] || { note "security group $sg is gone or not ours; skipped"; return 0; }
   for _ in $(seq 1 30); do
-    awsc ec2 delete-security-group --group-id "$sg" >/dev/null 2>&1 && { note "deleted security group $sg"; return 0; }
-    sleep 5
+    rc=0
+    aws_try ec2 delete-security-group --group-id "$sg" >/dev/null || rc=$?
+    case "$rc" in
+      0|3) note "deleted security group $sg"; return 0 ;;
+    esac
+    case "$AWS_ERR" in
+      *DependencyViolation*) sleep 5 ;;
+      *) note "could not delete security group $sg: $AWS_ERR"; return 1 ;;
+    esac
   done
   note "security group $sg is still in use; cloudbox.sh sweep removes it later"
   return 1
 }
 
-delete_key() { # KEYNAME: only one tagged Project=srui-cloudbox
-  local kn=$1 tagged
-  tagged=$(awsc ec2 describe-key-pairs --filters "Name=key-name,Values=$kn" "Name=tag:Project,Values=$PROJECT" \
-    --query 'KeyPairs[].KeyName' --output text 2>/dev/null || true)
+# Returns 0 once the key pair is deleted or AWS confirms no tagged key pair by that name exists;
+# 1 when that cannot be established.
+delete_key() { # KEYNAME
+  local kn=$1 tagged rc=0
+  tagged=$(lookup ec2 describe-key-pairs --filters "Name=key-name,Values=$kn" "Name=tag:Project,Values=$PROJECT" \
+    --query 'KeyPairs[].KeyName' --output text) || { note "could not look up key pair $kn; kept"; return 1; }
   [ "$tagged" = "$kn" ] || { note "key pair $kn is gone or not ours; skipped"; return 0; }
-  awsc ec2 delete-key-pair --key-name "$kn" >/dev/null && note "deleted key pair $kn"
+  aws_try ec2 delete-key-pair --key-name "$kn" >/dev/null || rc=$?
+  case "$rc" in
+    0|3) note "deleted key pair $kn" ;;
+    *) note "could not delete key pair $kn: $AWS_ERR"; return 1 ;;
+  esac
 }
 
 # Cancels the tagged, still open or active spot requests matching FILTER whose instance is gone.
 # A one-time request stays `active` for a while after its instance terminates; cancelling it
-# never touches an instance.
+# never touches an instance. Returns 1 if any lookup or cancel failed.
 cancel_spot_requests() { # FILTER
-  local sir iid st
+  local sir iid st listed ok=0
+  listed=$(lookup ec2 describe-spot-instance-requests --filters "$1" "Name=tag:Project,Values=$PROJECT" \
+    Name=state,Values=open,active --query 'SpotInstanceRequests[].[SpotInstanceRequestId,InstanceId]' --output text) || return 1
   while read -r sir iid; do
     [ -n "$sir" ] || continue
-    st=$(awsc ec2 describe-instances --instance-ids "$iid" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || true)
-    case "$st" in pending|running|stopping|stopped|shutting-down) continue ;; esac
-    awsc ec2 cancel-spot-instance-requests --spot-instance-request-ids "$sir" >/dev/null && note "cancelled spot request $sir"
-  done < <(awsc ec2 describe-spot-instance-requests --filters "$1" "Name=tag:Project,Values=$PROJECT" Name=state,Values=open,active \
-    --query 'SpotInstanceRequests[].[SpotInstanceRequestId,InstanceId]' --output text)
+    if [ -n "$iid" ] && [ "$iid" != None ]; then
+      st=$(lookup ec2 describe-instances --instance-ids "$iid" --query 'Reservations[].Instances[].State.Name' --output text) \
+        || { ok=1; continue; }
+      case "$st" in pending|running|stopping|stopped|shutting-down) continue ;; esac
+    fi
+    if aws_try ec2 cancel-spot-instance-requests --spot-instance-request-ids "$sir" >/dev/null; then
+      note "cancelled spot request $sir"
+    else
+      note "could not cancel spot request $sir: $AWS_ERR"; ok=1
+    fi
+  done <<<"$listed"
+  return "$ok"
 }
 
+# down: local state and the key are removed only after AWS has confirmed that the instance is
+# terminated (or that no tagged instance by its ID exists), and that its SG and key pair are gone.
+# A lookup or call that fails leaves everything local in place and exits non-zero.
 cmd_down() {
-  local dir id sg kn ok=1
+  local dir id sg kn st rc ok=1
   dir=$(box_dir)
   [ -d "$dir" ] || { note "no box named $NAME"; return 0; }
   id=$(state_get instance_id) sg=$(state_get sg_id) kn=$(state_get key_name)
   if [ -n "$id" ]; then
-    if is_ours "$id"; then
-      awsc ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[0].CurrentState.Name' --output text >/dev/null
-      note "terminating $id; waiting"
-      awsc ec2 wait instance-terminated --instance-ids "$id" || ok=""
-    else
-      note "instance $id is gone or not tagged Project=$PROJECT; not touched"
-    fi
+    st=$(tagged_instance_state "$id") \
+      || { note "could not look up instance $id; nothing deleted, local state and key kept in $dir"; return 1; }
+    case "$st" in
+      "") note "no instance $id tagged Project=$PROJECT exists; not touched" ;;
+      terminated) note "instance $id is already terminated" ;;
+      *)
+        rc=0
+        aws_try ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[0].CurrentState.Name' --output text >/dev/null || rc=$?
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] \
+          || { note "could not terminate $id: $AWS_ERR; local state and key kept in $dir"; return 1; }
+        note "terminating $id; waiting"
+        awsc ec2 wait instance-terminated --instance-ids "$id" || true
+        st=$(tagged_instance_state "$id") \
+          || { note "could not confirm $id terminated; local state and key kept in $dir"; return 1; }
+        case "$st" in ""|terminated) ;; *) note "instance $id is $st, not terminated; local state and key kept in $dir"; return 1 ;; esac
+        ;;
+    esac
   fi
-  [ -z "$id" ] || cancel_spot_requests "Name=instance-id,Values=$id"
-  [ -z "$sg" ] || delete_sg "$sg" || ok=""
-  [ -z "$kn" ] || delete_key "$kn" || ok=""
+  if [ -n "$id" ]; then cancel_spot_requests "Name=instance-id,Values=$id" || ok=""; fi
+  if [ -n "$sg" ]; then delete_sg "$sg" || ok=""; fi
+  if [ -n "$kn" ]; then delete_key "$kn" || ok=""; fi
   if [ -n "$ok" ]; then
     case "$dir" in "$STATE_ROOT"/?*) rm -rf -- "$dir" ;; esac
     note "box $NAME down; local state removed"
   else
-    note "box $NAME: some resources remain; state kept in $dir; run cloudbox.sh sweep"
+    note "box $NAME: some resources remain or could not be checked; local state and key kept in $dir; run cloudbox.sh down again"
     return 1
   fi
 }
@@ -606,52 +678,70 @@ cmd_list() {
 }
 
 # shellcheck disable=SC2016 # JMESPath literals, not shell
+# sweep: every step that cannot ask AWS is a failure, never a skip. Local state is removed only for
+# a box whose instance AWS reports terminated (or has no tagged instance by its ID) and whose SG
+# and key pair are confirmed gone. Exits non-zero if anything could not be established.
 cmd_sweep() {
-  local all="" now id exp st kn sg ids=() dir name
+  local all="" now id exp st kn sg ids=() dir name listed users enis failed="" rc
   [ "${REST[0]:-}" = --all ] && all=1
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  listed=$(lookup ec2 describe-instances --filters "Name=tag:Project,Values=$PROJECT" \
+    Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`ExpiresAt`]|[0].Value]' --output text) \
+    || die "sweep: could not list tagged instances; nothing was changed"
   while read -r id st exp; do
     [ -n "$id" ] || continue
     if [ -n "$all" ] || [ -z "$exp" ] || [ "$exp" = None ] || [[ "$exp" < "$now" ]]; then
       note "terminating $id ($st, expires ${exp:-never})"
-      awsc ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[0].CurrentState.Name' --output text >/dev/null
-      ids+=("$id")
+      rc=0
+      aws_try ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[0].CurrentState.Name' --output text >/dev/null || rc=$?
+      if [ "$rc" -eq 0 ]; then ids+=("$id"); else note "could not terminate $id: $AWS_ERR"; failed=1; fi
     fi
-  done < <(awsc ec2 describe-instances --filters "Name=tag:Project,Values=$PROJECT" \
-    Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`ExpiresAt`]|[0].Value]' --output text)
-  [ ${#ids[@]} -eq 0 ] || awsc ec2 wait instance-terminated --instance-ids "${ids[@]}"
-  cancel_spot_requests "Name=tag:Project,Values=$PROJECT"
+  done <<<"$listed"
+  [ ${#ids[@]} -eq 0 ] || awsc ec2 wait instance-terminated --instance-ids "${ids[@]}" || failed=1
+  cancel_spot_requests "Name=tag:Project,Values=$PROJECT" || failed=1
   # Key pairs no live tagged instance uses, and security groups no interface uses.
-  for kn in $(awsc ec2 describe-key-pairs --filters "Name=tag:Project,Values=$PROJECT" --query 'KeyPairs[].KeyName' --output text); do
-    [ -z "$(awsc ec2 describe-instances --filters "Name=key-name,Values=$kn" "Name=tag:Project,Values=$PROJECT" \
-      Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)" ] \
-      && delete_key "$kn"
-  done
-  for sg in $(awsc ec2 describe-security-groups --filters "Name=tag:Project,Values=$PROJECT" --query 'SecurityGroups[].GroupId' --output text); do
-    if [ -z "$(awsc ec2 describe-network-interfaces --filters "Name=group-id,Values=$sg" --query 'NetworkInterfaces[].NetworkInterfaceId' --output text)" ]; then
-      delete_sg "$sg" || true
-    else
-      note "security group $sg is still attached; kept"
-    fi
-  done
-  # Local state whose instance is gone.
-  [ -d "$STATE_ROOT" ] || return 0
-  for dir in "$STATE_ROOT"/*/; do
-    [ -d "$dir" ] || continue
-    name=$(basename "$dir")
-    valid_name "$name" || continue
-    NAME=$name
-    id=$(state_get instance_id)
-    st=$(instance_state | awk '{print $1}')
-    if [ -z "$id" ] || [ -z "$st" ] || [ "$st" = terminated ] || [ "$st" = None ]; then
+  if listed=$(lookup ec2 describe-key-pairs --filters "Name=tag:Project,Values=$PROJECT" --query 'KeyPairs[].KeyName' --output text); then
+    for kn in $listed; do
+      users=$(lookup ec2 describe-instances --filters "Name=key-name,Values=$kn" "Name=tag:Project,Values=$PROJECT" \
+        Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped \
+        --query 'Reservations[].Instances[].InstanceId' --output text) || { failed=1; continue; }
+      [ -n "$users" ] || delete_key "$kn" || failed=1
+    done
+  else
+    failed=1
+  fi
+  if listed=$(lookup ec2 describe-security-groups --filters "Name=tag:Project,Values=$PROJECT" --query 'SecurityGroups[].GroupId' --output text); then
+    for sg in $listed; do
+      enis=$(lookup ec2 describe-network-interfaces --filters "Name=group-id,Values=$sg" \
+        --query 'NetworkInterfaces[].NetworkInterfaceId' --output text) || { failed=1; continue; }
+      if [ -z "$enis" ]; then delete_sg "$sg" || failed=1; else note "security group $sg is still attached; kept"; fi
+    done
+  else
+    failed=1
+  fi
+  # Local state whose instance AWS confirms is gone.
+  if [ -d "$STATE_ROOT" ]; then
+    for dir in "$STATE_ROOT"/*/; do
+      [ -d "$dir" ] || continue
+      name=$(basename "$dir")
+      valid_name "$name" || continue
+      NAME=$name
+      id=$(state_get instance_id)
+      st=""
+      if [ -n "$id" ]; then
+        st=$(tagged_instance_state "$id") \
+          || { note "could not look up $name's instance $id; its local state and key are kept"; failed=1; continue; }
+      fi
+      case "$st" in ""|terminated) ;; *) continue ;; esac
       sg=$(state_get sg_id) kn=$(state_get key_name)
-      [ -z "$sg" ] || delete_sg "$sg" || continue
-      [ -z "$kn" ] || delete_key "$kn" || continue
+      if [ -n "$sg" ]; then delete_sg "$sg" || { failed=1; continue; }; fi
+      if [ -n "$kn" ]; then delete_key "$kn" || { failed=1; continue; }; fi
       rm -rf -- "${STATE_ROOT:?}/$name"
       note "removed local state of $name"
-    fi
-  done
+    done
+  fi
+  [ -z "$failed" ] || die "sweep incomplete: some AWS lookups or deletions failed (see above); local state of unconfirmed boxes was kept"
 }
 
 usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }

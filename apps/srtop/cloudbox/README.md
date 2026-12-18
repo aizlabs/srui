@@ -76,6 +76,11 @@ price, AMI, kernel, CPUs, memory, package and binary versions.
   no live tagged instance uses and SGs no interface uses (a box that ended itself, or a spot
   box EC2 reclaimed, leaves both), then local state whose instance is gone. Every terminate and
   delete first re-reads the resource with the tag filter; untagged resources are never touched.
+  Local state and the private key are removed only after AWS positively confirms the instance
+  is terminated (or that no tagged instance by its ID exists) and its SG and key pair are gone.
+  A lookup that fails (expired credentials, no network, throttling) is a failure, never "gone":
+  `down`, `sweep` and `status` then exit non-zero and keep everything local.
+  `apps/srtop/cloudbox/selftest.sh` checks this offline with an `aws` shim.
 - **Trust.** The host key reaches `known_hosts` through the authenticated EC2 API
   (`get-console-output`, where first boot prints it), never by `ssh-keyscan`. Every ssh runs with
   `-F /dev/null`, `StrictHostKeyChecking=yes`, `BatchMode=yes` and the box's own files only.

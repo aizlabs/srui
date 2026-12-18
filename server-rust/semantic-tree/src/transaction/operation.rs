@@ -152,20 +152,35 @@ impl Operation {
     /// The node whose `columns`, `column_units` or `column_sensitivities` this operation sets or
     /// clears, if any (§8): the lengths are compared after its last such operation.
     pub fn column_metadata_node(&self) -> Option<NodeId> {
-        use crate::columns::affects_column_metadata_length as affects;
-        match self {
-            Self::CreateNode { id, properties, .. } | Self::BatchPropertySet { id, properties }
-                if properties.iter().any(|(p, _)| affects(*p)) =>
-            {
-                Some(*id)
+        self.column_metadata_touch().map(|(node, _)| node)
+    }
+
+    /// The node whose column properties this operation sets or clears, and which ones (§8).
+    /// A `CREATE_NODE` that sets any of them counts as setting all three.
+    pub fn column_metadata_touch(&self) -> Option<(NodeId, crate::columns::ColumnTouch)> {
+        use crate::columns::{affects_column_metadata_length as affects, ColumnTouch};
+        let mut touch = ColumnTouch::default();
+        let id = match self {
+            Self::CreateNode { id, properties, .. } => {
+                if !properties.iter().any(|(p, _)| affects(*p)) {
+                    return None;
+                }
+                touch.created = true;
+                *id
             }
-            Self::SetProperty { id, property, .. } | Self::ClearProperty { id, property }
-                if affects(*property) =>
-            {
-                Some(*id)
+            Self::BatchPropertySet { id, properties } => {
+                for (p, _) in properties {
+                    touch.note(*p);
+                }
+                *id
             }
-            _ => None,
-        }
+            Self::SetProperty { id, property, .. } | Self::ClearProperty { id, property } => {
+                touch.note(*property);
+                *id
+            }
+            _ => return None,
+        };
+        (touch != ColumnTouch::default()).then_some((id, touch))
     }
 
     /// Convenience constructor for [`Operation::CreateNode`].

@@ -171,6 +171,13 @@ pub enum StoreError {
         length: usize,
         columns: usize,
     },
+    /// A commit set or cleared `columns` but not `column_units` or `column_sensitivities`, which
+    /// the node still holds, so the list would describe the old column positions (§4 inv. 13,
+    /// §8, §12.1).
+    ColumnMetadataNotRestated {
+        node_id: NodeId,
+        property: &'static str,
+    },
     /// A model item's `tree_depth` reaches the configured `max_model_tree_depth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     MaxModelTreeDepthExceeded {
@@ -350,6 +357,11 @@ impl fmt::Display for StoreError {
                 "{} on node {} has {} entries but columns has {}",
                 property, node_id, length, columns
             ),
+            Self::ColumnMetadataNotRestated { node_id, property } => write!(
+                f,
+                "columns on node {} changed but {} was not set or cleared in the same commit",
+                node_id, property
+            ),
             Self::MaxModelTreeDepthExceeded {
                 model_id,
                 index,
@@ -415,6 +427,7 @@ impl StoreError {
             Self::InvalidColumnSensitivities { .. } => "invalid_column_sensitivities",
             Self::ColumnMetadataNotAdmitted { .. } => "column_metadata_not_admitted",
             Self::ColumnMetadataLengthMismatch { .. } => "column_metadata_length_mismatch",
+            Self::ColumnMetadataNotRestated { .. } => "column_metadata_not_restated",
             Self::MaxModelTreeDepthExceeded { .. } => "max_model_tree_depth_exceeded",
             Self::InvalidModelTree { violation, .. } => violation.conformance_code(),
             Self::OperationError(_) => "operation_error",

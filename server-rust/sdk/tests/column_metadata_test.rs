@@ -140,6 +140,56 @@ fn setters_and_clears_go_through_the_store_rules() {
     assert_eq!(session.current_revision(), revision);
     session.with_store(|s| assert_eq!(table.label(s), None));
 
+    // F1: a reorder keeps the length but must restate both lists in the same transaction.
+    let err = session
+        .transaction(|ui| {
+            table.set_columns(ui, ["PID", "Command"])?;
+            Ok(())
+        })
+        .expect_err("reorder alone");
+    match err {
+        SdkError::Store(e) => assert_eq!(e.conformance_code(), "column_metadata_not_restated"),
+        other => panic!("expected a store error, got {other:?}"),
+    }
+    assert_eq!(session.current_revision(), revision);
+    // Restating one list in a later call is not enough: the touches of the whole transaction
+    // count, and `column_sensitivities` is still kept.
+    let err = session
+        .transaction(|ui| {
+            table.set_columns(ui, ["PID", "Command"])?;
+            table.set_column_units(ui, [ColumnUnit::Count, ColumnUnit::None])?;
+            Ok(())
+        })
+        .expect_err("one list restated");
+    match err {
+        SdkError::Store(e) => assert_eq!(
+            e.to_string(),
+            "columns on node NodeId(2) changed but column_sensitivities was not set or cleared in the same commit"
+        ),
+        other => panic!("expected a store error, got {other:?}"),
+    }
+    session
+        .transaction(|ui| {
+            table.set_columns(ui, ["PID", "Command"])?;
+            table.set_column_units(ui, [ColumnUnit::Count, ColumnUnit::None])?;
+            table.set_column_sensitivities(
+                ui,
+                [ColumnSensitivity::Public, ColumnSensitivity::Sensitive],
+            )?;
+            Ok(())
+        })
+        .expect("reorder restating both lists");
+    session.with_store(|s| {
+        assert_eq!(
+            table.column_metadata(s)[1],
+            ColumnMetadata {
+                unit: Some(ColumnUnit::None),
+                sensitivity: Some(ColumnSensitivity::Sensitive)
+            },
+            "the sensitive column moved with its heading"
+        );
+    });
+
     // Clearing both makes every column undeclared; columns may then change alone.
     session
         .transaction(|ui| {

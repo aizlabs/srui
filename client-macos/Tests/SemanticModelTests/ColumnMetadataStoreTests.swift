@@ -236,12 +236,75 @@ final class ColumnMetadataStoreTests: XCTestCase {
             .setProperty(id: table, property: .columns, value: strings(["Command"])),
         ])
         var noColumns = try declaredTable()
-        try noColumns.apply([.clearProperty(id: table, property: .columns)])
+        try noColumns.apply([
+            .clearProperty(id: table, property: .columns),
+            .clearProperty(id: table, property: .columnUnits),
+            .clearProperty(id: table, property: .columnSensitivities),
+        ])
         // A collection deleted later in the commit is not compared (the rule holds at its end).
         try noColumns.apply([
             .setProperty(id: table, property: .columns, value: strings(["A"])),
             .deleteNode(id: table),
         ])
+    }
+
+    /// Verification finding F1: a reorder or rename keeps the length, so the lists would describe
+    /// the old positions; a commit that sets or clears `columns` must restate every list it keeps.
+    func testAColumnsChangeMustRestateEveryListTheNodeKeeps() throws {
+        let reordered = strings(["PID", "Command", "CPU"])
+        let declared = try declaredTable()
+        for operations: [StoreOperation] in [
+            [.setProperty(id: table, property: .label, value: .string("Processes")),
+             .setProperty(id: table, property: .columns, value: reordered)],
+            [.setProperty(id: table, property: .label, value: .string("Processes")),
+             .batch(id: table, properties: [(.columns, reordered)])],
+            [.setProperty(id: table, property: .label, value: .string("Processes")),
+             .clearProperty(id: table, property: .columns)],
+        ] {
+            let refused = failure(declared, operations)
+            XCTAssertEqual(refused?.index, 1)
+            XCTAssertEqual(refused?.error, .columnMetadataNotRestated(nodeID: table, property: "column_units"))
+            XCTAssertEqual(refused?.error.conformanceCode, "column_metadata_not_restated")
+            XCTAssertEqual(
+                refused?.error.description,
+                "columns on node NodeId(2) changed but column_units was not set or cleared in the same commit"
+            )
+        }
+        let oneList = failure(declared, [
+            .setProperty(id: table, property: .columns, value: reordered),
+            .setProperty(id: table, property: .columnUnits, value: strings(["none", "none", "none"])),
+            .setProperty(id: surface, property: .label, value: .string("Host")),
+        ])
+        XCTAssertEqual(oneList?.index, 1)
+        XCTAssertEqual(oneList?.error, .columnMetadataNotRestated(nodeID: table, property: "column_sensitivities"))
+
+        for restate: [StoreOperation] in [
+            [.setProperty(id: table, property: .columnUnits, value: strings(["none", "none", "none"])),
+             .batch(id: table, properties: [sensitivities([.public, .sensitive, .public])])],
+            [.setProperty(id: table, property: .columnUnits, value: strings(["none", "none", "none"])),
+             .clearProperty(id: table, property: .columnSensitivities)],
+            [.clearProperty(id: table, property: .columnUnits),
+             .clearProperty(id: table, property: .columnSensitivities)],
+        ] {
+            var s = declared
+            try s.apply([.setProperty(id: table, property: .columns, value: reordered)] + restate)
+        }
+        var bare = try store(.table, [columns(["A", "B"])])
+        try bare.apply([.setProperty(id: table, property: .columns, value: strings(["B", "A"]))])
+        var unitsOnly = try store(.tree, [columns(["A", "B"]), units(["none", "bytes"])])
+        try unitsOnly.apply([.batch(id: table, properties: [columns(["B", "A"]), units(["bytes", "none"])])])
+        var created = try store(.table)
+        try created.apply([
+            .createNode(id: 8, nodeType: .table, parentID: surface,
+                        properties: [columns(["A", "B"]), units(["none", "none"])]),
+            .setProperty(id: 8, property: .columns, value: strings(["B", "A"])),
+        ])
+        // The single-operation entry point applies the same rule.
+        var single = declared
+        XCTAssertEqual(
+            code { try single.apply(.setProperty(id: table, property: .columns, value: reordered)) },
+            "column_metadata_not_restated"
+        )
     }
 
     func testEveryApplyEntryPointRunsTheLengthCheck() throws {

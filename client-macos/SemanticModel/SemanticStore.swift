@@ -475,6 +475,9 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
     /// At the end of a commit, `column_units` or `column_sensitivities` has a length other than
     /// that of `columns` (§4 inv. 13, §8, §12.1).
     case columnMetadataLengthMismatch(nodeID: NodeId, property: String, length: Int, columns: Int)
+    /// A commit set or cleared `columns` but not `column_units` or `column_sensitivities`, which
+    /// the node still holds (§4 inv. 13, §8, §12.1).
+    case columnMetadataNotRestated(nodeID: NodeId, property: String)
     /// A model item's `tree_depth` reaches the configured `maxModelTreeDepth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     case maxModelTreeDepthExceeded(modelID: ModelId, index: UInt64, limit: Int, treeDepth: UInt64)
@@ -556,6 +559,8 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
             return "node \(nodeID) of type \(nodeType) does not admit \(property); only a Table or Tree does"
         case .columnMetadataLengthMismatch(let nodeID, let property, let length, let columns):
             return "\(property) on node \(nodeID) has \(length) entries but columns has \(columns)"
+        case .columnMetadataNotRestated(let nodeID, let property):
+            return "columns on node \(nodeID) changed but \(property) was not set or cleared in the same commit"
         case .maxModelTreeDepthExceeded(let modelID, let index, let limit, let treeDepth):
             return "model tree depth limit exceeded: item at index \(index) of model \(modelID) has tree_depth \(treeDepth), but max_model_tree_depth is \(limit) levels"
         case .invalidModelTree(let modelID, let index, let violation):
@@ -603,6 +608,7 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
         case .invalidColumnSensitivities: return "invalid_column_sensitivities"
         case .columnMetadataNotAdmitted: return "column_metadata_not_admitted"
         case .columnMetadataLengthMismatch: return "column_metadata_length_mismatch"
+        case .columnMetadataNotRestated: return "column_metadata_not_restated"
         case .maxModelTreeDepthExceeded: return "max_model_tree_depth_exceeded"
         case .invalidModelTree(_, _, let violation): return violation.conformanceCode
         case .operationError: return "operation_error"
@@ -755,14 +761,31 @@ public enum StoreOperation: Equatable, Sendable {
     /// The node whose `columns`, `column_units` or `column_sensitivities` this operation sets or
     /// clears, if any (§8): the lengths are compared after its last such operation.
     public var columnMetadataNodeID: NodeId? {
+        columnMetadataTouch?.node
+    }
+
+    /// The node whose column properties this operation sets or clears, and which (§8). A
+    /// CREATE_NODE that sets any of them counts as setting all three, as in the Rust store.
+    public var columnMetadataTouch: (node: NodeId, touch: ColumnTouch)? {
+        var touch = ColumnTouch()
+        let node: NodeId
         switch self {
-        case .createNode(let id, _, _, _, let properties), .batchPropertySet(let id, let properties):
-            return properties.contains { affectsColumnMetadataLength($0.property) } ? id : nil
+        case .createNode(let id, _, _, _, let properties):
+            guard properties.contains(where: { affectsColumnMetadataLength($0.property) }) else {
+                return nil
+            }
+            touch.created = true
+            node = id
+        case .batchPropertySet(let id, let properties):
+            for property in properties { touch.note(property.property) }
+            node = id
         case .setProperty(let id, let property, _), .clearProperty(let id, let property):
-            return affectsColumnMetadataLength(property) ? id : nil
+            touch.note(property)
+            node = id
         default:
             return nil
         }
+        return touch == ColumnTouch() ? nil : (node, touch)
     }
 
     /// The collection model this operation edits, if it is a model operation (§8, §13).
@@ -805,20 +828,25 @@ public typealias Operation = StoreOperation
 /// last operation that touched the node's column lists, as the Rust store does.
 public struct ModelTreeCheckpoints: Sendable {
     private let lastTouch: [Int: ModelId]
-    private let columnTouches: [(index: Int, node: NodeId)]
+    private let columnTouches: [(index: Int, node: NodeId, touch: ColumnTouch)]
 
     public init(_ operations: [StoreOperation]) {
         var last: [ModelId: Int] = [:]
-        var lastColumns: [NodeId: Int] = [:]
+        var lastColumns: [NodeId: (index: Int, touch: ColumnTouch)] = [:]
         for (idx, op) in operations.enumerated() {
             if let id = op.modelID { last[id] = idx }
-            if let id = op.columnMetadataNodeID { lastColumns[id] = idx }
+            if let (node, touch) = op.columnMetadataTouch {
+                var entry = lastColumns[node] ?? (idx, ColumnTouch())
+                entry.index = idx
+                entry.touch.merge(touch)
+                lastColumns[node] = entry
+            }
         }
         var byIndex: [Int: ModelId] = [:]
         for (id, idx) in last { byIndex[idx] = id }
         lastTouch = byIndex
         columnTouches = lastColumns
-            .map { (index: $0.value, node: $0.key) }
+            .map { (index: $0.value.index, node: $0.key, touch: $0.value.touch) }
             .sorted { $0.index < $1.index }
     }
 
@@ -835,7 +863,7 @@ public struct ModelTreeCheckpoints: Sendable {
     public func finish(_ staged: SemanticStore) -> (opIndex: Int, error: StoreError)? {
         for touch in columnTouches {
             do {
-                try staged.validateColumnMetadataLengths(touch.node)
+                try staged.validateColumnMetadataCommit(touch.node, touch: touch.touch)
             } catch let error as StoreError {
                 return (touch.index, error)
             } catch {
@@ -1086,8 +1114,8 @@ public struct SemanticStore: Equatable, Sendable {
         if let model = operation.modelID {
             try validateModelTree(model)
         }
-        if let node = operation.columnMetadataNodeID {
-            try validateColumnMetadataLengths(node)
+        if let (node, touch) = operation.columnMetadataTouch {
+            try validateColumnMetadataCommit(node, touch: touch)
         }
     }
 
@@ -1276,6 +1304,22 @@ public struct SemanticStore: Equatable, Sendable {
                     columns: columns.count
                 )
             }
+        }
+    }
+
+    /// The end-of-commit column rules for one node the commit touched (§4 inv. 13, §8, §12.1),
+    /// as the Rust store: first the lengths, then, when the commit set or cleared `columns` without
+    /// creating the node, that it also set or cleared each of `column_units` and
+    /// `column_sensitivities` the node still holds (`column_metadata_not_restated`,
+    /// `column_units` first; verification finding F1).
+    public func validateColumnMetadataCommit(_ id: NodeId, touch: ColumnTouch) throws {
+        try validateColumnMetadataLengths(id)
+        guard let node = nodes[id], touch.columns, !touch.created else { return }
+        for property in [PropertyRef.columnUnits, .columnSensitivities]
+        where node.properties[property] != nil && !touch.restates(property) {
+            throw StoreError.columnMetadataNotRestated(
+                nodeID: id, property: columnMetadataPropertyName(property)
+            )
         }
     }
 

@@ -39,7 +39,8 @@
 //! (checked on `CREATE_NODE`, `SET_PROPERTY` and `BATCH_PROPERTY_SET`, value first, then type).
 //! Their lengths against `columns` are checked by [`SemanticStore::validate_column_metadata_lengths`]
 //! after the last operation of a transaction that touches any of the three, so a commit that
-//! changes `columns` alone to another length is refused.
+//! changes `columns` alone to another length is refused; a commit that sets or clears `columns`
+//! must also restate each list the node keeps ([`SemanticStore::validate_column_metadata_commit`]).
 
 pub mod error;
 pub mod limits;
@@ -1120,6 +1121,35 @@ impl SemanticStore {
         Ok(())
     }
 
+    /// The end-of-commit column rules for one node the commit touched (§4 inv. 13, §8, §12.1):
+    /// first the lengths ([`Self::validate_column_metadata_lengths`]), then, when the commit set
+    /// or cleared `columns` without creating the node, that it also set or cleared each of
+    /// `column_units` and `column_sensitivities` the node still holds
+    /// (`column_metadata_not_restated`, `column_units` first). Otherwise a reorder or rename of
+    /// `columns` would leave the lists describing the old positions (verification finding F1).
+    pub fn validate_column_metadata_commit(
+        &self,
+        id: NodeId,
+        touch: crate::columns::ColumnTouch,
+    ) -> Result<(), StoreError> {
+        self.validate_column_metadata_lengths(id)?;
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(());
+        };
+        if !touch.columns || touch.created {
+            return Ok(());
+        }
+        for prop in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+            if node.has_property(prop) && !touch.restates(prop) {
+                return Err(StoreError::ColumnMetadataNotRestated {
+                    node_id: id,
+                    property: column_metadata_property_name(prop),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a new collection model in the store (§13 CREATE_MODEL, §8).
     pub fn create_model(
         &mut self,
@@ -1295,8 +1325,8 @@ impl SemanticStore {
             .map_err(|e| StoreError::OperationError(e.to_string()))?;
         op.apply(self)?;
         // A lone operation is its own last touch of the model or columns it edits (§8).
-        if let Some(node) = op.column_metadata_node() {
-            self.validate_column_metadata_lengths(node)?;
+        if let Some((node, touch)) = op.column_metadata_touch() {
+            self.validate_column_metadata_commit(node, touch)?;
         }
         match op.model_id() {
             Some(model) => self.validate_model_tree(model),

@@ -1,0 +1,84 @@
+{
+  "name": "columns_clear_restating_one_list_rejected",
+  "description": "Clearing columns while clearing column_units but keeping column_sensitivities is refused for column_sensitivities (§4 inv. 13, §8, §12.1; PX-094-G01 F1).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§8",
+    "§12.1"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Table",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "columns": [
+              "Command",
+              "PID",
+              "CPU"
+            ],
+            "column_units": [
+              "none",
+              "none",
+              "percent"
+            ],
+            "column_sensitivities": [
+              {
+                "enum": "ColumnSensitivity",
+                "value": "sensitive"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 2,
+        "property": "columns"
+      },
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 2,
+        "property": "column_units"
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "column_metadata_not_restated",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

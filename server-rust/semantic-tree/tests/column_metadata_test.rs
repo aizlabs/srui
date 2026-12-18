@@ -412,13 +412,17 @@ fn columns_and_lists_may_change_in_separate_operations_of_one_commit() {
             ],
         )
         .expect("no lists left");
-    // Clearing `columns` leaves nothing to compare with either.
+    // Clearing `columns` together with both lists leaves nothing to compare.
     let mut store = declared_table();
     let base = store.revision();
     store
         .apply_transaction(
             base,
-            vec![Operation::clear_property(TABLE, PropertyRef::COLUMNS)],
+            vec![
+                Operation::clear_property(TABLE, PropertyRef::COLUMNS),
+                Operation::clear_property(TABLE, PropertyRef::COLUMN_UNITS),
+                Operation::clear_property(TABLE, PropertyRef::COLUMN_SENSITIVITIES),
+            ],
         )
         .expect("columns cleared");
     // A deleted collection is not compared.
@@ -432,6 +436,169 @@ fn columns_and_lists_may_change_in_separate_operations_of_one_commit() {
             ],
         )
         .expect("deleted");
+}
+
+/// Verification finding F1: a reorder or rename keeps the length, so the lists would describe
+/// the old positions; a commit that sets or clears `columns` must restate every list it keeps.
+#[test]
+fn a_columns_change_must_restate_every_list_the_node_keeps() {
+    let reordered = || strings(&["PID", "Command", "CPU"]);
+    let not_restated = |property| StoreError::ColumnMetadataNotRestated {
+        node_id: TABLE,
+        property,
+    };
+
+    // A reorder alone (SET_PROPERTY, BATCH_PROPERTY_SET) and a clear alone are refused, and the
+    // whole commit is discarded.
+    for ops in [
+        vec![
+            Operation::set_property(TABLE, PropertyRef::LABEL, "Processes"),
+            Operation::set_property(TABLE, PropertyRef::COLUMNS, reordered()),
+        ],
+        vec![
+            Operation::set_property(TABLE, PropertyRef::LABEL, "Processes"),
+            Operation::batch_property_set(TABLE, [(PropertyRef::COLUMNS, reordered())]),
+        ],
+        vec![
+            Operation::set_property(TABLE, PropertyRef::LABEL, "Processes"),
+            Operation::clear_property(TABLE, PropertyRef::COLUMNS),
+        ],
+    ] {
+        let mut store = declared_table();
+        let base = store.revision();
+        let (index, err) = txn_error(&mut store, ops);
+        assert_eq!(index, 1);
+        assert_eq!(err, not_restated("column_units"));
+        assert_eq!(err.conformance_code(), "column_metadata_not_restated");
+        assert_eq!(
+            err.to_string(),
+            "columns on node NodeId(2) changed but column_units was not set or cleared in the same commit"
+        );
+        assert_eq!(store.revision(), base);
+        assert!(!store
+            .get_node(TABLE)
+            .unwrap()
+            .has_property(PropertyRef::LABEL));
+    }
+
+    // Restating only one list is refused for the other; the error names the last operation
+    // that touched the node's column properties.
+    let mut store = declared_table();
+    let (index, err) = txn_error(
+        &mut store,
+        vec![
+            Operation::set_property(TABLE, PropertyRef::COLUMNS, reordered()),
+            Operation::set_property(TABLE, PropertyRef::COLUMN_UNITS, strings(&["none"; 3])),
+            Operation::set_property(SURFACE, PropertyRef::LABEL, "Host"),
+        ],
+    );
+    assert_eq!(index, 1);
+    assert_eq!(err, not_restated("column_sensitivities"));
+
+    // Accepted: both lists set, or one set and the other cleared, or both cleared.
+    for restate in [
+        vec![
+            Operation::set_property(TABLE, PropertyRef::COLUMN_UNITS, strings(&["none"; 3])),
+            Operation::batch_property_set(TABLE, [sensitivities(&[PUBLIC, SENSITIVE, PUBLIC])]),
+        ],
+        vec![
+            Operation::set_property(TABLE, PropertyRef::COLUMN_UNITS, strings(&["none"; 3])),
+            Operation::clear_property(TABLE, PropertyRef::COLUMN_SENSITIVITIES),
+        ],
+        vec![
+            Operation::clear_property(TABLE, PropertyRef::COLUMN_UNITS),
+            Operation::clear_property(TABLE, PropertyRef::COLUMN_SENSITIVITIES),
+        ],
+    ] {
+        let mut store = declared_table();
+        let base = store.revision();
+        let mut ops = vec![Operation::set_property(
+            TABLE,
+            PropertyRef::COLUMNS,
+            reordered(),
+        )];
+        ops.extend(restate);
+        store
+            .apply_transaction(base, ops)
+            .expect("every list restated");
+    }
+
+    // A node holding no lists, or only the restated one, is unaffected.
+    let mut store = store_with(TypeRef::TABLE, vec![columns(&["A", "B"])]);
+    let base = store.revision();
+    store
+        .apply_transaction(
+            base,
+            vec![Operation::set_property(
+                TABLE,
+                PropertyRef::COLUMNS,
+                strings(&["B", "A"]),
+            )],
+        )
+        .expect("no lists");
+    let mut store = store_with(
+        TypeRef::TREE,
+        vec![columns(&["A", "B"]), units(&["none", "bytes"])],
+    );
+    let base = store.revision();
+    store
+        .apply_transaction(
+            base,
+            vec![Operation::batch_property_set(
+                TABLE,
+                [columns(&["B", "A"]), units(&["bytes", "none"])],
+            )],
+        )
+        .expect("the one list restated");
+
+    // CREATE_NODE counts as setting everything, so a later change in the same commit is fine.
+    let mut store = store_with(TypeRef::TABLE, vec![]);
+    let base = store.revision();
+    let created = NodeId::new(8);
+    store
+        .apply_transaction(
+            base,
+            vec![
+                Operation::create_node(
+                    created,
+                    TypeRef::TABLE,
+                    Some(SURFACE),
+                    None,
+                    [columns(&["A", "B"]), units(&["none", "none"])],
+                ),
+                Operation::set_property(created, PropertyRef::COLUMNS, strings(&["B", "A"])),
+            ],
+        )
+        .expect("created in this commit");
+
+    // The single-operation helper and the resync snapshot path apply the same rule.
+    let mut store = declared_table();
+    assert_eq!(
+        store
+            .apply_operation(
+                &Operation::set_property(TABLE, PropertyRef::COLUMNS, reordered()).to_wire()
+            )
+            .unwrap_err()
+            .conformance_code(),
+        "column_metadata_not_restated"
+    );
+    let store = declared_table();
+    let commit = AuthoritativeCommit::try_from(Transaction::new(
+        store.revision(),
+        [Operation::set_property(
+            TABLE,
+            PropertyRef::COLUMNS,
+            reordered(),
+        )],
+    ))
+    .unwrap();
+    assert_eq!(
+        store
+            .prepare_commit(&commit)
+            .unwrap_err()
+            .conformance_code(),
+        Some("column_metadata_not_restated")
+    );
 }
 
 #[test]

@@ -271,6 +271,10 @@ STATE_MACHINE_VECTORS_ADDED_AFTER_SPLIT = (
     "110_columns_change_alone_rejected.json",
     "111_column_metadata_cleared_then_columns_change_success.json",
     "112_column_metadata_batch_length_mismatch_rejected.json",
+    # PX-094-G01 verification F1: a columns change must restate every list the node keeps.
+    "113_columns_reorder_not_restated_rejected.json",
+    "114_columns_reorder_restating_lists_success.json",
+    "115_columns_clear_restating_one_list_rejected.json",
 )
 
 # Suite 3 vectors added after the split; the original suite 3 vector is one of the 49.

@@ -113,6 +113,44 @@ public func affectsColumnMetadataLength(_ property: PropertyRef) -> Bool {
     property == .columns || isColumnMetadataProperty(property)
 }
 
+/// Which of a node's column properties one commit set or cleared (§8, §12.1), as the Rust
+/// `ColumnTouch`. `created` means the commit created the node, which counts as setting every
+/// property. A commit that sets or clears `columns` on a node that keeps `column_units` or
+/// `column_sensitivities` must also set or clear each list it keeps, or a reorder or rename would
+/// leave the lists describing the old positions (verification finding F1).
+public struct ColumnTouch: Equatable, Sendable {
+    public var created = false
+    public var columns = false
+    public var units = false
+    public var sensitivities = false
+
+    public init() {}
+
+    /// Records that `property` was set or cleared; other properties are ignored.
+    public mutating func note(_ property: PropertyRef) {
+        if property == .columns {
+            columns = true
+        } else if property == .columnUnits {
+            units = true
+        } else if property == .columnSensitivities {
+            sensitivities = true
+        }
+    }
+
+    /// Combines the touches of two operations on the same node.
+    public mutating func merge(_ other: ColumnTouch) {
+        created = created || other.created
+        columns = columns || other.columns
+        units = units || other.units
+        sensitivities = sensitivities || other.sensitivities
+    }
+
+    /// Whether the commit restated `property` (set it, cleared it, or created the node).
+    public func restates(_ property: PropertyRef) -> Bool {
+        created || (property == .columnUnits && units) || (property == .columnSensitivities && sensitivities)
+    }
+}
+
 /// The registry name of a column metadata property, for error messages.
 public func columnMetadataPropertyName(_ property: PropertyRef) -> String {
     property == .columnUnits ? "column_units" : "column_sensitivities"

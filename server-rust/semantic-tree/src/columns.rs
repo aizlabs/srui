@@ -194,6 +194,53 @@ pub fn affects_column_metadata_length(property: PropertyRef) -> bool {
     property == PropertyRef::COLUMNS || is_column_metadata_property(property)
 }
 
+/// Which of a node's column properties one commit set or cleared (§8, §12.1).
+///
+/// `created` means the commit created the node, which counts as setting every property. When
+/// the commit sets or clears `columns` on a node that, after the commit, holds `column_units` or
+/// `column_sensitivities`, it must also set or clear each list it holds: otherwise the lists would
+/// keep their old positions under a reordered or renamed `columns`, and a sensitive column could
+/// read as public (verification finding F1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColumnTouch {
+    /// The commit created the node.
+    pub created: bool,
+    /// The commit set or cleared `columns`.
+    pub columns: bool,
+    /// The commit set or cleared `column_units`.
+    pub units: bool,
+    /// The commit set or cleared `column_sensitivities`.
+    pub sensitivities: bool,
+}
+
+impl ColumnTouch {
+    /// Records that `property` was set or cleared; other properties are ignored.
+    pub fn note(&mut self, property: PropertyRef) {
+        if property == PropertyRef::COLUMNS {
+            self.columns = true;
+        } else if property == PropertyRef::COLUMN_UNITS {
+            self.units = true;
+        } else if property == PropertyRef::COLUMN_SENSITIVITIES {
+            self.sensitivities = true;
+        }
+    }
+
+    /// Combines the touches of two operations on the same node.
+    pub fn merge(&mut self, other: Self) {
+        self.created |= other.created;
+        self.columns |= other.columns;
+        self.units |= other.units;
+        self.sensitivities |= other.sensitivities;
+    }
+
+    /// Whether the commit restated `property` (set it, cleared it, or created the node).
+    pub fn restates(self, property: PropertyRef) -> bool {
+        self.created
+            || (property == PropertyRef::COLUMN_UNITS && self.units)
+            || (property == PropertyRef::COLUMN_SENSITIVITIES && self.sensitivities)
+    }
+}
+
 /// The registry name of a column metadata property, for error messages.
 pub fn column_metadata_property_name(property: PropertyRef) -> &'static str {
     if property == PropertyRef::COLUMN_UNITS {

@@ -68,7 +68,7 @@ pub use ids::{
 
 pub use columns::{
     admits_column_metadata, column_metadata, parse_column_sensitivities, parse_column_units,
-    ColumnMetadata, ColumnSensitivitiesError, ColumnUnit, ColumnUnitsError,
+    ColumnMetadata, ColumnSensitivitiesError, ColumnTouch, ColumnUnit, ColumnUnitsError,
     COLUMN_SENSITIVITY_ENUM_ID,
 };
 

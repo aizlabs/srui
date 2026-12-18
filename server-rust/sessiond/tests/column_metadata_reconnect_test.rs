@@ -212,6 +212,41 @@ fn a_columns_change_alone_is_never_committed_journaled_or_replayed() {
         "{err:?}"
     );
 
+    // F1: a reorder of the same length that does not restate the lists, on both paths.
+    let err = session
+        .transaction(|ui| {
+            table.set_columns(ui, ["PID", "Command", "CPU", "Arguments"])?;
+            Ok(())
+        })
+        .expect_err("reorder alone");
+    assert!(
+        matches!(err, SessionError::Store(ref e) if e.conformance_code() == "column_metadata_not_restated"),
+        "{err:?}"
+    );
+    let wire: WireTransaction = Transaction::new(
+        Revision(5),
+        [Operation::set_property(
+            TABLE,
+            srui_sdk::COLUMNS,
+            srui_semantic_tree::Value::List(
+                ["PID", "Command", "CPU", "Arguments"]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+        )],
+    )
+    .to_wire();
+    let err = session.commit_transaction(wire).expect_err("refused");
+    assert!(
+        matches!(
+            err,
+            SessionError::Transaction(TxnError::OpFailed { op_index: 0, ref source })
+                if source.conformance_code() == "column_metadata_not_restated"
+        ),
+        "{err:?}"
+    );
+
     assert_eq!(session.current_revision(), 5);
     assert_eq!(session.collect_replayed_transactions(0).unwrap().len(), 5);
     session.with_store(|store| {

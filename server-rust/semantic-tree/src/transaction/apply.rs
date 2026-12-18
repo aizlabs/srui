@@ -31,6 +31,7 @@ use super::kinds::{
 };
 use super::operation::{Operation, Revision};
 use super::record::Transaction;
+use crate::columns::ColumnTouch;
 use crate::ids::{ModelId, NodeId};
 use crate::store::SemanticStore;
 
@@ -43,29 +44,35 @@ use crate::store::SemanticStore;
 /// all operations, keeps a deterministic `op_index` that the Swift replica reports identically.
 ///
 /// `columns`, `column_units` and `column_sensitivities` may be changed by separate operations of
-/// one commit, and the rule holds at the end of the commit, so they are compared once after the
-/// last operation ([`Self::finish`]), node by node in last-touch order; a refusal names the last
-/// operation that touched the node's column lists, as the Swift replica does.
+/// one commit, and the rules hold at the end of the commit, so they are checked once after the
+/// last operation ([`Self::finish`]), node by node in last-touch order, with what the whole commit
+/// touched on that node; a refusal names the last operation that touched the node's column
+/// properties, as the Swift replica does.
 struct ModelTreeCheckpoints {
     models: HashMap<usize, ModelId>,
-    columns: Vec<(usize, NodeId)>,
+    columns: Vec<(usize, NodeId, ColumnTouch)>,
 }
 
 impl ModelTreeCheckpoints {
     fn new<'a>(ops: impl IntoIterator<Item = &'a Operation>) -> Self {
         let mut last_model: HashMap<ModelId, usize> = HashMap::new();
-        let mut last_columns: HashMap<NodeId, usize> = HashMap::new();
+        let mut last_columns: HashMap<NodeId, (usize, ColumnTouch)> = HashMap::new();
         for (idx, op) in ops.into_iter().enumerate() {
             if let Some(model) = op.model_id() {
                 last_model.insert(model, idx);
             }
-            if let Some(node) = op.column_metadata_node() {
-                last_columns.insert(node, idx);
+            if let Some((node, touch)) = op.column_metadata_touch() {
+                let entry = last_columns.entry(node).or_default();
+                entry.0 = idx;
+                entry.1.merge(touch);
             }
         }
-        let mut columns: Vec<(usize, NodeId)> =
-            last_columns.into_iter().map(|(n, idx)| (idx, n)).collect();
-        columns.sort_unstable();
+        let mut columns: Vec<(usize, NodeId, ColumnTouch)> = last_columns
+            .into_iter()
+            .map(|(n, (idx, touch))| (idx, n, touch))
+            .collect();
+        // Each index is the last touch of exactly one node, so the order is total.
+        columns.sort_unstable_by_key(|&(idx, _, _)| idx);
         Self {
             models: last_model.into_iter().map(|(m, idx)| (idx, m)).collect(),
             columns,
@@ -90,9 +97,9 @@ impl ModelTreeCheckpoints {
     /// After the last operation: validates each touched node's column lists against its
     /// `columns`, in last-touch order (§8).
     fn finish(&self, staged: &SemanticStore) -> Result<(), TxnError> {
-        for &(idx, node) in &self.columns {
+        for &(idx, node, touch) in &self.columns {
             staged
-                .validate_column_metadata_lengths(node)
+                .validate_column_metadata_commit(node, touch)
                 .map_err(|source| TxnError::OpFailed {
                     op_index: idx,
                     source,

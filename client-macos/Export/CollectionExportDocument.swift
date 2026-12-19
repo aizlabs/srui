@@ -258,7 +258,7 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
         selection: CollectionExportSelection,
         source: CollectionExportSource,
         capturedAt: Date,
-        maxBytes: Int = .max
+        maxBytes: Int
     ) throws -> CollectionExportDocument {
         let collection = capture.collection
         guard selection.nodeID == collection.nodeID else {

@@ -129,7 +129,8 @@ private func export(
         expectedColumns: selection.columnsSeen, sessionID: "s-123"
     )
     let document = try CollectionExportDocument.make(
-        capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate
+        capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
+        maxBytes: limits.maxBytes
     )
     return (document, try CollectionExportEncoding.encode(document, as: format, maxBytes: limits.maxBytes))
 }
@@ -431,7 +432,7 @@ struct CollectionExportTests {
                                                  limits: .standard, expectedColumns: nil)
         #expect(throws: CollectionExportError.columnsChanged(declaredID)) {
             _ = try CollectionExportDocument.make(capture: moved.finish(), selection: selection, source: source,
-                                                  capturedAt: fixedDate)
+                                                  capturedAt: fixedDate, maxBytes: .max)
         }
     }
 
@@ -509,7 +510,8 @@ struct CollectionExportTests {
             expectedColumns: selection.columnsSeen, expectedModelID: selection.modelID
         )
         let unbounded = try CollectionExportDocument.make(
-            capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate
+            capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
+            maxBytes: .max
         )
         let bounded = try CollectionExportDocument.make(
             capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
@@ -551,7 +553,8 @@ struct CollectionExportTests {
         )
         #expect(throws: CollectionExportError.collectionRebound(declaredID)) {
             _ = try CollectionExportDocument.make(
-                capture: unchecked.finish(), selection: selection, source: source, capturedAt: fixedDate
+                capture: unchecked.finish(), selection: selection, source: source, capturedAt: fixedDate,
+                maxBytes: .max
             )
         }
         #expect(CollectionExportError.collectionRebound(declaredID).description

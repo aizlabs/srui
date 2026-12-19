@@ -248,11 +248,17 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
     /// Refuses a capture whose declared columns differ from those the user saw
     /// (`columnsChanged`). A column a row has cells for beyond the declared ones is undeclared
     /// and is never in the file. A redacted column's cells are `null`; an excluded column has none.
+    ///
+    /// Before any row's cells are built, refuses (`tooLarge`) an export whose rows and table
+    /// columns alone would encode to more than `maxBytes` in either format
+    /// (`minimumEncodedBytes`), so a compact replica of many rows and columns, padded nulls
+    /// included, can never expand past the byte budget in memory (Codex review, PR #149).
     public static func make(
         capture: CollectionExportCapture,
         selection: CollectionExportSelection,
         source: CollectionExportSource,
-        capturedAt: Date
+        capturedAt: Date,
+        maxBytes: Int = .max
     ) throws -> CollectionExportDocument {
         let collection = capture.collection
         guard selection.nodeID == collection.nodeID else {
@@ -279,6 +285,9 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
             columns.filter { $0.disposition == wanted }.map(\.index)
         }
         let inTable = columns.filter { $0.disposition.appearsInTable }
+        if minimumEncodedBytes(rows: capture.rows.count, tableColumns: inTable.count) > UInt64(max(0, maxBytes)) {
+            throw CollectionExportError.tooLarge(limit: maxBytes)
+        }
         let isList = collection.nodeType == .list
         let rows = capture.rows.map { row -> Row in
             let values: [Value]
@@ -338,6 +347,17 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
             excludedColumns: indices(.excluded),
             rows: rows
         )
+    }
+
+    /// The fewest bytes `rows` rows of `tableColumns` cells can encode to in either format, labels
+    /// and headings not counted: per row 8 (CSV: the quoted index and item ID fields, their comma
+    /// and CRLF) and per cell 3 (CSV: a comma and an empty quoted field; JSON writes at least
+    /// `null`, a comma and a line break). Every padded or redacted cell counts. Saturates rather
+    /// than overflows.
+    public static func minimumEncodedBytes(rows: Int, tableColumns: Int) -> UInt64 {
+        let perRow = UInt64(8).addingReportingOverflow(UInt64(max(0, tableColumns)).multipliedReportingOverflow(by: 3).partialValue)
+        let total = UInt64(max(0, rows)).multipliedReportingOverflow(by: perRow.partialValue)
+        return total.overflow || perRow.overflow ? .max : total.partialValue
     }
 
     static func timestamp(_ date: Date) -> String {

@@ -334,44 +334,62 @@ final class GateRelay: @unchecked Sendable {
 
 // MARK: - The box
 
+struct GateBoxError: Error, CustomStringConvertible {
+    let description: String
+}
+
 struct GateBox: Sendable {
     let config: DashboardGateConfig
     static let helper = "/home/srui/rdash/box_helper.py"
 
-    /// `cloudbox.sh exec [-d] -u srui NAME CMD...`, as the box's unprivileged account.
+    /// `cloudbox.sh exec [-d] -u srui NAME CMD...`, as the box's unprivileged account. A failure
+    /// throws and records nothing itself (PR #151 review: a `#require` here recorded an issue even
+    /// for a caller that expects the failure, such as a log not written yet, under `try?`); a
+    /// caller that does not expect it lets the error end the run, which fails the test.
     func exec(_ arguments: [String], on name: String? = nil, detached: Bool = false) async throws -> String {
         var words = ["exec"]
         if detached { words.append("-d") }
         words += ["-u", "srui", name ?? config.box] + arguments
         let result = try await gateRun(config.cloudbox, words)
-        try #require(result.status == 0, "box: \(arguments.joined(separator: " ")): \(result.output)")
+        guard result.status == 0 else {
+            throw GateBoxError(description: "box: \(arguments.joined(separator: " ")): exit \(result.status): \(result.output)")
+        }
         return result.output
     }
 
-    func helper(_ arguments: [String], on name: String? = nil, detached: Bool = false) async throws -> String {
-        try await exec(["python3", "-I", Self.helper] + arguments, on: name, detached: detached)
+    /// The helper; `run` tags every line it logs (`run=TOKEN`), so a reader can keep this
+    /// invocation's lines and none of an earlier one's (PR #151 review).
+    func helper(_ arguments: [String], on name: String? = nil, detached: Bool = false, run: String? = nil) async throws -> String {
+        try await exec(["python3", "-I", Self.helper] + (run.map { ["--run", $0] } ?? []) + arguments, on: name, detached: detached)
     }
 
-    /// The helper's log for `name`: one `word time [k=v]` per line; empty while the log does not
-    /// exist yet, or when it cannot be read (every caller polls it under its own deadline).
-    func log(_ name: String, on box: String? = nil) async -> [(word: String, at: Double, rest: [String])] {
+    /// A token for one helper invocation.
+    static func runToken() -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
+    }
+
+    /// The helper's log for `name`: one `word [k=v ...] time` per line, only invocation `run`'s
+    /// when given; empty while the log does not exist yet, or when it cannot be read (every caller
+    /// polls it under its own deadline). Never records an issue.
+    func log(_ name: String, on box: String? = nil, run: String? = nil) async -> [(word: String, at: Double, rest: [String])] {
         let text = (try? await exec(["cat", "/home/srui/rdash/log/\(name)"], on: box)) ?? ""
-        return text.split(whereSeparator: \.isNewline).compactMap { line in
+        let lines: [(word: String, at: Double, rest: [String])] = text.split(whereSeparator: \.isNewline).compactMap { line in
             let words = line.split(separator: " ").map(String.init)
             guard words.count >= 2 else { return nil }
             // `word [k=v ...] time` (the helper) or `word time` (the workers' own shell lines).
             guard let at = Double(words.last!) else { return nil }
             return (words[0], at, Array(words.dropFirst().dropLast()))
         }
+        return GatePoll.scoped(lines, run: run)
     }
 
-    /// Waits for a log line `word` in `name`'s log; an `error` line the helper logged ends the wait
-    /// at once (PR #151 review).
-    func waitForLog(_ name: String, _ word: String, timeout: Double) async throws -> Double {
+    /// Waits for a log line `word` in `name`'s log (invocation `run`'s only, when given); an
+    /// `error` line the helper logged ends the wait at once (PR #151 review).
+    func waitForLog(_ name: String, _ word: String, timeout: Double, run: String? = nil) async throws -> Double {
         let deadline = Date().addingTimeInterval(timeout)
         var lines: [(word: String, at: Double, rest: [String])] = []
         while Date() < deadline {
-            lines = await log(name)
+            lines = await log(name, run: run)
             if let line = lines.first(where: { $0.word == word }) { return line.at }
             if let error = lines.first(where: { $0.word == "error" }) {
                 throw AsyncTestTimeout(description: "\(name) failed before \(word): error \(error.rest.joined(separator: " "))")
@@ -383,7 +401,7 @@ struct GateBox: Sendable {
 
     func restartSrtop() async throws {
         let result = try await gateRun(config.cloudbox, ["restart-srtop", "--name", config.box])
-        try #require(result.status == 0, "restart-srtop: \(result.output)")
+        guard result.status == 0 else { throw GateBoxError(description: "restart-srtop: exit \(result.status): \(result.output)") }
     }
 
     /// The sampler's records: box time, /proc/stat's first line, whole disks' sectors read and
@@ -723,8 +741,11 @@ final class GateSession {
 
     // Reading the replica.
 
+    /// A node of the replica, or nil (before a session exists, too): a read that polls, so it
+    /// never records an issue (PR #151 review: `try?` around `inspector()`'s `#require` still
+    /// recorded one).
     func node(_ id: UInt64) -> SemanticNodeSnapshot? {
-        (try? inspector())?.snapshot().node(NodeId(id))
+        controller?.makeSemanticInspector().snapshot().node(NodeId(id))
     }
 
     func text(_ id: UInt64) -> String { node(id)?.text ?? "" }
@@ -1124,13 +1145,14 @@ struct ProcessExplorerDashboardGateTests {
         let payloadFrom = session.tap?.inbound.count ?? 0
         let encryptedFrom = try await session.relay.traffic()
         let windowFrom = Date().timeIntervalSince1970
-        _ = try await box.helper(["busy", name, "100"], detached: true)
+        let busyRun = GateBox.runToken()
+        _ = try await box.helper(["busy", name, "100"], detached: true, run: busyRun)
         try await session.waitFor("\(name) first in the CPU sort", timeout: 30) {
             let rows = session.tableRows()
             return rows.first.map { $0.cells.count > 1 && $0.cells[1] == name } ?? false
         }
         let firstAt = Date().timeIntervalSince1970
-        let started = clock.toMac(try await box.waitForLog(name, "start", timeout: 20))
+        let started = clock.toMac(try await box.waitForLog(name, "start", timeout: 20, run: busyRun))
         let firstAfter = firstAt - started
         ledger.check("E1a", firstAfter <= 2 * interval + 1,
                      String(format: "the worker was the first row of the CPU sort %.2f s after it started (limit %.1f s = 2 intervals + 1 s)", firstAfter, 2 * interval + 1))
@@ -1257,7 +1279,8 @@ struct ProcessExplorerDashboardGateTests {
         let period = 10
         // Names stay within the kernel's 15-byte comm, which is what srtop lists.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e2-sampler.jsonl", "150", "100"], detached: true)
-        _ = try await box.helper(["trend", name, "80", String(period)], detached: true)
+        let trendRun = GateBox.runToken()
+        _ = try await box.helper(["trend", name, "80", String(period)], detached: true, run: trendRun)
         // The table holds a window of a few hundred rows: the filter brings the worker into it.
         if !session.text(filterStatus).contains("\"rdash\"") {
             _ = try await Self.typeFilter(session, "rdash", ledger: ledger)
@@ -1295,7 +1318,7 @@ struct ProcessExplorerDashboardGateTests {
         process.add(GateSeries.read(session, GateSeries.drillGraph))
 
         // (a) transitions at the worker's own logged times, within one interval.
-        let log = await box.log(name)
+        let log = await box.log(name, run: trendRun)
         let transitions = log.filter { $0.word == "busy" || $0.word == "idle" }.map { ($0.word, $0.at) }
         let uncertainty = config.profile == .fallback ? 0.5 : 0
         // The per-sample series and the worker's own times, kept so E2(a) can be re-evaluated.
@@ -1374,7 +1397,7 @@ struct ProcessExplorerDashboardGateTests {
         // (d) the recording start, and after the worker's exit the history stays, read-only.
         let historyLine = session.text(Self.historyLine)
         let drillSummary = session.node(GateSeries.drillGraph)?.valueDescription ?? ""
-        _ = try await box.waitForLog(name, "end", timeout: 60)
+        _ = try await box.waitForLog(name, "end", timeout: 60, run: trendRun)
         try await session.waitFor("the exited process's history", timeout: 20) {
             (session.node(GateSeries.drillGraph)?.valueDescription ?? "").contains("exited")
         }
@@ -1541,13 +1564,13 @@ struct ProcessExplorerDashboardGateTests {
         // review: a transfer that failed after `start` was polled until the test's time limit).
         // A failed or late transfer is recorded under E3(a) with its log, and E3 goes on.
         var transferFailures: [String] = []
-        func waitForTransfer(_ name: String, seconds: Double, accumulate: () -> Void,
+        func waitForTransfer(_ name: String, run: String, seconds: Double, accumulate: () -> Void,
                              alsoFailed: () async -> GatePoll.Step = { .pending }) async throws -> Double? {
             let outcome = try await GatePoll.until(
                 deadline: Date().timeIntervalSince1970 + seconds, every: 1, now: { Date().timeIntervalSince1970 },
                 sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 1000))) }) {
                 accumulate()
-                let step = GatePoll.step(await box.log(name))
+                let step = GatePoll.step(await box.log(name, run: run))
                 if case .pending = step { return await alsoFailed() }
                 return step
             }
@@ -1556,14 +1579,15 @@ struct ProcessExplorerDashboardGateTests {
             case .failed(let reason): transferFailures.append("\(name) failed (\(reason))")
             case .expired: transferFailures.append(String(format: "%@ not ended within %.0f s", name, seconds))
             }
-            let tail = (await box.log(name)).suffix(3).map { "\($0.word) \($0.rest.joined(separator: " "))" }
+            let tail = (await box.log(name, run: run)).suffix(3).map { "\($0.word) \($0.rest.joined(separator: " "))" }
             transferFailures[transferFailures.count - 1] += "; its log ends \(tail)"
             return nil
         }
         let diskMiB = 512.0, diskChunkMiB = 8.0, diskSeconds = 24.0
-        _ = try await box.helper(["disk", String(Int(diskMiB)), String(Int(diskChunkMiB)), String(Int(diskSeconds))], detached: true)
-        let diskStart = try await box.waitForLog("disk", "start", timeout: 30)
-        let diskEnd = try await waitForTransfer("disk", seconds: diskSeconds + 30) {
+        let diskRun = GateBox.runToken()
+        _ = try await box.helper(["disk", String(Int(diskMiB)), String(Int(diskChunkMiB)), String(Int(diskSeconds))], detached: true, run: diskRun)
+        let diskStart = try await box.waitForLog("disk", "start", timeout: 30, run: diskRun)
+        let diskEnd = try await waitForTransfer("disk", run: diskRun, seconds: diskSeconds + 30) {
             diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
         }
         try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
@@ -1573,15 +1597,17 @@ struct ProcessExplorerDashboardGateTests {
         if let peer = config.peer, let target = config.privateIP {
             // 256 MiB at 10,240 KiB/s: 25.6 s; the receiver gives up after 120 s.
             let sendMiB = 256.0, sendKiB = 10240.0, receiveSeconds = 120.0
-            _ = try await box.helper(["net-recv", "47300", String(Int(receiveSeconds))], detached: true)
-            _ = try await box.waitForLog("net-recv", "listening", timeout: 30)
-            _ = try await box.helper(["net-send", target, "47300", String(Int(sendMiB)), String(Int(sendKiB))], on: peer, detached: true)
-            netStart = try await box.waitForLog("net-recv", "start", timeout: 30)
-            netEnd = try await waitForTransfer("net-recv", seconds: min(receiveSeconds, sendMiB * 1024 / sendKiB + 30), accumulate: {
+            let receiveRun = GateBox.runToken(), sendRun = GateBox.runToken()
+            _ = try await box.helper(["net-recv", "47300", String(Int(receiveSeconds))], detached: true, run: receiveRun)
+            _ = try await box.waitForLog("net-recv", "listening", timeout: 30, run: receiveRun)
+            _ = try await box.helper(["net-send", target, "47300", String(Int(sendMiB)), String(Int(sendKiB))], on: peer, detached: true, run: sendRun)
+            netStart = try await box.waitForLog("net-recv", "start", timeout: 30, run: receiveRun)
+            netEnd = try await waitForTransfer("net-recv", run: receiveRun, seconds: min(receiveSeconds, sendMiB * 1024 / sendKiB + 30), accumulate: {
                 netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
             }, alsoFailed: {
-                // The sender's own failure, on the peer box, ends the wait as well.
-                if case .failed(let reason) = GatePoll.step(await box.log("net-send", on: peer)) { return .failed("the sender: \(reason)") }
+                // This sender's own failure, on the peer box, ends the wait as well; an earlier
+                // sender's lines there carry another token.
+                if case .failed(let reason) = GatePoll.step(await box.log("net-send", on: peer, run: sendRun)) { return .failed("the sender: \(reason)") }
                 return .pending
             })
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
@@ -1675,9 +1701,9 @@ struct ProcessExplorerDashboardGateTests {
         let other = "rdash-i-\(Int.random(in: 1000...9999))"
         _ = try await box.helper(["idle", other, "600"], detached: true)
         if let peer = config.peer, let target = config.privateIP {
-            _ = try await box.helper(["net-recv", "47301", "200"], detached: true)
+            _ = try await box.helper(["net-recv", "47301", "200"], detached: true, run: GateBox.runToken())
             try await Task.sleep(for: .seconds(2))
-            _ = try await box.helper(["net-send", target, "47301", "256", "2048"], on: peer, detached: true)
+            _ = try await box.helper(["net-send", target, "47301", "256", "2048"], on: peer, detached: true, run: GateBox.runToken())
         }
         // A filter set and the worker selected.
         if !(session.text(filterStatus).contains("\"rdash\"")) {

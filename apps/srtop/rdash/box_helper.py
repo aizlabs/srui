@@ -22,6 +22,8 @@ values itself (`sampler`), at its own times, and never through srtop.
                                                      only those whose name starts with PREFIX)
   box_helper.py reset                                stop, then empty the log directory
 
+  box_helper.py --run TOKEN COMMAND ...               every line COMMAND logs carries run=TOKEN
+
 Logs (start and end times on the box clock) go to /home/srui/rdash/log/. A transfer (disk,
 net-recv, net-send) that fails logs `error reason=<ExceptionType> <time>` instead of `end`, so
 the harness stops waiting for it at once.
@@ -70,10 +72,21 @@ def bounded(text, low, high, what):
     return value
 
 
+# `--run TOKEN` before the command: every line this invocation logs (the workers' own shell lines
+# too) carries `run=TOKEN`, so the harness reads this invocation's lines and none of an earlier
+# one's in the same log (PR #151 review: the peer box's logs are never reset between runs).
+RUN = None
+RUN_TOKEN = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def tag():
+    return f" run={RUN}" if RUN else ""
+
+
 def log(name, line):
     os.makedirs(LOG, exist_ok=True)
     with open(f"{LOG}/{name}", "a", encoding="ascii") as out:
-        out.write(f"{line} {time.time():.6f}\n")
+        out.write(f"{line}{tag()} {time.time():.6f}\n")
 
 
 def logged_failure(name, action):
@@ -106,7 +119,7 @@ def busy(name, seconds):
     script = (
         "export LC_ALL=C; end=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "while (( ${EPOCHREALTIME/./} < end )); do :; done; "
-        "echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)
+        "echo \"end%s $EPOCHREALTIME\" >> %s/%s" % (seconds, tag(), LOG, name)
     )
     os.execv(path, [name, "-c", script])
 
@@ -115,7 +128,7 @@ def idle(name, seconds):
     """NAME waits for SECONDS (its child `sleep` does the waiting), using no CPU."""
     path = named_bash(name)
     log(name, f"start pid={os.getpid()}")
-    os.execv(path, [name, "-c", "sleep %d; echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)])
+    os.execv(path, [name, "-c", "sleep %d; echo \"end%s $EPOCHREALTIME\" >> %s/%s" % (seconds, tag(), LOG, name)])
 
 
 def trend(name, seconds, period):
@@ -124,12 +137,12 @@ def trend(name, seconds, period):
     script = (
         "export LC_ALL=C; log=%s/%s; stop=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "while (( ${EPOCHREALTIME/./} < stop )); do "
-        "  echo \"busy $EPOCHREALTIME\" >> $log; "
+        "  echo \"busy%s $EPOCHREALTIME\" >> $log; "
         "  t=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "  while (( ${EPOCHREALTIME/./} < t )); do :; done; "
-        "  echo \"idle $EPOCHREALTIME\" >> $log; "
+        "  echo \"idle%s $EPOCHREALTIME\" >> $log; "
         "  sleep %d; "
-        "done; echo \"end $EPOCHREALTIME\" >> $log" % (LOG, name, seconds, period, period)
+        "done; echo \"end%s $EPOCHREALTIME\" >> $log" % (LOG, name, seconds, tag(), period, tag(), period, tag())
     )
     os.execv(path, [name, "-c", script])
 
@@ -354,6 +367,11 @@ def stop(prefix=None):
 
 
 def main(argv):
+    global RUN
+    if argv[:1] == ["--run"]:
+        if len(argv) < 2 or not RUN_TOKEN.match(argv[1]):
+            die("--run takes a token of 1 to 40 of [a-z0-9-]")
+        RUN, argv = argv[1], argv[2:]
     if not argv:
         die("usage: see the module docstring")
     if os.getuid() == 0:

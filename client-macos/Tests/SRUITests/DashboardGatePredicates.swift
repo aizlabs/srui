@@ -59,6 +59,16 @@ enum GatePoll {
         case expired
     }
 
+    /// The lines of one helper invocation: those tagged `run=TOKEN` (the helper tags each line of
+    /// an invocation started with `--run TOKEN`), or every line when no token is given. A log name
+    /// is shared by every invocation on its box (the peer box is never reset between runs), so a
+    /// reader that took all lines would see an earlier invocation's `start`, `end` or `error`
+    /// (PR #151 review).
+    static func scoped(_ log: [(word: String, at: Double, rest: [String])], run: String?) -> [(word: String, at: Double, rest: [String])] {
+        guard let run else { return log }
+        return log.filter { $0.rest.contains("run=\(run)") }
+    }
+
     /// A helper log's state: its first `error` line (words after it) or its `end` time.
     static func step(_ log: [(word: String, at: Double, rest: [String])]) -> Step {
         if let error = log.first(where: { $0.word == "error" }) {

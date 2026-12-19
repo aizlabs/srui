@@ -116,6 +116,31 @@ struct DashboardGatePredicatesTests {
         #expect(GatePoll.step([("error", 5, ["reason=OSError"]), ("end", 9, [])]) == .failed("reason=OSError"))
     }
 
+    /// The peer's `net-send` log after an earlier run's sender failed and this run's started.
+    static let sharedLog: [(word: String, at: Double, rest: [String])] = [
+        ("start", 100, ["run=aaaa"]), ("error", 105, ["reason=BrokenPipeError", "run=aaaa"]),
+        ("start", 900, ["run=bbbb"]),
+    ]
+
+    @Test("a log read for one invocation holds only that invocation's lines")
+    func scopedToTheInvocation() {
+        #expect(GatePoll.scoped(Self.sharedLog, run: "bbbb").map(\.at) == [900])
+        #expect(GatePoll.scoped(Self.sharedLog, run: "aaaa").map(\.at) == [100, 105])
+        #expect(GatePoll.scoped(Self.sharedLog, run: "bbb").isEmpty, "a token's prefix is another token")
+        #expect(GatePoll.scoped(Self.sharedLog, run: nil).count == 3)
+    }
+
+    @Test("an earlier invocation's error does not fail this one; this one's does")
+    func earlierErrorIsIgnored() {
+        #expect(GatePoll.step(GatePoll.scoped(Self.sharedLog, run: "bbbb")) == .pending)
+        let ended = Self.sharedLog + [("end", 930, ["bytes=1", "run=bbbb"])]
+        #expect(GatePoll.step(GatePoll.scoped(ended, run: "bbbb")) == .done(930))
+        let failed = Self.sharedLog + [("error", 910, ["reason=TimeoutError", "run=bbbb"])]
+        #expect(GatePoll.step(GatePoll.scoped(failed, run: "bbbb")) == .failed("reason=TimeoutError run=bbbb"))
+        // Unscoped, the earlier failure would have ended this run's wait.
+        #expect(GatePoll.step(Self.sharedLog) == .failed("reason=BrokenPipeError run=aaaa"))
+    }
+
     /// A clock that advances only by the waits' sleeps; a runaway wait is cut off after 1,000 polls.
     static func run(deadline: Double, every: Double = 1, steps: (Int) -> GatePoll.Step) async throws -> (outcome: GatePoll.Outcome, polls: Int, clock: Double) {
         var clock = 0.0, polls = 0

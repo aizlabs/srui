@@ -144,4 +144,24 @@ for r in runs:
             e3 = "{} / {} / {}".format(num(r"own transactions ([0-9]+) B/s", c["detail"], int), num(r"sections ([0-9]+) B/s", c["detail"], int), num(r"all transactions ([0-9]+) B/s", c["detail"], int))
     if p or e3:
         out.append(f"| {r['label']} | {'-' if p is None else f'{p:.0f} / {d:.0f} / {e:.0f}'} | {e3 or '-'} |")
+# The E2a series a run recorded (since verification round 4): `time:value` tokens, a gap as
+# `time:gap=reason` with the reason's spaces as underscores, so a token never holds a space.
+def parse_series(text):
+    points = []
+    for token in text.split():
+        at, value = token.split(":", 1)
+        points.append((float(at), None if value.startswith("gap=") else float(value)))
+    return points
+
+recorded = [r for r in runs if "E2a_host_series" in r["measurements"]]
+if recorded:
+    out.append("")
+    out.append("| Run | E2a host samples (gaps) | E2a process samples (gaps) | Logged transitions |")
+    out.append("| --- | --- | --- | --- |")
+    for r in recorded:
+        m = r["measurements"]
+        host, process = parse_series(m["E2a_host_series"]), parse_series(m.get("E2a_process_series", ""))
+        logged = m.get("E2a_logged_transitions", "").split()
+        gaps = lambda points: sum(1 for _, v in points if v is None)
+        out.append(f"| {r['label']} | {len(host)} ({gaps(host)}) | {len(process)} ({gaps(process)}) | {len(logged)} |")
 print("\n".join(out))

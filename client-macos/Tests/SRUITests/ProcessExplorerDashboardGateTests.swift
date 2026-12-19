@@ -1261,7 +1261,13 @@ struct ProcessExplorerDashboardGateTests {
         let uncertainty = config.profile == .fallback ? 0.5 : 0
         // The per-sample series and the worker's own times, kept so E2(a) can be re-evaluated.
         func series(_ points: [GatePoint]) -> String {
-            points.map { String(format: "%.3f:%@", $0.at, $0.value.map { String(format: "%.2f", $0) } ?? ($0.gap ?? "gap")) }.joined(separator: " ")
+            // `time:value`, or `time:gap=reason` with the reason's spaces as underscores, so the
+            // tokens split on spaces whatever the gap's words (verification round 4, W4).
+            points.map { point in
+                let value = point.value.map { String(format: "%.2f", $0) }
+                    ?? "gap=" + (point.gap ?? "gap").replacingOccurrences(of: " ", with: "_")
+                return String(format: "%.3f:%@", point.at, value)
+            }.joined(separator: " ")
         }
         ledger.measure("E2a_logged_transitions", transitions.map { String(format: "%@:%.3f", $0.0, $0.1) }.joined(separator: " "))
         ledger.measure("E2a_host_series", series(host.points("CPU busy")))
@@ -1371,51 +1377,16 @@ struct ProcessExplorerDashboardGateTests {
         ledger.check("E2e", within, "retained: \(counts.joined(separator: ", ")) (caps: 900 samples per series, 60 fallback rows per series)")
     }
 
-    /// How many of the logged transitions the series shows within one interval: the first
-    /// sample at or after the transition is at most one interval (plus the time cells'
-    /// resolution) after it, the sample before that is on the old side of the midpoint between
-    /// the two levels, and the sample after it on the new side.
+    /// E2(a)'s judgement, `DashboardGateTransitions.judge` (unit tested by
+    /// DashboardGateTransitionTests): the sample whose window holds the worker's logged time shows the
+    /// overlap it should, the sample before it the old level and the one after it the new level.
     @MainActor
     static func transitions(_ points: [GatePoint], _ logged: [(String, Double)], interval: Double, uncertainty: Double)
         -> (seen: Int, tried: Int, detail: String) {
-        // PR #151 review: the latency is measured at the first sample that shows the new state,
-        // never at an earlier sample. A sample shows it once it has left the old phase's range
-        // (its fully-old samples) by at least a tenth of the swing between the two levels.
-        let values = points.filter { $0.value != nil }
-        guard values.count > 4, let low = values.compactMap(\.value).min(), let high = values.compactMap(\.value).max() else {
-            return (0, logged.count, "no samples")
-        }
-        let step = (high - low) / 10
-        var seen = 0, tried = 0
-        var notes: [String] = []
-        var lags: [String] = []
-        var previous: Double?
-        for (word, at) in logged {
-            defer { previous = at }
-            guard at > (values.first?.at ?? 0) + interval, at < (values.last?.at ?? 0) - 2 * interval else { continue }
-            tried += 1
-            let start = previous ?? (at - 10)
-            let old = values.filter { $0.at - interval >= start && $0.at <= at }.compactMap(\.value)
-            guard let oldEdge = word == "busy" ? old.max() : old.min() else {
-                notes.append(String(format: "%@ at %.1f: no fully-old sample before it", word, at.truncatingRemainder(dividingBy: 1000)))
-                continue
-            }
-            let shown = values.first { point in
-                guard point.at >= at - uncertainty, let value = point.value else { return false }
-                return word == "busy" ? value >= oldEdge + step : value <= oldEdge - step
-            }
-            guard let shown else {
-                notes.append(String(format: "%@ at %.1f: never shown", word, at.truncatingRemainder(dividingBy: 1000)))
-                continue
-            }
-            let lag = shown.at - at
-            lags.append(String(format: "%.2f", lag))
-            if lag <= interval + uncertainty { seen += 1 } else {
-                notes.append(String(format: "%@ at %.1f: first shown %.2f s later (%.1f, old phase edge %.1f)", word, at.truncatingRemainder(dividingBy: 1000), lag, shown.value ?? .nan, oldEdge))
-            }
-        }
-        return (seen, tried, String(format: "levels %.1f..%.1f; lags at the first sample showing the new state [%@]", low, high, lags.joined(separator: ", "))
-            + (notes.isEmpty ? "" : "; missed: " + notes.joined(separator: "; ")))
+        let outcome = DashboardGateTransitions.judge(
+            points.map { (at: $0.at, value: $0.value) }, logged: logged.map { (word: $0.0, at: $0.1) },
+            interval: interval, uncertainty: uncertainty)
+        return (outcome.seen, outcome.tried, outcome.detail)
     }
 
     @MainActor

@@ -1894,6 +1894,10 @@ pub(crate) fn initialize_rows(
             // are built from, so a column cannot be labeled as something other
             // than what the server published into it (PX-005, PX-042).
             .columns(refresh::column_headings(&layout))
+            // Each column's catalogued unit and sensitivity, parallel to the
+            // headings (PX-094): what a client export labels and redacts by.
+            .column_units(refresh::column_units(&layout))
+            .column_sensitivities(refresh::column_sensitivities(&layout))
             // A native selection, local presentation state (§22.5) the client
             // anchors to item IDs, so it follows its process when the rows are
             // reordered (PX-009). A user's selection is reported to the
@@ -1916,6 +1920,8 @@ pub(crate) fn initialize_rows(
             .parent(COLUMN)
             .model_ref(TREE_MODEL)
             .columns(refresh::tree_headings(&layout))
+            .column_units(refresh::tree_column_units(&layout))
+            .column_sensitivities(refresh::tree_column_sensitivities(&layout))
             .selection_mode(SelectionMode::Single)
             .label("Process tree")
             .grow(1.0)

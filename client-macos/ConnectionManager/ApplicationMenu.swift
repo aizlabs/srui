@@ -10,6 +10,9 @@
 // remote, and a semantic `shortcut` can never claim these combinations (they are in the macOS
 // reserved table, SemanticModel/Shortcut.swift).
 //
+// The File menu (PX-094; §26) holds Export Collection…, the local, user-initiated collection export
+// (CollectionExportCommand.swift).
+//
 
 import AppKit
 
@@ -46,8 +49,26 @@ public enum SRUIApplicationMenu {
         applicationMenu.addItem(quitItem)
         applicationMenuItem.submenu = applicationMenu
         mainMenu.addItem(applicationMenuItem)
+        mainMenu.addItem(makeFileMenuItem())
         mainMenu.addItem(makeEditMenuItem())
         return mainMenu
+    }
+
+    /// The File menu (PX-094): Export Collection…, sent to the first responder chain, which ends
+    /// at the application delegate that runs the local command. It has no key equivalent, so no
+    /// semantic `shortcut` competes with it; nothing remote can choose it.
+    static func makeFileMenuItem() -> NSMenuItem {
+        let fileMenu = NSMenu(title: "File")
+        let export = NSMenuItem(
+            title: "Export Collection…",
+            action: #selector(CollectionExportMenuAction.exportCollection(_:)),
+            keyEquivalent: ""
+        )
+        export.target = nil
+        fileMenu.addItem(export)
+        let fileMenuItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
+        fileMenuItem.submenu = fileMenu
+        return fileMenuItem
     }
 
     /// The standard Edit menu; every item is sent to the first responder.

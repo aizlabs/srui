@@ -27,11 +27,15 @@
 //! The process list's columns are [`PROCESS_LIST`]: the table's headings and
 //! every row's cells are both derived from it, so a heading cannot name a field
 //! other than the one published beneath it.
+//!
+//! PX-094: the same entries declare each table column's `column_units` and
+//! `column_sensitivities` (PX-094-G01): [`Unit::column_unit`] where the closed
+//! unit set has an exact token, [`Sensitivity::column_sensitivity`] always.
 use crate::metric::{self, MetricDefinition};
 use crate::source::{
     CpuUsage, Figure, FigureGap, MissingReason, Observed, ProcessKey, ProcessRecord, SystemCpu,
 };
-use srui_sdk::Value;
+use srui_sdk::{ColumnSensitivity, ColumnUnit, Value};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -134,6 +138,26 @@ impl Unit {
             Self::TenthsOfInterval => "tenths of a percent of the interval",
             Self::Requests => "requests",
             Self::PacketsPerSecond => "packets per second",
+        }
+    }
+
+    /// The `column_units` token a column of this unit declares (PX-094), when
+    /// the closed set has one that names it exactly: `none` for identifiers and
+    /// text, `percent` for every tenths-of-a-percent share, `count` for tasks,
+    /// processes and requests. An instant, an operation rate and a packet rate
+    /// have none, so a table with such a column declares no units at all
+    /// rather than a wrong one.
+    pub fn column_unit(self) -> Option<ColumnUnit> {
+        match self {
+            Self::ProcessId | Self::Text => Some(ColumnUnit::None),
+            Self::Bytes => Some(ColumnUnit::Bytes),
+            Self::TenthsOfOneCpu | Self::TenthsOfAllCpus | Self::TenthsOfInterval => {
+                Some(ColumnUnit::Percent)
+            }
+            Self::Seconds => Some(ColumnUnit::Seconds),
+            Self::HundredthsOfTask | Self::Processes | Self::Requests => Some(ColumnUnit::Count),
+            Self::BytesPerSecond => Some(ColumnUnit::BytesPerSecond),
+            Self::UnixSeconds | Self::OperationsPerSecond | Self::PacketsPerSecond => None,
         }
     }
 
@@ -388,6 +412,37 @@ pub enum Sensitivity {
     /// Content a process owns (arguments, environment, open paths): never
     /// collected without explicit demand.
     ProcessContent,
+}
+
+impl Sensitivity {
+    /// How a column of this sensitivity is declared in `column_sensitivities`
+    /// (PX-094): process content is `sensitive`, so a client export redacts it
+    /// unless the user includes it; a host figure and the process metadata
+    /// any procfs reader sees are `public`.
+    pub fn column_sensitivity(self) -> ColumnSensitivity {
+        match self {
+            Self::Host | Self::ProcessMetadata => ColumnSensitivity::Public,
+            Self::ProcessContent => ColumnSensitivity::Sensitive,
+        }
+    }
+}
+
+/// The `column_sensitivities` of a table whose columns publish `definitions`,
+/// in order (PX-094): each one's catalogued sensitivity, and `sensitive` for a
+/// definition the built-in catalogue does not hold, so an uncatalogued column
+/// is never declared public.
+pub fn declared_sensitivities(definitions: &[MetricDefinition]) -> Vec<ColumnSensitivity> {
+    definitions
+        .iter()
+        .map(|definition| {
+            BUILTIN
+                .into_iter()
+                .find(|spec| spec.definition.id == definition.id)
+                .map_or(ColumnSensitivity::Sensitive, |spec| {
+                    spec.sensitivity.column_sensitivity()
+                })
+        })
+        .collect()
 }
 
 /// What one collection of a field costs.
@@ -1312,6 +1367,24 @@ impl ProcessField {
         self.spec().definition.label
     }
 
+    /// The column's `column_units` token (PX-094): its catalogued unit's
+    /// exact token. Every process column has one;
+    /// `every_process_column_declares_its_catalogued_unit_and_sensitivity`
+    /// checks this list against [`Unit::column_unit`].
+    pub fn column_unit(self) -> ColumnUnit {
+        match self {
+            Self::Pid | Self::Name => ColumnUnit::None,
+            Self::Resident => ColumnUnit::Bytes,
+            Self::Cpu => ColumnUnit::Percent,
+        }
+    }
+
+    /// The column's `column_sensitivities` value (PX-094): its catalogued
+    /// sensitivity.
+    pub fn column_sensitivity(self) -> ColumnSensitivity {
+        self.spec().sensitivity.column_sensitivity()
+    }
+
     /// The column's short name on its sort button: the heading without its
     /// unit clause, so the button stays a control label rather than a
     /// measurement explanation (PX-009).
@@ -1520,6 +1593,57 @@ mod tests {
             "every interface field is an interface column"
         );
         assert_eq!(catalogue.get(MetricKey::new("process.unknown")), None);
+    }
+
+    /// PX-094: each process column's declared unit is its catalogued unit's
+    /// exact token and its sensitivity its catalogued one; process content is
+    /// sensitive, everything else public, and a definition the catalogue does
+    /// not hold is declared sensitive, never public.
+    #[test]
+    fn every_process_column_declares_its_catalogued_unit_and_sensitivity() {
+        for field in PROCESS_LIST {
+            assert_eq!(
+                Some(field.column_unit()),
+                field.spec().unit.column_unit(),
+                "{field:?}"
+            );
+            assert_eq!(
+                field.column_sensitivity(),
+                field.spec().sensitivity.column_sensitivity(),
+                "{field:?}"
+            );
+        }
+        assert_eq!(
+            Sensitivity::ProcessContent.column_sensitivity(),
+            ColumnSensitivity::Sensitive
+        );
+        assert_eq!(
+            Sensitivity::Host.column_sensitivity(),
+            ColumnSensitivity::Public
+        );
+        assert_eq!(
+            Sensitivity::ProcessMetadata.column_sensitivity(),
+            ColumnSensitivity::Public
+        );
+        // Units the closed set cannot name exactly declare none.
+        for unit in [
+            Unit::UnixSeconds,
+            Unit::OperationsPerSecond,
+            Unit::PacketsPerSecond,
+        ] {
+            assert_eq!(unit.column_unit(), None, "{unit:?}");
+        }
+        let uncatalogued = MetricDefinition {
+            id: "test.uncatalogued",
+            label: "Uncatalogued",
+            unit: "text",
+            source: "A test definition",
+            interpretation: "Not in the catalogue.",
+        };
+        assert_eq!(
+            declared_sensitivities(&[metric::PROCESS_NAME, uncatalogued]),
+            [ColumnSensitivity::Public, ColumnSensitivity::Sensitive]
+        );
     }
 
     #[test]

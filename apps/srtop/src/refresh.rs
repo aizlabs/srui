@@ -169,8 +169,9 @@ use crate::{
 };
 use srui_protocol::DEFAULT_MAX_FRAME_SIZE;
 use srui_sdk::{
-    ItemId, ModelId, NodeId, Operation, PropertyRef, Tree, Value, Visibility, COLUMNS, ENABLED,
-    KEEP_VISIBLE, LABEL, TEXT, VALUE,
+    ColumnSensitivity, ColumnUnit, EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef,
+    Tree, Value, Visibility, COLUMNS, COLUMN_SENSITIVITIES, COLUMN_UNITS, ENABLED, KEEP_VISIBLE,
+    LABEL, TEXT, VALUE,
 };
 use srui_semantic_tree::{
     DEFAULT_MAX_CACHED_ITEMS_PER_MODEL, DEFAULT_MAX_ITEMS_PER_MODEL_OPERATION,
@@ -6815,8 +6816,11 @@ impl Planned {
             Effect::FilterValue(val) => {
                 Operation::set_property(FILTER_INPUT, VALUE, Value::String(val.clone()))
             }
+            // PX-094: one batch sets the headings and restates both declarations,
+            // so a reorder moves each column's unit and sensitivity with its
+            // heading in the same commit (PX-094-G01's restate rule).
             Effect::Columns(layout) => {
-                Operation::set_property(TABLE, COLUMNS, Value::List(column_headings(layout)))
+                Operation::batch_property_set(TABLE, table_column_properties(layout))
             }
             Effect::ChooserLabel { node, label } => {
                 Operation::set_property(*node, LABEL, Value::String(label.clone()))
@@ -6845,7 +6849,7 @@ impl Planned {
             Effect::ClearKeepVisible(node) => Operation::clear_property(*node, KEEP_VISIBLE),
             Effect::Withdraw(node) => Operation::clear_property(*node, VALUE),
             Effect::TreeColumns(layout) => {
-                Operation::set_property(TREE, COLUMNS, Value::List(tree_headings(layout)))
+                Operation::batch_property_set(TREE, tree_column_properties(layout))
             }
             Effect::Visibility { node, shown } => Tree::op_set_visibility_for(
                 *node,
@@ -6969,13 +6973,7 @@ impl Effect {
             Self::SortLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::FilterStatus(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::FilterValue(val) => VALUE_FRAMING_BYTES + val.len(),
-            Self::Columns(layout) => {
-                VALUE_FRAMING_BYTES
-                    + column_headings(layout)
-                        .iter()
-                        .map(value_wire_bytes)
-                        .sum::<usize>()
-            }
+            Self::Columns(layout) => column_properties_bytes(&table_column_properties(layout)),
             Self::ChooserLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::ChooserEnabled { .. }
             | Self::SearchEnabled { .. }
@@ -7007,13 +7005,7 @@ impl Effect {
             }
             // A clear carries no value.
             Self::ClearKeepVisible(_) | Self::Withdraw(_) => 0,
-            Self::TreeColumns(layout) => {
-                VALUE_FRAMING_BYTES
-                    + tree_headings(layout)
-                        .iter()
-                        .map(value_wire_bytes)
-                        .sum::<usize>()
-            }
+            Self::TreeColumns(layout) => column_properties_bytes(&tree_column_properties(layout)),
             Self::Visibility { .. } | Self::ViewMode(_) => VALUE_FRAMING_BYTES + SCALAR_VALUE_BYTES,
             Self::Shortcut { .. } => VALUE_FRAMING_BYTES + LIST_SHORTCUT.len(),
             Self::ViewStatus(text) => VALUE_FRAMING_BYTES + text.len(),
@@ -7342,6 +7334,101 @@ pub fn tree_headings(layout: &ColumnLayout) -> Vec<Value> {
     let mut headings = column_headings(layout);
     headings.push(Value::String(tree::PARENT_HEADING.into()));
     headings
+}
+
+/// The table's `column_units` for `layout` (PX-094): each chosen column's
+/// catalogued unit in the layout's order, then the tag column's `none`.
+pub fn column_units(layout: &ColumnLayout) -> Vec<ColumnUnit> {
+    layout
+        .fields()
+        .iter()
+        .map(|field| field.column_unit())
+        .chain(std::iter::once(TAG_COLUMN_UNIT))
+        .collect()
+}
+
+/// The table's `column_sensitivities` for `layout` (PX-094): each chosen
+/// column's catalogued sensitivity in the layout's order, then the tag
+/// column's.
+pub fn column_sensitivities(layout: &ColumnLayout) -> Vec<ColumnSensitivity> {
+    layout
+        .fields()
+        .iter()
+        .map(|field| field.column_sensitivity())
+        .chain(std::iter::once(TAG_COLUMN_SENSITIVITY))
+        .collect()
+}
+
+/// The tree's `column_units`: the table's, then the parent column's `none`.
+pub fn tree_column_units(layout: &ColumnLayout) -> Vec<ColumnUnit> {
+    let mut units = column_units(layout);
+    units.push(PARENT_COLUMN_UNIT);
+    units
+}
+
+/// The tree's `column_sensitivities`: the table's, then the parent column's.
+pub fn tree_column_sensitivities(layout: &ColumnLayout) -> Vec<ColumnSensitivity> {
+    let mut sensitivities = column_sensitivities(layout);
+    sensitivities.push(PARENT_COLUMN_SENSITIVITY);
+    sensitivities
+}
+
+/// The tag column (PX-020) holds only this app's own marker, `tagged` or
+/// nothing: text, and public.
+const TAG_COLUMN_UNIT: ColumnUnit = ColumnUnit::None;
+const TAG_COLUMN_SENSITIVITY: ColumnSensitivity = ColumnSensitivity::Public;
+/// The tree's parent column (PX-018) states a parent PID or why a row is a
+/// root: process metadata any procfs reader sees, so text and public.
+const PARENT_COLUMN_UNIT: ColumnUnit = ColumnUnit::None;
+const PARENT_COLUMN_SENSITIVITY: ColumnSensitivity = ColumnSensitivity::Public;
+
+/// `column_units` as its wire value.
+pub fn column_units_value(units: &[ColumnUnit]) -> Value {
+    Value::List(units.iter().copied().map(Value::from).collect())
+}
+
+/// `column_sensitivities` as its wire value.
+pub fn column_sensitivities_value(sensitivities: &[ColumnSensitivity]) -> Value {
+    Value::List(
+        sensitivities
+            .iter()
+            .map(|sensitivity| Value::EnumToken(EnumToken::from(*sensitivity)))
+            .collect(),
+    )
+}
+
+/// The table's `columns`, `column_units` and `column_sensitivities` for
+/// `layout`, set together by one `BATCH_PROPERTY_SET` (PX-094).
+pub fn table_column_properties(layout: &ColumnLayout) -> Vec<(PropertyRef, Value)> {
+    vec![
+        (COLUMNS, Value::List(column_headings(layout))),
+        (COLUMN_UNITS, column_units_value(&column_units(layout))),
+        (
+            COLUMN_SENSITIVITIES,
+            column_sensitivities_value(&column_sensitivities(layout)),
+        ),
+    ]
+}
+
+/// The tree's three column lists for `layout`, set together (PX-094).
+pub fn tree_column_properties(layout: &ColumnLayout) -> Vec<(PropertyRef, Value)> {
+    vec![
+        (COLUMNS, Value::List(tree_headings(layout))),
+        (COLUMN_UNITS, column_units_value(&tree_column_units(layout))),
+        (
+            COLUMN_SENSITIVITIES,
+            column_sensitivities_value(&tree_column_sensitivities(layout)),
+        ),
+    ]
+}
+
+/// An upper bound on a `BATCH_PROPERTY_SET` body's entries: each entry's
+/// framing and `PropertyRef` (as a record property's), and its value.
+fn column_properties_bytes(properties: &[(PropertyRef, Value)]) -> usize {
+    properties
+        .iter()
+        .map(|(_, value)| RECORD_PROPERTY_BYTES + value_wire_bytes(value))
+        .sum()
 }
 
 /// Rows inserted into `mode`'s model from `start`, in operations of at most

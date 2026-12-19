@@ -36,7 +36,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 ### Build
 
-Generic client prerequisite found by PX-073-G02 (dashboard.md §11.3 E4(b): "while stale ... no action is enabled"). In a window whose session is stale (PX-022-G01's `setSessionWindowStatus`, disconnected or resynchronizing), the AppKit renderer presents every control that would send an event (buttons, toggles, text inputs' commit, collection activation) as not enabled, natively and to the accessibility API, without changing the semantic replica; when the window is live again each control shows the enabled state the server last published. PX-073-G02 measured on a live srtop that the Prepare button stays shown enabled while the window is stale, although a click sends nothing (D1 §18 holds new events). Keep `SemanticModel` free of AppKit; no protocol, registry or server change.
+Generic client prerequisite found by PX-073-G02 (dashboard.md §11.3 E4(b): "while stale ... no action is enabled"). In a window whose session is stale (PX-022-G01's `setSessionWindowStatus`, disconnected or resynchronizing), the AppKit renderer presents every action control that would send an event (buttons, toggles, collection activation; not text inputs' commit, see the amendment below) as not enabled, natively and to the accessibility API, without changing the semantic replica; when the window is live again each control shows the enabled state the server last published. PX-073-G02 measured on a live srtop that the Prepare button stays shown enabled while the window is stale, although a click sends nothing (D1 §18 holds new events). Keep `SemanticModel` free of AppKit; no protocol, registry or server change. Amendment (user decision 2026-12-19): TextInput and TextArea stay editable while the window is stale, because D1 §18.3 keeps text editing locally responsive and replays pending edits when the same session resumes, which PX-022's native resume test relies on (an edit typed while detached is applied after `RESUME_OK`); only Buttons and Toggles are shown not enabled while stale, and each is restored to its own published state when the window is live.
 
 ### Out of scope
 
@@ -44,7 +44,7 @@ No change to selection (PX-022-G02 already freezes it), to continuity, resume or
 
 ### Verification / acceptance criteria
 
-RendererAppKit tests: in a stale window every event-sending control of the standard widget set reports not enabled (`isEnabled` and the accessibility API), and reports the server's enabled state again when the window is live, including a control the server enabled or disabled while it was stale; a click while stale sends nothing. Native: PX-073-G02's `ProcessExplorerDashboardGateTests` E4(b) passes on the cloudbox (srtop's Prepare shown not enabled while stale). Existing PX-022-G01/G02 tests still pass.
+RendererAppKit tests: in a stale window every action control of the standard widget set (Button, Toggle) reports not enabled (`isEnabled` and the accessibility API), and reports the server's enabled state again when the window is live, including a control the server enabled or disabled while it was stale; a click while stale sends nothing. Amendment (user decision 2026-12-19; D1 §18.3): a text input being edited when the window goes stale stays enabled and keeps editing, and a test guards it. Native: PX-073-G02's `ProcessExplorerDashboardGateTests` E4(b) passes on the cloudbox (srtop's Prepare shown not enabled while stale). Existing PX-022-G01/G02 tests still pass.
 
 ### Handoff and completion
 

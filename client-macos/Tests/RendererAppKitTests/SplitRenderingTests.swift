@@ -521,6 +521,62 @@ struct SplitRenderingTests {
             #expect(h.sent == 0)
         }
     }
+
+    /// A long Text that is a pane, or under a Scroll pane, with `shrink` set when `shrunk`.
+    static func shrinkCase(underScroll: Bool, shrunk: Bool) -> (textID: NodeId, operations: [SemanticModel.Operation]) {
+        let properties: [(PropertyRef, Value)] = [(.text, .string(longLine))] + (shrunk ? [(.shrink, .float64(1))] : [])
+        guard underScroll else {
+            return (paneA, base(panes: [.createNode(id: paneA, nodeType: .text, parentID: splitID, properties: properties), text(paneB)]))
+        }
+        return (NodeId(22), base(panes: [
+            .createNode(id: 20, nodeType: .scroll, parentID: splitID),
+            .createNode(id: 21, nodeType: .column, parentID: 20,
+                        properties: [(.horizontalAlignment, .enumToken(.horizontalAlignmentFill))]),
+            .createNode(id: 22, nodeType: .text, parentID: 21, properties: properties),
+            text(paneB),
+        ]))
+    }
+
+    /// Clearing `shrink` is applied in place, and the Text takes back the pane-aware compression
+    /// resistance a mount of the cleared state gives it: rendering does not depend on the
+    /// transaction history (PX-070-G03).
+    @Test
+    func clearingShrinkRestoresThePaneAwareTextCompression() throws {
+        for (underScroll, paneDefault) in [(false, SplitPaneView.paneTextCompressionPriority),
+                                           (true, SplitPaneView.scrollPaneTextCompressionPriority)] {
+            let when = underScroll ? "Text under a Scroll pane" : "Text pane"
+            let cleared = Self.shrinkCase(underScroll: underScroll, shrunk: false)
+            let fresh = try Harness(cleared.operations)
+            let freshField = try #require(fresh.renderer.registry.view(for: cleared.textID) as? NSTextField)
+            let mounted = (freshField.contentCompressionResistancePriority(for: .horizontal),
+                           freshField.contentCompressionResistancePriority(for: .vertical))
+            fresh.tearDown()
+            #expect(mounted.0 == paneDefault, "\(when): a mount without shrink resists at \(mounted.0)")
+
+            let shrunk = Self.shrinkCase(underScroll: underScroll, shrunk: true)
+            let h = try Harness(shrunk.operations)
+            defer { h.tearDown() }
+            let field = try #require(h.renderer.registry.view(for: shrunk.textID) as? NSTextField)
+            #expect(field.contentCompressionResistancePriority(for: .horizontal) == .defaultLow, "\(when): shrink set")
+
+            let classifications = try h.commit([.clearProperty(id: shrunk.textID, property: .shrink)])
+            let structural = classifications.contains(where: \.isStructureAffecting)
+            #expect(!structural, "\(when): \(classifications)")
+            #expect(h.renderer.registry.view(for: shrunk.textID) === field, "\(when): the clear was applied in place")
+            #expect(field.contentCompressionResistancePriority(for: .horizontal) == mounted.0,
+                    "\(when): after the clear \(field.contentCompressionResistancePriority(for: .horizontal)), a mount gives \(mounted.0)")
+            #expect(field.contentCompressionResistancePriority(for: .vertical) == mounted.1, "\(when): vertical")
+            let container: NSView
+            if underScroll {
+                container = try #require(h.renderer.registry.view(for: NodeId(20)) as? NSScrollView).contentView
+            } else {
+                container = try #require(h.paneView(Self.paneA))
+            }
+            Self.expectWrapped(field, in: container, "\(when) after the clear")
+            #expect(h.sent == 0)
+        }
+    }
+
     // MARK: - Accessibility (suites 10 and 12, §22.8)
 
     @Test

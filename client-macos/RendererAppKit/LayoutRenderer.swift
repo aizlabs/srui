@@ -442,16 +442,7 @@ public final class LayoutRenderer {
 
     private func attach(_ childHandle: RenderHandle, node: Node, to parent: RenderHandle) {
         let child = childHandle.view
-        // A Text that is a pane, or is under a Scroll pane, wraps at its pane's width (PX-070-G03);
-        // an explicit `shrink` keeps the compression resistance it set.
-        if childHandle.nodeType == .text, node.getProperty(.shrink) == nil,
-           let field = child as? NSTextField, let pane = splitPane(containing: childHandle) {
-            if pane === childHandle {
-                field.setContentCompressionResistancePriority(SplitPaneView.paneTextCompressionPriority, for: .horizontal)
-            } else if pane.nodeType == .scroll {
-                field.setContentCompressionResistancePriority(SplitPaneView.scrollPaneTextCompressionPriority, for: .horizontal)
-            }
-        }
+        applySplitPaneTextCompression(to: childHandle, node: node)
         if let split = parent.view as? SemanticSplitView {
             controlFactory.attachSplitPane(childHandle, node: node, to: split)
             return
@@ -536,6 +527,11 @@ public final class LayoutRenderer {
             to: handle,
             store: store
         )
+        // Clearing `shrink` resets compression resistance to the generic default; a Text in a
+        // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).
+        if property == .shrink {
+            applySplitPaneTextCompression(to: handle, node: node)
+        }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that
         // inset as a constant: without a rebuild children stay sized for the previous padding.
         if property == .horizontalAlignment
@@ -627,6 +623,21 @@ public final class LayoutRenderer {
             parentID = parent.parentID
         }
         return false
+    }
+
+    /// A Text that is a pane, or is under a Scroll pane, wraps at its pane's width (PX-070-G03):
+    /// without an explicit `shrink` it resists horizontal compression at the pane-aware priority.
+    /// An explicit `shrink` keeps the compression resistance it set. Runs at attachment and after
+    /// every incremental `shrink` change, so incremental state matches a remount.
+    private func applySplitPaneTextCompression(to handle: RenderHandle, node: Node) {
+        guard handle.nodeType == .text, node.getProperty(.shrink) == nil,
+              let field = handle.view as? NSTextField, let pane = splitPane(containing: handle)
+        else { return }
+        if pane === handle {
+            field.setContentCompressionResistancePriority(SplitPaneView.paneTextCompressionPriority, for: .horizontal)
+        } else if pane.nodeType == .scroll {
+            field.setContentCompressionResistancePriority(SplitPaneView.scrollPaneTextCompressionPriority, for: .horizontal)
+        }
     }
 
     /// The handle that is a pane of the nearest Split above `handle` (`handle` itself when it is

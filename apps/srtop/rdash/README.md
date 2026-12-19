@@ -52,8 +52,10 @@ real internet path whose RTT is not zero, so every RTT in the results is reporte
 Thresholds that scale with RTT (E1(e): RTT + 1 interval + 250 ms; E4(c): 12 x RTT + 3 s) are
 evaluated against the effective RTT, the path's actual round trip; the report also says whether
 each would pass against the added RTT alone. Thresholds that do not scale (E1(d)'s 50 ms local
-budget and its 20 ms drift) are unaffected. The region is chosen for a small baseline: about
-31-35 ms from the test Mac to eu-central-1, against 140-230 ms to us-east-1. A 0 ms effective
+budget and its 20 ms drift) are unaffected. The region is chosen for a small baseline: the
+published runs measured 30.8 / 38.0 / 100.6 ms (min / median / max) from the test Mac to eu-central-1,
+against 139-231 ms to us-east-1. Every RTT-scaled check also passes against the added RTT alone, so
+the reading changes no outcome. A 0 ms effective
 RTT is not reachable from this Mac; PX-025 and PX-027 cover it on local fixtures.
 
 ## Clocks

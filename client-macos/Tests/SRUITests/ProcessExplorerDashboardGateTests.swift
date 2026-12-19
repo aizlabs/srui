@@ -1576,6 +1576,10 @@ struct ProcessExplorerDashboardGateTests {
         let interval = config.interval
         let name = "rdash-e4-\(Int.random(in: 1000...9999))"
         _ = try await box.helper(["busy", name, "120"], detached: true)
+        // A second owned row the filter keeps, so a Down Arrow and a T35 selection while stale
+        // have another row to move to (verification round 1, finding 1).
+        let other = "rdash-i-\(Int.random(in: 1000...9999))"
+        _ = try await box.helper(["idle", other, "600"], detached: true)
         if let peer = config.peer, let target = config.privateIP {
             _ = try await box.helper(["net-recv", "47301", "200"], detached: true)
             try await Task.sleep(for: .seconds(2))
@@ -1585,7 +1589,10 @@ struct ProcessExplorerDashboardGateTests {
         if !(session.text(filterStatus).contains("\"rdash\"")) {
             _ = try await Self.typeFilter(session, "rdash", ledger: ledger)
         }
-        try await session.waitFor("\(name) listed", timeout: 30) { session.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == name } }
+        try await session.waitFor("\(name) and \(other) listed", timeout: 30) {
+            let names = session.tableRows().compactMap { $0.cells.count > 1 ? $0.cells[1] : nil }
+            return names.contains(name) && names.contains(other)
+        }
         let rows = session.tableRows()
         let index = try #require(rows.firstIndex { $0.cells.count > 1 && $0.cells[1] == name })
         let pid = rows[index].cells[0]
@@ -1726,8 +1733,11 @@ struct ProcessExplorerDashboardGateTests {
         let zeroed = zip(summariesBefore, summariesStale).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
         try await Task.sleep(for: .seconds(max(0, detached - (Date().timeIntervalSince1970 - cutAt))))
         let sentWhileStale = (session.tap?.events ?? 0) - eventsBefore
-        let staleCheck = (selectionHeld && automationRefused != false && !zeroed && sentWhileStale == 0,
-                          "while stale: the user's Down Arrow moved the selection: \(!selectionHeld); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not attempted (one row matched)"); Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
+        let listed = table.numberOfRows
+        // With fewer than two rows neither selection check can show anything: not exercised.
+        let exercised = listed >= 2 && automationRefused != nil
+        let staleCheck = (exercised && selectionHeld && automationRefused == true && !zeroed && sentWhileStale == 0,
+                          "while stale (\(listed) rows listed): the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not exercised"); Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
         // Reconnect.
         let reconnectAt = Date().timeIntervalSince1970
         var connectedAt: Double?, clearedAt: Double?
@@ -1747,6 +1757,9 @@ struct ProcessExplorerDashboardGateTests {
         // The click on Prepare while stale must not have been kept and sent after the resume.
         try await Task.sleep(for: .milliseconds(Int(2 * session.config.interval * 1000)))
         let replayed = session.text(actionsStatus).contains("Prepared #")
+        // The selection part of E4(b) on its own, so its result is visible whatever Prepare shows.
+        ledger.check("E4b-selection \(label)", exercised && selectionHeld && automationRefused == true,
+                     "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")")
         ledger.check("E4b \(label)", staleCheck.0 && !replayed && !prepareEnabled,
                      staleCheck.1 + "; after the resume the stale click had prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
         ledger.measure("\(label) milestones", String(format: "connected %.2f s, subtitle cleared %.2f s, every panel current %.2f s after the reconnect; %d transactions (%d B) arrived in that time",

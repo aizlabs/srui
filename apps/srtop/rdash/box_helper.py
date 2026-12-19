@@ -11,6 +11,7 @@ values itself (`sampler`), at its own times, and never through srtop.
   box_helper.py background SECONDS                   200 idle sleepers
   box_helper.py busy NAME SECONDS                    one CPU-bound worker named NAME
   box_helper.py trend NAME SECONDS PERIOD            NAME alternates PERIOD s busy / idle
+  box_helper.py idle NAME SECONDS                    one idle process named NAME
   box_helper.py disk MIB CHUNK_MIB SECONDS           MIB written in CHUNK_MIB chunks with fsync
   box_helper.py net-recv PORT SECONDS                accepts one connection, discards it
   box_helper.py net-send HOST PORT MIB RATE_KIB      sends MIB at RATE_KIB KiB/s
@@ -95,6 +96,13 @@ def busy(name, seconds):
         "echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)
     )
     os.execv(path, [name, "-c", script])
+
+
+def idle(name, seconds):
+    """NAME waits for SECONDS (its child `sleep` does the waiting), using no CPU."""
+    path = named_bash(name)
+    log(name, f"start pid={os.getpid()}")
+    os.execv(path, [name, "-c", "sleep %d; echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)])
 
 
 def trend(name, seconds, period):
@@ -344,6 +352,8 @@ def main(argv):
         background(bounded(rest[0], 1, MAX_SECONDS * 2, "SECONDS"))
     elif command == "busy" and len(rest) == 2:
         busy(rest[0], bounded(rest[1], 1, 120, "SECONDS"))
+    elif command == "idle" and len(rest) == 2:
+        idle(rest[0], bounded(rest[1], 1, MAX_SECONDS, "SECONDS"))
     elif command == "trend" and len(rest) == 3:
         trend(rest[0], bounded(rest[1], 1, 180, "SECONDS"), bounded(rest[2], 1, 30, "PERIOD"))
     elif command == "disk" and len(rest) == 3:

@@ -2772,7 +2772,7 @@ No new dashboard feature, no btop parity work, no change to thresholds unless da
 
 ##### Verification / acceptance criteria
 
-Every dashboard.md §11.3 criterion passes in the automated rerun at 0/100/300/600 ms added RTT, constrained bandwidth, both profiles, both intervals and a compact window, with three runs per latency condition; two-host isolation passes; the person's checklist is filled in with PASS for every applicable item; R-Dashboard.md and the completion note state the decision on the default presentation and its evidence; cloudbox teardown is proven.
+Every dashboard.md §11.3 criterion passes in the automated rerun at 0/100/300/600 ms added RTT, constrained bandwidth, both profiles, both intervals and a compact window, with at least three runs per condition (dashboard.md §11.1); two-host isolation passes; the person's checklist is filled in with PASS for every applicable item; R-Dashboard.md and the completion note state the decision on the default presentation and its evidence; cloudbox teardown is proven.
 
 ##### Handoff and completion
 

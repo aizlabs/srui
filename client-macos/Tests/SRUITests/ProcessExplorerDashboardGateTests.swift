@@ -747,6 +747,9 @@ struct GatePoint: Sendable, Hashable {
     let value: Double?
     let gap: String?
     let text: String
+    /// A fallback row's item id, issued by the SDK from one counter per graph (nil for the native
+    /// graph's samples).
+    var row: UInt64? = nil
 }
 
 @MainActor
@@ -786,7 +789,8 @@ enum GateSeries {
             if at > Date().timeIntervalSince1970 + 43_200 { at -= 86_400 }
             let valueText = cells[cells.count - 1]
             out[cells[0], default: []].append(GatePoint(
-                at: at, value: number(valueText), gap: number(valueText) == nil ? valueText : nil, text: valueText))
+                at: at, value: number(valueText), gap: number(valueText) == nil ? valueText : nil, text: valueText,
+                row: row.itemID.value))
         }
         return out.mapValues { $0.sorted { $0.at < $1.at } }
     }
@@ -1637,8 +1641,8 @@ struct ProcessExplorerDashboardGateTests {
         // series and in the selected worker's history (PR #151 review: both, by the same rule).
         let tolerance = config.profile == .fallback ? 1.0 : 0.25
         for check in DashboardGateDetached.criterion(
-            host: GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? [],
-            history: GateSeries.read(session, GateSeries.drillGraph)["CPU"] ?? [],
+            host: GateSeries.read(session, GateSeries.cpuGraph),
+            history: GateSeries.read(session, GateSeries.drillGraph),
             cut: short.cutBox, reconnect: short.reconnectBox, interval: interval, tolerance: tolerance) {
             ledger.check(check.id, check.passed, check.detail)
         }

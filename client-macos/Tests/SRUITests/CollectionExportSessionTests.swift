@@ -440,6 +440,77 @@ struct CollectionExportSessionTests {
         await fixture.stop()
     }
 
+    /// Verification round 4, F4: a same-session resync on a live connection during an all-rows
+    /// export is labelled as a resynchronized session, never as a lost connection, whether its
+    /// snapshot arrives at once, 50 ms or 300 ms later, or never (`-1`); nothing is written.
+    @Test("A same-session resync during an export refuses it as a resynchronized session", arguments: [0, 50, 300, -1])
+    @MainActor
+    func sameSessionResyncDuringExport(snapshotDelayMilliseconds: Int) async throws {
+        let fixture = try await Fixture()
+        let resynced = DeletionFlag()
+        await fixture.transport.onRangeRequest { [fixture] request in
+            if request.startIndex >= 512, resynced.markOnce() {
+                var resync = SRUIServerResyncRequired()
+                resync.sessionID = "export-session"
+                resync.snapshotRevision = 50
+                resync.reason = "outbound queue overflow during export"
+                resync.continuity = .sameSession
+                var resyncMessage = SRUIMessage()
+                resyncMessage.serverResyncRequired = resync
+                try? await fixture.server.send(data: try SRUIFraming.encodeFramed(resyncMessage))
+                guard snapshotDelayMilliseconds >= 0 else { return }
+                if snapshotDelayMilliseconds > 0 {
+                    try? await Task.sleep(for: .milliseconds(snapshotDelayMilliseconds))
+                }
+                var snapshot = SRUIMessage()
+                snapshot.transaction = Transaction(
+                    baseRevision: .initial, newRevision: Revision(50),
+                    operations: Fixture.mountOperations + [.modelResetRange(
+                        id: Self.modelID, startIndex: 0,
+                        items: (0..<1_000).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("row")])) },
+                        totalCount: nil
+                    )]
+                ).toWire()
+                try? await fixture.server.send(data: try SRUIFraming.encodeFramed(snapshot))
+                return
+            }
+            let end = request.startIndex + request.count
+            let items = (request.startIndex..<end).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("row")])) }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let selection = try fixture.selection(scope: .allRows)
+        let interaction = ScriptedExportInteraction(destination: folder.appendingPathComponent("rows.json")) { _ in selection }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(outcome == .failed(CollectionExportError.sessionChanged.description), "\(outcome)")
+        #expect(CollectionExportError.sessionChanged.description.contains("resynchronized"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        await fixture.stop()
+    }
+
+    /// Verification round 4: a local stop while the Save panel is open is a lost connection.
+    @Test("A local stop during an export refuses it as a lost connection")
+    @MainActor
+    func localStopDuringSaveIsALostConnection() async throws {
+        let fixture = try await Fixture()
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let interaction = ReconnectDuringChoice(
+            step: .save, destination: folder.appendingPathComponent("rows.json")
+        ) { [fixture] in
+            await fixture.controller.stop()
+        }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(outcome == .failed(CollectionExportError.connectionLost.description), "\(outcome)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        await fixture.stop()
+    }
+
     /// Verification round 3, W4: a range request whose send fails while the session is still the
     /// pinned one is a lost connection too, not a replacement.
     @Test("A failed range-request send refuses the export as a lost connection")

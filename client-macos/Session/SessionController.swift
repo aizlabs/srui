@@ -2054,7 +2054,7 @@ public final class SessionController: @unchecked Sendable {
                 sessionID: currentSessionId,
                 epoch: semanticInspectionEpoch,
                 ownership: ownership,
-                running: isRunning && !_isDiverged,
+                running: isRunning && !isStopping && !_isDiverged,
                 established: active && eventDispatchEnabled && currentSessionId != nil
             )
         }
@@ -2072,10 +2072,11 @@ public final class SessionController: @unchecked Sendable {
         return CollectionExportSessionPin(sessionID: state.sessionID, epoch: state.epoch, ownership: ownership)
     }
 
-    /// Why `pin` no longer holds (PX-094 verification round 3, W4): `sessionChanged` when the
-    /// shared replica now belongs to another session, incarnation or epoch, or another attempt has
-    /// taken over the context; `connectionLost` when this session simply stopped being reachable
-    /// (its transport ended or it stopped) and nothing took its place.
+    /// Why `pin` no longer holds (PX-094 verification rounds 3 and 4, W4 and F4): `sessionChanged`
+    /// when the shared replica now belongs to another session, incarnation or epoch, another
+    /// attempt has taken over the context, or this controller is still running but a resync or
+    /// resume is in progress; `connectionLost` only when this controller is no longer running (its
+    /// transport ended, it failed, or it stopped or is stopping) and nothing took its place.
     private func exportPinFailure(_ pin: CollectionExportSessionPin) -> CollectionExportError {
         let state = exportPinState()
         if state.sessionID != pin.sessionID || state.epoch != pin.epoch {
@@ -2089,6 +2090,12 @@ public final class SessionController: @unchecked Sendable {
             return .sessionChanged
         }
         if let ownership = state.ownership, ownership != pin.ownership {
+            return .sessionChanged
+        }
+        // Still running but no longer established: a resync (or resume) is in progress on a live
+        // connection, before its snapshot moves the session ID, epoch or incarnation (PX-094
+        // verification round 4, F4).
+        if state.running {
             return .sessionChanged
         }
         return .connectionLost

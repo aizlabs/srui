@@ -524,6 +524,57 @@ struct CollectionExportTests {
         }
     }
 
+    /// A Tree whose three rows carry `tree_depth` and `descendant_count` made by `integer`.
+    private func treeStore(_ integer: (UInt64) -> Value) throws -> SemanticStore {
+        var store = SemanticStore()
+        try store.createNode(id: surfaceID, nodeType: .surface)
+        try store.createModel(id: treeModel, modelType: .tree, itemCount: 3)
+        try store.createNode(id: treeID, nodeType: .tree, parentID: surfaceID, properties: [
+            (.modelRef, .unsignedInt(treeModel.value)), headings(["Name"]), sensitivities([.public]),
+        ])
+        let shape: [(String, UInt64, UInt64)] = [("root", 0, 2), ("child", 1, 1), ("grandchild", 2, 0)]
+        try store.modelResetRange(id: treeModel, startIndex: 0, items: shape.enumerated().map { index, row in
+            ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list([.string(row.0)]), properties: [
+                .treeDepth: integer(row.1), .descendantCount: integer(row.2),
+            ])
+        }, totalCount: nil)
+        return store
+    }
+
+    /// Codex review (PR #149, fourth thread): depths published as non-negative signed integers
+    /// export exactly like unsigned ones, as the model and the outline renderer read them.
+    @Test("A tree's depths export the same whether published signed or unsigned")
+    func signedTreeDepthsAreKept() throws {
+        let unsigned = try treeStore { .unsignedInt($0) }
+        let signed = try treeStore { .signedInt(Int64($0)) }
+        for format in CollectionExportFormat.allCases {
+            let (unsignedDocument, unsignedData) = try export(unsigned, treeID, format: format)
+            let (signedDocument, signedData) = try export(signed, treeID, format: format)
+            #expect(unsignedDocument.rows.map(\.depth) == [0, 1, 2])
+            #expect(signedDocument.rows.map(\.depth) == [0, 1, 2], "\(format)")
+            #expect(signedData == unsignedData, "\(format)")
+        }
+        let (_, csv) = try export(signed, treeID, format: .csv)
+        #expect(text(csv).contains("\"2\",\"3\",\"2\",\"grandchild\"\r\n"))
+        let (_, json) = try export(signed, treeID, format: .json)
+        #expect(try CollectionExportEncoding.decodeJSON(json).rows.map(\.depth) == [0, 1, 2])
+    }
+
+    /// A negative or absent depth reads as the model reads it (`ModelItem.treeDepth`: 0, never an
+    /// invented value); the store refuses a negative depth in a committed transaction.
+    @Test("An invalid or absent tree depth exports as the model reads it")
+    func invalidTreeDepthFollowsTheModel() throws {
+        var store = try treeStore { .unsignedInt($0) }
+        let negative = ModelItem(itemID: ItemId(9), value: .list([.string("odd")]), properties: [
+            .treeDepth: .signedInt(-1), .descendantCount: .unsignedInt(0),
+        ])
+        let absent = ModelItem(itemID: ItemId(10), value: .list([.string("bare")]))
+        try store.modelResetRange(id: treeModel, startIndex: 1, items: [negative, absent], totalCount: nil)
+        let (document, _) = try export(store, treeID)
+        #expect(document.rows.map(\.depth) == [0, negative.treeDepth, absent.treeDepth])
+        #expect(negative.treeDepth == 0 && absent.treeDepth == 0)
+    }
+
     /// Codex review (PR #149): a collection rebound to another model with the same columns is
     /// refused when gathering starts, on any later read, and when the document is built.
     @Test("A collection rebound to another model is refused at each layer")

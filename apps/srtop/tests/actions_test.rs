@@ -31,16 +31,18 @@ use srui_process_explorer::actions::{
     IntentId, PanelIds, ProcessActions, Refusal, SharedActions, READ_ONLY_STATUS,
 };
 use srui_process_explorer::catalogue::ProcessField;
+use srui_process_explorer::inspector::{DetailRead, DetailRequest};
 use srui_process_explorer::on_demand::{MonotonicClock, SourceTime};
 use srui_process_explorer::owner::Accounts;
 use srui_process_explorer::refresh::{lock_view, SharedView};
 use srui_process_explorer::source::*;
 use srui_process_explorer::{
     install_actions, install_inspector, install_sampling_handlers, start_from_source,
-    ACTIONS_STATUS, ACTION_CANCEL, ACTION_PREPARE, MODEL, SAMPLING_PAUSE, TABLE,
+    ACTIONS_STATUS, ACTION_CANCEL, ACTION_PREPARE, INSPECTOR_STATUS, MODEL, SAMPLING_PAUSE, TABLE,
 };
 use srui_sdk::{
-    ItemId, NodeId, PropertyRef, TypeRef, Value, ACTIVATE, COLUMNS, ENABLED, LABEL, TEXT,
+    ItemId, NodeId, PropertyRef, TypeRef, Value, ACCESSIBLE_DESCRIPTION, ACTIVATE, COLUMNS,
+    ENABLED, LABEL, TEXT,
 };
 use srui_semantic_tree::{Event as DomainEvent, SemanticStore};
 use srui_sessiond::{EventOutcome, Session};
@@ -390,6 +392,43 @@ impl Harness {
         self.sync();
     }
 
+    /// One sample, its revisions applied to the replica one at a time as a
+    /// client receives them (PX-031-G01), recording after each what the
+    /// client shows: the inspector's status line, whether Prepare and
+    /// `confirm` (while it exists) are enabled, and Prepare's description.
+    fn sample_seen(&mut self, source: &mut Steps, confirm: Option<NodeId>) -> Vec<Seen> {
+        lock_view(&self.view)
+            .refresh(&self.session, source)
+            .unwrap();
+        let mut seen = Vec::new();
+        for transaction in self
+            .session
+            .collect_replayed_transactions(self.replica.revision().get())
+            .expect("the journal holds this run")
+        {
+            self.replica.apply_wire_transaction(transaction).unwrap();
+            seen.push(Seen {
+                revision: self.replica.revision().get(),
+                inspector: self.text(INSPECTOR_STATUS),
+                prepare: self.enabled(ACTION_PREPARE),
+                description: self.description(),
+                confirm: confirm
+                    .filter(|node| self.exists(*node))
+                    .map(|node| self.enabled(node)),
+            });
+        }
+        assert_eq!(self.replica.revision().get(), self.revision());
+        seen
+    }
+
+    /// Prepare's accessible description, as the client holds it.
+    fn description(&self) -> String {
+        match self.property(ACTION_PREPARE, ACCESSIBLE_DESCRIPTION) {
+            Some(Value::String(text)) => text,
+            other => panic!("no description on Prepare: {other:?}"),
+        }
+    }
+
     fn property(&self, node: NodeId, property: PropertyRef) -> Option<Value> {
         self.replica
             .get_node(node)
@@ -446,6 +485,16 @@ impl Harness {
             .unwrap_or_else(|| panic!("PID {pid} is shown"))
             .item_id
     }
+}
+
+/// What a client shows after one revision (PX-031-G01).
+#[derive(Debug)]
+struct Seen {
+    revision: u64,
+    inspector: String,
+    prepare: bool,
+    description: String,
+    confirm: Option<bool>,
 }
 
 fn rejected_as_disabled(outcome: &EventOutcome) -> bool {
@@ -875,10 +924,14 @@ fn a_resumed_view_refuses_actions_until_its_first_sample_is_published() {
     );
 
     // The resume's sample is published: the controls follow it, and every
-    // check is made on its rows. 4101 exited during the pause.
+    // check is made on its rows. 4101 exited during the pause, so no action
+    // applies to it: Prepare stays disabled (PX-031-G01), and a click that
+    // gets through anyway is refused by the server.
     h.sample(&mut source);
-    assert!(h.enabled(ACTION_PREPARE), "republished enabled");
+    assert!(!h.enabled(ACTION_PREPARE), "4101 is a historical record");
     assert!(h.panel().is_none(), "nothing is prepared");
+    assert!(rejected_as_disabled(&h.click(ACTION_PREPARE)));
+    h.enable_all();
     h.processed(ACTION_PREPARE);
     assert_eq!(h.refused(), Refusal::Historical);
     // A process the fresh sample confirmed can be prepared and confirmed.
@@ -952,7 +1005,10 @@ fn a_sample_discarded_for_its_epoch_does_not_end_the_resume_hold() {
     let current = h.epoch();
     h.sample_under(&mut source, current);
     assert!(!lock_view(&h.view).sampling().resuming());
-    assert!(h.enabled(ACTION_PREPARE), "republished enabled");
+    // 4101 exited: Prepare stays disabled for it (PX-031-G01), and the
+    // server refuses a click that gets through.
+    assert!(!h.enabled(ACTION_PREPARE), "4101 is a historical record");
+    h.enable_all();
     h.processed(ACTION_PREPARE);
     assert_eq!(h.refused(), Refusal::Historical, "4101 exited");
     h.select(4103);
@@ -996,12 +1052,27 @@ fn a_first_scan_that_confirms_nothing_ends_the_resume_and_leaves_every_row_uncon
             !lock_view(&h.view).sampling().resuming(),
             "{name}: the scan ends the resume"
         );
-        assert!(h.enabled(ACTION_PREPARE), "{name}: the hold lifts");
+        // The hold lifts, but the scan did not confirm 4101: no action
+        // applies to it, so Prepare stays disabled (PX-031-G01), and the
+        // server refuses a click that gets through.
+        assert!(
+            lock_actions(&h.gate).hold().is_none(),
+            "{name}: the hold lifts"
+        );
         assert!(!h.status().contains("on hold"), "{name}: {}", h.status());
+        assert!(!h.enabled(ACTION_PREPARE), "{name}: 4101 is unconfirmed");
+        assert_eq!(
+            h.status(),
+            "No action applies to the selected process: the latest scan did not confirm the process; its row is kept from an earlier scan",
+            "{name}"
+        );
+        h.enable_all();
         h.processed(ACTION_PREPARE);
         assert_eq!(h.refused(), Refusal::Unconfirmed, "{name}");
         assert!(lock_actions(&h.gate).pending().is_none(), "{name}");
+        // The next good scan confirms it again: Prepare is enabled again.
         h.sample(&mut source);
+        assert!(h.enabled(ACTION_PREPARE), "{name}: confirmed again");
         h.processed(ACTION_PREPARE);
         assert!(lock_actions(&h.gate).pending().is_some(), "{name}");
         h.confirmed();
@@ -1104,6 +1175,177 @@ fn ineligible_targets_never_reach_the_executor() {
             .map(|intent| intent.targets()[0].pid()),
         Some(999_999)
     );
+    assert!(h.executor.reached().is_empty());
+}
+
+/// PX-031-G01 (dashboard.md §11.3 E2(d)): a selected process that exits,
+/// whose PID another process takes, or that the latest scan does not
+/// confirm, leaves Prepare and its shown Confirm published disabled in the
+/// very revision whose inspector line first says so, with the reason in
+/// Prepare's description, and in every revision after it while it stays
+/// selected; the server still refuses a Prepare that gets through, with the
+/// refusal it always gave. Selecting a live process enables Prepare again,
+/// and the process now holding the old PID is acted on as itself, never as
+/// the old target.
+#[test]
+fn no_revision_shows_an_action_enabled_for_a_target_no_action_applies_to() {
+    let mut replaced = host(10);
+    replaced[1] = record(4101, "newcomer", ME, 10);
+    let mut exited = host(10);
+    exited.remove(1);
+    let cases: Vec<(&str, Vec<ProcessRecord>, bool, Refusal, &str)> = vec![
+        (
+            "historical",
+            exited.clone(),
+            false,
+            Refusal::Historical,
+            "a historical record: no action applies to it",
+        ),
+        (
+            "replaced",
+            replaced,
+            false,
+            Refusal::Replaced,
+            "a historical record: no action applies to it",
+        ),
+        (
+            "unconfirmed",
+            exited,
+            true,
+            Refusal::Unconfirmed,
+            "row kept from an earlier scan",
+        ),
+    ];
+    for (name, step, unenumerable, reason, line) in cases {
+        let mut source = Steps::new(vec![host(10), step]);
+        if unenumerable {
+            source.unenumerable.insert(1);
+        }
+        let mut h = harness(ActionMode::DryRun, &mut source);
+        h.select(4101);
+        let live_description = h.description();
+        assert!(h.enabled(ACTION_PREPARE), "{name}: a live target");
+        assert!(!live_description.contains("Unavailable"), "{name}");
+        h.processed(ACTION_PREPARE);
+        let panel = h.panel().unwrap();
+        assert!(h.enabled(panel.confirm), "{name}: confirmable while live");
+
+        let seen = h.sample_seen(&mut source, Some(panel.confirm));
+        let first = seen
+            .iter()
+            .position(|seen| seen.inspector.contains(line))
+            .unwrap_or_else(|| panic!("{name}: no revision says {line:?}: {seen:#?}"));
+        let why = format!(
+            "Unavailable for the selected process: {}.",
+            reason.describe()
+        );
+        for seen in &seen[first..] {
+            assert!(!seen.prepare, "{name}: Prepare enabled at {seen:?}");
+            assert_ne!(
+                seen.confirm,
+                Some(true),
+                "{name}: Confirm enabled at {seen:?}"
+            );
+            assert!(
+                seen.description.ends_with(&why),
+                "{name}: the reason is not in Prepare's description at {seen:?}"
+            );
+        }
+        // In that very revision, not one after it.
+        assert_eq!(
+            seen[first].confirm,
+            Some(false),
+            "{name}: the panel is still shown, its Confirm disabled"
+        );
+        assert!(!h.exists(panel.row), "{name}: then withdrawn and deleted");
+        // By the view's commit, ahead of the gate's own publication, which
+        // withdraws the intent and deletes its panel.
+        let deleted = seen
+            .iter()
+            .find(|seen| seen.confirm.is_none())
+            .expect("the panel is deleted in this sample");
+        assert!(seen[first].revision < deleted.revision, "{name}: {seen:#?}");
+        assert_eq!(h.withdrawn(), reason, "{name}");
+        assert!(rejected_as_disabled(&h.click(ACTION_PREPARE)), "{name}");
+
+        // A later sample keeps it so.
+        h.sample(&mut source);
+        assert!(h.description().ends_with(&why), "{name}");
+        assert!(!h.enabled(ACTION_PREPARE), "{name}");
+
+        // The server's refusal is unchanged behind the disabled button.
+        h.enable_all();
+        h.processed(ACTION_PREPARE);
+        assert_eq!(h.refused(), reason, "{name}");
+        assert!(
+            h.status()
+                .starts_with(&format!("Refused: {}", reason.describe())),
+            "{name}: {}",
+            h.status()
+        );
+        assert!(h.executor.reached().is_empty(), "{name}");
+
+        // A live, eligible target enables Prepare again, with its own
+        // description.
+        h.select(4103);
+        assert!(h.enabled(ACTION_PREPARE), "{name}: 4103 is live");
+        assert_eq!(h.description(), live_description, "{name}");
+        if name == "replaced" {
+            // The process that now holds PID 4101 is a live target of its
+            // own; the old instance never becomes one again.
+            h.select(4101);
+            assert!(h.enabled(ACTION_PREPARE), "the newcomer is live");
+            h.processed(ACTION_PREPARE);
+            h.confirmed();
+            assert_eq!(
+                h.executor.reached()[0].1,
+                vec![key(4101, "newcomer")],
+                "only the newcomer, by its full key"
+            );
+        }
+    }
+}
+
+/// PX-031-G01: a detail read that finds the selected process exited, while
+/// its row is still listed, makes the inspector call it a historical record:
+/// Prepare and its shown Confirm are published disabled in that revision.
+/// The policy is unchanged: the scan still lists it, and the next sample,
+/// which takes its row out, withdraws the intent.
+#[test]
+fn a_detail_read_that_finds_the_target_exited_disables_its_actions_in_the_same_revision() {
+    let mut exited = host(10);
+    exited.remove(1);
+    let mut source = Steps::new(vec![host(10), exited]);
+    let mut h = harness(ActionMode::DryRun, &mut source);
+    h.select(4101);
+    h.processed(ACTION_PREPARE);
+    let panel = h.panel().unwrap();
+    let request = DetailRequest {
+        key: key(4101, "worker"),
+        generation: lock_view(&h.view).inspector().generation(),
+    };
+    lock_view(&h.view)
+        .details_read(&h.session, &request, DetailRead::Ended)
+        .unwrap();
+    let first = h.replica.revision().get() + 1;
+    h.sync();
+    assert!(h.text(INSPECTOR_STATUS).ends_with(
+        "its row leaves with the next sample; a historical record: no action applies to it"
+    ));
+    assert!(!h.enabled(ACTION_PREPARE));
+    assert!(!h.enabled(panel.confirm));
+    assert!(h.description().ends_with(&format!(
+        "Unavailable for the selected process: {}.",
+        Refusal::Historical.describe()
+    )));
+    assert_eq!(h.revision(), first, "one commit: the line and the controls");
+    assert!(
+        lock_actions(&h.gate).pending().is_some(),
+        "the scan still lists it"
+    );
+    h.sample(&mut source);
+    assert_eq!(h.withdrawn(), Refusal::Historical);
+    assert!(!h.enabled(ACTION_PREPARE));
     assert!(h.executor.reached().is_empty());
 }
 

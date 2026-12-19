@@ -18,8 +18,10 @@ values itself (`sampler`), at its own times, and never through srtop.
   box_helper.py sampler OUT SECONDS INTERVAL_MS      /proc/stat, diskstats, net/dev to OUT
   box_helper.py usage OUT SECONDS COMM...            CPU and RSS of processes named COMM
   box_helper.py fetch-btop                           the pinned btop, digest-checked
-  box_helper.py stop [PREFIX]                        ends every worker this helper started (or
-                                                     only those whose name starts with PREFIX)
+  box_helper.py stop [PREFIX]                        ends every worker this helper started, with
+                                                     every process it started (each workload leads
+                                                     its own process group), or only the workers
+                                                     whose name starts with PREFIX
   box_helper.py reset                                stop, then empty the log directory
 
   box_helper.py --run TOKEN COMMAND ...               every line COMMAND logs carries run=TOKEN
@@ -337,32 +339,85 @@ def fetch_btop():
     print(f"btop sha256:{digest} {version.stdout.splitlines()[0]}")
 
 
-def stop(prefix=None):
-    """Ends every process this helper started (its named workers, sleepers, transfers), or only
-    the named workers whose name starts with PREFIX."""
-    me = os.getpid()
-    ended = 0
+HELPER = HOME + "/box_helper.py"
+
+
+def own_group():
+    """Makes this workload the leader of its own session and process group, so that `stop` ends
+    it together with every process it starts (idle's and trend's `sleep`, background's sleepers;
+    PR #151 review: a worker's `sleep` outlived it). `cloudbox.sh exec -d` starts the helper with
+    `setsid -f`, which already does this; started any other way, it is done here."""
+    if os.getpgrp() != os.getpid():
+        os.setsid()
+
+
+def processes():
+    """(pid, ppid, pgid, uid, argv) of every process, from /proc."""
+    table = []
     for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == me:
+        if not entry.isdigit():
             continue
         try:
+            with open(f"/proc/{entry}/stat", "rb") as stat:
+                data = stat.read()
             with open(f"/proc/{entry}/cmdline", "rb") as cmdline:
-                argv = cmdline.read().split(b"\0")
-            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
-                continue
+                argv = [word for word in cmdline.read().split(b"\0") if word]
+            uid = os.stat(f"/proc/{entry}").st_uid
         except OSError:
             continue
-        command = b" ".join(argv)
-        if prefix is not None:
-            chosen = argv[0].startswith(prefix.encode())
-        else:
-            chosen = argv[0].startswith(b"rdash-") or b"/home/srui/rdash/box_helper.py" in command
-        if chosen:
-            try:
-                os.kill(int(entry), signal.SIGTERM)
-                ended += 1
-            except OSError:
-                pass
+        # After the command name in parentheses: state, ppid, pgrp.
+        fields = data[data.rindex(b")") + 2:].split()
+        table.append((int(entry), int(fields[1]), int(fields[2]), uid, argv))
+    return table
+
+
+def plan_stop(table, me, uid, prefix=None):
+    """What `stop` signals, from a process table: ("group", PGID) for a harness process that leads
+    its own group (the group holds that worker and what it started, nothing else), ("pid", PID)
+    for one that does not, and then its children too. Harness processes are those of this uid whose
+    argv[0] starts with `rdash-` (or PREFIX), and, without a prefix, the helper itself run by a
+    Python interpreter (the helper's path as an argument, not inside a shell's `-c` string). Never
+    this process, its ancestors (the shell or ssh session that ran it) or its own group."""
+    by_pid = {pid: (ppid, pgid, owner, argv) for pid, ppid, pgid, owner, argv in table}
+    my_group = by_pid[me][1] if me in by_pid else os.getpgrp()
+    ancestors, walk = set(), me
+    while walk in by_pid and walk not in ancestors and walk > 1:
+        ancestors.add(walk)
+        walk = by_pid[walk][0]
+    marker = (prefix or "rdash-").encode()
+    helper = HELPER.encode()
+
+    def harness(argv):
+        if not argv:
+            return False
+        if argv[0].startswith(marker):
+            return True
+        return prefix is None and os.path.basename(argv[0]).startswith(b"python") and helper in argv[1:]
+
+    actions = set()
+    for pid, (ppid, pgid, owner, argv) in by_pid.items():
+        if owner != uid or pid in ancestors or not harness(argv):
+            continue
+        if pgid == pid and pgid != my_group:
+            actions.add(("group", pgid))
+            continue
+        actions.add(("pid", pid))
+        for child, (parent, _, child_owner, _) in by_pid.items():
+            if parent == pid and child_owner == uid and child not in ancestors:
+                actions.add(("pid", child))
+    return sorted(actions)
+
+
+def stop(prefix=None):
+    """Ends every process this helper started (its named workers, sleepers, transfers) with what
+    they started, or only the named workers whose name starts with PREFIX."""
+    ended = 0
+    for kind, number in plan_stop(processes(), os.getpid(), os.getuid(), prefix):
+        try:
+            (os.killpg if kind == "group" else os.kill)(number, signal.SIGTERM)
+            ended += 1
+        except OSError:
+            pass
     print(f"stopped {ended}")
 
 
@@ -377,6 +432,8 @@ def main(argv):
     if os.getuid() == 0:
         die("run as the box's unprivileged account, never as root")
     command, rest = argv[0], argv[1:]
+    if command in ("background", "busy", "idle", "trend", "disk", "net-recv", "net-send", "sampler", "usage"):
+        own_group()
     if command == "now":
         print(f"{time.time():.6f}")
     elif command == "clock":

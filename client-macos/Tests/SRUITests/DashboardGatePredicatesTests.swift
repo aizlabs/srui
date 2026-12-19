@@ -105,6 +105,48 @@ struct DashboardGatePredicatesTests {
         #expect(tracker.detail.contains("NONE captured"))
     }
 
+    // MARK: Bounded waits on box workloads
+
+    @Test("a helper log's state: end is done, error is failed (whatever else it holds), else pending")
+    func logStep() {
+        #expect(GatePoll.step([]) == .pending)
+        #expect(GatePoll.step([("start", 1, []), ("listening", 2, ["port=47300"])]) == .pending)
+        #expect(GatePoll.step([("start", 1, []), ("end", 9, ["bytes=268435456"])]) == .done(9))
+        #expect(GatePoll.step([("start", 1, []), ("error", 5, ["reason=TimeoutError"])]) == .failed("reason=TimeoutError"))
+        #expect(GatePoll.step([("error", 5, ["reason=OSError"]), ("end", 9, [])]) == .failed("reason=OSError"))
+    }
+
+    /// A clock that advances only by the waits' sleeps; a runaway wait is cut off after 1,000 polls.
+    static func run(deadline: Double, every: Double = 1, steps: (Int) -> GatePoll.Step) async throws -> (outcome: GatePoll.Outcome, polls: Int, clock: Double) {
+        var clock = 0.0, polls = 0
+        let outcome = try await GatePoll.until(deadline: deadline, every: every, now: { clock }, sleep: { clock += $0 }) {
+            polls += 1
+            return polls > 1000 ? .failed("runaway") : steps(polls)
+        }
+        return (outcome, polls, clock)
+    }
+
+    @Test("a workload that ends is done at its end time")
+    func pollDone() async throws {
+        let result = try await Self.run(deadline: 54) { $0 == 3 ? .done(1234.5) : .pending }
+        #expect(result.outcome == .done(1234.5) && result.polls == 3 && result.clock == 2)
+    }
+
+    @Test("a workload that logs error ends the wait at once")
+    func pollFailedEarly() async throws {
+        let result = try await Self.run(deadline: 54) { $0 == 2 ? .failed("reason=TimeoutError") : .pending }
+        #expect(result.outcome == .failed("reason=TimeoutError") && result.polls == 2 && result.clock == 1)
+    }
+
+    @Test("a workload that neither ends nor fails expires at the deadline, polled once more there")
+    func pollExpires() async throws {
+        let result = try await Self.run(deadline: 54) { _ in .pending }
+        #expect(result.outcome == .expired)
+        #expect(result.polls == 55 && result.clock == 54)
+        let fractional = try await Self.run(deadline: 2.5) { _ in .pending }
+        #expect(fractional.outcome == .expired && fractional.clock == 2.5 && fractional.polls == 4)
+    }
+
     // MARK: The accumulator and matching by second
 
     @Test("two fallback rows of one second with different ids are both kept, in id order")

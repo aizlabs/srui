@@ -22,7 +22,9 @@ values itself (`sampler`), at its own times, and never through srtop.
                                                      only those whose name starts with PREFIX)
   box_helper.py reset                                stop, then empty the log directory
 
-Logs (start and end times on the box clock) go to /home/srui/rdash/log/.
+Logs (start and end times on the box clock) go to /home/srui/rdash/log/. A transfer (disk,
+net-recv, net-send) that fails logs `error reason=<ExceptionType> <time>` instead of `end`, so
+the harness stops waiting for it at once.
 """
 
 import hashlib
@@ -72,6 +74,17 @@ def log(name, line):
     os.makedirs(LOG, exist_ok=True)
     with open(f"{LOG}/{name}", "a", encoding="ascii") as out:
         out.write(f"{line} {time.time():.6f}\n")
+
+
+def logged_failure(name, action):
+    """Runs ACTION; an exception logs `error reason=TYPE` to NAME's log (the harness's signal to
+    stop waiting for `end`) and exits 1."""
+    try:
+        action()
+    except Exception as error:  # every failure, reported by its type only
+        log(name, f"error reason={type(error).__name__}")
+        print(f"box_helper: {name}: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(1)
 
 
 def named_bash(name):
@@ -154,7 +167,10 @@ def disk(mib, chunk_mib, seconds):
                     time.sleep(pause)
         log("disk", "end")
     finally:
-        os.unlink(path)
+        # A file that could not be created leaves nothing to remove (and the error stays the
+        # open's, not this unlink's).
+        if os.path.exists(path):
+            os.unlink(path)
 
 
 def net_recv(port, seconds):
@@ -357,12 +373,15 @@ def main(argv):
     elif command == "trend" and len(rest) == 3:
         trend(rest[0], bounded(rest[1], 1, 180, "SECONDS"), bounded(rest[2], 1, 30, "PERIOD"))
     elif command == "disk" and len(rest) == 3:
-        disk(bounded(rest[0], 8, 1024, "MIB"), bounded(rest[1], 1, 64, "CHUNK_MIB"), bounded(rest[2], 1, 120, "SECONDS"))
+        args = (bounded(rest[0], 8, 1024, "MIB"), bounded(rest[1], 1, 64, "CHUNK_MIB"), bounded(rest[2], 1, 120, "SECONDS"))
+        logged_failure("disk", lambda: disk(*args))
     elif command == "net-recv" and len(rest) == 2:
-        net_recv(bounded(rest[0], 1024, 65535, "PORT"), bounded(rest[1], 1, 300, "SECONDS"))
+        args = (bounded(rest[0], 1024, 65535, "PORT"), bounded(rest[1], 1, 300, "SECONDS"))
+        logged_failure("net-recv", lambda: net_recv(*args))
     elif command == "net-send" and len(rest) == 4:
         socket.inet_aton(rest[0])
-        net_send(rest[0], bounded(rest[1], 1024, 65535, "PORT"), bounded(rest[2], 1, 1024, "MIB"), bounded(rest[3], 64, 1024 * 1024, "RATE_KIB"))
+        args = (rest[0], bounded(rest[1], 1024, 65535, "PORT"), bounded(rest[2], 1, 1024, "MIB"), bounded(rest[3], 64, 1024 * 1024, "RATE_KIB"))
+        logged_failure("net-send", lambda: net_send(*args))
     elif command == "sampler" and len(rest) == 3:
         sampler(rest[0], bounded(rest[1], 1, MAX_SECONDS, "SECONDS"), bounded(rest[2], 20, 5000, "INTERVAL_MS"))
     elif command == "usage" and len(rest) >= 3:

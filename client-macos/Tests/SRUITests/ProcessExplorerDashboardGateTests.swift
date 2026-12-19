@@ -160,7 +160,9 @@ final class GateLedger {
 // MARK: - Processes on this Mac
 
 /// Runs a process to completion off the main actor; its output (stdout and stderr) is returned.
-fileprivate func gateRun(_ executable: String, _ arguments: [String]) async throws -> (status: Int32, output: String) {
+/// Bounded (PR #151 review): past `timeout` seconds the process is terminated (killed 5 s later)
+/// and the call throws, without waiting for a grandchild that may still hold the pipe open.
+fileprivate func gateRun(_ executable: String, _ arguments: [String], timeout: Double = 180) async throws -> (status: Int32, output: String) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -168,18 +170,43 @@ fileprivate func gateRun(_ executable: String, _ arguments: [String]) async thro
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
     process.standardError = pipe
+    let once = GateOnce()
     return try await withCheckedThrowingContinuation { continuation in
+        @Sendable func finish(_ result: Result<(status: Int32, output: String), any Error>) {
+            if once.first() { continuation.resume(with: result) }
+        }
         let reader = Thread {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            continuation.resume(returning: (process.terminationStatus, text))
+            finish(.success((process.terminationStatus, text)))
         }
         do {
             try process.run()
             reader.start()
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                guard process.isRunning else { return }
+                process.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+                finish(.failure(AsyncTestTimeout(description: "\(executable) \(arguments.joined(separator: " ")) still running after \(Int(timeout)) s; terminated")))
+            }
         } catch {
-            continuation.resume(throwing: error)
+            finish(.failure(error))
+        }
+    }
+}
+
+/// True exactly once, from any thread.
+final class GateOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func first() -> Bool {
+        lock.withLock {
+            defer { done = true }
+            return !done
         }
     }
 }
@@ -325,9 +352,10 @@ struct GateBox: Sendable {
         try await exec(["python3", "-I", Self.helper] + arguments, on: name, detached: detached)
     }
 
-    /// The helper's log for `name`: one `word time [k=v]` per line.
-    func log(_ name: String) async throws -> [(word: String, at: Double, rest: [String])] {
-        let text = (try? await exec(["cat", "/home/srui/rdash/log/\(name)"])) ?? ""
+    /// The helper's log for `name`: one `word time [k=v]` per line; empty while the log does not
+    /// exist yet, or when it cannot be read (every caller polls it under its own deadline).
+    func log(_ name: String, on box: String? = nil) async -> [(word: String, at: Double, rest: [String])] {
+        let text = (try? await exec(["cat", "/home/srui/rdash/log/\(name)"], on: box)) ?? ""
         return text.split(whereSeparator: \.isNewline).compactMap { line in
             let words = line.split(separator: " ").map(String.init)
             guard words.count >= 2 else { return nil }
@@ -337,14 +365,20 @@ struct GateBox: Sendable {
         }
     }
 
-    /// Waits for a log line `word` in `name`'s log.
+    /// Waits for a log line `word` in `name`'s log; an `error` line the helper logged ends the wait
+    /// at once (PR #151 review).
     func waitForLog(_ name: String, _ word: String, timeout: Double) async throws -> Double {
         let deadline = Date().addingTimeInterval(timeout)
+        var lines: [(word: String, at: Double, rest: [String])] = []
         while Date() < deadline {
-            if let line = try await log(name).first(where: { $0.word == word }) { return line.at }
+            lines = await log(name)
+            if let line = lines.first(where: { $0.word == word }) { return line.at }
+            if let error = lines.first(where: { $0.word == "error" }) {
+                throw AsyncTestTimeout(description: "\(name) failed before \(word): error \(error.rest.joined(separator: " "))")
+            }
             try await Task.sleep(for: .seconds(1))
         }
-        throw AsyncTestTimeout(description: "no \(word) in the box log \(name) after \(timeout) s")
+        throw AsyncTestTimeout(description: "no \(word) in the box log \(name) after \(timeout) s; it ends \(lines.suffix(3).map(\.word))")
     }
 
     func restartSrtop() async throws {
@@ -1007,6 +1041,10 @@ struct ProcessExplorerDashboardGateTests {
                     address.sin_port = in_port_t(22).bigEndian
                     inet_pton(AF_INET, host, &address.sin_addr)
                     let fd = socket(AF_INET, SOCK_STREAM, 0)
+                    // Each attempt bounded at 5 s (PR #151 review): an unreachable box fails the
+                    // run in under a minute, not after nine kernel connect timeouts.
+                    var connectTimeout: Int32 = 5
+                    setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &connectTimeout, socklen_t(MemoryLayout<Int32>.size))
                     let start = Date()
                     let result = withUnsafePointer(to: &address) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
@@ -1257,7 +1295,7 @@ struct ProcessExplorerDashboardGateTests {
         process.add(GateSeries.read(session, GateSeries.drillGraph))
 
         // (a) transitions at the worker's own logged times, within one interval.
-        let log = try await box.log(name)
+        let log = await box.log(name)
         let transitions = log.filter { $0.word == "busy" || $0.word == "idle" }.map { ($0.word, $0.at) }
         let uncertainty = config.profile == .fallback ? 0.5 : 0
         // The per-sample series and the worker's own times, kept so E2(a) can be re-evaluated.
@@ -1498,27 +1536,54 @@ struct ProcessExplorerDashboardGateTests {
         let trafficFrom = session.tap?.inbound.count ?? 0
         let trafficStart = Date().timeIntervalSince1970
         let diskAccumulator = GateAccumulator(), netAccumulator = GateAccumulator()
-        _ = try await box.helper(["disk", "512", "8", "24"], detached: true)
-        let diskStart = try await box.waitForLog("disk", "start", timeout: 30)
-        while (try? await box.log("disk"))?.contains(where: { $0.word == "end" }) != true {
-            diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
-            try await Task.sleep(for: .seconds(1))
+        // Each transfer is waited for until its `end`, its helper's `error`, or a deadline from
+        // its own size and pace plus a margin for fsync, SSH reads and the last interval (PR #151
+        // review: a transfer that failed after `start` was polled until the test's time limit).
+        // A failed or late transfer is recorded under E3(a) with its log, and E3 goes on.
+        var transferFailures: [String] = []
+        func waitForTransfer(_ name: String, seconds: Double, accumulate: () -> Void,
+                             alsoFailed: () async -> GatePoll.Step = { .pending }) async throws -> Double? {
+            let outcome = try await GatePoll.until(
+                deadline: Date().timeIntervalSince1970 + seconds, every: 1, now: { Date().timeIntervalSince1970 },
+                sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 1000))) }) {
+                accumulate()
+                let step = GatePoll.step(await box.log(name))
+                if case .pending = step { return await alsoFailed() }
+                return step
+            }
+            switch outcome {
+            case .done(let at): return at
+            case .failed(let reason): transferFailures.append("\(name) failed (\(reason))")
+            case .expired: transferFailures.append(String(format: "%@ not ended within %.0f s", name, seconds))
+            }
+            let tail = (await box.log(name)).suffix(3).map { "\($0.word) \($0.rest.joined(separator: " "))" }
+            transferFailures[transferFailures.count - 1] += "; its log ends \(tail)"
+            return nil
         }
-        let diskEnd = try await box.waitForLog("disk", "end", timeout: 5)
+        let diskMiB = 512.0, diskChunkMiB = 8.0, diskSeconds = 24.0
+        _ = try await box.helper(["disk", String(Int(diskMiB)), String(Int(diskChunkMiB)), String(Int(diskSeconds))], detached: true)
+        let diskStart = try await box.waitForLog("disk", "start", timeout: 30)
+        let diskEnd = try await waitForTransfer("disk", seconds: diskSeconds + 30) {
+            diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
+        }
         try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
         diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
 
-        var netStart = 0.0, netEnd = 0.0
+        var netStart = 0.0, netEnd: Double?
         if let peer = config.peer, let target = config.privateIP {
-            _ = try await box.helper(["net-recv", "47300", "120"], detached: true)
+            // 256 MiB at 10,240 KiB/s: 25.6 s; the receiver gives up after 120 s.
+            let sendMiB = 256.0, sendKiB = 10240.0, receiveSeconds = 120.0
+            _ = try await box.helper(["net-recv", "47300", String(Int(receiveSeconds))], detached: true)
             _ = try await box.waitForLog("net-recv", "listening", timeout: 30)
-            _ = try await box.helper(["net-send", target, "47300", "256", "10240"], on: peer, detached: true)
+            _ = try await box.helper(["net-send", target, "47300", String(Int(sendMiB)), String(Int(sendKiB))], on: peer, detached: true)
             netStart = try await box.waitForLog("net-recv", "start", timeout: 30)
-            while (try? await box.log("net-recv"))?.contains(where: { $0.word == "end" }) != true {
+            netEnd = try await waitForTransfer("net-recv", seconds: min(receiveSeconds, sendMiB * 1024 / sendKiB + 30), accumulate: {
                 netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
-                try await Task.sleep(for: .seconds(1))
-            }
-            netEnd = try await box.waitForLog("net-recv", "end", timeout: 5)
+            }, alsoFailed: {
+                // The sender's own failure, on the peer box, ends the wait as well.
+                if case .failed(let reason) = GatePoll.step(await box.log("net-send", on: peer)) { return .failed("the sender: \(reason)") }
+                return .pending
+            })
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
             netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
         }
@@ -1541,14 +1606,22 @@ struct ProcessExplorerDashboardGateTests {
             rateNotes.append(String(format: "%@ mean %.0f B/s over %d samples, reference %.0f B/s (%.1f%%)", what, mean, inside.count, expected, deviation * 100))
             ratesPass = ratesPass && deviation <= 0.10
         }
-        compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
-        compare(diskAccumulator.points("Disk write"), from: diskStart, to: diskEnd, what: "Disk write (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+        if let diskEnd {
+            compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+            compare(diskAccumulator.points("Disk write"), from: diskStart, to: diskEnd, what: "Disk write (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+        }
         if config.peer != nil {
-            compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
-            compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
-            compare(netAccumulator.points("Receive"), from: netStart, to: netEnd, what: "Receive (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
+            if let netEnd {
+                compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
+                compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
+                compare(netAccumulator.points("Receive"), from: netStart, to: netEnd, what: "Receive (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
+            }
         } else {
             rateNotes.append("network transfer not run: no peer box")
+            ratesPass = false
+        }
+        if !transferFailures.isEmpty {
+            rateNotes.append("transfers that did not complete: " + transferFailures.joined(separator: "; "))
             ratesPass = false
         }
         ledger.check("E3a", ratesPass, rateNotes.joined(separator: "; "))

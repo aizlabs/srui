@@ -42,6 +42,52 @@ final class GateAccumulator {
     }
 }
 
+/// A bounded wait on a box workload's log (PR #151 review): it ends at the workload's `end`, at an
+/// `error` the helper logs when the workload fails, or at a deadline derived from the workload, so
+/// a transfer that dies after `start` produces failure evidence promptly instead of polling until
+/// the test's own time limit.
+enum GatePoll {
+    enum Step: Equatable {
+        case pending
+        case done(Double)
+        case failed(String)
+    }
+
+    enum Outcome: Equatable {
+        case done(Double)
+        case failed(String)
+        case expired
+    }
+
+    /// A helper log's state: its first `error` line (words after it) or its `end` time.
+    static func step(_ log: [(word: String, at: Double, rest: [String])]) -> Step {
+        if let error = log.first(where: { $0.word == "error" }) {
+            return .failed(error.rest.joined(separator: " "))
+        }
+        if let end = log.first(where: { $0.word == "end" }) { return .done(end.at) }
+        return .pending
+    }
+
+    /// Polls until done or failed, or until `deadline` on `now`'s clock, sleeping `every`
+    /// seconds between polls; one last poll is made at the deadline.
+    static func until(
+        isolation: isolated (any Actor)? = #isolation,
+        deadline: Double, every: Double, now: () -> Double, sleep: (Double) async throws -> Void,
+        poll: () async -> Step
+    ) async throws -> Outcome {
+        while true {
+            switch await poll() {
+            case .done(let at): return .done(at)
+            case .failed(let reason): return .failed(reason)
+            case .pending: break
+            }
+            let left = deadline - now()
+            if left <= 0 { return .expired }
+            try await sleep(min(every, left))
+        }
+    }
+}
+
 /// E4(c) "every panel showing a sample newer than the reconnect": the four host panels a compact
 /// presentation leaves without series (dashboard.md section 4: "A compact panel's graph exists with
 /// no series"), so the panels to wait for are the ones that showed series before the cut, each with

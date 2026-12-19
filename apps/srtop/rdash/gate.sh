@@ -48,6 +48,20 @@ RELAY=$TARGET_DIR/release/srtop-demo
 die() { echo "gate: $*" >&2; exit 1; }
 note() { echo "gate: $*" >&2; }
 
+# Waits for PID at most SECONDS, then ends it (TERM, KILL 5 s later): no wait in this script
+# outlasts its workload (PR #151 review).
+wait_bounded() { # PID SECONDS WHAT
+  local pid=$1 left=$2
+  while kill -0 "$pid" 2>/dev/null && [ "$left" -gt 0 ]; do sleep 1; left=$((left - 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    note "$3 still running after $2 s; ended"
+    kill "$pid" 2>/dev/null || true
+    sleep 5
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
 [ "$(id -u)" -ne 0 ] || die "run as your own user, never as root"
 
 evidence_dir() {
@@ -138,12 +152,17 @@ import socket, statistics, sys, time
 times = []
 for _ in range(15):
     s = socket.socket()
+    s.settimeout(5)  # each try bounded (PR #151 review)
     start = time.perf_counter()
-    s.connect((sys.argv[1], 22))
-    times.append((time.perf_counter() - start) * 1000)
-    s.close()
+    try:
+        s.connect((sys.argv[1], 22))
+        times.append((time.perf_counter() - start) * 1000)
+    except OSError:
+        pass
+    finally:
+        s.close()
     time.sleep(0.1)
-print(f"{min(times):.1f} / {statistics.median(times):.1f} / {max(times):.1f}")
+print(f"{min(times):.1f} / {statistics.median(times):.1f} / {max(times):.1f}" if times else "no answer in 15 tries of 5 s")
 PY
 }
 
@@ -269,11 +288,14 @@ cmd_btop() {
       local keys=$dir/.$tag.keys
       rm -f "$keys"
       mkfifo "$keys"
-      ssh -F /dev/null -tt -p "$port" -i "$key" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$kh" \
+      # ssh's own pid is kept (the pipeline's $! is wc's), so a btop that does not quit on `q`
+      # can be ended.
+      local ssh_pidfile=$dir/.$tag.ssh.pid
+      ( ssh -F /dev/null -tt -p "$port" -i "$key" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$kh" \
         -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o BatchMode=yes \
         -o "HostKeyAlias=$host" -o Ciphers=chacha20-poly1305@openssh.com -o Compression=no -o LogLevel=ERROR \
         srui@127.0.0.1 "stty cols 120 rows 40 && exec env TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 /home/srui/rdash/btop -u $interval" \
-        <"$keys" 2>"$dir/$tag.ssh.err" | wc -c >"$dir/$tag.tty-bytes" &
+        <"$keys" 2>"$dir/$tag.ssh.err" & echo $! >"$ssh_pidfile"; wait ) | wc -c >"$dir/$tag.tty-bytes" &
       local ssh_pid=$!
       exec 8>"$keys"
       sleep 10
@@ -286,10 +308,13 @@ cmd_btop() {
       tty_end=$(date +%s)
       printf 'q' >&8
       exec 8>&-
-      wait "$ssh_pid" || true
+      # btop quits on `q`; past 20 s its ssh is ended, which ends the pipeline.
+      wait_bounded "$(cat "$ssh_pidfile")" 20 "btop's ssh ($tag)"
+      wait_bounded "$ssh_pid" 10 "btop's output pipeline ($tag)"
       exec 7>&-
-      wait "$relay_pid" || true
-      rm -f "$fifo" "$keys"
+      # The relay ends when its input closes.
+      wait_bounded "$relay_pid" 10 "the relay ($tag)"
+      rm -f "$fifo" "$keys" "$ssh_pidfile"
       {
         echo "tag: $tag interval_ms: $interval terminal: 120x40 window_s: $((tty_end - tty_start))"
         echo "relay_at_window_start: $start"

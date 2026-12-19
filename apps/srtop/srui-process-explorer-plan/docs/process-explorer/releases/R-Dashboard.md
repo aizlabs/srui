@@ -87,14 +87,14 @@ runs (the other two of the three ways section 11.3 requires) are the person's, n
 | E2 | (e) retained samples within section 7's caps | **pass** 15/15 | at most 900 per series, 60 fallback rows per series |
 | E3 | (a) mean rates within ±10% of `/proc/diskstats`, `/proc/net/dev` | **pass** 15/15 | write `nvme0n1`, receive and transmit `enp39s0` and their aggregates within 0.0-2.4% |
 | E3 | (b) unit, scope, interval and sample time stated | **pass** 15/15 | e.g. `Disk: Disk read 0 B/s, Disk write 1.7 MiB/s, last read 02:40:49 UTC, every 1 s; last 15 min` |
-| E3 | (c) `warming up` on the first sample, no zero | **not observed live** | a published `warming up` item was never seen: srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start. The harness's "no false zero" half: 14 of 15 runs clean; in one numeric-fallback run (`full-fallback-0-r2`) a newly shown Disk write series began at 0 B/s while the harness's reads counted 4,096 B/s in the interval it assigned, which a fallback row's whole-second time leaves uncertain by up to 0.5 s; not resolved |
+| E3 | (c) `warming up` on the first sample, no zero | **not observed live** | a published `warming up` item was never seen: srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start. The harness's "no false zero" half: 14 of 15 runs clean; in one numeric-fallback run (`full-fallback-0-r2`) a newly shown Disk write series began at 0 B/s while the harness's reads counted 4,096 B/s in the interval it assigned, which a fallback row's whole-second time leaves uncertain by up to 0.5 s; not resolved. Both are owned by PX-073-G06 |
 | E3 | (d) no panel text names a process | **pass** 15/15 | |
 | E3 | (e) structure changes once; per-sample traffic under 8 KiB/s | **pass** 15/15 | one structural transaction per Expand and Show series; dashboard transactions 1,273-1,294 B/s during the transfers (626-633 at 2 s) |
 | E4 | (a) stale subtitle within 1 s of the EOF | **pass** 32/32 | 70-104 ms |
 | E4 | (b) while stale: no zero, no selection change, **no action enabled** | **fail** 0/32 | values kept, no event sent, a stale click prepared nothing; but **Prepare is shown enabled** (PX-022-G03). The selection part was exercised only in the 13 reruns, where two rows matched the filter: the user's Down Arrow left the selection where it was and a T35 selection of the other row was refused in 13 of 13. In the first 19 runs one row matched, so it was not exercised there |
-| E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **fail** 30/31 + 1/1 | resume 1.32-2.08 s at +0, 2.19-4.11 at +100, 4.33-5.08 at +300, 7.35-7.40 at +600 (limits 3.4-10.7 s); **one numeric-fallback run at +300 ms took 10.74 s** against 7.00 s (`full-fallback-300-r3`: the SSH connection alone took 6.73 s); resync after the 480 s cut 2.82 s (limit 3.57 s) |
+| E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **fail** 30/31 + 1/1 | resume 1.32-2.08 s at +0, 2.19-4.11 at +100, 4.33-5.08 at +300, 7.35-7.40 at +600 (limits 3.4-10.7 s); **one numeric-fallback run at +300 ms took 10.74 s** against 7.00 s (`full-fallback-300-r3`; the cause is not determined: "connected" (SSH, the SRUI handshake and the resume together) came 6.73 s after the reconnect, under the limit, and every panel was current 4.01 s later, where the other five +300 ms runs took 0.28-0.88 s for that step; nothing timed the phases separately and the Mac was loaded (load average about 10), so the harness under load and the client's resume are both plausible. The harness now records the phases (PX-073-G06)); resync after the 480 s cut 2.82 s (limit 3.57 s) |
 | E4 | (d) selection, filter and viewport kept after `RESUME_OK` | **pass** 31/31 | |
-| E4 | (e) detached samples kept, none invented | **pass** 31/31 | 10-11 samples for 10.0-10.6 s detached at 1 s (5 for 5.0-5.1 s at 2 s), no gap, spacing one interval |
+| E4 | (e) detached samples kept, none invented | **pass** 31/31 | 10-11 samples for 10.0-10.6 s detached at 1 s; at 2 s, 5 samples for 10.0-10.1 s detached (5.0-5.1 expected), no gap, spacing one interval |
 | E4 | (f) new incarnation shown, history restarts, no old intent | **pass** 31/31 | rebuilt 1.05-7.14 s after the reconnect |
 
 Two-host isolation, numeric fallback (the wire profile decline), a 2 s interval, a compact window
@@ -189,7 +189,7 @@ The decision is the user's (PX-073-G06 records it). Evidence:
   RTT, both profiles, both intervals, a compact window and 128 KiB/s; the two consistent failures
   are about the Prepare button's enabled state and occur with or without the dashboard whenever
   actions are offered (R1 offers none). One resume at +300 ms in a numeric-fallback run missed its
-  bound (10.74 s against 7.00 s) because its SSH connection took 6.73 s.
+  bound (10.74 s against 7.00 s); its cause is not determined (see E4(c) above).
 - **Cost on the same box** ([default-compare/](../evidence/PX-073-G02/default-compare/), numeric-fallback probe, 1 s,
   busy, 0 ms added, three runs): catch-up snapshot 45,820 B without the dashboard against 66,974 B
   with it (+46%); steady payload 4,106 against 4,258 B/s (+4%); idle srtop 0.48% against 0.58% of a
@@ -223,4 +223,9 @@ mislead in two named cases and whose compact layout hides task content.
 ## Reproduce
 
 [apps/srtop/rdash/README.md](../../../../rdash/README.md): `gate.sh up`, `deploy`, `build`, `env`,
-`matrix`, `btop`, `rtt`, `isolation`, `audit`, then `gate.sh down`, always.
+`matrix`, `btop`, `rtt`, `isolation`, `audit`, then `gate.sh down`, always. `gate.sh matrix --list`
+prints the 33 runs `matrix` makes, with the labels and settings of the published ones. The published
+set was produced in two sessions: the first 20 runs by the earlier `matrix`, the other 13 by
+`gate.sh native` calls with the labels and settings `matrix` now lists (`e4sel-metrics-0-r1..r3` and
+runs 2 and 3 of the fallback, 2 s, compact and 128 KiB/s conditions). Since verification round 1
+every E4 run lists two owned rows; since round 2 the resume's phases are recorded (`... phases`).

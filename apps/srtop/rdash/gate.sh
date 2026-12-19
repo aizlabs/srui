@@ -12,7 +12,8 @@
 #   gate.sh env                     the environment record (versions, hardware, RTT) on stdout
 #   gate.sh native LABEL [K=V...]   one native run of ProcessExplorerDashboardGateTests; K=V set
 #                                   PX073G02_* (RTT_MS, RATE, PROFILE, INTERVAL_MS, TASKS, WINDOW)
-#   gate.sh matrix [quick]          the native matrix (about 2.5 hours; quick: one run of each kind)
+#   gate.sh matrix [quick] [--list] the published run set, 33 runs (about 3.5 hours; quick: one run
+#                                   of each profile; --list prints the runs and starts nothing)
 #   gate.sh btop                    btop's side: encrypted SSH bytes, its terminal stream and its
 #                                   CPU and memory under E1's workload, at 1 s and 2 s
 #   gate.sh rtt                     PX-027's payload-versus-transport RTT matrix of the session
@@ -189,35 +190,51 @@ cmd_native() {
   return "$status"
 }
 
-cmd_matrix() {
-  local mode=${1:-published} rtt rep failures=0
-  run() { cmd_native "$@" || failures=$((failures + 1)); }
-  if [ "$mode" = quick ]; then
-    run quick-metrics-0 RTT_MS=0 TASKS=E1,E2,E3,E4
-    run quick-fallback-0 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4
-  else
-    # E1-E4 with the long cut, once, at the lowest added RTT.
-    run full-metrics-0-long RTT_MS=0 TASKS=E1,E2,E3,E4,E4long
-    # Latency and recovery at every added RTT, three runs each.
-    for rtt in 0 100 300 600; do
-      for rep in 1 2 3; do
-        run "e1e4-metrics-$rtt-r$rep" RTT_MS="$rtt" TASKS=E1,E4
-      done
-    done
-    # Accuracy (server-side, RTT-independent): two more full runs at 0 ms added.
-    for rep in 2 3; do
-      run "e2e3-metrics-0-r$rep" RTT_MS=0 TASKS=E2,E3
-    done
-    # The numeric fallback (no metrics profile), at 0 and 300 ms added.
-    run full-fallback-0 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4
-    run full-fallback-300 RTT_MS=300 PROFILE=fallback TASKS=E1,E2,E3,E4
-    # btop's default interval, matched: 2 s on both sides.
-    run full-metrics-0-2s RTT_MS=0 INTERVAL_MS=2000 TASKS=E1,E2,E3,E4
-    # A compact window.
-    run full-metrics-100-compact RTT_MS=100 WINDOW=compact TASKS=E1,E2,E3,E4
-    # Constrained bandwidth: 128 KiB/s each way at 100 ms added.
-    run e1e4-metrics-100-128k RTT_MS=100 RATE=131072 TASKS=E1,E4
+# The published run set (verification round 2): at least three runs per condition (section 11.1),
+# labelled as in R-Dashboard.md. Since verification round 1 every E4 run lists two owned rows, so
+# the e1e4-* runs exercise E4(b)'s selection too; the three e4sel-* runs at 0 ms are kept so the
+# set matches the published one. `--list` prints the runs and starts nothing.
+matrix_runs() { # MODE: one run per line, LABEL then its settings
+  if [ "$1" = quick ]; then
+    echo "quick-metrics-0 RTT_MS=0 TASKS=E1,E2,E3,E4"
+    echo "quick-fallback-0 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4"
+    return
   fi
+  local rtt rep suffix
+  echo "full-metrics-0-long RTT_MS=0 TASKS=E1,E2,E3,E4,E4long"
+  for rtt in 0 100 300 600; do
+    for rep in 1 2 3; do echo "e1e4-metrics-$rtt-r$rep RTT_MS=$rtt TASKS=E1,E4"; done
+  done
+  for rep in 1 2 3; do echo "e4sel-metrics-0-r$rep RTT_MS=0 TASKS=E1,E4"; done
+  for rep in 2 3; do echo "e2e3-metrics-0-r$rep RTT_MS=0 TASKS=E2,E3"; done
+  for rep in 1 2 3; do
+    suffix=$([ "$rep" -eq 1 ] || echo "-r$rep")
+    echo "full-fallback-0$suffix RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4"
+    echo "full-fallback-300$suffix RTT_MS=300 PROFILE=fallback TASKS=E1,E2,E3,E4"
+    echo "full-metrics-0-2s$suffix RTT_MS=0 INTERVAL_MS=2000 TASKS=E1,E2,E3,E4"
+    echo "full-metrics-100-compact$suffix RTT_MS=100 WINDOW=compact TASKS=E1,E2,E3,E4"
+    echo "e1e4-metrics-100-128k$suffix RTT_MS=100 RATE=131072 TASKS=E1,E4"
+  done
+}
+
+cmd_matrix() {
+  local mode=published list="" failures=0 line
+  local -a words
+  for arg in "$@"; do
+    case "$arg" in
+      quick|published) mode=$arg ;;
+      --list) list=1 ;;
+      *) die "matrix takes [quick|published] [--list]" ;;
+    esac
+  done
+  if [ -n "$list" ]; then
+    matrix_runs "$mode"
+    return 0
+  fi
+  while IFS= read -r line; do
+    read -r -a words <<<"$line"
+    cmd_native "${words[@]}" || failures=$((failures + 1))
+  done < <(matrix_runs "$mode")
   note "matrix $mode: $failures run(s) failed"
   [ "$failures" -eq 0 ]
 }

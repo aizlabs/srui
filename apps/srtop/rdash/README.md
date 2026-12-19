@@ -25,7 +25,8 @@ export SRTOP_CLOUDBOX_MARKET=on-demand          # a spot interruption voids a lo
 apps/srtop/rdash/gate.sh up && apps/srtop/rdash/gate.sh deploy
 apps/srtop/rdash/gate.sh build                   # srtop-demo (release) and the Swift tests
 SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh env
-SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh matrix      # about two hours
+apps/srtop/rdash/gate.sh matrix --list                           # the 33 runs, nothing started
+SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh matrix      # about 3.5 hours
 SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh btop        # about 9 minutes
 SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh rtt
 SRUI_RDASH_EVIDENCE_DIR=DIR apps/srtop/rdash/gate.sh isolation

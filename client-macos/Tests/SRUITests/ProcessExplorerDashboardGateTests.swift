@@ -468,6 +468,10 @@ final class GateTap: Transport, @unchecked Sendable {
     private var received: [Inbound] = []
     private var sentEvents = 0
     private var declined = 0
+    /// When this transport (one connection attempt) was made, and when its first server frame
+    /// of any kind arrived: SSH and the subsystem are up by then (verification round 2).
+    let createdAt = Date().timeIntervalSince1970
+    private var firstFrame: Double?
 
     init(inner: any Transport, declineMetrics: Bool) {
         self.inner = inner
@@ -477,6 +481,7 @@ final class GateTap: Transport, @unchecked Sendable {
     var inbound: [Inbound] { lock.withLock { received } }
     var events: Int { lock.withLock { sentEvents } }
     var declinedHandshakes: Int { lock.withLock { declined } }
+    var firstFrameAt: Double? { lock.withLock { firstFrame } }
 
     func send(data: Data, logicalClass: LogicalChannelClass) async throws {
         guard var message = try? decodeFramedMessage(from: data) else {
@@ -533,6 +538,7 @@ final class GateTap: Transport, @unchecked Sendable {
         let now = Date().timeIntervalSince1970
         lock.lock()
         defer { lock.unlock() }
+        if firstFrame == nil { firstFrame = now }
         pending.append(chunk)
         while let prefix = Self.lengthPrefix(pending), pending.count >= prefix.header + prefix.length {
             let base = pending.startIndex
@@ -1472,7 +1478,7 @@ struct ProcessExplorerDashboardGateTests {
             }
         }
         ledger.check("E3c", falseZeros.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")) (the fresh-start warming-up item is E4's)")
+                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)
@@ -1722,7 +1728,14 @@ struct ProcessExplorerDashboardGateTests {
         var automationRefused: Bool?
         let current = selected.first.flatMap { index in session.tableRows().dropFirst(index).first?.itemID }
         if let item = session.tableRows().first(where: { $0.itemID != current })?.itemID {
-            do { try await session.select(table: 5, item: item); automationRefused = false } catch { automationRefused = true }
+            do {
+                try await session.select(table: 5, item: item)
+                automationRefused = false
+            } catch {
+                // Any thrown error counts as refused; its text is recorded so the kind is visible.
+                automationRefused = true
+                ledger.measure("\(label) T35 selection while stale", "\(error)")
+            }
         }
         // The action control as the user meets it: shown enabled or not, and whether a click on it
         // while detached sends anything (D1 section 18: no new semantic event until a decision).
@@ -1762,6 +1775,12 @@ struct ProcessExplorerDashboardGateTests {
                      "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")")
         ledger.check("E4b \(label)", staleCheck.0 && !replayed && !prepareEnabled,
                      staleCheck.1 + "; after the resume the stale click had prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
+        // Phases (verification round 2): the attempt's transport made, its first server frame (SSH
+        // and the subsystem up), ready (handshake and resume done), every panel current.
+        let attempt = session.tap
+        ledger.measure("\(label) phases", String(format: "transport made %.2f s, first server frame %.2f s, connected (ready) %.2f s, every panel current %.2f s after the reconnect",
+                                                  (attempt?.createdAt ?? .nan) - reconnectAt, (attempt?.firstFrameAt ?? .nan) - reconnectAt,
+                                                  (connectedAt ?? .nan) - reconnectAt, completed))
         ledger.measure("\(label) milestones", String(format: "connected %.2f s, subtitle cleared %.2f s, every panel current %.2f s after the reconnect; %d transactions (%d B) arrived in that time",
                                                       (connectedAt ?? .nan) - reconnectAt, (clearedAt ?? .nan) - reconnectAt, completed,
                                                       (session.tap?.inbound ?? []).filter { $0.at >= reconnectAt }.count,

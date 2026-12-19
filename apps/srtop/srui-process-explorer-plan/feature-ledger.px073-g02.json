@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G02",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "The R-Dashboard release gate's harness and its automated run: dashboard.md section 11's tasks E1-E4 through the in-process T35 driver in the unchanged generic client behind the real ConnectionManager, against srtop --live-source --dashboard on EC2 cloudboxes (the section 11.1 named VM) through a counting TCP relay on the client Mac that adds RTT, caps bandwidth and cuts the transport; btop v1.4.8 observed under the same workload; two-host isolation; the dashboard package's Linux launcher; the person's keyboard and VoiceOver checklist and session; continuation and prerequisite tickets for what stays open",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G02-001",
+      "feature": "A counting TCP relay as a process (srtop-demo tcp-relay): RTT/2 each way, an optional per-direction bandwidth cap (1 KiB/s to 1 GiB/s, refused outside), a cut that ends every live connection on both sides and keeps accepting, and the bytes carried each way on request; srtop-demo showcase addresses an EC2 cloudbox (--host, --host-key-alias)",
+      "scope": "PX-073-G02/apps/srtop/demo src/traffic.rs TcpCountRelay::start_with_rate, rate, cut, Pacer; src/showcase.rs Devbox host, host_key_alias; src/bin/srtop-demo.rs tcp_relay, showcase --host/--host-key-alias; tests/showcase_test.rs the_tcp_relay_caps_each_direction_at_its_rate, the_tcp_relay_cuts_live_connections_and_keeps_accepting, htop_is_started_at_the_interval_srtop_publishes",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G02",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G02.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G02-002",
+      "feature": "The R-Dashboard gate harness: two cloudboxes, the box-side workloads of section 11.2 (owned by srui, bounded, ended by stop) and the harness's own /proc reads, the pinned btop downloaded into the box only and digest-checked, the native matrix (0/100/300/600 ms added RTT, a 128 KiB/s cap, both profiles, 1 s and 2 s, wide and compact windows), btop's bytes and overhead, the RTT payload/transport matrix, two-host isolation, the privacy audit and a teardown with describe-* proof",
+      "scope": "PX-073-G02/apps/srtop/rdash gate.sh, box_helper.py, README.md; client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift dashboardEvaluationTasks, twoHostsKeepSelectionHistoryAndIntentApart",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G02",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G02.md", "docs/process-explorer/releases/R-Dashboard.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G02-003",
+      "feature": "The dashboard package: the unchanged generic client through the existing install path and a Linux launcher that starts srtop --live-source --dashboard --process-history 900 as the user, with the R1 package and its launch unchanged; the person's keyboard and VoiceOver checklist for E1-E4 and the script that sets up and takes down everything it needs (an ssh_config alias with a host key alias for a cloudbox behind the relay)",
+      "scope": "PX-073-G02/apps/srtop/rdash srtop-dashboard-launch.sh, CHECKLIST.md, checklist-session.sh; apps/srtop/r1/ssh-config-alias.sh HOST_KEY_ALIAS, selftest.sh",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G02",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G02.md"]
+    }
+  ]
+}

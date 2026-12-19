@@ -323,6 +323,24 @@ HOME=$E bash "$ALIAS" remove "$state" >/dev/null 2>&1
 expected=$(printf 'Host a\n  User x\nHost added-later\n  Port 2201\n' | shasum -a 256 | awk '{print $1}')
 check "ssh-config-alias: a config edited during the session loses only the block" [ "$(sha "$E/.ssh/config")" = "$expected" ]
 
+# PX-073-G02: a cloudbox behind a local relay gets its known_hosts name, and the block still goes
+# away byte for byte; an alias that is not a host name is refused before anything is written.
+K=$ROOT/alias-hostkey
+mkdir -p "$K/.ssh" && chmod 700 "$K/.ssh"
+printf 'Host a\n  User x\n' > "$K/.ssh/config"
+before=$(config_state "$K")
+state=$(mktemp -d "$ROOT/alias-state.XXXXXX")
+HOME=$K bash "$ALIAS" add "$state" 51234 "$K/.codex/srtop-cloudbox/a" 192.0.2.10 >/dev/null 2>&1
+check "ssh-config-alias: a host key alias is written into the block" grep -qxF '  HostKeyAlias 192.0.2.10' "$K/.ssh/config"
+HOME=$K bash "$ALIAS" remove "$state" >/dev/null 2>&1
+check "ssh-config-alias: the block with a host key alias is removed byte for byte" [ "$(config_state "$K")" = "$before" ]
+mkdir -p "$ROOT/alias-bad-host-key-alias"
+if HOME=$ROOT/alias-bad-host-key-alias bash "$ALIAS" add "$(mktemp -d "$ROOT/alias-state.XXXXXX")" 2222 /x 'a b' >/dev/null 2>&1; then
+  check "ssh-config-alias: refuses a host key alias with a blank" false
+else
+  check "ssh-config-alias: refuses a host key alias with a blank" [ ! -e "$ROOT/alias-bad-host-key-alias/.ssh" ]
+fi
+
 # 5. PX-027: notes-lint.sh --self-test catches every planted htop-parity or automatic-superiority
 #    claim and passes its negations; the shipped R1 notes and READMEs carry no such claim.
 echo "== notes-lint.sh (PX-027)"

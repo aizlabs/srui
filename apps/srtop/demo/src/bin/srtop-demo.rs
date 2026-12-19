@@ -7,6 +7,15 @@
 //!     `cut N`; `traffic` prints `traffic up=B down=B accepted=N`. End of file
 //!     on standard input stops it and removes its socket.
 //!
+//! srtop-demo tcp-relay --upstream IP:PORT --rtt-ms MS [--rate-bytes-per-sec N]
+//!     PX-073-G02: the counting TCP relay (`traffic::TcpCountRelay`) on an
+//!     ephemeral loopback port in front of a box's SSH port, adding RTT/2 each
+//!     way and optionally capping each direction at N bytes per second. Prints
+//!     `ready port=P rtt_ms=MS rate_bytes_per_sec=N|none`. On standard input:
+//!     `cut` cuts every live connection and prints `cut N` (it keeps
+//!     accepting); `traffic` prints `traffic up=B down=B accepted=N`. End of
+//!     file stops it.
+//!
 //! srtop-demo workers --duration-ms MS [--cpu-threads N] [--memory-mib N]
 //!     [--threads N] [--short-lived COUNT [--short-lived-interval-ms MS]
 //!     [--short-lived-lifetime-ms MS]]
@@ -22,7 +31,8 @@
 //!     and prints one JSON report.
 //!
 //! srtop-demo showcase compare|rtt|idle|scale --key PATH --known-hosts PATH
-//!     --logs DIR --out FILE [--docker PATH] [--container NAME] [--port N]
+//!     --logs DIR --out FILE [--docker PATH] [--container NAME] [--host IP] [--port N]
+//!     [--host-key-alias NAME]
 //!     [--runs N] [--warmup-ms MS] [--duration-ms MS] [--interval-ms MS]
 //!     [--columns N] [--lines N] [--workloads idle,busy,churn]
 //!     [--rtts 0,100,300,600] [--label TEXT]
@@ -37,6 +47,7 @@ use srtop_demo::{
     relay::DelayRelay,
     scenario::{self, RTTS_MS},
     showcase::{self, Devbox, Settings, Workload},
+    traffic::TcpCountRelay,
     worker::{Mode, WorkerSpec},
 };
 use std::{
@@ -316,7 +327,9 @@ fn showcase(args: &[String]) -> Result<()> {
     let mut devbox = Devbox {
         docker: "docker".into(),
         container: "srtop-devbox".into(),
+        host: std::net::IpAddr::from([127, 0, 0, 1]),
         port: 2222,
+        host_key_alias: None,
         key: PathBuf::new(),
         known_hosts: PathBuf::new(),
         logs: PathBuf::new(),
@@ -339,6 +352,22 @@ fn showcase(args: &[String]) -> Result<()> {
         match flag.as_str() {
             "--docker" => devbox.docker = value,
             "--container" => devbox.container = value,
+            "--host" => {
+                devbox.host = value
+                    .parse()
+                    .map_err(|_| format!("--host takes an IP address, got {value:?}"))?
+            }
+            "--host-key-alias" => {
+                // A known_hosts name: no space, no option syntax.
+                if value.is_empty()
+                    || value.len() > 255
+                    || value.starts_with('-')
+                    || value.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(format!("--host-key-alias takes a host name, got {value:?}"));
+                }
+                devbox.host_key_alias = Some(value)
+            }
             "--port" => {
                 devbox.port = u16::try_from(number(&flag, &value)?).map_err(|e| e.to_string())?
             }
@@ -452,15 +481,80 @@ fn showcase(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// PX-073-G02: the TCP relay in front of a box's SSH port, as a process the native gate
+/// tests drive through standard input.
+fn tcp_relay(args: &[String]) -> Result<()> {
+    let (mut upstream, mut rtt, mut rate) = (None, None, None);
+    for (flag, value) in flag_values(args)? {
+        match flag.as_str() {
+            "--upstream" => {
+                upstream = Some(
+                    value
+                        .parse::<std::net::SocketAddr>()
+                        .map_err(|_| format!("--upstream takes IP:PORT, got {value:?}"))?,
+                )
+            }
+            "--rtt-ms" => rtt = Some(Duration::from_millis(number(&flag, &value)?)),
+            "--rate-bytes-per-sec" => rate = Some(number(&flag, &value)?),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    let upstream = upstream.ok_or("tcp-relay needs --upstream IP:PORT")?;
+    let rtt = rtt.ok_or("tcp-relay needs --rtt-ms MS")?;
+    let mut relay =
+        TcpCountRelay::start_with_rate(upstream, rtt, rate).map_err(|error| error.to_string())?;
+    let mut out = std::io::stdout();
+    let say = |out: &mut std::io::Stdout, line: String| {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    say(
+        &mut out,
+        format!(
+            "ready port={} rtt_ms={} rate_bytes_per_sec={}",
+            relay.local_addr().port(),
+            rtt.as_millis(),
+            relay.rate().map_or("none".into(), |rate| rate.to_string())
+        ),
+    );
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        match line.trim() {
+            "cut" => {
+                let cut = relay.cut();
+                say(&mut out, format!("cut {cut}"));
+            }
+            "traffic" => {
+                let traffic = relay.traffic();
+                say(
+                    &mut out,
+                    format!(
+                        "traffic up={} down={} accepted={}",
+                        traffic.up,
+                        traffic.down,
+                        relay.accepted()
+                    ),
+                );
+            }
+            "" => {}
+            other => say(&mut out, format!("unknown command {other:?}")),
+        }
+    }
+    relay.stop();
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("relay") => relay(&args[1..]),
+        Some("tcp-relay") => tcp_relay(&args[1..]),
         Some("workers") => workers(&args[1..]),
         Some("scenarios") => scenarios(&args[1..]),
         Some("showcase") => showcase(&args[1..]),
         _ => Err(
-            "usage: srtop-demo relay|workers|scenarios|showcase … (see the source header)".into(),
+            "usage: srtop-demo relay|tcp-relay|workers|scenarios|showcase … (see the source header)"
+                .into(),
         ),
     };
     if let Err(error) = result {

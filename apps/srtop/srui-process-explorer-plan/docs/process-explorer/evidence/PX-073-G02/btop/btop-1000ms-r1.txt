@@ -1,0 +1,5 @@
+tag: btop-1000ms-r1 interval_ms: 1000 terminal: 120x40 window_s: 61
+relay_at_window_start: traffic up=3674 down=192125 accepted=1
+relay_at_window_end: traffic up=4430 down=1242869 accepted=1
+tty_bytes_whole_session: 1245383
+usage: {"seconds": 60.364, "commands": {"btop": {"pids_whole_window": [9280], "cpu_percent_of_one_cpu": 0.41, "rss_mean_bytes": 2991377, "rss_max_bytes": 3006464}, "srtop": {"pids_whole_window": [8865], "cpu_percent_of_one_cpu": 1.52, "rss_mean_bytes": 18073190, "rss_max_bytes": 18391040}, "srui-ssh-bridge": {"pids_whole_window": [], "cpu_percent_of_one_cpu": 0.0, "rss_mean_bytes": null, "rss_max_bytes": null}}}

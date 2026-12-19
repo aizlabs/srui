@@ -32,13 +32,16 @@ Every run lasts 1 ms to 60 s (`--duration-ms`). A value past a limit is refused 
 
 ```text
 srtop-demo relay --listen PATH --upstream PATH --rtt-ms MS
+srtop-demo tcp-relay --upstream IP:PORT --rtt-ms MS [--rate-bytes-per-sec N]
 srtop-demo workers --duration-ms MS [--cpu-threads N] [--memory-mib N] [--threads N] [--short-lived COUNT
     [--short-lived-interval-ms MS] [--short-lived-lifetime-ms MS]]
 srtop-demo scenarios --srtop PATH [--trials N]
 srtop-demo showcase compare|rtt|idle|scale --key PATH --known-hosts PATH --logs DIR --out FILE [...]
+    [--docker PATH --container NAME --host IP --port N --host-key-alias NAME]
 ```
 
 - **`relay`** listens on `PATH` (owner-only, as the SSH bridge requires) and joins each client to `--upstream`, adding RTT/2 in each direction as a delay line: each chunk is released RTT/2 after it was read, in order, without queuing behind the others. Each direction of each connection holds at most 4 MiB read but not yet written on (`DEFAULT_IN_FLIGHT`; `DelayRelay::start_with_budget` takes 1 byte to 64 MiB): when that is full the relay stops reading, so the sender blocks just as it would on a socket to a client that stopped reading, and backpressure still reaches srtop. Stopping a relay cuts every live connection, so even a sender blocked on a stalled client is released. The relay never waits for the upstream on its accept loop: each client is joined by its own setup thread, which retries a non-blocking connect for up to 5 s, so an upstream that has stopped accepting delays neither other clients nor a stop. It prints `ready …`; on standard input `cut` cuts every live connection (`cut N`) and `traffic` prints the bytes carried each way; end of file stops it and removes its socket. To put it in the SSH path, point the bridge's subsystem at the relay's socket (`Subsystem srui srui-ssh-bridge RELAY.sock`). The RTT is at most 10 s.
+- **`tcp-relay`** (PX-073-G02) is the counting TCP relay `showcase` uses (`TcpCountRelay`), as a process: it listens on an ephemeral loopback port in front of `--upstream` (a box's SSH port), adds RTT/2 each way, and with `--rate-bytes-per-sec N` paces each direction of each connection to at most N bytes per second (1 KiB/s to 1 GiB/s; a chunk is released when a link of that bandwidth would have carried it, then delayed, so a capped link adds its serialization time to the RTT). It prints `ready port=P rtt_ms=MS rate_bytes_per_sec=N|none`; on standard input `cut` shuts every live connection on both sides and keeps accepting (`cut N`), `traffic` prints the bytes carried each way; end of file stops it. The R-Dashboard gate (`../rdash/`) puts the native client's `ssh` behind it.
 - **`workers`** starts one worker per named workload under one fresh owner token and prints `owner TOKEN` and `worker MODE PID`. Each flag may be given once (at most four workers per run); a repeated one is refused (exit 2) before anything starts. If it is interrupted, its workers end with it.
 - **`scenarios`** starts srtop's own fixtures in a private directory and prints one JSON report: filter and search result latency through the relay at 0/100/300/600 ms RTT (`--fake-repeated-names`), a transport interruption resumed with the runtime's `CLIENT_RESUME` at each RTT, and the scripted collector failure at 300 ms (`--fake-sequence`).
 
@@ -49,7 +52,7 @@ srtop-demo showcase compare|rtt|idle|scale --key PATH --known-hosts PATH --logs 
   - `idle`: an unchanged fake source must send no app transaction, then srtop's SIGUSR1 canary must be the next one.
   - `scale`: the SRUI session against the synthetic source.
 
-  Each matrix writes Markdown and one JSON object per run. `ssh` runs with `-F /dev/null` and the box's own key and known_hosts only.
+  Each matrix writes Markdown and one JSON object per run. `ssh` runs with `-F /dev/null` and the box's own key and known_hosts only. `--host` and `--host-key-alias` (PX-073-G02) point it at an EC2 cloudbox, with `--docker` naming `cloudbox.sh` (whose `exec` stands in for `docker exec`); the defaults are the devbox's `127.0.0.1` and `[127.0.0.1]:PORT`.
 
 The replica client behind `scenarios` (`srtop_demo::wire`) refuses a frame whose declared length exceeds the 16 MiB §26 limit before buffering any of it.
 

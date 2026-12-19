@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""PX-073-G02: the gate's native runs (one JSON per run, as `gate.sh native` writes them) as
+Markdown tables: each run, each criterion across runs, latency by condition, and traffic.
+
+  python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
+"""
+import glob
+import json
+import re
+import statistics
+import sys
+
+runs = []
+for path in sorted(glob.glob(sys.argv[1] + "/*.json")):
+    data = json.load(open(path))
+    if "checks" not in data:
+        continue
+    runs.append(data)
+
+def num(pattern, text, cast=float):
+    m = re.search(pattern, text)
+    return cast(m.group(1)) if m else None
+
+def dist(values):
+    values = [v for v in values if v is not None]
+    if not values:
+        return "-"
+    return f"{min(values):.0f} / {statistics.median(values):.0f} / {max(values):.0f}"
+
+def dist2(values):
+    values = [v for v in values if v is not None]
+    if not values:
+        return "-"
+    return f"{min(values):.2f} / {statistics.median(values):.2f} / {max(values):.2f}"
+
+out = []
+out.append("| Run | Added RTT ms | Baseline RTT ms | Profile | Interval | Window | Cap | Criteria passed | Failed |")
+out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+for r in runs:
+    m = r["measurements"]
+    base = num(r"^([0-9.]+)", m.get("baseline_rtt_ms", ""))
+    failed = [c["id"] for c in r["checks"] if not c["pass"]]
+    passed = sum(1 for c in r["checks"] if c["pass"])
+    cap = r["rate_bytes_per_sec"]
+    out.append(f"| {r['label']} | {r['rtt_added_ms']} | {base:.1f} | {r['profile']} | {r['interval_ms']} ms | {r['window']} | {'-' if cap is None else str(cap // 1024) + ' KiB/s'} | {passed} of {len(r['checks'])} | {', '.join(failed) or 'none'} |")
+
+# Per-criterion outcomes across runs.
+by = {}
+for r in runs:
+    for c in r["checks"]:
+        key = c["id"].split(" ")[0]
+        by.setdefault(key, []).append((r, c))
+out.append("")
+out.append("| Criterion | Runs | Passed | Failed in |")
+out.append("| --- | --- | --- | --- |")
+for key in sorted(by):
+    rows = by[key]
+    failed = sorted({r["label"] for r, c in rows if not c["pass"]})
+    out.append(f"| {key} | {len(rows)} | {sum(1 for _, c in rows if c['pass'])} | {', '.join(failed) or '-'} |")
+
+# Latency by condition (metrics profile, wide, 1 s, no cap).
+out.append("")
+out.append("| Condition | Runs | Effective RTT ms | E1a first row s | E1e inspector ms (limit) | E1d local max ms | local median ms | remote filter result ms (median) | E4a stale ms | E4c resume s (limit) | E4c resync s | E4f replace s |")
+out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+groups = {}
+for r in runs:
+    key = (r["profile"], r["interval_ms"], r["window"], r["rate_bytes_per_sec"], r["rtt_added_ms"])
+    groups.setdefault(key, []).append(r)
+for key in sorted(groups, key=lambda k: (k[0], k[1], k[2], str(k[3]), k[4])):
+    rs = groups[key]
+    def detail(cid, r):
+        for c in r["checks"]:
+            if c["id"] == cid or c["id"].startswith(cid + " "):
+                return c["detail"]
+        return ""
+    eff = [num(r"^([0-9.]+)", r["measurements"].get("effective_rtt_ms", "")) for r in rs]
+    e1a = [num(r"first row of the CPU sort ([0-9.]+) s", detail("E1a", r)) for r in rs]
+    e1e = [num(r"inspector result ([0-9]+) ms", detail("E1e", r)) for r in rs]
+    e1el = [num(r"= ([0-9]+) ms\)", detail("E1e", r)) for r in rs]
+    e1d = [num(r"feedback max ([0-9.]+) ms", detail("E1d", r)) for r in rs]
+    e1m = [num(r"median ([0-9.]+) ms", detail("E1d", r)) for r in rs]
+    remote = []
+    for r in rs:
+        text = r["measurements"].get("E1_remote_filter_result_ms", "")
+        values = [float(v) for v in re.findall(r"[0-9.]+", text)]
+        if values:
+            remote.append(statistics.median(values))
+    e4a = [num(r"\" ([0-9]+) ms after the relay", detail("E4a E4 short cut", r)) for r in rs]
+    e4c = [num(r"complete ([0-9.]+) s after the reconnect", detail("E4c-short", r)) for r in rs]
+    e4cl = [num(r"= ([0-9.]+) s\)", detail("E4c-short", r)) for r in rs]
+    e4f = [num(r"rebuilt in ([0-9.]+) s", detail("E4f", r)) for r in rs]
+    e4l = [num(r"complete ([0-9.]+) s after the reconnect", detail("E4c-long", r)) for r in rs]
+    profile, interval, window, cap, rtt = key
+    name = f"{profile} {interval} ms {window}{'' if cap is None else ' cap ' + str(cap // 1024) + ' KiB/s'}, +{rtt} ms"
+    out.append(f"| {name} | {len(rs)} | {dist(eff)} | {dist2(e1a)} | {dist(e1e)} ({dist(e1el)}) | {dist2(e1d)} | {dist2(e1m)} | {dist(remote)} | {dist(e4a)} | {dist2(e4c)} ({dist2(e4cl)}) | {dist2(e4l)} | {dist2(e4f)} |")
+
+# Traffic.
+out.append("")
+out.append("| Run | E1 window: payload / dashboard / encrypted down B/s | E3 transfers: dashboard / sections / all B/s |")
+out.append("| --- | --- | --- |")
+for r in runs:
+    t = r["measurements"].get("E1_payload_vs_transport", "")
+    p = num(r"payload down ([0-9]+) B/s", t)
+    d = num(r"dashboard transactions ([0-9]+) B/s", t)
+    e = num(r"encrypted SSH down ([0-9]+) B/s", t)
+    e3 = ""
+    for c in r["checks"]:
+        if c["id"] == "E3e":
+            e3 = "{} / {} / {}".format(num(r"own transactions ([0-9]+) B/s", c["detail"], int), num(r"sections ([0-9]+) B/s", c["detail"], int), num(r"all transactions ([0-9]+) B/s", c["detail"], int))
+    if p or e3:
+        out.append(f"| {r['label']} | {'-' if p is None else f'{p:.0f} / {d:.0f} / {e:.0f}'} | {e3 or '-'} |")
+print("\n".join(out))

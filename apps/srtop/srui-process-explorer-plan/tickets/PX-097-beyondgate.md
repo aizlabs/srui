@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-097 — Release gate: demonstrate concrete advantages beyond parity
 
 **Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** R4
-**Dependencies:** PX-096, PX-073-G02
+**Dependencies:** PX-096, PX-073-G02, PX-073-G06
 **Read:** D1 §§31–32; D2 T33–T35
 
 ### Standing execution contract

@@ -99,7 +99,7 @@ Use fake clocks and recorded counters for exact assertions. Live metrics require
 | Safe single-target slice | PX-031 | Confirmed SIGTERM and observed outcome | All process administration |
 | R2 | PX-041 | Advanced controls after PX-035-G01 resolves operation-specific feasibility | Root/admin equivalence, all optional facilities |
 | R3 | PX-088–PX-089 | Versioned Linux feature report and distributable release | Untested optional, PCP, other OS, or terminal-only scopes |
-| R-Dashboard | PX-073-G02 | Native CPU/memory/disk/network dashboard, sampled inspector, isolated host windows | Full btop parity, required GPU support, unmeasured superiority |
+| R-Dashboard | PX-073-G06 (PX-073-G02's continuation) | Native CPU/memory/disk/network dashboard, sampled inspector, isolated host windows | Full btop parity, required GPU support, unmeasured superiority |
 | R4 (independent of R3) | PX-097 | Evidence-backed history/export/multi-host advantages | Unclosed platform/admin/deployment scopes |
 | Admin / PCP / OS / TUI | Branch gates | Expanded parity for each named scope | Any other still-open scope |
 | Automation | PX-139 | Reviewed trusted-local action automation | Unrestricted agents or local-resource access |
@@ -1084,6 +1084,30 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-022-G03 — Show no event-sending control enabled in a stale session window
+
+**Phase:** C · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-022-G02
+**Read:** D1 §§17–18.3, 22.5, 22.8; PX-022-G01, PX-022-G02; dashboard.md §11.3 E4(b)
+
+##### Build
+
+Generic client prerequisite found by PX-073-G02 (dashboard.md §11.3 E4(b): "while stale ... no action is enabled"). In a window whose session is stale (PX-022-G01's `setSessionWindowStatus`, disconnected or resynchronizing), the AppKit renderer presents every control that would send an event (buttons, toggles, text inputs' commit, collection activation) as not enabled, natively and to the accessibility API, without changing the semantic replica; when the window is live again each control shows the enabled state the server last published. PX-073-G02 measured on a live srtop that the Prepare button stays shown enabled while the window is stale, although a click sends nothing (D1 §18 holds new events). Keep `SemanticModel` free of AppKit; no protocol, registry or server change.
+
+##### Out of scope
+
+No change to selection (PX-022-G02 already freezes it), to continuity, resume or the outbox, to the server, protocol or registry, and no process-specific client path.
+
+##### Verification / acceptance criteria
+
+RendererAppKit tests: in a stale window every event-sending control of the standard widget set reports not enabled (`isEnabled` and the accessibility API), and reports the server's enabled state again when the window is live, including a control the server enabled or disabled while it was stale; a click while stale sends nothing. Native: PX-073-G02's `ProcessExplorerDashboardGateTests` E4(b) passes on the cloudbox (srtop's Prepare shown not enabled while stale). Existing PX-022-G01/G02 tests still pass.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-022-G03.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-022 — Expose disconnect, catch-up, and replacement correctly
 
 **Phase:** C · **Scope size:** M · **Status:** planned · **Gate:** none
@@ -1385,6 +1409,30 @@ A worker that ignores SIGTERM shows a successful request but remains running. A 
 ##### Handoff and completion
 
 Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-031.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-031-G01 — Publish Prepare disabled while the inspector's target is a historical record
+
+**Phase:** D · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-031
+**Read:** D1 §§7.7, 18.2; PX-028–PX-031; PX-090; dashboard.md §8, §11.3 E2(d)
+
+##### Build
+
+srtop prerequisite found by PX-073-G02 (dashboard.md §11.3 E2(d): "after the worker exits the history stays viewable and no action is enabled for it"). On a live host, when the selected process exits, the inspector says "a historical record: no action applies to it" and a Prepare for it is refused by the server ("Refused: the process left; only its last-observed record remains; nothing was requested"), but the Prepare button stays published enabled. Publish Prepare (and Confirm) not enabled, with the reason in its description, whenever the inspector's target is historical, exited, replaced or unconfirmed, in the same transaction that publishes the inspector's historical line; the server-side refusal stays as it is.
+
+##### Out of scope
+
+No change to the action policy, the executor, identity binding or the refusal itself; no client change.
+
+##### Verification / acceptance criteria
+
+srtop tests on fake sources: a selected process that exits, is replaced or becomes unconfirmed leaves Prepare and Confirm published disabled in the same revision as the inspector's historical line, and enabled again only for a live, eligible target; the refusal text is unchanged. Native: PX-073-G02's `ProcessExplorerDashboardGateTests` E2(d) passes on the cloudbox.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-031-G01.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
 
 ---
 
@@ -2453,6 +2501,30 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-070-G03 — Let a Split pane's content follow the pane's width
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-070-G02
+**Read:** D1 §§7.3, 10, 22.4, 22.5; PX-070-G02; dashboard.md §4, §11.3
+
+##### Build
+
+Generic renderer prerequisite found by PX-073-G02. Since PX-073-G01 a Split pane's width does not follow its slot (`client-macos/RendererAppKit/SplitRendering.swift`): content wider than the pane is clipped at the pane's right edge and cannot be scrolled sideways or wrapped. On a real srtop `--dashboard` window of 1500 by 1024 points, PX-073-G02 measured the inspector's history line (about 1,580 points, the "recorded since" time E2(d) reads at its end), the filter status line E1 reads (ending about 140 points past the pane) and the sampling status line (which starts about 1,000 points past the pane) clipped, and more at a compact window. Make a pane's content width follow the pane (wrapping Text whose layout allows it, and letting a pane that is a Scroll scroll sideways), so no content a task needs is unreachable; keep divider positions local.
+
+##### Out of scope
+
+No protocol, registry or SDK change; no srtop change; no per-application client path; no change to vertical behavior, minimum sizes or divider persistence.
+
+##### Verification / acceptance criteria
+
+RendererAppKit tests: in a side-by-side and a stacked Split, a Text wider than its pane wraps (or its Scroll pane scrolls sideways) at several pane widths, and the divider still sends nothing. Native: PX-073-G02's clipping measurement (`clippingCheck` in ProcessExplorerDashboardGateTests) reports no clipped node in the wide and compact windows, default and expanded layouts. Existing PX-070-G02 Split tests pass.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-070-G03.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-071 — Specify a small retained metrics-visualization profile
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
@@ -2657,6 +2729,54 @@ Publish reproducible measurements/native evidence for the support envelope. Grap
 ##### Handoff and completion
 
 Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G02.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G05 — Let the generic client decline an optional profile for a numeric-fallback session
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073
+**Read:** D1 §§11.1, 15, 22.8; metrics-profile.md §8; dashboard.md §11.3
+
+##### Build
+
+Generic client prerequisite found by PX-073-G02. dashboard.md §11.3 requires a VoiceOver run of E1–E4 "on a client without the metrics profile (numeric fallback only)", and a person can only run the shipped client, which always offers `io.github.aizlabs.srui.metrics/1`. Add a user-visible way to start a session without an optional profile (for example a `--decline-profile NAME/VERSION` launch option of the client, carried by ConnectionManager to `SessionController.clientCapabilities` for CLIENT_HELLO and CLIENT_RESUME), refusing required profiles and unknown names. The automated gate declines the profile at the wire in its test transport; this makes the same configuration available to a person.
+
+##### Out of scope
+
+No protocol, registry or server change; no per-application client path; no persisted setting unless the user asks for one.
+
+##### Verification / acceptance criteria
+
+Tests: the option removes exactly the named optional profile from CLIENT_HELLO and CLIENT_RESUME, is refused for the standard-widgets profile and for a malformed name, and a srtop `--dashboard` session then renders every graph as its Standard Widget fallback table. Native: the PX-073-G06 VoiceOver checklist item for the numeric fallback can be run with the shipped client.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G05.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03
+**Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
+
+##### Build
+
+Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured).
+
+##### Out of scope
+
+No new dashboard feature, no btop parity work, no change to thresholds unless dashboard.md §11 is amended first with a reason.
+
+##### Verification / acceptance criteria
+
+Every dashboard.md §11.3 criterion passes in the automated rerun at 0/100/300/600 ms added RTT, constrained bandwidth, both profiles, both intervals and a compact window, with three runs per latency condition; two-host isolation passes; the person's checklist is filled in with PASS for every applicable item; R-Dashboard.md and the completion note state the decision on the default presentation and its evidence; cloudbox teardown is proven.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G06.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
 
 ---
 
@@ -3296,7 +3416,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-097 — Release gate: demonstrate concrete advantages beyond parity
 
 **Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** R4
-**Dependencies:** PX-096, PX-073-G02
+**Dependencies:** PX-096, PX-073-G02, PX-073-G06
 **Read:** D1 §§31–32; D2 T33–T35
 
 ##### Build

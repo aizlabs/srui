@@ -1,0 +1,213 @@
+# R-Dashboard candidate: the measured native dashboard (PX-073-G02)
+
+**Status: gate open.** This is the candidate dashboard release and its measured evidence. It is
+not released: two criteria fail (E2(d), E4(b)), the person's keyboard and VoiceOver runs have not
+been done, and the user has not decided whether the dashboard becomes srtop's default presentation.
+PX-073-G06 closes the gate after its prerequisites (PX-022-G03, PX-031-G01, PX-073-G05). Passing
+these criteria would not certify htop or btop parity. This record does not claim the dashboard is
+better than btop: each comparison below is a measured number under named, matched conditions.
+
+## The package
+
+- **Client.** The unchanged generic macOS client, installed and updated through R1's path
+  (`apps/srtop/r1/srui-r1-install.sh install|update|rollback`). Nothing in it is specific to the
+  dashboard: it draws the metrics-profile graphs (PX-073) or, without the profile, their Standard
+  Widget fallback tables.
+- **Linux side.** `apps/srtop/rdash/srtop-dashboard-launch.sh SOCKET [--refresh-interval-ms MS]`
+  starts `srtop --live-source --dashboard --process-history 900` as your own user, with the R1
+  package's `sshd_config` subsystem line. It offers no process action. Without it srtop publishes
+  the R1 shell, unchanged.
+- **What it shows.** The four core panels (CPU, memory and swap, disk, network) above the
+  searchable process table, the inspector with the selected process's sampled history (drill-down),
+  panel configuration (PX-073-G03), and, per window, the client-owned host, account and session
+  incarnation line (PX-095) and freshness and stale subtitles (PX-022-G01).
+
+## Where and how it was measured
+
+- **Named VM (A, both tools) and second host (B).** Two EC2 `c7i.xlarge` boxes, **on-demand**
+  (a spot interruption would void a 35-minute run; user decision 2026-12-18), `eu-central-1a`,
+  AMI `ami-0c19e5586843f456c` (Debian GNU/Linux 12.15), kernel `6.1.0-59-cloud-amd64`, 4 vCPU
+  Intel Xeon Platinum 8488C, 7,982,400 KiB memory, no cgroup limit on the session, the host PID and
+  network namespaces, about 132 processes at rest and 335 rows during the tasks (200 owned
+  sleepers). openssh-server `1:9.2p1-2+deb12u10`. srtop, `srui-ssh-bridge` and `srtop-demo` built
+  on the box from `65a27840` with rustc 1.99.1 `--release --locked` (`cloudbox.sh deploy`). srtop
+  ran as `srui` with `--live-source --dashboard --process-history 900 --actions dry-run
+  --refresh-interval-ms 1000` (or `2000`), restarted fresh for every run.
+- **btop.** The pinned `btop-x86_64-unknown-linux-musl.tar.gz` of v1.4.8, downloaded into box A at
+  run time and accepted only because its SHA-256 equals section 2's
+  `af589cf82cc9ea9c29ce050b9239a13bef2d1492256d476156e1054a42ce89ad`; the binary reports
+  `btop version: 1.4.8+87bb161`, `GPU_SUPPORT=false`. Run as `srui`, no setuid or setcap, `-u 1000`
+  or `-u 2000`, over `ssh -tt` on a fixed 120 x 40 pseudo-terminal. Nothing from btop is in the
+  repository.
+- **Client.** MacBook Pro `Mac14,6` (Apple M2 Max, 12 cores, 32 GiB), macOS 26.4.1 (25E253), display
+  1920 x 1080 at 60 Hz (scaled Retina), Swift 6.2.3, OpenSSH_10.2p1. The unchanged generic client
+  behind the real ConnectionManager, driven by T35 (`ProcessExplorerDashboardGateTests`), windows
+  of 1500 x 1024 points ("wide") or 760 x 560 ("compact").
+- **Transport.** Both tools over SSH (chacha20-poly1305, no compression) through the same counting
+  TCP relay on the Mac (`srtop-demo tcp-relay`) in front of box A's port 22. **RTT** (dashboard.md
+  A13): the relay adds 0, 100, 300 or 600 ms on top of the real path, whose baseline (median TCP
+  connect from the Mac) was 30.8-100.6 ms per run, typically 33-47 ms; thresholds that scale with
+  RTT use the effective RTT (baseline + added), and every one of them would also pass against the
+  added RTT alone. Constrained bandwidth: 128 KiB/s each way at 100 ms added.
+- **Workloads (section 11.2).** `background` 200 sleepers; `busy` one named CPU-bound shell for
+  100 s; `trend` 10 s busy / 10 s idle for 80 s; `disk` 512 MiB in 8 MiB fsynced chunks over 24 s
+  to `nvme0n1` (root volume), then deleted; `net` 256 MiB from box B to box A over the VPC at
+  10 MiB/s (`enp39s0`); `cut` the relay's connections for 10 s, and for 480 s (twice the
+  1,024-entry journal at the measured 4.27 commits/s); `replace` srtop restarted while attached.
+  All owned by `srui`, bounded, ended by the harness. Reference values are the harness's own reads
+  of `/proc/stat`, `/proc/diskstats` and `/proc/net/dev` every 100 ms on the box.
+- **Runs.** 20 native runs (one configuration each, [summary](../evidence/PX-073-G02/summary.md), one JSON per run in
+  [`native/`](../evidence/PX-073-G02/native/)): E1+E4 three times at each added RTT; E1-E4 with the long cut once;
+  E2+E3 twice more; E1-E4 for a client without the metrics profile at 0 and 300 ms added; at a 2 s
+  interval; in a compact window; E1+E4 at 128 KiB/s. Raw logs stay outside the repository.
+  Environment: [environment.txt](../evidence/PX-073-G02/environment.txt).
+
+## Results against dashboard.md section 11.3
+
+Every criterion is checked by the T35 run in the unchanged client; the keyboard-only and VoiceOver
+runs (the other two of the three ways section 11.3 requires) are the person's, not yet done.
+
+| Task | Criterion | Result | Measured (min / median / max over the runs) |
+| --- | --- | --- | --- |
+| E1 | (a) first row of the CPU sort within 2 intervals + 1 s | **pass** 18/18 | 1.06-2.23 s at 1 s (limit 3 s); 3.93 s at 2 s (limit 5 s) |
+| E1 | (b) at most 3 user actions | **pass** 18/18 | 2: Sort by CPU, select the first row |
+| E1 | (c) CPU panel median of 10 samples within ±2 pp of the reference | **pass** 18/18 | differences 0.00-0.19 pp (panel medians 25.5-25.7% busy of 4 CPUs) |
+| E1 | (d) local feedback ≤ 50 ms at every RTT, ≤ 20 ms above 0 ms | **pass** 18/18 | max 2.2-9.3 ms at +0, 21.6 ms at +600 (12.4 ms above +0's max); medians 0.6-1.8 ms |
+| E1 | (e) inspector result within RTT + interval + 250 ms | **pass** 18/18 | 68-209 ms at +0, 170-265 at +100, 372-436 at +300, 676-835 at +600 (limits 1,283-1,895 ms) |
+| E2 | (a) ≥ 3 transitions within one interval, host series and history | **pass** 7/7 | host series 7 of 7 (7 of 8 at 2 s); process history 6 of 6 or 6 of 7 (7 of 8 at 2 s) |
+| E2 | (b) fallback = published samples exactly, ±2 pp of the reference | **pass** 7/7 | all 60 rows exact (metrics profile); every row within ±2 pp of the reference, worst 0.50-1.44 pp (rows timed to the second) |
+| E2 | (c) a 3-interval pause is a labelled gap with its duration, no zero | **pass** 7/7 | fallback `paused 3s` (`paused 6s` at 2 s); no value inside the pause |
+| E2 | (d) history viewable after exit, recording start shown, **no action enabled** | **fail** 0/7 | history kept and "exited: read-only, no action applies to it"; the server refuses Prepare ("Refused: the process left; ... nothing was requested") but **Prepare stays published enabled** (PX-031-G01) |
+| E2 | (e) retained samples within section 7's caps | **pass** 7/7 | at most 900 per series, 60 fallback rows per series |
+| E3 | (a) mean rates within ±10% of `/proc/diskstats`, `/proc/net/dev` | **pass** 7/7 | write `nvme0n1` and the aggregate within 0.0-1.6%; receive and transmit `enp39s0` and the aggregate within 0.0-1.0% |
+| E3 | (b) unit, scope, interval and sample time stated | **pass** 7/7 | e.g. `Disk: Disk read 0 B/s, Disk write 1.7 MiB/s, last read 02:40:49 UTC, every 1 s; last 15 min` |
+| E3 | (c) `warming up` on the first sample, no zero | **pass** 7/7 (see note) | no false zero in any newly shown series; a published `warming up` item was not observed live: srtop's first published rate already spans two reads |
+| E3 | (d) no panel text names a process | **pass** 7/7 | |
+| E3 | (e) structure changes once; per-sample traffic under 8 KiB/s | **pass** 7/7 | one structural transaction per Expand and Show series; dashboard transactions 1,273-1,292 B/s during the transfers (633 at 2 s) |
+| E4 | (a) stale subtitle within 1 s of the EOF | **pass** 19/19 | 70-104 ms |
+| E4 | (b) while stale: no zero, no selection change, **no action enabled** | **fail** 0/19 | values kept, the user's Down Arrow refused, no event sent, a stale click prepared nothing; but **Prepare is shown enabled** (PX-022-G03) |
+| E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **pass** 18/18 + 1/1 | resume 1.46-2.08 s at +0, 2.30-2.59 at +100, 4.33-4.66 at +300, 7.35-7.40 at +600 (limits 3.4-10.7 s); resync after the 480 s cut 2.82 s (limit 3.57 s) |
+| E4 | (d) selection, filter and viewport kept after `RESUME_OK` | **pass** 18/18 | |
+| E4 | (e) detached samples kept, none invented | **pass** 18/18 | 10-11 samples for 10.0-10.6 s detached at 1 s (5 for 5.0 at 2 s), no gap, spacing one interval |
+| E4 | (f) new incarnation shown, history restarts, no old intent | **pass** 18/18 | rebuilt 1.1-7.1 s after the reconnect |
+
+Two-host isolation, numeric fallback (the wire profile decline), a 2 s interval, a compact window
+and 128 KiB/s all pass the same criteria and fail the same two.
+
+## Measurements (section 11.4)
+
+| Condition (metrics profile, 1 s, wide) | Effective RTT ms | Local feedback max ms | Remote filter result ms | Inspector result ms | Resume s | Replacement s |
+| --- | --- | --- | --- | --- | --- | --- |
+| +0 ms | 35 / 43 / 101 | 3.9 / 5.8 / 9.3 | 58 / 92 / 174 | 95 / 116 / 209 | 1.46 / 1.64 / 2.08 | 1.12 / 1.60 / 2.93 |
+| +100 ms | 139 / 140 / 148 | 3.9 / 4.6 / 5.8 | 184 / 193 / 238 | 170 / 209 / 265 | 2.30 / 2.34 / 2.36 | 2.02 / 2.07 / 2.19 |
+| +300 ms | 333 / 338 / 343 | 3.9 / 4.9 / 5.6 | 364 / 379 / 387 | 372 / 390 / 421 | 4.33 / 4.46 / 4.54 | 4.17 / 4.20 / 4.44 |
+| +600 ms | 632 / 636 / 645 | 4.3 / 17.5 / 21.6 | 673 / 683 / 722 | 676 / 680 / 835 | 7.35 / 7.40 / 7.40 | 7.05 / 7.08 / 7.14 |
+| +100 ms, 128 KiB/s | 131 | 4.7 | 181 | 190 | 2.42 | 2.37 |
+
+- **Payload against transport** (E1's 60 s window: 335 rows, 200 sleepers and a busy worker, default
+  layout): SRUI payload down 3,545-4,202 B/s, of which the dashboard's own transactions 681-712 B/s
+  (bound 8,192 B/s); encrypted SSH down 3,659-4,326 B/s, up about 26 B/s. At 2 s: 2,294 B/s payload,
+  343 B/s dashboard, 2,370 B/s encrypted. During E3's transfers (Disk and Network expanded, one
+  device series each): dashboard 1,273-1,292 B/s, the PX-055/PX-056 sections 2,547-2,900 B/s
+  (reported beside the bound, A12), all transactions 4,889-5,246 B/s.
+- **PX-027's RTT matrix on the VM** ([rtt.md](../evidence/PX-073-G02/rtt/rtt.md); its probe offers only the standard
+  profile, so it is a numeric-fallback client): attach 718 / 1,526 / 3,462 / 6,178 ms (median) at
+  0 / 100 / 300 / 600 ms added; catch-up 64-74 KB; steady payload 3.4-4.8 KB/s, encrypted within 2%.
+- **Collection overhead** (60 s, `background` and `busy`, a client attached): srtop 1.19-1.42% of
+  one CPU and 14.4-18.5 MiB resident; `srui-ssh-bridge` 0.00-0.02% and 1.3-5.1 MiB.
+- **Memory and queue caps.** No series passed 900 samples and no fallback table passed 60 rows per
+  series (the fallback cap was reached, as designed); srtop's resident memory stayed under 19 MiB.
+  Queue depths were not instrumented: no run saw a §26 limit refusal, a dropped connection outside
+  the planned cuts, or an event sent while stale.
+- **A resume near the journal's end (observation, not a criterion).** In an aborted earlier run a
+  280 s cut was still covered by the journal: `RESUME_OK` replayed about 1,000 transactions
+  (1.23 MB) and the window was current only 21.8 s after the reconnect, at +0 ms. Section 11.3 bounds
+  only the 10 s resume and the long cut's resynchronization, both of which pass.
+
+## btop v1.4.8, observed under the same conditions
+
+Observed, never pass/fail ([btop/](../evidence/PX-073-G02/btop/)). Same box, same account, same workload as E1's
+window (200 sleepers and one busy worker), same relay at 0 ms added, three runs each:
+
+| | btop `-u 1000` | srtop session, 1 s (E1 window) | btop `-u 2000` | srtop session, 2 s |
+| --- | --- | --- | --- | --- |
+| Encrypted SSH down B/s | 17,225 / 17,311 / 17,352 | 3,659-4,326 | 8,589 / 8,715 / 8,767 | 2,370 |
+| Encrypted SSH up B/s | 12 | about 26 | 6 | about 26 |
+| CPU, % of one CPU | 0.41-0.43 (btop) | 1.19-1.42 (srtop) + 0.00-0.02 (bridge) | 0.20-0.22 | 0.70 (srtop) |
+| Resident memory | 2.84-2.85 MiB | 14.4-18.5 MiB + 1.3-5.1 MiB | 2.84 MiB | 14.0 MiB |
+
+btop's stream is its 120 x 40 terminal (`ssh -tt`); srtop's is the semantic payload of a 1500 x 1024
+point window, whose size does not change it. btop's displayed figures were not read, so no btop
+field is compared with srtop's, and btop's tasks were not timed. Field definitions differ (for
+example btop's memory "used" against srtop's `MemTotal - MemAvailable`); none is compared.
+
+## Two-host isolation
+
+`twoHostsKeepSelectionHistoryAndIntentApart` ([isolation.json](../evidence/PX-073-G02/isolation.json)), two windows of
+two cloudboxes at once: a worker started on B is listed in B's window and never in A's; B's
+selection, its recorded history and a prepared (dry-run) intent never appear in A's inspector,
+history line, drill-down or action status; the identity lines differ
+(`srui@<A>:22 · session ...` and `srui@<B>:22 · session ...`) and so do the windows' tab groups; a
+cut of A's transport leaves B connected and advancing. 4 of 4 pass.
+
+## Split-pane clipping
+
+Measured in every run (`clippingCheck`): a node whose content runs past its pane's right edge cannot be
+scrolled sideways (the generic `SplitRendering.swift` limitation). In the wide window the sampling
+status line starts 1,015 points past the 1,444-point pane; once a process is selected and the device
+panels are expanded, the inspector's history line (about 1,580 points, its "recorded since" time
+at the end) and the filter status line (ending about 140 points past the pane) are cut too. In the
+compact window (704-point pane) the inspector's process line, history line, filter and action
+status, the memory and network graphs, the drill-down and the process table are all wider than the
+pane. T35 and VoiceOver read the semantic text, so the automated criteria are unaffected, but a
+sighted person would not see E1's filter result or E2(d)'s recording start in full: generic
+renderer prerequisite **PX-070-G03**, not a dashboard workaround.
+
+## Optional panels
+
+GPU is out of scope for this gate (CPU-only boxes, no GPU; user decision 2026-12-18): no GPU panel
+exists (PX-060, PX-061) and none was tested. Per-CPU, CPU frequency and temperature panels do not
+exist yet (PX-052, PX-053); the CPU panel is the aggregate of the box's 4 logical CPUs. Their
+absence does not suppress or delay the four core panels, which were all present in every run.
+
+## Default presentation: evidence and recommendation
+
+The decision is the user's (PX-073-G06 records it). Evidence:
+
+- **Workflows.** E1, E3 and most of E2 and E4 pass at every RTT, both profiles, both intervals, a
+  compact window and 128 KiB/s; the two failures are about the Prepare button's enabled state and
+  occur with or without the dashboard whenever actions are offered (R1 offers none).
+- **Cost on the same box** ([default-compare/](../evidence/PX-073-G02/default-compare/), numeric-fallback probe, 1 s,
+  busy, 0 ms added, three runs): catch-up snapshot 45,820 B without the dashboard against 66,974 B
+  with it (+46%); steady payload 4,106 against 4,258 B/s (+4%); idle srtop 0.48% against 0.58% of a
+  CPU and 10.2 against 13.8 MiB. A client with the metrics profile receives about 700 B/s of
+  dashboard transactions in the default layout (9% of the bound). The row ceiling drops from 25,000
+  to 22,659 of the widest rows (PX-073-G01).
+- **Not yet known.** The person's keyboard and VoiceOver run; how the compact window reads to a
+  sighted user while panes clip (PX-070-G03).
+
+**Recommendation: do not make it the default yet.** Keep `--dashboard` opt-in (the dashboard
+launcher) until PX-073-G06 passes: the two failed criteria fixed, the person's run done, the
+clipping fixed. Then, given that the measured cost is small (+4% steady traffic, +3.6 MiB, +21 KB per
+catch-up) and every workflow passes, make the dashboard the default with an explicit way back to
+the R1 shell for very large hosts (the lower row ceiling) and for anyone who wants the plainer
+window. The tradeoff the other way: making it the default now would ship a window whose controls
+mislead in two named cases and whose compact layout hides task content.
+
+## Open items
+
+- PX-022-G03: stale windows show event-sending controls enabled (E4(b)).
+- PX-031-G01: Prepare published enabled for a historical target (E2(d)).
+- PX-070-G03: split-pane content clipped (E1 filter result, E2(d) recording start, compact window).
+- PX-073-G05: no client option to decline the metrics profile, so the person cannot run VoiceOver on
+  the numeric fallback.
+- PX-073-G06: the person's checklist ([apps/srtop/rdash/CHECKLIST.md](../../../../rdash/CHECKLIST.md)),
+  the rerun after the prerequisites, and the default-presentation decision.
+- Not measured: btop's task completion and field values (observed only); a 0 ms effective RTT (the
+  Mac's path to the VM is about 31-35 ms at best; PX-025 and PX-027 cover lower RTT on local
+  fixtures).
+
+## Reproduce
+
+[apps/srtop/rdash/README.md](../../../../rdash/README.md): `gate.sh up`, `deploy`, `build`, `env`,
+`matrix`, `btop`, `rtt`, `isolation`, `audit`, then `gate.sh down`, always.

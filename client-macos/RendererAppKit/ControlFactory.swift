@@ -339,11 +339,17 @@ public final class ControlFactory {
             documentStack.spacing = 8
             documentStack.translatesAutoresizingMaskIntoConstraints = false
             scrollView.documentView = documentStack
+            // Holds the document to the scroll view's width; a Split pane replaces these two
+            // (`SplitPaneView.letScrollContentScrollSideways`, PX-070-G03).
+            let trailing = documentStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor)
+            let width = documentStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor)
+            trailing.identifier = Self.scrollDocumentWidthIdentifier
+            width.identifier = Self.scrollDocumentWidthIdentifier
             NSLayoutConstraint.activate([
                 documentStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-                documentStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+                trailing,
                 documentStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-                documentStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+                width,
             ])
             result = (scrollView, nil, nil, nil)
 
@@ -1147,6 +1153,9 @@ public final class ControlFactory {
         handle.propertyConstraints[property] = constraints
     }
 
+    /// Identifies a `Scroll` document's width constraints (PX-070-G03).
+    static let scrollDocumentWidthIdentifier = "srui.scroll.document-width"
+
     private static let flexibleHuggingPriority = NSLayoutConstraint.Priority(
         rawValue: NSLayoutConstraint.Priority.defaultLow.rawValue - 1
     )
@@ -1186,6 +1195,10 @@ public final class ControlFactory {
             stack.setHuggingPriority(Self.flexibleHuggingPriority, for: .vertical)
         }
         let pane = split.addPane(content: child.view, nodeID: child.nodeID)
+        // A Scroll pane scrolls sideways rather than outgrowing its pane (PX-070-G03).
+        if child.nodeType == .scroll {
+            pane.letScrollContentScrollSideways()
+        }
         pane.preferredSize = child.layoutMetadata.preferredSize
         pane.minimumSize = child.layoutMetadata.minimumSize
         pane.growWeight = numericValue(node.getProperty(.grow))

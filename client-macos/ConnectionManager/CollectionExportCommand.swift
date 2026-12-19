@@ -173,22 +173,39 @@ public final class CollectionExportOptionsForm: NSObject {
         view.orientation = .vertical
         view.alignment = .leading
         view.spacing = 8
-        for collection in collections {
-            let name = collection.label.map { "\($0) (\(collection.nodeTypeName))" }
-                ?? "\(collection.nodeTypeName.capitalized) \(collection.nodeID.value)"
-            collectionPopUp.addItem(withTitle: name)
-            collectionPopUp.lastItem?.tag = Int(truncatingIfNeeded: collection.nodeID.value)
+        // Items are added to the menu directly: `NSPopUpButton.addItem(withTitle:)` drops an
+        // earlier item with the same title, so two collections sharing a label would collapse into
+        // one entry and a choice would land on another collection (Codex review, PR #149). Each
+        // item carries its collection's identity (node and model), never its position, and
+        // repeated labels get an ordinal so the user can tell them apart.
+        let baseTitles = collections.map(Self.baseTitle)
+        var seen: [String: Int] = [:]
+        for (collection, base) in zip(collections, baseTitles) {
+            let total = baseTitles.filter { $0 == base }.count
+            seen[base, default: 0] += 1
+            let title = total > 1 ? "\(base) — \(seen[base]!) of \(total)" : base
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = CollectionExportChoice(nodeID: collection.nodeID, modelID: collection.modelID)
+            collectionPopUp.menu?.addItem(item)
         }
         if let preferred, let index = collections.firstIndex(where: { $0.nodeID == preferred }) {
             collectionPopUp.selectItem(at: index)
         }
         collectionPopUp.target = self
         collectionPopUp.action = #selector(collectionChanged(_:))
-        scopePopUp.addItems(withTitles: [
-            "Rows already loaded",
-            "All rows (requested from the server, up to \(limits.maxRows))",
-        ])
-        formatPopUp.addItems(withTitles: ["CSV", "JSON"])
+        for (title, scope) in [
+            ("Rows already loaded", CollectionExportScope.loadedRows),
+            ("All rows (requested from the server, up to \(limits.maxRows))", .allRows),
+        ] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = scope.rawValue
+            scopePopUp.menu?.addItem(item)
+        }
+        for (title, format) in [("CSV", CollectionExportFormat.csv), ("JSON", .json)] {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = format.rawValue
+            formatPopUp.menu?.addItem(item)
+        }
         let columnsScroll = NSScrollView()
         columnsStack.orientation = .vertical
         columnsStack.alignment = .leading
@@ -212,10 +229,18 @@ public final class CollectionExportOptionsForm: NSObject {
         return stack
     }
 
-    /// The collection the pop-up names.
+    /// A collection's name in the chooser, before any ordinal for a repeated label.
+    static func baseTitle(_ collection: ExportableCollection) -> String {
+        collection.label.map { "\($0) (\(collection.nodeTypeName))" }
+            ?? "\(collection.nodeTypeName.capitalized) \(collection.nodeID.value)"
+    }
+
+    /// The collection the selected item names, by its identity (node and model).
     public var chosenCollection: ExportableCollection? {
-        let index = collectionPopUp.indexOfSelectedItem
-        return collections.indices.contains(index) ? collections[index] : nil
+        guard let choice = collectionPopUp.selectedItem?.representedObject as? CollectionExportChoice else {
+            return nil
+        }
+        return collections.first { $0.nodeID == choice.nodeID && $0.modelID == choice.modelID }
     }
 
     @objc private func collectionChanged(_ sender: Any?) {
@@ -260,20 +285,35 @@ public final class CollectionExportOptionsForm: NSObject {
         guard let collection = chosenCollection else { return nil }
         var sensitive: Set<Int> = []
         var undeclared: Set<Int> = []
-        for (column, checkbox) in zip(collection.columns, columnCheckboxes) where checkbox.state == .on {
+        // Each checkbox names its column by index (its tag), not by its position in the stack.
+        for checkbox in columnCheckboxes where checkbox.state == .on {
+            guard let column = collection.columns.first(where: { $0.index == checkbox.tag }) else { continue }
             switch column.sensitivity {
             case .sensitive: sensitive.insert(column.index)
             case .undeclared: undeclared.insert(column.index)
             case .public: break
             }
         }
+        let scope = (scopePopUp.selectedItem?.representedObject as? String).flatMap(CollectionExportScope.init(rawValue:))
+        let format = (formatPopUp.selectedItem?.representedObject as? String).flatMap(CollectionExportFormat.init(rawValue:))
         return CollectionExportSelection(
             collection: collection,
-            scope: scopePopUp.indexOfSelectedItem == 1 ? .allRows : .loadedRows,
-            format: formatPopUp.indexOfSelectedItem == 1 ? .json : .csv,
+            scope: scope ?? .loadedRows,
+            format: format ?? .csv,
             includeSensitive: sensitive,
             includeUndeclared: undeclared
         )
+    }
+}
+
+/// One collection chooser item's identity: the node and the model it binds.
+final class CollectionExportChoice: NSObject {
+    let nodeID: NodeId
+    let modelID: ModelId
+
+    init(nodeID: NodeId, modelID: ModelId) {
+        self.nodeID = nodeID
+        self.modelID = modelID
     }
 }
 

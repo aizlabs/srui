@@ -839,6 +839,76 @@ struct CollectionExportSessionTests {
         #expect(!manager.isExporting)
     }
 
+    /// Codex review (PR #149): two collections with the same label and type, and a third. The
+    /// chooser lists all three under distinct titles, and choosing each one exports exactly that
+    /// collection.
+    @Test("Collections sharing a label stay distinct in the chooser and each exports itself")
+    @MainActor
+    func duplicateLabelsExportTheChosenCollection() async throws {
+        let (client, server) = await PipeTransport.createPair()
+        let applier = TransactionApplier()
+        let controller = SessionController(transport: client, applier: applier)
+        try await controller.start()
+        var welcome = SRUIServerWelcome()
+        welcome.coreVersion = SRUICoreVersion
+        welcome.sessionID = "duplicate-labels"
+        welcome.requiredProfiles = ["org.srui.standard-widgets/1"]
+        var welcomeMessage = SRUIMessage()
+        welcomeMessage.serverWelcome = welcome
+        try await server.send(data: try SRUIFraming.encodeFramed(welcomeMessage))
+        // (node, model, label, cell text)
+        let tables: [(UInt64, UInt64, String, String)] = [
+            (12, 99, "Processes", "first"), (13, 100, "Processes", "second"), (14, 101, "Alerts", "third"),
+        ]
+        var operations: [StoreOperation] = [.createNode(id: NodeId(1), nodeType: .surface)]
+        for (node, model, label, text) in tables {
+            operations += [
+                .createModel(id: ModelId(model), modelType: .table, itemCount: 2),
+                .createNode(id: NodeId(node), nodeType: .table, parentID: NodeId(1), properties: [
+                    Property(property: .label, value: .string(label)),
+                    Property(property: .modelRef, value: .unsignedInt(model)),
+                    Property(property: .columns, value: .list([.string("Name")])),
+                    Property(property: .columnSensitivities,
+                             value: .list([.enumToken(StandardColumnSensitivity.public.enumToken)])),
+                ]),
+                .modelResetRange(id: ModelId(model), startIndex: 0, items: (0..<2).map {
+                    ModelItem(itemID: ItemId($0 + 1), value: .list([.string(text)]))
+                }, totalCount: nil),
+            ]
+        }
+        var mount = SRUIMessage()
+        mount.transaction = Transaction(baseRevision: .initial, newRevision: Revision(1), operations: operations).toWire()
+        try await server.send(data: try SRUIFraming.encodeFramed(mount))
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "three tables mounted") {
+            applier.lastAppliedRevision == Revision(1) && controller.isEventDispatchEnabled
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (position, (node, model, _, text)) in tables.enumerated() {
+            var titles: [String] = []
+            let destination = folder.appendingPathComponent("choice-\(position).json")
+            let interaction = ScriptedExportInteraction(destination: destination) { collections in
+                let form = CollectionExportOptionsForm(collections: collections, preferred: nil)
+                titles = form.collectionPopUp.itemTitles
+                form.chooseCollection(at: position)
+                form.formatPopUp.selectItem(at: 1)
+                return form.selection
+            }
+            let outcome = await CollectionExportCommand.run(
+                controller: controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+            )
+            #expect({ if case .exported = outcome { return true }; return false }(), "\(outcome)")
+            #expect(titles == [
+                "Processes (table) — 1 of 2", "Processes (table) — 2 of 2", "Alerts (table)",
+            ], "\(titles)")
+            let document = try CollectionExportEncoding.decodeJSON(Data(contentsOf: destination))
+            #expect(document.source.nodeID == node && document.source.modelID == model, "choice \(position)")
+            #expect(document.rows.map(\.cells) == [[.text(text)], [.text(text)]], "choice \(position)")
+        }
+        await controller.stop()
+        await server.close()
+    }
+
     @Test("The options form starts with every sensitive and undeclared column unticked")
     @MainActor
     func optionsFormDefaults() throws {

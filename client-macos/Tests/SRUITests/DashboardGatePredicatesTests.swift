@@ -105,6 +105,48 @@ struct DashboardGatePredicatesTests {
         #expect(tracker.detail.contains("NONE captured"))
     }
 
+    // MARK: The accumulator and matching by second
+
+    @Test("two fallback rows of one second with different ids are both kept, in id order")
+    func rowsSharingASecondAreKept() {
+        let accumulator = GateAccumulator()
+        let a = GatePoint(at: 1000.5, value: 1, gap: nil, text: "1.0%", row: 41)
+        let b = GatePoint(at: 1000.5, value: 2, gap: nil, text: "2.0%", row: 43)
+        let c = GatePoint(at: 999.5, value: 3, gap: nil, text: "3.0%", row: 39)
+        accumulator.add(["CPU busy": [b, a]])
+        accumulator.add(["CPU busy": [c, a, b]])
+        #expect(accumulator.points("CPU busy").map(\.row) == [39, 41, 43])
+    }
+
+    @Test("a re-read of the same row is one point, its latest reading kept")
+    func reReadRowIsNotDuplicated() {
+        let accumulator = GateAccumulator()
+        accumulator.add(["CPU busy": [GatePoint(at: 1000.5, value: nil, gap: "paused", text: "paused", row: 41)]])
+        accumulator.add(["CPU busy": [GatePoint(at: 1000.5, value: nil, gap: "paused 3s", text: "paused 3s", row: 41)]])
+        #expect(accumulator.points("CPU busy").map(\.text) == ["paused 3s"])
+    }
+
+    @Test("native samples (no row id) are one point per exact time")
+    func nativeSamplesDedupeByTime() {
+        let accumulator = GateAccumulator()
+        accumulator.add(["CPU busy": Self.samples([1000.123, 1001.124])])
+        accumulator.add(["CPU busy": Self.samples([1001.124, 1002.125])])
+        #expect(accumulator.points("CPU busy").map(\.at) == [1000.123, 1001.124, 1002.125])
+    }
+
+    @Test("E2(b): two rows of one second cannot both match one published sample")
+    func matchByClockClaimsEachSampleOnce() {
+        let rows: [(clock: String, text: String)] = [("10:00:00", "5.0%"), ("10:00:00", "5.0%"), ("10:00:01", "6.0%")]
+        let one = DashboardGatePredicates.matchByClock(rows) { ["10:00:00": ["5.0%"], "10:00:01": ["6.0%"]][$0] ?? [] }
+        #expect(one.compared == 3 && one.unmatched == 0 && one.mismatched == [1])
+        let two = DashboardGatePredicates.matchByClock(rows) { ["10:00:00": ["5.0%", "5.0%"], "10:00:01": ["6.0%"]][$0] ?? [] }
+        #expect(two.mismatched.isEmpty)
+        let gapAndValue = DashboardGatePredicates.matchByClock([("10:00:00", "paused 3s")]) { _ in ["5.0%", "paused 3s"] }
+        #expect(gapAndValue.mismatched.isEmpty && gapAndValue.compared == 1)
+        let none = DashboardGatePredicates.matchByClock(rows) { $0 == "10:00:01" ? ["6.0%"] : [] }
+        #expect(none.unmatched == 2 && none.compared == 1 && none.mismatched.isEmpty)
+    }
+
     // MARK: The other predicates
 
     @Test("E1(d): no feedback measured is not within the budget")

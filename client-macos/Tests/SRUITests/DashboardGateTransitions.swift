@@ -25,8 +25,11 @@
 // median), plus the CPU accounting's own quantization at each window edge (one 10 ms clock tick
 // per edge: 2 x 100 x 0.01 / interval percentage points), plus half the 0.1 display step. A sample
 // time known only to `uncertainty` seconds (a fallback row's whole second) widens f to the range
-// that time allows. The levels are the medians of the fully-old and fully-new samples. The lag to
-// the first sample that left the old level by more than the tolerance is reported, as information.
+// that time allows, narrowed by consecutive samples being at least 0.75 intervals apart (two rows
+// can share a second: the first lies early in it, the second late), takes the interval as its
+// window's width, and widens the gap threshold by twice the uncertainty. The levels are the
+// medians of the fully-old and fully-new samples. The lag to the first sample that left the old
+// level by more than the tolerance is reported, as information.
 // A transition whose levels differ by no more than twice the tolerance, or in the wrong direction,
 // is not shown.
 //
@@ -51,11 +54,31 @@ enum DashboardGateTransitions {
         let samples = points.compactMap { point in point.value.map { (at: point.at, value: $0) } }
         guard samples.count > 4 else { return Outcome(seen: 0, tried: 0, tolerance: .nan, detail: "no samples") }
         let times = logged.map(\.at)
+        // A gap: neighbours further apart than one and a half intervals plus what their times'
+        // uncertainty allows (whole seconds read 0, 1 or 2 s apart for one interval at 1 s).
+        let gapAfter = 1.5 * interval + 2 * uncertainty
+        // Each sample's true time lies within its time's uncertainty (a fallback row: its whole
+        // second). Consecutive samples are truly at least three quarters of an interval apart (one
+        // tick each, srtop's ticker never firing early, the scans' times differing by far less), so
+        // a row that shares its second with the one before lies late in it and that one early
+        // (PR #151 review: keeping both rows of a shared second must not let either read as the
+        // other's time). The bounds only narrow; with exact times they are the times themselves.
+        var low = samples.map { $0.at - uncertainty }, high = samples.map { $0.at + uncertainty }
+        if uncertainty > 0 {
+            let step = 0.75 * interval
+            for index in samples.indices.dropFirst() where samples[index].at - samples[index - 1].at <= gapAfter {
+                low[index] = max(low[index], low[index - 1] + step)
+            }
+            for index in samples.indices.dropLast().reversed() where samples[index + 1].at - samples[index].at <= gapAfter {
+                high[index] = min(high[index], high[index + 1] - step)
+            }
+        }
+        func middle(_ index: Int) -> Double { (low[index] + high[index]) / 2 }
         // The phase a sample's whole window lies in, or nil when its window holds a transition.
         func phase(_ index: Int) -> Int? {
             guard index > 0 else { return nil }
             let start = samples[index - 1].at, end = samples[index].at
-            if end - start > 1.5 * interval { return nil }
+            if end - start > gapAfter { return nil }
             let inside = times.filter { $0 > start - uncertainty && $0 <= end + uncertainty }
             guard inside.isEmpty else { return nil }
             return times.filter { $0 <= start }.count
@@ -77,7 +100,7 @@ enum DashboardGateTransitions {
             let oldPhase = position, newPhase = position + 1
             guard let old = medians[oldPhase], let new = medians[newPhase],
                   (byPhase[oldPhase]?.count ?? 0) >= 2, (byPhase[newPhase]?.count ?? 0) >= 2,
-                  let k = samples.firstIndex(where: { $0.at >= at }), k >= 2, k + 1 < samples.count else { continue }
+                  let k = samples.indices.first(where: { middle($0) >= at }), k >= 2, k + 1 < samples.count else { continue }
             let swing = new - old
             tried += 1
             // The change itself must be visible: in the logged direction and more than twice the
@@ -88,9 +111,12 @@ enum DashboardGateTransitions {
                 continue
             }
             func expected(_ index: Int) -> ClosedRange<Double> {
-                let width = samples[index].at - samples[index - 1].at
-                let lo = min(max((samples[index].at - at - uncertainty) / width, 0), 1)
-                let hi = min(max((samples[index].at - at + uncertainty) / width, 0), 1)
+                // A sample's window: its exact width, or with uncertain times (two whole-second
+                // rows can share a second; PR #151 review) the interval, never zero.
+                let measured = samples[index].at - samples[index - 1].at
+                let width = uncertainty > 0 || measured <= 0 ? interval : measured
+                let lo = min(max((low[index] - at) / width, 0), 1)
+                let hi = min(max((high[index] - at) / width, 0), 1)
                 let a = old + lo * swing, b = old + hi * swing
                 return min(a, b)...max(a, b)
             }
@@ -99,8 +125,10 @@ enum DashboardGateTransitions {
                 let value = samples[index].value
                 return value >= range.lowerBound - tolerance && value <= range.upperBound + tolerance
             }
-            let gaps = samples[k].at - samples[k - 1].at > 1.5 * interval || samples[k + 1].at - samples[k].at > 1.5 * interval
-            let ok = !gaps && within(k - 1) && within(k) && within(k + 1)
+            // Bounds that cross (three rows in two seconds) are no sampler's: not shown.
+            let consistent = (k - 1...k + 1).allSatisfy { low[$0] <= high[$0] }
+            let gaps = samples[k].at - samples[k - 1].at > gapAfter || samples[k + 1].at - samples[k].at > gapAfter
+            let ok = consistent && !gaps && within(k - 1) && within(k) && within(k + 1)
             if let first = samples.first(where: { $0.at >= at - uncertainty && abs($0.value - old) > tolerance }) {
                 lags.append(String(format: "%.2f", first.at - at))
             }

@@ -110,6 +110,53 @@ struct DashboardGateTransitionTests {
         #expect(DashboardGateTransitions.judge(Array(points.prefix(3)), logged: logged, interval: 1, uncertainty: 0).seen == 0)
     }
 
+    /// The numeric fallback with sampling jitter: sample k stamped at 1000 + `phase` + k s plus up to
+    /// `jitter` s, its value the busy share of its own true window, shown to the second (two rows can
+    /// share one, the next then 2 s on) and read as the second + 0.5 s, in the accumulator's order.
+    static func jittered(offset: Double, phase: Double, jitter: Double, seed: UInt64, delay: Double = 0) -> (points: [(at: Double, value: Double?)], logged: [(word: String, at: Double)], ties: Int) {
+        let logged = Self.series(offset: offset).logged
+        var random = Random(state: seed)
+        func busy(_ a: Double, _ b: Double) -> Double {
+            var total = 0.0
+            for (index, entry) in logged.enumerated() where entry.word == "busy" {
+                let end = index + 1 < logged.count ? logged[index + 1].at : .infinity
+                total += max(0, min(b, end) - max(a, entry.at))
+            }
+            return total / (b - a)
+        }
+        var stamped: [Double] = []
+        for k in 0..<100 { stamped.append(1000 + phase + Double(k) + jitter * random.next()) }
+        var rows: [GatePoint] = []
+        for k in 1..<stamped.count {
+            let value = ((2 + 25 * busy(stamped[k - 1] - delay, stamped[k] - delay)) * 10).rounded() / 10
+            rows.append(GatePoint(at: stamped[k].rounded(.down) + 0.5, value: value, gap: nil, text: "", row: UInt64(k)))
+        }
+        let accumulator = GateAccumulator()
+        accumulator.add(["CPU busy": rows.shuffled()])
+        let ordered = accumulator.points("CPU busy")
+        let ties = zip(ordered.dropFirst(), ordered).filter { $0.at == $1.at }.count
+        return (ordered.map { (at: $0.at, value: $0.value) }, logged, ties)
+    }
+
+    @Test("whole-second times with jitter across the truncation: rows sharing a second are all judged", arguments: offsets)
+    func fallbackRowsSharingASecond(_ offset: Double) {
+        for (phase, jitter) in [(0.97, 0.06), (0.95, 0.10)] {
+          for seed: UInt64 in 1...10 {
+            let (points, logged, ties) = Self.jittered(offset: offset, phase: phase, jitter: jitter, seed: seed)
+            #expect(points.count == 99, "no row lost to a shared second")
+            #expect(ties > 0, "the case occurs")
+            let outcome = DashboardGateTransitions.judge(points, logged: logged, interval: 1, uncertainty: 0.5)
+            #expect(outcome.seen >= 3 && outcome.tolerance.isFinite, "offset \(offset) phase \(phase) seed \(seed): \(outcome.seen) of \(outcome.tried); \(outcome.detail)")
+            // A shared second is no free pass: neither row of it may read as the other's time.
+            for delay in [1.0, 1.5, 2.0] {
+                let late = Self.jittered(offset: offset, phase: phase, jitter: jitter, seed: seed, delay: delay)
+                let lateOutcome = DashboardGateTransitions.judge(late.points, logged: late.logged, interval: 1, uncertainty: 0.5)
+                #expect(lateOutcome.seen < 3, "late by \(delay) s, offset \(offset) phase \(phase) seed \(seed): \(lateOutcome.seen) of \(lateOutcome.tried)")
+            }
+          }
+        }
+    }
+
     @Test("whole-second times (the numeric fallback) are judged within the time they allow", arguments: offsets)
     func fallbackTimesAreJudgedWithTheirUncertainty(_ offset: Double) {
         let (exact, logged) = Self.series(offset: offset, sigma: 0.3)

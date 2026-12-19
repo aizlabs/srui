@@ -792,7 +792,8 @@ enum GateSeries {
                 at: at, value: number(valueText), gap: number(valueText) == nil ? valueText : nil, text: valueText,
                 row: row.itemID.value))
         }
-        return out.mapValues { $0.sorted { $0.at < $1.at } }
+        // Two rows can share a second (sampling jitter across the truncation): their ids order them.
+        return out.mapValues(GateAccumulator.ordered)
     }
 
     static func isClock(_ text: String) -> Bool {
@@ -821,22 +822,6 @@ enum GateSeries {
     /// otherwise the fallback table's.
     static func read(_ session: GateSession, _ graph: UInt64) -> [String: [GatePoint]] {
         session.config.profile == .metrics ? native(session, graph) : fallbackRows(session, graph, day: utcDay())
-    }
-}
-
-/// Points kept across polls (a fallback table holds only the last 60 rows of each series).
-@MainActor
-final class GateAccumulator {
-    private(set) var series: [String: [Double: GatePoint]] = [:]
-
-    func add(_ read: [String: [GatePoint]]) {
-        for (label, points) in read {
-            for point in points { series[label, default: [:]][point.at] = point }
-        }
-    }
-
-    func points(_ label: String) -> [GatePoint] {
-        (series[label] ?? [:]).values.sorted { $0.at < $1.at }
     }
 }
 
@@ -1300,36 +1285,30 @@ struct ProcessExplorerDashboardGateTests {
         var mismatches: [String] = []
         if config.profile == .metrics, let snapshot = session.graph(GateSeries.cpuGraph),
            let series = snapshot.series.first(where: { $0.label == "CPU busy" }) {
-            for row in fallback {
-                let clock = MetricsFormat.clock(unixMilliseconds: UInt64((row.at - 0.5) * 1000))
-                let published = series.samples.filter {
-                    MetricsFormat.sampleClock(epochUnixMs: snapshot.epochUnixMs, offset: Int64($0.offset)) == clock
-                }
-                // A fallback row with no published sample of its second is a mismatch, never skipped
-                // (PR #151 review): the native series holds every sample its last 60 rows show.
-                guard !published.isEmpty else {
-                    unmatched += 1
-                    if mismatches.count < 4 { mismatches.append("\(clock) fallback \"\(row.text)\" published nothing") }
-                    continue
-                }
-                compared += 1
-                // Two items can share a second (the last value before a pause and the pause's gap):
-                // the row is one of them.
-                let texts = published.map { sample -> String in
-                    switch sample {
-                    case .value(_, let value): return MetricsFormat.value(value, unit: series.unit)
-                    case .gap(let offset, let reason):
-                        let index = series.samples.firstIndex(of: sample) ?? 0
-                        let next = index + 1 < series.samples.count ? series.samples[index + 1].offset : nil
-                        return MetricsFormat.gap(reason, durationMilliseconds: next.map { $0 - offset })
-                    }
-                }
-                let text = texts.joined(separator: " | ")
-                if !texts.contains(row.text) {
-                    exact = false
-                    if mismatches.count < 4 { mismatches.append("\(clock) fallback \"\(row.text)\" published \"\(text)\"") }
+            // The published samples' texts by second. Two items can share a second (the last value
+            // before a pause and the pause's gap, or two samples when sampling jitter crosses the
+            // truncation): each fallback row claims a distinct one (PR #151 review).
+            var bySecond: [String: [String]] = [:]
+            for (index, sample) in series.samples.enumerated() {
+                guard let second = MetricsFormat.sampleClock(epochUnixMs: snapshot.epochUnixMs, offset: Int64(sample.offset)) else { continue }
+                switch sample {
+                case .value(_, let value): bySecond[second, default: []].append(MetricsFormat.value(value, unit: series.unit))
+                case .gap(let offset, let reason):
+                    let next = index + 1 < series.samples.count ? series.samples[index + 1].offset : nil
+                    bySecond[second, default: []].append(MetricsFormat.gap(reason, durationMilliseconds: next.map { $0 - offset }))
                 }
             }
+            let rows = fallback.map { (clock: MetricsFormat.clock(unixMilliseconds: UInt64(($0.at - 0.5) * 1000)), text: $0.text) }
+            // A fallback row with no published sample of its second is a mismatch, never skipped
+            // (PR #151 review): the native series holds every sample its last 60 rows show.
+            let matched = DashboardGatePredicates.matchByClock(rows) { bySecond[$0] ?? [] }
+            compared = matched.compared
+            unmatched = matched.unmatched
+            exact = matched.mismatched.isEmpty
+            for index in matched.mismatched.prefix(4) {
+                mismatches.append("\(rows[index].clock) fallback \"\(rows[index].text)\" published \"\((bySecond[rows[index].clock] ?? []).joined(separator: " | "))\"")
+            }
+            if unmatched > 0 { mismatches.append("\(unmatched) fallback rows whose second published nothing") }
         }
         // Second-resolution fallback times: the reference interval is searched within that second.
         let tolerance = 2.0

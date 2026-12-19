@@ -10,6 +10,38 @@
 
 import Foundation
 
+/// Points kept across polls (a fallback table holds only the last 60 rows of each series). A
+/// fallback row is one sample whatever its time: two rows can share a whole second when sampling
+/// jitter crosses the truncation, so a point with a row id is kept by that id (PR #151 review: keyed
+/// by time, one of the two was overwritten). A native sample has its exact millisecond time, which
+/// is its identity. Points are ordered by time, then by row id (the order the server issued them).
+final class GateAccumulator {
+    enum Key: Hashable {
+        case row(UInt64)
+        case time(Double)
+    }
+
+    private(set) var series: [String: [Key: GatePoint]] = [:]
+
+    static func key(_ point: GatePoint) -> Key {
+        point.row.map(Key.row) ?? .time(point.at)
+    }
+
+    static func ordered(_ points: [GatePoint]) -> [GatePoint] {
+        points.sorted { ($0.at, $0.row ?? 0) < ($1.at, $1.row ?? 0) }
+    }
+
+    func add(_ read: [String: [GatePoint]]) {
+        for (label, points) in read {
+            for point in points { series[label, default: [:]][Self.key(point)] = point }
+        }
+    }
+
+    func points(_ label: String) -> [GatePoint] {
+        Self.ordered(Array((series[label] ?? [:]).values))
+    }
+}
+
 /// E4(c) "every panel showing a sample newer than the reconnect": the four host panels a compact
 /// presentation leaves without series (dashboard.md section 4: "A compact panel's graph exists with
 /// no series"), so the panels to wait for are the ones that showed series before the cut, each with
@@ -103,6 +135,31 @@ enum DashboardGatePredicates {
     /// E1(d): every local feedback time within the budget, and at least one measured.
     static func localFeedback(_ milliseconds: [Double], budget: Double) -> Bool {
         !milliseconds.isEmpty && milliseconds.allSatisfy { $0 <= budget }
+    }
+
+    /// E2(b), metrics profile: each fallback row claims a distinct published sample of its second
+    /// with the same text (two rows of one second cannot both match one sample); `published` gives a
+    /// second's sample texts. Returns the rows compared, those whose second published nothing, and
+    /// the indices of those that found no unclaimed sample with their text.
+    static func matchByClock(_ rows: [(clock: String, text: String)], published: (String) -> [String])
+        -> (compared: Int, unmatched: Int, mismatched: [Int]) {
+        var remaining: [String: [String]] = [:]
+        var compared = 0, unmatched = 0
+        var mismatched: [Int] = []
+        for (index, row) in rows.enumerated() {
+            if remaining[row.clock] == nil { remaining[row.clock] = published(row.clock) }
+            guard !(published(row.clock).isEmpty) else {
+                unmatched += 1
+                continue
+            }
+            compared += 1
+            if let claimed = remaining[row.clock]!.firstIndex(of: row.text) {
+                remaining[row.clock]!.remove(at: claimed)
+            } else {
+                mismatched.append(index)
+            }
+        }
+        return (compared, unmatched, mismatched)
     }
 
     /// E2(b), metrics profile: every fallback row matched a published sample of its second, and

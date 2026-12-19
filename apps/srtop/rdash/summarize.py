@@ -32,6 +32,11 @@ re-checkable. Runs written before the PR #151 review corrections (their checks c
   metrics profile), E2e (the CPU panel's series retained), E3c (a series beginning at 0 B/s whose
   harness read was not recorded is not re-checkable), E3d (the E3b record's panel summaries and
   section lines were read) and E3e (the dashboard's own traffic was measured).
+- In a numeric-fallback run the harness kept polled rows by their whole-second time, so of two
+  rows sharing a second (sampling jitter across the truncation) one was overwritten. E2c's "no zero
+  and no value inside the pause" and E3a's mean rates read those kept rows, and the records do not
+  say whether a row was lost, so a passing E2c or E3a of a numeric-fallback run is not re-checkable
+  (the harness keeps fallback rows by their item ids since the PR #151 review).
 
   python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
 """
@@ -46,6 +51,8 @@ def recheck(check, checks, profile):
     None (the record does not show the input)."""
     i, d = check["id"], check["detail"]
     if i.startswith("E4c-"):
+        return None
+    if i in ("E2c", "E3a") and profile == "fallback":
         return None
     if i == "E1d":
         m = re.search(r"max ([0-9.]+) ms", d)

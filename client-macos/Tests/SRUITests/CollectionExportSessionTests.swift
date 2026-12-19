@@ -511,6 +511,45 @@ struct CollectionExportSessionTests {
         await fixture.stop()
     }
 
+    /// Verification round 5, W7: a `stop()` the capture does not await (a window close or a
+    /// disconnect during an all-rows capture) is checked while it is still in progress. The stop is
+    /// started from a detached task while the capture polls for an unanswered window, and parked at
+    /// its mount-retire hook for 0, 200 or 600 ms, so `isRunning` and `isStopping` are both true
+    /// for the poll. It is a lost connection, never a resynchronized session, and nothing is written.
+    @Test("A stop still in progress during an export refuses it as a lost connection", arguments: [0, 200, 600])
+    @MainActor
+    func concurrentStopDuringExportIsALostConnection(holdMilliseconds: Int) async throws {
+        let fixture = try await Fixture()
+        if holdMilliseconds > 0 {
+            fixture.controller.stopWillRetireMountForTesting = {
+                try? await Task.sleep(for: .milliseconds(holdMilliseconds))
+            }
+        }
+        let stopped = DeletionFlag()
+        await fixture.transport.onRangeRequest { [fixture] request in
+            if request.startIndex > 0, stopped.markOnce() {
+                Task.detached { await fixture.controller.stop() }
+                return
+            }
+            let end = request.startIndex + request.count
+            let items = (request.startIndex..<end).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("row")])) }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let selection = try fixture.selection(scope: .allRows)
+        let interaction = ScriptedExportInteraction(destination: folder.appendingPathComponent("rows.json")) { _ in selection }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(outcome == .failed(CollectionExportError.connectionLost.description), "hold \(holdMilliseconds) ms: \(outcome)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        // Let the parked stop finish before the fixture's own stop.
+        try? await Task.sleep(for: .milliseconds(holdMilliseconds + 100))
+        fixture.controller.stopWillRetireMountForTesting = nil
+        await fixture.stop()
+    }
+
     /// Verification round 3, W4: a range request whose send fails while the session is still the
     /// pinned one is a lost connection too, not a replacement.
     @Test("A failed range-request send refuses the export as a lost connection")

@@ -18,6 +18,8 @@
 #   net       256 MiB from box B to box A at 10 MiB/s
 #   cut       cut the transport at the relay (the window goes stale)
 #   replace   restart srtop on box A while attached (a new incarnation)
+#   fallback  quit the client and open it again with --decline-profile io.github.aizlabs.srui.metrics/1
+#             (PX-073-G05): every graph is then the server's numeric fallback table
 #   done      end the session
 set -euo pipefail
 
@@ -74,6 +76,11 @@ fi
 "$GATE" build >/dev/null
 if [ ! -x "$PREFIX/bin/srui-client" ]; then
   "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" install
+elif [ "$(sed -n 's/^revision=//p' "$PREFIX/current/MANIFEST" 2>/dev/null)" != "$(git -C "$REPO_ROOT" rev-parse HEAD)" ]; then
+  # An older client may lack --decline-profile (PX-073-G05) and would ignore it: the checklist
+  # runs the client of this checkout. The release it replaces stays as `previous` (rollback).
+  echo "checklist-session: the installed client is not this checkout's; updating it"
+  "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" update
 fi
 
 host=$("$CLOUDBOX" get host --name "$A")
@@ -100,7 +107,7 @@ printf '%s\n' "" \
   "checklist-session: the client is open (its Connections window). In the Connect form use" \
   "  Host: srtop-devbox    Remote User: srui    (Port and Name empty)" \
   "Box A is $host ($SRTOP_CLOUDBOX_REGION), $RTT ms added by the relay. Commands:" \
-  "  busy  trend  disk  net  cut  replace  done (or an empty line)"
+  "  busy  trend  disk  net  cut  replace  fallback  done (or an empty line)"
 
 helper() { "$CLOUDBOX" exec -d -u srui "$1" python3 -I /home/srui/rdash/box_helper.py "${@:2}"; }
 while printf 'session> ' && read -r command; do
@@ -115,7 +122,21 @@ while printf 'session> ' && read -r command; do
       helper "$A" net-recv 47300 60 && sleep 2 && helper "$B" net-send "$ip" 47300 256 10240 && echo "started: about 26 s" ;;
     cut) echo cut >&7; sleep 0.3; tail -1 "$WORK/relay.out" ;;
     replace) "$CLOUDBOX" restart-srtop --name "$A" ;;
+    fallback)
+      # PX-073-G05: the same shipped client, launched without the metrics profile (D1 section 15).
+      if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then
+        kill -TERM "$client_pid"
+        wait "$client_pid" 2>/dev/null || true
+      fi
+      "$PREFIX/bin/srui-client" --decline-profile io.github.aizlabs.srui.metrics/1 >/dev/null 2>"$WORK/client.err" &
+      client_pid=$!
+      sleep 1
+      if kill -0 "$client_pid" 2>/dev/null; then
+        echo "reopened without the metrics profile: open the srtop-devbox entry in the Connections window"
+      else
+        echo "the client did not start: $(cat "$WORK/client.err")" >&2
+      fi ;;
     ''|done) break ;;
-    *) echo "commands: busy trend disk net cut replace done" ;;
+    *) echo "commands: busy trend disk net cut replace fallback done" ;;
   esac
 done

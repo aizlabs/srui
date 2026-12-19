@@ -443,10 +443,11 @@ struct GateClock: Sendable {
 /// A pass-through transport that counts what the server sends: every transaction's framed size
 /// and arrival, whether it touches the dashboard's nodes or models (the quantity dashboard.md
 /// section 7 bounds, as `traffic_since` in `apps/srtop/tests/dashboard_test.rs` classifies it),
-/// and whether it changes structure. For the numeric-fallback configuration it also takes the
-/// metrics profile out of the client's CLIENT_HELLO and CLIENT_RESUME, so the server serves this
-/// client as one without the profile (D1 section 11.1) and the client renders the Standard Widget
-/// fallback that WELCOME's negotiation leaves it.
+/// and whether it changes structure. It also counts the client's CLIENT_HELLO and CLIENT_RESUME by
+/// whether they offer the metrics profile, and forwards them unchanged: the numeric-fallback client
+/// is the shipped client launched with `--decline-profile io.github.aizlabs.srui.metrics/1`
+/// (PX-073-G05), so the server serves it as one without the profile (D1 section 11.1) and it
+/// renders the Standard Widget fallback that WELCOME's negotiation leaves it.
 final class GateTap: Transport, @unchecked Sendable {
     struct Inbound: Sendable {
         let bytes: Int
@@ -462,52 +463,49 @@ final class GateTap: Transport, @unchecked Sendable {
     static let sectionModels: Set<UInt64> = [3, 4]
 
     private let inner: any Transport
-    private let declineMetrics: Bool
     private let lock = NSLock()
     private var pending = Data()
     private var received: [Inbound] = []
     private var sentEvents = 0
     private var declined = 0
+    private var offered = 0
     /// When this transport (one connection attempt) was made, and when its first server frame
     /// of any kind arrived: SSH and the subsystem are up by then (verification round 2).
     let createdAt = Date().timeIntervalSince1970
     private var firstFrame: Double?
 
-    init(inner: any Transport, declineMetrics: Bool) {
+    init(inner: any Transport) {
         self.inner = inner
-        self.declineMetrics = declineMetrics
     }
 
     var inbound: [Inbound] { lock.withLock { received } }
     var events: Int { lock.withLock { sentEvents } }
+    /// CLIENT_HELLO and CLIENT_RESUME frames without, and with, the metrics profile.
     var declinedHandshakes: Int { lock.withLock { declined } }
+    var offeredHandshakes: Int { lock.withLock { offered } }
     var firstFrameAt: Double? { lock.withLock { firstFrame } }
 
     func send(data: Data, logicalClass: LogicalChannelClass) async throws {
-        guard var message = try? decodeFramedMessage(from: data) else {
-            try await inner.send(data: data, logicalClass: logicalClass)
-            return
-        }
-        let metrics = MetricsProfile.profileV1.description
-        switch message.msg {
-        case .event:
-            lock.withLock { sentEvents += 1 }
-        case .clientHello(var hello) where declineMetrics:
-            hello.profiles.removeAll { $0 == metrics }
-            message.clientHello = hello
-            lock.withLock { declined += 1 }
-            try await inner.send(data: try SRUIFraming.encodeFramed(message), logicalClass: logicalClass)
-            return
-        case .clientResume(var resume) where declineMetrics:
-            resume.profiles.removeAll { $0 == metrics }
-            message.clientResume = resume
-            lock.withLock { declined += 1 }
-            try await inner.send(data: try SRUIFraming.encodeFramed(message), logicalClass: logicalClass)
-            return
-        default:
-            break
+        if let message = try? decodeFramedMessage(from: data) {
+            let metrics = MetricsProfile.profileV1.description
+            switch message.msg {
+            case .event:
+                lock.withLock { sentEvents += 1 }
+            case .clientHello(let hello):
+                countHandshake(offering: hello.profiles.contains(metrics))
+            case .clientResume(let resume):
+                countHandshake(offering: resume.profiles.contains(metrics))
+            default:
+                break
+            }
         }
         try await inner.send(data: data, logicalClass: logicalClass)
+    }
+
+    private func countHandshake(offering: Bool) {
+        lock.withLock {
+            if offering { offered += 1 } else { declined += 1 }
+        }
     }
 
     func receiveStream() -> AsyncThrowingStream<Data, Error> {
@@ -617,12 +615,14 @@ final class GateSession {
             knownHostsFile: config.knownHosts, strictHostKeyChecking: .yes, batchMode: true, connectTimeout: 20,
             extraOptions: ["HostKeyAlias": config.host, "Ciphers": "chacha20-poly1305@openssh.com", "Compression": "no"])
         let recorder = self.recorder
-        let decline = config.profile == .fallback
+        // PX-073-G05: the numeric-fallback client is the shipped client's launch option.
+        let launch = ["srui-client"] + (config.profile == .fallback ? ["--decline-profile", MetricsProfile.uri] : [])
         manager = ConnectionManager(
             store: SavedConnectionStore(url: temp.appendingPathComponent("connections.json")),
+            clientCapabilities: try ClientProfileOffer.fromLaunchArguments(launch),
             attemptFactory: { [weak self] request in
                 let generation = recorder.adopt(request.context)
-                let tap = GateTap(inner: SSHTransport(configuration: ssh), declineMetrics: decline)
+                let tap = GateTap(inner: SSHTransport(configuration: ssh))
                 self?.taps.append(tap)
                 return RecordingConnectionAttempt(
                     inner: ConnectionManager.makeSessionControllerAttempt(
@@ -862,7 +862,10 @@ struct ProcessExplorerDashboardGateTests {
         var failure: (any Error)?
         do {
             try await session.connect()
-            try #require(config.profile == .metrics || session.tap?.declinedHandshakes ?? 0 > 0, "the fallback client declined the profile")
+            let offered = session.taps.reduce(0) { $0 + $1.offeredHandshakes }
+            let declined = session.taps.reduce(0) { $0 + $1.declinedHandshakes }
+            try #require(config.profile == .metrics ? offered > 0 && declined == 0 : declined > 0 && offered == 0,
+                         "\(config.profile) client: \(offered) handshake(s) offered the metrics profile, \(declined) did not")
             try await Self.waitForDashboard(session)
             let background = "background"
             _ = try await box.helper(["background", "1500"], detached: true)

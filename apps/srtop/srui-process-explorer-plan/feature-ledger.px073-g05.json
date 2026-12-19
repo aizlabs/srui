@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G05",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic client prerequisite found by PX-073-G02: the shipped macOS client's launch option --decline-profile NAME/VERSION leaves an optional profile it implements out of every CLIENT_HELLO and CLIENT_RESUME through the existing capability negotiation (D1 section 15), so a person can run srtop's dashboard on the numeric fallback (section 11.1; dashboard.md section 11.3); no protocol, registry, server or per-application change and nothing persisted",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "MP": "docs/process-explorer/design/metrics-profile.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G05-001",
+      "feature": "srui-client --decline-profile NAME/VERSION (repeatable) removes exactly that profile from the client's offer; without it the offer is unchanged (standard-widgets/1, terminal/1, metrics/1). The Standard Widget profile (any version), a malformed or non-canonical name, the --decline-profile=VALUE form, a missing value and a profile the client does not offer are refused: the client prints why and exits 64 before anything starts",
+      "scope": "PX-073-G05/client-macos Session/ClientProfileOffer.swift; RendererDemoApp/main.swift; Tests/SRUITests/ClientProfileOfferTests.swift",
+      "source_refs": ["D1"],
+      "owner": "PX-073-G05",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G05.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G05-002",
+      "feature": "ConnectionManager carries the launch's offer to every attempt (ConnectionAttemptRequest.clientCapabilities to SessionController.clientCapabilities), and the direct --ssh/--socket/--tcp sessions use it too: with the metrics profile declined, CLIENT_HELLO and, after a drop, CLIENT_RESUME offer only standard-widgets/1 and terminal/1 and a WELCOME advertising metrics/1 as optional negotiates it out; by default both offer it and it is negotiated",
+      "scope": "PX-073-G05/client-macos ConnectionManager/ConnectionManager.swift init(store:clientCapabilities:), makeSessionControllerAttempt, beginAttempt; Session/SessionController.swift default offer; Tests/SRUITests/ConnectionManagerTests.swift declinedProfileIsLeftOutOfHelloAndResume",
+      "source_refs": ["D1"],
+      "owner": "PX-073-G05",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G05.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G05-003",
+      "feature": "Against the real srtop --dashboard over the real localhost SSH subsystem, through the production ConnectionManager attempt path, a client launched with --decline-profile io.github.aizlabs.srui.metrics/1 renders all five graphs (four panels and the drill-down) as their Standard Widget fallback tables (native NSTableView, rows filled) with no MetricsGraphView anywhere, before and after a CLIENT_RESUME; without the option the same path draws every graph natively and mounts no fallback table. The R-Dashboard gate's fallback client and the person's checklist item 17 (checklist-session.sh fallback) use the same launch option",
+      "scope": "PX-073-G05/client-macos Tests/SRUITests/ProcessExplorerDeclinedProfileTests.swift; Tests/SRUITests/ProcessExplorerDashboardGateTests.swift GateSession, GateTap; apps/srtop/rdash/checklist-session.sh, CHECKLIST.md item 17, README.md, gate.sh",
+      "source_refs": ["D1", "MP", "DB"],
+      "owner": "PX-073-G05",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G05.md"]
+    }
+  ]
+}

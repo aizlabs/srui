@@ -8,6 +8,8 @@
 import AppKit
 import Foundation
 @testable import ConnectionManager
+import Metrics
+import MetricsFixtureSupport
 import Protocol
 @testable import RendererAppKit
 import SemanticModel
@@ -158,6 +160,14 @@ private actor ConnectionManagerCaptureTransport: Transport {
     func receive(_ message: SRUIMessage) throws {
         continuation.yield(try SRUIFraming.encodeFramed(message))
     }
+}
+
+/// PX-073-G05: each attempt's transport, request and controller.
+@MainActor
+private final class OfferedAttempts {
+    var transports: [ConnectionManagerCaptureTransport] = []
+    var requests: [ConnectionAttemptRequest] = []
+    var controllers: [SessionController] = []
 }
 
 @MainActor
@@ -534,6 +544,82 @@ struct ConnectionManagerTests {
         #expect(resume.sessionID == "original-session")
         #expect(resume.lastAppliedRevision == 1)
         #expect(resume.clientInstanceID == request.context.outbox.clientInstanceId.bytes)
+        await manager.shutdown()
+    }
+
+    /// PX-073-G05: the manager's offer reaches every attempt. Built from a launch that declines
+    /// `io.github.aizlabs.srui.metrics/1`, both its CLIENT_HELLO and, after a drop, its CLIENT_RESUME
+    /// offer exactly the other profiles, and a WELCOME advertising the profile as optional leaves it
+    /// out of the negotiated set; built without the option, both offer it and it is negotiated.
+    @Test("a declined optional profile is left out of CLIENT_HELLO, CLIENT_RESUME and the negotiation", arguments: [true, false])
+    func declinedProfileIsLeftOutOfHelloAndResume(declined: Bool) async throws {
+        let temporary = TemporaryConnectionStore()
+        defer { temporary.cleanUp() }
+        let saved = SavedConnection(label: "Offer", host: "offer.example", user: "alice", sessionID: "offer-session")
+        try await temporary.store.save([saved])
+        let attempts = OfferedAttempts()
+        let factory: ConnectionAttemptFactory = { request in
+            let transport = ConnectionManagerCaptureTransport()
+            attempts.transports.append(transport)
+            attempts.requests.append(request)
+            return ConnectionManager.makeSessionControllerAttempt(
+                request: request, transport: transport, configureController: { attempts.controllers.append($0) })
+        }
+        let manager = declined
+            ? ConnectionManager(
+                store: temporary.store,
+                clientCapabilities: try ClientProfileOffer.fromLaunchArguments(
+                    ["srui-client", "--decline-profile", "io.github.aizlabs.srui.metrics/1"]),
+                attemptFactory: factory)
+            : ConnectionManager(store: temporary.store, attemptFactory: factory)
+        let expected = declined
+            ? ["org.srui.standard-widgets/1", "org.srui.terminal/1"]
+            : ["io.github.aizlabs.srui.metrics/1", "org.srui.standard-widgets/1", "org.srui.terminal/1"]
+        await manager.load()
+
+        manager.connect(id: saved.id)
+        let first = try #require(attempts.transports.first)
+        guard case .clientHello(let hello) = try await waitForFrame(0, from: first).msg else {
+            Issue.record("the attach did not send CLIENT_HELLO")
+            await manager.shutdown()
+            return
+        }
+        #expect(hello.profiles == expected)
+        #expect(attempts.requests.first?.clientCapabilities.toStringArray() == expected)
+
+        var welcome = SRUIServerWelcome()
+        welcome.coreVersion = SRUICoreVersion
+        welcome.sessionID = "offer-session"
+        welcome.requiredProfiles = ["org.srui.standard-widgets/1"]
+        welcome.optionalProfiles = [MetricsProfile.uri]
+        var mapping = Srui_Protocol_ExtensionNamespaceMapping()
+        mapping.extensionUri = MetricsProfile.uri
+        mapping.namespaceID = MetricsFixtures.namespaceID
+        welcome.extensionNamespaces = [mapping]
+        welcome.initialRevision = 1
+        var message = SRUIMessage()
+        message.serverWelcome = welcome
+        try await first.receive(message)
+        try await first.receive(textSnapshot(value: "offered"))
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "the session mounted") {
+            manager.status(for: saved.id) == .connected
+        }
+        let negotiated = try #require(attempts.controllers.first?.negotiatedCapabilities)
+        #expect(negotiated.contains(MetricsProfile.profileV1) == !declined, "negotiated \(negotiated.toStringArray())")
+
+        await first.close()
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "the first attempt released") {
+            !manager.hasActiveAttemptForTesting(saved.id)
+        }
+        manager.connect(id: saved.id)
+        guard case .clientResume(let resume) = try await waitForFrame(0, from: try #require(attempts.transports.last)).msg else {
+            Issue.record("the reconnect did not resume")
+            await manager.shutdown()
+            return
+        }
+        #expect(resume.sessionID == "offer-session")
+        #expect(resume.profiles == expected)
+        #expect(attempts.requests.last?.clientCapabilities.toStringArray() == expected)
         await manager.shutdown()
     }
 

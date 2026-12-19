@@ -71,9 +71,12 @@ at most half that session's best round trip (recorded per run, about 15 ms).
 - btop is observed, never driven: its encrypted bytes, terminal stream and CPU and memory under
   E1's workload at 1 s and 2 s. Its displayed figures are not scraped, so no field of btop is
   compared numerically, and its tasks are not timed.
-- The numeric-fallback runs decline the metrics profile at the wire (the client's CLIENT_HELLO
-  and CLIENT_RESUME lose it; WELCOME's negotiation then leaves the client without it). The
-  shipped client has no option to do that, so the person's VoiceOver run of the fallback waits
-  for PX-073-G05.
+- The numeric-fallback runs use the shipped client's launch option (PX-073-G05):
+  `srui-client --decline-profile io.github.aizlabs.srui.metrics/1` leaves the metrics profile out
+  of every CLIENT_HELLO and CLIENT_RESUME, so WELCOME's negotiation leaves the client without it
+  and every graph is its fallback table. The gate test builds its `ConnectionManager` from the
+  same arguments and checks at the wire that no handshake offered the profile (runs before
+  PX-073-G05 removed it from the frames in the test's transport instead). The person's VoiceOver
+  run of the fallback is CHECKLIST.md item 17 (`fallback` at the session prompt).
 - GPU is out of scope (CPU-only boxes, user decision 2026-12-18); per-CPU, frequency and
   temperature panels are not built (PX-052, PX-053).

@@ -34,7 +34,8 @@
 //   transport's unacknowledged-byte gate instead of stalling control traffic; and every wire
 //   `event_id` this controller adopts is length-checked before it becomes a retained key.
 // - §11 / §15 Retained metrics profile (PX-073): the client offers
-//   `io.github.aizlabs.srui.metrics/1`; while it is negotiated and mapped, the renderer registers
+//   `io.github.aizlabs.srui.metrics/1` unless the launch declines it (`ClientProfileOffer`,
+//   PX-073-G05); while it is negotiated and mapped, the renderer registers
 //   its `Gauge` and `SeriesGraph` as native kinds and the applier runs `MetricsStagingValidator`, so
 //   a rule break fails the transaction closed with `metrics_profile_violation:<rule>`; otherwise
 //   the client is a base client for it and mounts the Standard Widget fallbacks.
@@ -716,7 +717,7 @@ public final class SessionController: @unchecked Sendable {
         /// survive replacement; the default constructs a fresh CAS per controller (§14, §18).
         resourceCache: ResourceCache = ResourceCache(),
         sessionId: String? = nil,
-        clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1],
+        clientCapabilities: CapabilitySet = ClientProfileOffer.implemented,
         requiredServerProfiles: CapabilitySet = [],
         continuityContext: SessionContinuityContext = SessionContinuityContext(),
         transactionRateLimits: TransactionRateLimits = .standard,

@@ -44,6 +44,15 @@ actor RangeAnsweringTransport: Transport {
         holdingUI = true
     }
 
+    private var failingUI = false
+
+    /// Every later `.ui` send throws, as a transport whose write side broke would.
+    func failUISends() {
+        failingUI = true
+    }
+
+    struct UISendFailed: Error {}
+
     func releaseUI() {
         holdingUI = false
         let held = heldUI
@@ -54,6 +63,9 @@ actor RangeAnsweringTransport: Transport {
     func send(data: Data, logicalClass: LogicalChannelClass) async throws {
         if logicalClass == .ui, holdingUI {
             await withCheckedContinuation { heldUI.append($0) }
+        }
+        if logicalClass == .ui, failingUI {
+            throw UISendFailed()
         }
         if logicalClass == .ui {
             uiFrames += 1
@@ -332,10 +344,12 @@ struct CollectionExportSessionTests {
     }
 
     /// Verification F2 over the wire: a replacement resync during the export, with the same node and
-    /// model IDs and other items, refuses the export; the command writes nothing.
-    @Test("A replacement resync during an export refuses it and writes nothing")
+    /// model IDs and other items, refuses the export; the command writes nothing. Round 3 (F3r): the
+    /// replacement snapshot arrives at once or 300 ms after REPLACED, which empties the replica and
+    /// sets the new session ID first; the follow-up capture waits for the snapshot itself.
+    @Test("A replacement resync during an export refuses it and writes nothing", arguments: [0, 300])
     @MainActor
-    func replacementDuringExportWritesNothing() async throws {
+    func replacementDuringExportWritesNothing(snapshotDelayMilliseconds: Int) async throws {
         let fixture = try await Fixture()
         let replaced = DeletionFlag()
         await fixture.transport.onRangeRequest { [fixture] request in
@@ -353,6 +367,9 @@ struct CollectionExportSessionTests {
                 var resyncMessage = SRUIMessage()
                 resyncMessage.serverResyncRequired = resync
                 try? await fixture.server.send(data: try SRUIFraming.encodeFramed(resyncMessage))
+                if snapshotDelayMilliseconds > 0 {
+                    try? await Task.sleep(for: .milliseconds(snapshotDelayMilliseconds))
+                }
                 var snapshot = SRUIMessage()
                 snapshot.transaction = Transaction(
                     baseRevision: .initial, newRevision: Revision(50),
@@ -380,8 +397,11 @@ struct CollectionExportSessionTests {
         )
         #expect(outcome == .failed(CollectionExportError.sessionChanged.description), "\(outcome)")
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
-        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "replacement adopted") {
+        // Not the session ID alone: REPLACED sets it and empties the replica before the snapshot.
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "replacement snapshot applied") {
             fixture.controller.sessionId == "export-replacement"
+                && fixture.applier.lastAppliedRevision == Revision(50)
+                && fixture.controller.isEventDispatchEnabled
         }
         // A capture started after the replacement is pinned to the new session.
         let after = try await fixture.controller.captureCollectionForExport(
@@ -389,6 +409,107 @@ struct CollectionExportSessionTests {
         )
         #expect(after.sessionID == "export-replacement" && after.rows.first?.value == .list([.string("other")]))
         await fixture.stop()
+    }
+
+    /// Verification round 3, W4: a connection lost during an all-rows export refuses it with its own
+    /// reason, never called a replacement, and writes nothing.
+    @Test("A connection lost during an export refuses it as a lost connection and writes nothing")
+    @MainActor
+    func connectionLostDuringExport() async throws {
+        let fixture = try await Fixture()
+        let dropped = DeletionFlag()
+        await fixture.transport.onRangeRequest { [fixture] request in
+            if request.startIndex > 0, dropped.markOnce() {
+                await fixture.server.close()
+                return
+            }
+            let end = request.startIndex + request.count
+            let items = (request.startIndex..<end).map { ModelItem(itemID: ItemId($0 + 1), value: .list([.string("row")])) }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let selection = try fixture.selection(scope: .allRows)
+        let interaction = ScriptedExportInteraction(destination: folder.appendingPathComponent("rows.json")) { _ in selection }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: Self.answeredLimits
+        )
+        #expect(outcome == .failed(CollectionExportError.connectionLost.description), "\(outcome)")
+        #expect(CollectionExportError.connectionLost.description != CollectionExportError.sessionChanged.description)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        await fixture.stop()
+    }
+
+    /// Verification round 3, W4: a range request whose send fails while the session is still the
+    /// pinned one is a lost connection too, not a replacement.
+    @Test("A failed range-request send refuses the export as a lost connection")
+    @MainActor
+    func failedSendIsALostConnection() async throws {
+        let fixture = try await Fixture()
+        await fixture.transport.failUISends()
+        await #expect(throws: CollectionExportError.connectionLost) {
+            _ = try await fixture.controller.captureCollectionForExport(
+                try fixture.selection(scope: .allRows), limits: Self.answeredLimits
+            )
+        }
+        await fixture.stop()
+    }
+
+    /// Verification round 3, W5: a fresh attempt whose WELCOME has not arrived holds the previous
+    /// session's rows in the shared replica and has no session of its own, so it cannot pin and its
+    /// export writes nothing; once its session is established, the file names that session.
+    @Test("No export before the attempt's session is established")
+    @MainActor
+    func noExportBeforeWelcome() async throws {
+        let applier = TransactionApplier()
+        let outbox = EventOutbox()
+        let continuity = SessionContinuityContext()
+        let (clientA, serverA) = await PipeTransport.createPair()
+        let a = SessionController(transport: clientA, applier: applier, outbox: outbox, continuityContext: continuity)
+        try await a.start()
+        try await Self.welcomeAndMount(serverA, sessionID: "session-one", text: "one")
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "A mounted") {
+            applier.lastAppliedRevision == Revision(1) && a.isEventDispatchEnabled
+        }
+        await a.stop()
+        await serverA.close()
+        let (clientB, serverB) = await PipeTransport.createPair()
+        let b = SessionController(transport: clientB, applier: applier, outbox: outbox, continuityContext: continuity)
+        try await b.start()
+        #expect(b.sessionId == nil)
+        #expect(throws: CollectionExportError.sessionInactive) { _ = try b.pinForExport() }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let destination = folder.appendingPathComponent("rows.json")
+        let early = ScriptedExportInteraction(destination: destination) { collections in
+            collections.first.map { CollectionExportSelection(collection: $0, scope: .loadedRows, format: .json) }
+        }
+        let refused = await CollectionExportCommand.run(
+            controller: b, endpoint: "alice@host", interaction: early, limits: Self.answeredLimits
+        )
+        #expect(refused == .failed(CollectionExportError.sessionInactive.description), "\(refused)")
+        #expect(early.offered.isEmpty && !early.destinationAsked)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        // Once B's own session is established, the export names it.
+        try await Self.welcomeAndMount(serverB, sessionID: "session-two", text: "two")
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "B established") {
+            b.isEventDispatchEnabled && b.sessionId == "session-two"
+                && applier.currentSnapshot.store.getModel(Self.modelID)?.getItemByIndex(0)?.value == .list([.string("two")])
+        }
+        let later = ScriptedExportInteraction(destination: destination) { collections in
+            collections.first { $0.nodeID == Self.tableID }.map {
+                CollectionExportSelection(collection: $0, scope: .loadedRows, format: .json)
+            }
+        }
+        let written = await CollectionExportCommand.run(
+            controller: b, endpoint: "alice@host", interaction: later, limits: Self.answeredLimits
+        )
+        #expect({ if case .exported = written { return true }; return false }(), "\(written)")
+        let document = try CollectionExportEncoding.decodeJSON(Data(contentsOf: destination))
+        #expect(document.identityScope.sessionID == "session-two" && document.source.sessionID == "session-two")
+        #expect(document.rows.first?.cells == [.text("two")])
+        await b.stop()
+        await serverB.close()
     }
 
     /// Verification minor note: a send that never completes is bounded by the window's bound.

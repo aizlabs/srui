@@ -113,6 +113,9 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
     /// incarnation or inspection epoch changed, or the revision went back), so the rows could
     /// belong to two sessions (PX-094 verification F2).
     case sessionChanged
+    /// The connection to the pinned session was lost while rows were being gathered, and nothing
+    /// took its place (PX-094 verification round 3, W4).
+    case connectionLost
     /// The destination is not a writable file location.
     case invalidDestination(String)
     /// Writing the file failed; nothing was left at the destination.
@@ -136,6 +139,8 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
             return "the session is not connected, so no rows can be requested"
         case .sessionChanged:
             return "the session was replaced or resynchronized during the export; nothing was written"
+        case .connectionLost:
+            return "the connection was lost during the export; nothing was written"
         case .invalidDestination(let reason):
             return "the destination cannot be written: \(reason)"
         case .writeFailed(let reason):

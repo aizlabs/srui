@@ -237,6 +237,12 @@ public final class SessionContinuityContext: @unchecked Sendable {
         }
     }
 
+    /// The ownership of the attempt now active on this context, if any (PX-094: an export tells a
+    /// takeover by another attempt from a lost connection).
+    fileprivate var activeOwnershipForExport: SessionContinuityOwnership? {
+        withLock { activeOwnership }
+    }
+
     fileprivate func isActive(
         binding: EventOutboxConnectionBinding,
         sessionIncarnation: EventOutboxSessionIncarnation
@@ -2023,24 +2029,76 @@ public final class SessionController: @unchecked Sendable {
         currentExportPin() == pin
     }
 
-    private func currentExportPin() -> CollectionExportSessionPin? {
-        let state = withStateLock { () -> (String?, SemanticInspectionEpoch, SemanticActionOwnership?, Bool) in
+    /// This controller's export-relevant state, read under one lock.
+    private struct ExportPinState {
+        var sessionID: String?
+        var epoch: SemanticInspectionEpoch
+        var ownership: SemanticActionOwnership?
+        var running: Bool
+        /// A WELCOME or RESUME_OK was adopted and its snapshot is ready: the session is
+        /// established, active and dispatching (PX-094 verification round 3, W5).
+        var established: Bool
+    }
+
+    private func exportPinState() -> ExportPinState {
+        withStateLock {
             let ownership: SemanticActionOwnership?
             if let binding = outboxConnectionBinding, let sessionIncarnation = outboxSessionIncarnation {
                 ownership = SemanticActionOwnership(binding: binding, sessionIncarnation: sessionIncarnation)
             } else {
                 ownership = nil
             }
-            return (currentSessionId, semanticInspectionEpoch, ownership, isRunning && !_isDiverged)
+            var active = false
+            if case .active = phase { active = true }
+            return ExportPinState(
+                sessionID: currentSessionId,
+                epoch: semanticInspectionEpoch,
+                ownership: ownership,
+                running: isRunning && !_isDiverged,
+                established: active && eventDispatchEnabled && currentSessionId != nil
+            )
         }
-        guard state.3, let ownership = state.2,
+    }
+
+    private func currentExportPin() -> CollectionExportSessionPin? {
+        let state = exportPinState()
+        guard state.running, state.established, let ownership = state.ownership,
               continuityContext.isActive(
                   binding: ownership.binding,
                   sessionIncarnation: ownership.sessionIncarnation
               ) else {
             return nil
         }
-        return CollectionExportSessionPin(sessionID: state.0, epoch: state.1, ownership: ownership)
+        return CollectionExportSessionPin(sessionID: state.sessionID, epoch: state.epoch, ownership: ownership)
+    }
+
+    /// Why `pin` no longer holds (PX-094 verification round 3, W4): `sessionChanged` when the
+    /// shared replica now belongs to another session, incarnation or epoch, or another attempt has
+    /// taken over the context; `connectionLost` when this session simply stopped being reachable
+    /// (its transport ended or it stopped) and nothing took its place.
+    private func exportPinFailure(_ pin: CollectionExportSessionPin) -> CollectionExportError {
+        let state = exportPinState()
+        if state.sessionID != pin.sessionID || state.epoch != pin.epoch {
+            return .sessionChanged
+        }
+        if let active = continuityContext.activeOwnershipForExport,
+           active != SessionContinuityOwnership(
+               binding: pin.ownership.binding,
+               sessionIncarnation: pin.ownership.sessionIncarnation
+           ) {
+            return .sessionChanged
+        }
+        if let ownership = state.ownership, ownership != pin.ownership {
+            return .sessionChanged
+        }
+        return .connectionLost
+    }
+
+    /// Throws why `pin` no longer holds, if it does not (`sessionChanged` or `connectionLost`).
+    public func checkExportPin(_ pin: CollectionExportSessionPin) throws {
+        guard isExportPinCurrent(pin) else {
+            throw exportPinFailure(pin)
+        }
     }
 
     /// Gathers the rows of `selection`'s collection for a local, user-initiated export (PX-094;
@@ -2094,9 +2152,7 @@ public final class SessionController: @unchecked Sendable {
                     gatherer.giveUpRemaining(reason: .timeLimit)
                     break rounds
                 }
-                guard isExportPinCurrent(pin) else {
-                    throw CollectionExportError.sessionChanged
-                }
+                try checkExportPin(pin)
                 let request = CollectionRangeRequest(
                     nodeID: gatherer.collection.nodeID,
                     modelID: gatherer.collection.modelID,
@@ -2123,9 +2179,9 @@ public final class SessionController: @unchecked Sendable {
                     // The send itself outlived the window's bound.
                     break
                 case .leaseUnavailable?, .notAllowed?, .sendFailed?:
-                    throw isExportPinCurrent(pin)
-                        ? CollectionExportError.sessionInactive
-                        : CollectionExportError.sessionChanged
+                    // The send was refused or failed: the pinned session is unreachable, or it
+                    // was replaced.
+                    throw isExportPinCurrent(pin) ? CollectionExportError.connectionLost : exportPinFailure(pin)
                 }
                 if !arrived {
                     let reason: CollectionExportMissingRange.Reason = clock.now < deadline ? .notDelivered : .timeLimit
@@ -2150,11 +2206,9 @@ public final class SessionController: @unchecked Sendable {
     /// The current replica snapshot, if the shared replica still matches `pin` before and after it
     /// is read; otherwise `sessionChanged`.
     private func pinnedExportSnapshot(_ pin: CollectionExportSessionPin) throws -> TransactionSnapshot {
-        let current = isExportPinCurrent(pin)
+        try checkExportPin(pin)
         let snapshot = applier.currentSnapshot
-        guard current, isExportPinCurrent(pin) else {
-            throw CollectionExportError.sessionChanged
-        }
+        try checkExportPin(pin)
         return snapshot
     }
 

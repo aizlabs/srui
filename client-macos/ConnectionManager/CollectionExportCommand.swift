@@ -71,8 +71,10 @@ public enum CollectionExportCommand {
             return .failed(CollectionExportError.sessionInactive.description)
         }
         let collections = controller.exportableCollections()
-        guard controller.isExportPinCurrent(pin) else {
-            return .failed(CollectionExportError.sessionChanged.description)
+        do {
+            try controller.checkExportPin(pin)
+        } catch {
+            return .failed(String(describing: error))
         }
         guard !collections.isEmpty else { return .nothingToExport }
         guard let selection = await interaction.chooseSelection(from: collections, preferred: preferred) else {
@@ -101,9 +103,7 @@ public enum CollectionExportCommand {
             )
             let data = try CollectionExportEncoding.encode(document, as: selection.format, maxBytes: limits.maxBytes)
             // Once more, immediately before the write: the replica is still the pinned session's.
-            guard controller.isExportPinCurrent(pin) else {
-                throw CollectionExportError.sessionChanged
-            }
+            try controller.checkExportPin(pin)
             try CollectionExportFileWriter.write(data, to: destination)
             return .exported(
                 destination: destination,

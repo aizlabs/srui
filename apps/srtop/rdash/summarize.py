@@ -14,9 +14,11 @@ re-checkable. Runs written before the PR #151 review corrections (their checks c
 - E4e read only the host CPU series; the selected process's history across the short cut
   (`E4e-history`, judged by the same rule since the PR #151 review) was not read, so it is not
   exercised in those runs.
-- E4e in a numeric-fallback run judged whole-second times at a 1 s interval with a 1 s tolerance,
-  which cannot tell a lost or invented row from rounding; the rows' ids that now decide it were
-  not recorded, so those runs' E4e is not re-checkable.
+- E4e judged only the samples strictly inside the cut, so a lost first or last detached sample
+  left no step to see, and in a numeric-fallback run whole-second times at a 1 s interval with a
+  1 s tolerance, which cannot tell a lost or invented row from rounding. Those runs recorded
+  neither the samples bracketing the cut nor the fallback rows' ids that now decide it (the
+  harness records both since the PR #151 review), so a passing E4e of theirs is not re-checkable.
 
   python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
 """
@@ -26,7 +28,7 @@ import re
 import statistics
 import sys
 
-def reevaluate(checks, profile):
+def reevaluate(checks):
     """The run's checks as {id, status, detail}, the corrected rules applied to old records."""
     out = []
     for c in checks:
@@ -42,10 +44,7 @@ def reevaluate(checks, profile):
         elif c["id"] == "E2a":
             out.append({"id": "E2a", "status": "not re-checkable", "detail": c["detail"]})
         elif c["id"] == "E4e":
-            status = "pass" if c["pass"] else "fail"
-            if profile == "fallback" and c["pass"]:
-                status = "not re-checkable"
-            out.append({"id": "E4e", "status": status, "detail": c["detail"]})
+            out.append({"id": "E4e", "status": "not re-checkable" if c["pass"] else "fail", "detail": c["detail"]})
             out.append({"id": "E4e-history", "status": "not exercised",
                         "detail": "the run read only the host CPU series, not the selected process's history"})
         else:
@@ -58,7 +57,7 @@ for path in sorted(glob.glob(sys.argv[1] + "/*.json")):
     data = json.load(open(path))
     if "checks" not in data:
         continue
-    data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"], data.get("profile"))]
+    data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"])]
     for c in data["checks"]:
         c["pass"] = c.pop("pass_")
     runs.append(data)

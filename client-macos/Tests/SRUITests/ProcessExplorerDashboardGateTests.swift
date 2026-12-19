@@ -1638,12 +1638,23 @@ struct ProcessExplorerDashboardGateTests {
                         && table.selectedRow == selectedBefore && selectedBefore == index && abs(viewportAfter.location - viewportBefore.location) <= 1,
                      "after RESUME_OK: inspector \"\(session.text(inspectorProcess))\" (expected \"\(inspected)\"), filter \"\(session.text(filterStatus))\", selected row \(table.selectedRow) (before \(selectedBefore)), viewport \(viewportAfter) (before \(viewportBefore))")
         // (e) the samples the server took while detached, and none it did not take, in the host
-        // series and in the selected worker's history (PR #151 review: both, by the same rule).
+        // series and in the selected worker's history (PR #151 review: both, by the same rules),
+        // with the graphs' fallback rows and their ids in either profile.
         let tolerance = config.profile == .fallback ? 1.0 : 0.25
+        let uncertainty = config.profile == .fallback ? 0.5 : 0
+        let day = GateSeries.utcDay()
+        let hostSeries = GateSeries.read(session, GateSeries.cpuGraph)
+        let hostRows = GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: day)
+        let historySeries = GateSeries.read(session, GateSeries.drillGraph)
+        let historyRows = GateSeries.fallbackRows(session, GateSeries.drillGraph, day: day)
+        for (key, graph) in [("E4e_host_series", hostSeries), ("E4e_host_rows", hostRows),
+                             ("E4e_history_series", historySeries), ("E4e_history_rows", historyRows)] {
+            ledger.measure(key, DashboardGateDetached.record(graph, cut: short.cutBox, reconnect: short.reconnectBox, interval: interval))
+        }
+        ledger.measure("E4e_cut_reconnect", String(format: "%.3f %.3f", short.cutBox, short.reconnectBox))
         for check in DashboardGateDetached.criterion(
-            host: GateSeries.read(session, GateSeries.cpuGraph),
-            history: GateSeries.read(session, GateSeries.drillGraph),
-            cut: short.cutBox, reconnect: short.reconnectBox, interval: interval, tolerance: tolerance) {
+            host: hostSeries, hostRows: hostRows, history: historySeries, historyRows: historyRows,
+            cut: short.cutBox, reconnect: short.reconnectBox, interval: interval, tolerance: tolerance, uncertainty: uncertainty) {
             ledger.check(check.id, check.passed, check.detail)
         }
 

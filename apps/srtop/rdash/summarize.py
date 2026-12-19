@@ -11,6 +11,9 @@ re-checkable. Runs written before the PR #151 review corrections (their checks c
   recorded `intent before`).
 - E2a measured its latency at a sample that need not show the new state, and those runs kept no
   per-sample series, so their E2a is not re-checkable.
+- E4e read only the host CPU series; the selected process's history across the short cut
+  (`E4e-history`, judged by the same rule since the PR #151 review) was not read, so it is not
+  exercised in those runs.
 
   python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
 """
@@ -35,6 +38,10 @@ def reevaluate(checks):
                         "detail": c["detail"]})
         elif c["id"] == "E2a":
             out.append({"id": "E2a", "status": "not re-checkable", "detail": c["detail"]})
+        elif c["id"] == "E4e":
+            out.append({"id": "E4e", "status": "pass" if c["pass"] else "fail", "detail": c["detail"]})
+            out.append({"id": "E4e-history", "status": "not exercised",
+                        "detail": "the run read only the host CPU series, not the selected process's history"})
         else:
             out.append({"id": c["id"], "status": "pass" if c["pass"] else "fail", "detail": c["detail"]})
     return out

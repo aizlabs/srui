@@ -1633,16 +1633,15 @@ struct ProcessExplorerDashboardGateTests {
         ledger.check("E4d", session.text(inspectorProcess).hasPrefix(inspected) && committed(session.text(filterStatus)) == committed(filterBefore)
                         && table.selectedRow == selectedBefore && selectedBefore == index && abs(viewportAfter.location - viewportBefore.location) <= 1,
                      "after RESUME_OK: inspector \"\(session.text(inspectorProcess))\" (expected \"\(inspected)\"), filter \"\(session.text(filterStatus))\", selected row \(table.selectedRow) (before \(selectedBefore)), viewport \(viewportAfter) (before \(viewportBefore))")
-        // (e) the samples the server took while detached, and none it did not take.
-        let host = GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []
-        let during = host.filter { $0.at > short.cutBox && $0.at < short.reconnectBox }
-        let gapsDuring = during.filter { $0.gap != nil }.count
-        let expected = (short.reconnectBox - short.cutBox) / interval
-        let spacing = zip(during.dropFirst(), during).map { $0.at - $1.at }
+        // (e) the samples the server took while detached, and none it did not take, in the host
+        // series and in the selected worker's history (PR #151 review: both, by the same rule).
         let tolerance = config.profile == .fallback ? 1.0 : 0.25
-        ledger.check("E4e", abs(Double(during.count) - expected) <= 2 && gapsDuring == 0 && spacing.allSatisfy { abs($0 - interval) <= tolerance },
-                     String(format: "while detached %.1f s the host CPU series gained %d samples (about %.1f expected at the interval), %d gaps, spacing %.2f..%.2f s",
-                            short.reconnectBox - short.cutBox, during.count, expected, gapsDuring, spacing.min() ?? 0, spacing.max() ?? 0))
+        for check in DashboardGateDetached.criterion(
+            host: GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? [],
+            history: GateSeries.read(session, GateSeries.drillGraph)["CPU"] ?? [],
+            cut: short.cutBox, reconnect: short.reconnectBox, interval: interval, tolerance: tolerance) {
+            ledger.check(check.id, check.passed, check.detail)
+        }
 
         if long {
             // Twice the journal's 1,024 entries at the measured commit rate: the rate falls while no

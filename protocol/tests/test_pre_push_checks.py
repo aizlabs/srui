@@ -346,10 +346,13 @@ class GitFixture(unittest.TestCase):
         # stubs record that the srtop profile reaches them.
         # PX-026-G01: test.sh also sweeps leaked fixture servers first and runs the R1 package
         # self-tests; stub both so the fixture carries every script test.sh invokes.
+        # PX-073-G05: test.sh also runs the R-Dashboard checklist session's client-check
+        # self-test; stub it too.
         for script in ("scripts/run-px026-isolated-endpoint-check.sh",
                        "scripts/check-client-no-listener-api.sh",
                        "scripts/reap-test-servers.sh",
-                       "apps/srtop/r1/selftest.sh"):
+                       "apps/srtop/r1/selftest.sh",
+                       "apps/srtop/rdash/selftest.sh"):
             self.write(script, "#!/bin/sh\nprintf '%s\\n' \"$0\" >> \"$SRUI_HOOK_TEST_LOG\"\n")
         self.write(".githooks/pre-push-full", "#!/bin/sh\nexit 99\n")
         self.write("apps/srtop/src/main.rs", "// base\n")
@@ -386,9 +389,10 @@ class GitFixture(unittest.TestCase):
                       executed)
         self.assertNotIn("Benchmarks", executed)
         if sys.platform == "darwin":
-            # Only the macOS srtop profile runs apps/srtop/test.sh (and so these two scripts).
+            # Only the macOS srtop profile runs apps/srtop/test.sh (and so these scripts).
             self.assertIn("scripts/run-px026-isolated-endpoint-check.sh", executed)
             self.assertIn("scripts/check-client-no-listener-api.sh", executed)
+            self.assertIn("apps/srtop/rdash/selftest.sh", executed)
         self.assertEqual(subprocess.check_output(
             ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/codex/app-change"],
             text=True).strip(), self.git("rev-parse", "HEAD"))

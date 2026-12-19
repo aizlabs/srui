@@ -1,0 +1,238 @@
+//
+// ProcessExplorerDeclinedProfileTests.swift
+// SRUITests
+//
+// PX-073-G05: the shipped client's `--decline-profile io.github.aizlabs.srui.metrics/1` against the
+// real srtop `--dashboard` over a real localhost SSH subsystem, through the production
+// `ConnectionManager` attempt path (D1 §11.1, §15; dashboard.md §11.3). Declined, the client's
+// CLIENT_HELLO and CLIENT_RESUME do not offer the profile, WELCOME's negotiation leaves it out, and
+// every graph (the four panels and the drill-down) is rendered as its Standard Widget fallback
+// table: a native `NSTableView`, never a `MetricsGraphView`. Without the option the same path
+// offers the profile and draws every graph natively with no fallback table mounted.
+//
+
+import AppKit
+@testable import ConnectionManager
+import Foundation
+import Metrics
+import Protocol
+import RendererAppKit
+import SemanticModel
+@testable import Session
+import Testing
+import TransportSSH
+
+extension ProcessExplorerShellTests {
+    /// The dashboard's graphs (apps/srtop/src/dashboard.rs): CPU, Memory and swap, Disk, Network,
+    /// then the drill-down. Each one's fallback table is the next node.
+    fileprivate static let declinedProfileGraphIDs: [NodeId] = [160, 166, 172, 178, 180].map { NodeId($0) }
+    fileprivate static let declinedProfilePanelGraphIDs = Array(declinedProfileGraphIDs.prefix(4))
+    /// The Disk and Network panels' presentation buttons (compact by default).
+    fileprivate static let declinedProfileToggleIDs = [NodeId(170), NodeId(176)]
+
+    @Test(.timeLimit(.minutes(3)), arguments: [true, false])
+    @MainActor
+    func declinedMetricsProfileRendersEveryDashboardGraphAsItsFallbackTable(declined: Bool) async throws {
+        let harness = try await Self.launch(
+            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"])
+        defer { Self.shutDown(harness) }
+        _ = NSApplication.shared
+        let temp = try TestFixtureDirectory.make(prefix: "px073g05")
+        defer { TestFixtureDirectory.release(temp) }
+
+        // What the shipped client does with its launch arguments (RendererDemoApp/main.swift).
+        let launch = ["srui-client"] + (declined ? ["--decline-profile", "io.github.aizlabs.srui.metrics/1"] : [])
+        let offer = try ClientProfileOffer.fromLaunchArguments(launch)
+        let expected = declined
+            ? ["org.srui.standard-widgets/1", "org.srui.terminal/1"]
+            : ["io.github.aizlabs.srui.metrics/1", "org.srui.standard-widgets/1", "org.srui.terminal/1"]
+        let configuration = harness.configuration
+        let attempts = DeclinedProfileAttempts()
+        let manager = ConnectionManager(
+            store: SavedConnectionStore(url: temp.appendingPathComponent("connections.json")),
+            clientCapabilities: offer,
+            attemptFactory: { request in
+                let tap = HandshakeProfileTap(inner: SSHTransport(configuration: configuration))
+                attempts.taps.append(tap)
+                attempts.contexts.append(request.context)
+                return ConnectionManager.makeSessionControllerAttempt(
+                    request: request, transport: tap, configureController: { attempts.controllers.append($0) })
+            })
+        let id = try #require(manager.connect(ConnectDraft(
+            label: "srtop", host: "127.0.0.1", port: String(configuration.port ?? 22), user: NSUserName())))
+        var failure: (any Error)?
+        do {
+            let context = try #require(attempts.contexts.first)
+            let registry = context.renderer.registry
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "the dashboard's panel toggles") {
+                manager.status(for: id) == .connected
+                    && Self.declinedProfileToggleIDs.allSatisfy { registry.view(for: $0) is NSButton }
+            }
+            // Expand the Disk and Network panels (two ordinary clicks), so all four sample.
+            for toggle in Self.declinedProfileToggleIDs {
+                NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
+            }
+            try await Self.expectDashboard(manager, id, context, declined: declined, graphs: Self.declinedProfilePanelGraphIDs,
+                                           when: "after CLIENT_HELLO")
+            // Select a process through T35, so the drill-down samples it too.
+            let inspector = try #require(attempts.controllers.first).makeSemanticInspector()
+            let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+            let model = try #require(context.applier.currentSnapshot.store.getModelForNode(table.id))
+            let items = model.items.sorted { $0.key < $1.key }.map(\.value)
+            let row = try #require(items.first {
+                if case .list(let cells) = $0.value, case .unsignedInt(4102)? = cells.first { return true }
+                return false
+            } ?? items.last, "a process row")
+            _ = try await table.select(row.itemID)
+            try await Self.expectDashboard(manager, id, context, declined: declined, graphs: Self.declinedProfileGraphIDs,
+                                           when: "after a selection")
+            let hello = try #require(attempts.taps.first?.handshakes.first)
+            #expect(hello.kind == "CLIENT_HELLO" && hello.profiles == expected, "\(hello)")
+            let negotiated = try #require(attempts.controllers.first?.negotiatedCapabilities)
+            #expect(negotiated.contains(MetricsProfile.profileV1) == !declined, "negotiated \(negotiated.toStringArray())")
+
+            // Drop the transport and reconnect: the same context resumes with CLIENT_RESUME.
+            await attempts.taps.first?.close()
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first attempt released") {
+                !manager.hasActiveAttemptForTesting(id)
+            }
+            manager.connect(id: id)
+            try await Self.expectDashboard(manager, id, context, declined: declined, graphs: Self.declinedProfileGraphIDs,
+                                           when: "after CLIENT_RESUME")
+            #expect(attempts.contexts.count == 2 && attempts.contexts.last === context, "the warm context resumed")
+            let resume = try #require(attempts.taps.last?.handshakes.first)
+            #expect(resume.kind == "CLIENT_RESUME" && resume.profiles == expected, "\(resume)")
+            let renegotiated = try #require(attempts.controllers.last?.negotiatedCapabilities)
+            #expect(renegotiated.contains(MetricsProfile.profileV1) == !declined, "renegotiated \(renegotiated.toStringArray())")
+            print("PX-073-G05 evidence (declined=\(declined)): \(hello.kind) \(hello.profiles); \(resume.kind) "
+                + "\(resume.profiles); negotiated \(negotiated.toStringArray()); "
+                + Self.describeGraphs(context))
+        } catch {
+            failure = error
+        }
+        await manager.shutdown()
+        for context in attempts.contexts {
+            for window in context.renderer.registry.allHandles.compactMap(\.window) {
+                window.orderOut(nil)
+                window.close()
+            }
+        }
+        if let failure { throw failure }
+    }
+
+    /// Connected, every graph mounted, and each one rendered as `declined` says: its fallback
+    /// table, or a native graph with no fallback table. Each of `graphs` (the drill-down's only
+    /// after a selection) holds data: fallback rows, or samples.
+    @MainActor
+    fileprivate static func expectDashboard(
+        _ manager: ConnectionManager, _ id: SavedConnection.ID, _ context: ConnectionSessionContext,
+        declined: Bool, graphs: [NodeId], when: String
+    ) async throws {
+        let registry = context.renderer.registry
+        try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "the dashboard \(when)") {
+            manager.status(for: id) == .connected
+                && Self.declinedProfileGraphIDs.allSatisfy { registry.handle(for: $0) != nil }
+        }
+        if declined {
+            do {
+                try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "fallback rows \(when)") {
+                    graphs.allSatisfy { (Self.fallbackTable(registry, $0)?.numberOfRows ?? 0) > 0 }
+                }
+            } catch {
+                Issue.record("\(error): \(Self.describeGraphs(context))")
+                throw error
+            }
+            for graph in Self.declinedProfileGraphIDs {
+                #expect(!(registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not drawn natively \(when)")
+                #expect(Self.fallbackTable(registry, graph) != nil, "#\(graph.value)'s fallback table is a native table \(when)")
+            }
+            #expect(!registry.allHandles.contains { $0.view is MetricsGraphView }, "no native graph anywhere \(when)")
+        } else {
+            do {
+                try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "graph samples \(when)") {
+                    graphs.allSatisfy {
+                        (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+                    }
+                }
+            } catch {
+                Issue.record("\(error): \(Self.describeGraphs(context))")
+                throw error
+            }
+            for graph in Self.declinedProfileGraphIDs {
+                #expect(registry.view(for: graph) is MetricsGraphView, "#\(graph.value) is drawn natively \(when)")
+                #expect(registry.handle(for: NodeId(graph.value + 1)) == nil, "#\(graph.value + 1), the fallback, is suppressed \(when)")
+            }
+        }
+    }
+
+    @MainActor
+    fileprivate static func fallbackTable(_ registry: RenderRegistry, _ graph: NodeId) -> NSTableView? {
+        (registry.view(for: NodeId(graph.value + 1)) as? NSScrollView)?.documentView as? NSTableView
+    }
+
+    @MainActor
+    fileprivate static func describeGraphs(_ context: ConnectionSessionContext) -> String {
+        let registry = context.renderer.registry
+        return declinedProfileGraphIDs.map { graph in
+            let view = registry.view(for: graph).map { String(describing: type(of: $0)) } ?? "nil"
+            let rows = fallbackTable(registry, graph).map { "\($0.numberOfRows) fallback rows" } ?? "no fallback table"
+            let samples = (registry.view(for: graph) as? MetricsGraphView)?.snapshot.map {
+                ", \($0.series.reduce(0) { $0 + $1.samples.count }) samples"
+            } ?? ""
+            return "#\(graph.value) \(view)\(samples), \(rows)"
+        }.joined(separator: "; ")
+    }
+}
+
+@MainActor
+private final class DeclinedProfileAttempts {
+    var taps: [HandshakeProfileTap] = []
+    var contexts: [ConnectionSessionContext] = []
+    var controllers: [SessionController] = []
+}
+
+/// A pass-through transport that records the `profiles` of every CLIENT_HELLO and CLIENT_RESUME
+/// the client sends. It forwards every frame unchanged: the client alone decides the offer.
+private final class HandshakeProfileTap: Transport, @unchecked Sendable {
+    struct Handshake: Sendable, CustomStringConvertible {
+        let kind: String
+        let profiles: [String]
+        var description: String { "\(kind) profiles=\(profiles)" }
+    }
+
+    private let inner: any Transport
+    private let lock = NSLock()
+    private var recorded: [Handshake] = []
+
+    init(inner: any Transport) {
+        self.inner = inner
+    }
+
+    var handshakes: [Handshake] { lock.withLock { recorded } }
+
+    func send(data: Data, logicalClass: LogicalChannelClass) async throws {
+        if let message = try? decodeFramedMessage(from: data) {
+            switch message.msg {
+            case .clientHello(let hello):
+                lock.withLock { recorded.append(Handshake(kind: "CLIENT_HELLO", profiles: hello.profiles)) }
+            case .clientResume(let resume):
+                lock.withLock { recorded.append(Handshake(kind: "CLIENT_RESUME", profiles: resume.profiles)) }
+            default:
+                break
+            }
+        }
+        try await inner.send(data: data, logicalClass: logicalClass)
+    }
+
+    func receiveStream() -> AsyncThrowingStream<Data, Error> {
+        inner.receiveStream()
+    }
+
+    func close() async {
+        await inner.close()
+    }
+
+    func acknowledgeReceived(byteCount: Int) async {
+        await inner.acknowledgeReceived(byteCount: byteCount)
+    }
+}

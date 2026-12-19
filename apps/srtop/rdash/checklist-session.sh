@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # PX-073-G02: sets up, and afterwards takes down, what CHECKLIST.md needs: two cloudboxes running
-# the dashboard srtop (gate.sh up and deploy, unless they are already up), the installed client
-# (apps/srtop/r1/srui-r1-install.sh), the transport relay on this Mac in front of box A's SSH port
+# the dashboard srtop (gate.sh up and deploy, unless they are already up), this checkout's
+# installed client (client-check.sh: asks [y/N] before it installs or updates it with
+# apps/srtop/r1/srui-r1-install.sh, and stops without changing it on no), the transport relay on this Mac in front of box A's SSH port
 # (srtop-demo tcp-relay, $SRTOP_RDASH_SESSION_RTT_MS added, default 0), and a marked
 # `srtop-devbox` ssh_config alias pointing at the relay with box A's own key and known_hosts
 # (apps/srtop/r1/ssh-config-alias.sh, asked first, restored byte for byte at the end). Then it
@@ -18,6 +19,8 @@
 #   net       256 MiB from box B to box A at 10 MiB/s
 #   cut       cut the transport at the relay (the window goes stale)
 #   replace   restart srtop on box A while attached (a new incarnation)
+#   fallback  quit the client and open it again with --decline-profile io.github.aizlabs.srui.metrics/1
+#             (PX-073-G05): every graph is then the server's numeric fallback table
 #   done      end the session
 set -euo pipefail
 
@@ -63,6 +66,11 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The client first, so declining an install or update costs no box (PX-073-G05). It asks [y/N]
+# before running the installer and never replaces a client without a yes.
+"$RDASH_DIR/client-check.sh" "$PREFIX" "$(git -C "$REPO_ROOT" rev-parse HEAD)" \
+  || die "no client change was approved; nothing was started"
+
 boxes=1
 if [ ! -d "$STATE_ROOT/$A" ] || [ ! -d "$STATE_ROOT/$B" ]; then
   "$GATE" up
@@ -72,9 +80,6 @@ else
   "$GATE" install
 fi
 "$GATE" build >/dev/null
-if [ ! -x "$PREFIX/bin/srui-client" ]; then
-  "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" install
-fi
 
 host=$("$CLOUDBOX" get host --name "$A")
 mkfifo "$WORK/relay.in"
@@ -100,7 +105,7 @@ printf '%s\n' "" \
   "checklist-session: the client is open (its Connections window). In the Connect form use" \
   "  Host: srtop-devbox    Remote User: srui    (Port and Name empty)" \
   "Box A is $host ($SRTOP_CLOUDBOX_REGION), $RTT ms added by the relay. Commands:" \
-  "  busy  trend  disk  net  cut  replace  done (or an empty line)"
+  "  busy  trend  disk  net  cut  replace  fallback  done (or an empty line)"
 
 helper() { "$CLOUDBOX" exec -d -u srui "$1" python3 -I /home/srui/rdash/box_helper.py "${@:2}"; }
 while printf 'session> ' && read -r command; do
@@ -115,7 +120,21 @@ while printf 'session> ' && read -r command; do
       helper "$A" net-recv 47300 60 && sleep 2 && helper "$B" net-send "$ip" 47300 256 10240 && echo "started: about 26 s" ;;
     cut) echo cut >&7; sleep 0.3; tail -1 "$WORK/relay.out" ;;
     replace) "$CLOUDBOX" restart-srtop --name "$A" ;;
+    fallback)
+      # PX-073-G05: the same shipped client, launched without the metrics profile (D1 section 15).
+      if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then
+        kill -TERM "$client_pid"
+        wait "$client_pid" 2>/dev/null || true
+      fi
+      "$PREFIX/bin/srui-client" --decline-profile io.github.aizlabs.srui.metrics/1 >/dev/null 2>"$WORK/client.err" &
+      client_pid=$!
+      sleep 1
+      if kill -0 "$client_pid" 2>/dev/null; then
+        echo "reopened without the metrics profile: open the srtop-devbox entry in the Connections window"
+      else
+        echo "the client did not start: $(cat "$WORK/client.err")" >&2
+      fi ;;
     ''|done) break ;;
-    *) echo "commands: busy trend disk net cut replace done" ;;
+    *) echo "commands: busy trend disk net cut replace fallback done" ;;
   esac
 done

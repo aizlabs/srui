@@ -11,7 +11,9 @@
 #   gate.sh install                 copy box_helper.py to both boxes again (after a change)
 #   gate.sh env                     the environment record (versions, hardware, RTT) on stdout
 #   gate.sh native LABEL [K=V...]   one native run of ProcessExplorerDashboardGateTests; K=V set
-#                                   PX073G02_* (RTT_MS, RATE, PROFILE, INTERVAL_MS, TASKS, WINDOW)
+#                                   PX073G02_* (RTT_MS, RATE, PROFILE, INTERVAL_MS, TASKS, WINDOW);
+#                                   PROFILE=fallback is the client launched with
+#                                   --decline-profile io.github.aizlabs.srui.metrics/1 (PX-073-G05)
 #   gate.sh matrix [quick] [--list] the published run set, 33 runs (about 3.5 hours; quick: one run
 #                                   of each profile; --list prints the runs and starts nothing)
 #   gate.sh btop                    btop's side: encrypted SSH bytes, its terminal stream and its
@@ -193,7 +195,9 @@ cmd_native() {
 # The published run set (verification round 2): at least three runs per condition (section 11.1),
 # labelled as in R-Dashboard.md. Since verification round 1 every E4 run lists two owned rows, so
 # the e1e4-* runs exercise E4(b)'s selection too; the three e4sel-* runs at 0 ms are kept so the
-# set matches the published one. `--list` prints the runs and starts nothing.
+# set matches the published one. `--list` prints the runs and starts nothing. The fallback runs
+# (PROFILE=fallback) are the client launched with --decline-profile io.github.aizlabs.srui.metrics/1
+# (PX-073-G05).
 matrix_runs() { # MODE: one run per line, LABEL then its settings
   if [ "$1" = quick ]; then
     echo "quick-metrics-0 RTT_MS=0 TASKS=E1,E2,E3,E4"

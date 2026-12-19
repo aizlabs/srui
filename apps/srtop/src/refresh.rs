@@ -420,6 +420,18 @@ pub const HISTORY_VIEW_RESERVE_BYTES: usize = 20_480;
 /// (31,778 bytes).
 pub const ALERTS_VIEW_RESERVE_BYTES: usize = 36_864;
 
+/// What the explanations view is charged in the row ceiling (PX-096), only
+/// once it is installed: its column, the status at
+/// [`crate::explain_view::MAX_STATUS_BYTES`], its tables with their
+/// headings, the fixed definition and guide rows,
+/// [`crate::explain::MAX_SUMMARIES`] summary rows of every cell at
+/// [`crate::explain_view::MAX_CELL_BYTES`] and
+/// [`crate::explain::MAX_OBSERVATIONS`] observation rows of every cell at
+/// [`crate::explain_view::MAX_OBSERVATION_CELL_BYTES`].
+/// `the_widest_explanations_view_fits_its_reserve` measures it on the
+/// encoder (48,274 bytes, the guide's table included).
+pub const EXPLAIN_VIEW_RESERVE_BYTES: usize = 53_248;
+
 /// Bytes reserved for the meter layout controls in a catch-up snapshot
 /// (PX-070): their row, the twenty-three buttons with their widest labels and
 /// descriptions, and the layout status at
@@ -802,6 +814,9 @@ pub struct ProcessView {
     alerts: Option<crate::alerts::Alerts>,
     /// The alerts list (PX-093), installed with the rules.
     alerts_view: Option<crate::alerts_view::AlertsView>,
+    /// The explanations view (PX-096), when srtop was started with
+    /// `--explanations` or `--guided-demo`: summaries of the history above.
+    explain_view: Option<crate::explain_view::ExplainView>,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1121,6 +1136,7 @@ impl ProcessView {
                 history_view: None,
                 alerts: None,
                 alerts_view: None,
+                explain_view: None,
             },
             snapshot,
         ))
@@ -1420,6 +1436,18 @@ impl ProcessView {
         // and only when what it shows changed (PX-093).
         let applied = match applied {
             Ok(mut refreshed) => match self.publish_alerts_view(session) {
+                Ok(published) => {
+                    refreshed.transactions += usize::from(published);
+                    Ok(refreshed)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        // The explanations follow the same sample's history, in their own
+        // transaction, and only when what they show changed (PX-096).
+        let applied = match applied {
+            Ok(mut refreshed) => match self.publish_explain_view(session) {
                 Ok(published) => {
                     refreshed.transactions += usize::from(published);
                     Ok(refreshed)
@@ -4314,6 +4342,10 @@ impl ProcessView {
         if let Err(error) = self.publish_alerts_view(session) {
             eprintln!("srtop: alerts not published: {error}");
         }
+        // The pause gap makes every listed summary uncertain (PX-096).
+        if let Err(error) = self.publish_explain_view(session) {
+            eprintln!("srtop: explanations not published: {error}");
+        }
         let published = self.publish_sampling(session);
         // Frozen rows are not the latest scan: no action may be prepared or
         // confirmed on them (PX-028).
@@ -4340,6 +4372,9 @@ impl ProcessView {
         }
         if let Err(error) = self.publish_history_view(session) {
             eprintln!("srtop: history view not published: {error}");
+        }
+        if let Err(error) = self.publish_explain_view(session) {
+            eprintln!("srtop: explanations not published: {error}");
         }
         let published = self.publish_sampling(session);
         // Until the resume's sample is applied the rows are still the frozen
@@ -4564,7 +4599,13 @@ impl ProcessView {
         } else {
             0
         };
-        dashboard + history_view + alerts_view
+        // The explanations view (PX-096), likewise only once installed.
+        let explain_view = if self.explain_view.is_some() {
+            EXPLAIN_VIEW_RESERVE_BYTES
+        } else {
+            0
+        };
+        dashboard + history_view + alerts_view + explain_view
     }
 
     /// The host dashboard, once installed (PX-073-G01).
@@ -5166,6 +5207,46 @@ impl ProcessView {
             return Ok(false);
         };
         view.publish(session, alerts)
+    }
+
+    /// Installs the explanations view (PX-096) under the process region, in
+    /// one transaction, with the guided demo's steps when `guide`. Needs the
+    /// process history; installing it a second time is refused.
+    pub fn install_explanations(
+        &mut self,
+        session: &Session,
+        guide: bool,
+    ) -> Result<(), SessionError> {
+        if self.explain_view.is_some() {
+            return Err(SessionError::InvalidInput(
+                "the explanations are already installed".to_string(),
+            ));
+        }
+        let Some(history) = &self.history else {
+            return Err(SessionError::InvalidInput(
+                "the explanations need the process history (--process-history)".to_string(),
+            ));
+        };
+        let parent = crate::dashboard::process_parent(session);
+        self.explain_view = Some(crate::explain_view::ExplainView::create(
+            session, parent, history, guide,
+        )?);
+        Ok(())
+    }
+
+    /// The explanations view as the client holds it (PX-096).
+    pub fn explain_view(&self) -> Option<&crate::explain_view::ExplainView> {
+        self.explain_view.as_ref()
+    }
+
+    /// Publishes the explanations as the history supports them now
+    /// (PX-096): one transaction when what they show changed, nothing
+    /// otherwise.
+    fn publish_explain_view(&mut self, session: &Session) -> Result<bool, SessionError> {
+        let (Some(view), Some(history)) = (&mut self.explain_view, &self.history) else {
+            return Ok(false);
+        };
+        view.publish(session, history)
     }
 
     /// The inspector's history line for the current target (PX-090).

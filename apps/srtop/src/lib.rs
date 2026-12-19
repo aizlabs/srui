@@ -31,6 +31,8 @@ pub mod dashboard;
 pub mod devtable;
 pub mod diskio;
 pub mod disks;
+pub mod explain;
+pub mod explain_view;
 pub mod filter;
 pub mod follow;
 pub mod handle;
@@ -807,6 +809,23 @@ pub fn install_alerts(
     rules: Vec<alerts::Rule>,
 ) -> Result<(), SessionError> {
     refresh::lock_view(view).install_alerts(session, rules)
+}
+
+// The explanations view's nodes stay below the action panels' range
+// (PX-096); checked here because the explanation modules name nothing of the
+// actions.
+const _: () = assert!(explain_view::GUIDE_TABLE.get() < actions::PANEL_RANGE_START);
+
+/// Installs the explanations view (PX-096) under the process region, with
+/// the guided demo's steps when `guide`. No handler is installed: the view
+/// has no control, its rules are fixed, and the guide acts on nothing; a
+/// step that suggests an action names the ordinary action controls.
+pub fn install_explanations(
+    session: &Session,
+    view: &refresh::SharedView,
+    guide: bool,
+) -> Result<(), SessionError> {
+    refresh::lock_view(view).install_explanations(session, guide)
 }
 
 /// Installs the Live/History view (PX-091) under the process region, in

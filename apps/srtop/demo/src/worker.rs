@@ -14,7 +14,8 @@
 //! * **Hard limits.** Every size is validated against a fixed ceiling
 //!   ([`MAX_DURATION`], [`MAX_CPU_THREADS`], [`MAX_MEMORY_MIB`],
 //!   [`MAX_THREADS`], [`MAX_CHILDREN`], [`MAX_LIVE_CHILDREN`],
-//!   [`MAX_CHILD_LIFETIME`]); a value past one is refused, not clamped.
+//!   [`MAX_CHILD_LIFETIME`], and PX-096's [`MIN_RAMP_STEP`] and
+//!   [`MAX_RAMP_STEP`]); a value past one is refused, not clamped.
 //! * **It ends by itself.** The main thread waits for the deadline and then
 //!   exits the process, so a worker whose owner died still ends on time. Its
 //!   standard input is a lifeline: end of file (the owner exited, however it
@@ -58,6 +59,10 @@ pub const MAX_CHILD_LIFETIME: Duration = Duration::from_secs(2);
 /// The shortest and longest pause between two children.
 pub const MIN_SPAWN_INTERVAL: Duration = Duration::from_millis(10);
 pub const MAX_SPAWN_INTERVAL: Duration = Duration::from_secs(1);
+/// The shortest and longest pause between two 1 MiB steps of a memory-ramp
+/// worker (PX-096).
+pub const MIN_RAMP_STEP: Duration = Duration::from_millis(10);
+pub const MAX_RAMP_STEP: Duration = Duration::from_secs(10);
 
 /// How a worker ended, as its exit status.
 pub mod exit {
@@ -80,6 +85,10 @@ pub enum Mode {
     Cpu { threads: u32 },
     /// Allocates `mib` MiB and touches every page, so it is resident.
     Memory { mib: u32 },
+    /// Grows by 1 MiB, every page touched, every `step`, until it holds
+    /// `mib` MiB, then holds it (PX-096: a resident figure that rises, then
+    /// stops rising). The total is bounded like [`Mode::Memory`]'s.
+    MemoryRamp { mib: u32, step: Duration },
     /// Starts `count` threads that only park.
     Threads { count: u32 },
     /// Starts `count` children, one every `interval`, each living `lifetime`
@@ -98,6 +107,7 @@ impl Mode {
         match self {
             Mode::Cpu { .. } => "cpu",
             Mode::Memory { .. } => "memory",
+            Mode::MemoryRamp { .. } => "memory-ramp",
             Mode::Threads { .. } => "threads",
             Mode::ShortLived { .. } => "short-lived",
             Mode::Child => "child",
@@ -171,6 +181,15 @@ impl WorkerSpec {
             Mode::Memory { mib } => {
                 bounded("--mib", u64::from(*mib), 1, u64::from(MAX_MEMORY_MIB))?;
             }
+            Mode::MemoryRamp { mib, step } => {
+                bounded("--mib", u64::from(*mib), 1, u64::from(MAX_MEMORY_MIB))?;
+                bounded(
+                    "--step-ms",
+                    millis(*step),
+                    millis(MIN_RAMP_STEP),
+                    millis(MAX_RAMP_STEP),
+                )?;
+            }
             Mode::Threads { count } => {
                 bounded("--threads", u64::from(*count), 1, u64::from(MAX_THREADS))?;
             }
@@ -211,6 +230,12 @@ impl WorkerSpec {
         match &self.mode {
             Mode::Cpu { threads } => args.extend(["--threads".into(), threads.to_string()]),
             Mode::Memory { mib } => args.extend(["--mib".into(), mib.to_string()]),
+            Mode::MemoryRamp { mib, step } => args.extend([
+                "--mib".into(),
+                mib.to_string(),
+                "--step-ms".into(),
+                millis(*step).to_string(),
+            ]),
             Mode::Threads { count } => args.extend(["--threads".into(), count.to_string()]),
             Mode::ShortLived {
                 count,
@@ -239,8 +264,8 @@ impl WorkerSpec {
         let mut mode = None;
         let mut duration = None;
         let mut fail_after = None;
-        let (mut threads, mut mib, mut count, mut lifetime, mut interval) =
-            (None, None, None, None, None);
+        let (mut threads, mut mib, mut count, mut lifetime, mut interval, mut step) =
+            (None, None, None, None, None, None);
         let mut rest = args.iter();
         while let Some(flag) = rest.next() {
             let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -265,6 +290,7 @@ impl WorkerSpec {
                 "--count" => &mut count,
                 "--lifetime-ms" => &mut lifetime,
                 "--interval-ms" => &mut interval,
+                "--step-ms" => &mut step,
                 other => return Err(format!("unknown argument {other:?}")),
             };
             if slot.replace(number()?).is_some() {
@@ -294,6 +320,7 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Cpu {
                     threads: small(required(threads, "--threads")?, "--threads")?,
@@ -305,9 +332,22 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Memory {
                     mib: small(required(mib, "--mib")?, "--mib")?,
+                }
+            }
+            "memory-ramp" => {
+                unused(&[
+                    (threads, "--threads"),
+                    (count, "--count"),
+                    (lifetime, "--lifetime-ms"),
+                    (interval, "--interval-ms"),
+                ])?;
+                Mode::MemoryRamp {
+                    mib: small(required(mib, "--mib")?, "--mib")?,
+                    step: Duration::from_millis(required(step, "--step-ms")?),
                 }
             }
             "threads" => {
@@ -316,13 +356,14 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Threads {
                     count: small(required(threads, "--threads")?, "--threads")?,
                 }
             }
             "short-lived" => {
-                unused(&[(threads, "--threads"), (mib, "--mib")])?;
+                unused(&[(threads, "--threads"), (mib, "--mib"), (step, "--step-ms")])?;
                 Mode::ShortLived {
                     count: small(required(count, "--count")?, "--count")?,
                     lifetime: Duration::from_millis(required(lifetime, "--lifetime-ms")?),
@@ -336,6 +377,7 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Child
             }
@@ -370,6 +412,9 @@ struct Workload {
     threads: Vec<thread::JoinHandle<()>>,
     /// The memory a memory worker holds.
     _memory: Vec<u8>,
+    /// The memory a memory-ramp worker holds, 1 MiB per chunk, shared with
+    /// the thread that grows it.
+    _ramp: Arc<Mutex<Vec<Vec<u8>>>>,
     /// A short-lived worker's children still running, which it owns.
     children: Arc<Mutex<Vec<Child>>>,
 }
@@ -380,6 +425,7 @@ impl Workload {
         let children = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         let mut memory = Vec::new();
+        let ramp = Arc::new(Mutex::new(Vec::new()));
         match &spec.mode {
             Mode::Cpu { threads: count } => {
                 for index in 0..*count {
@@ -409,6 +455,31 @@ impl Workload {
                     memory[page] = 1;
                 }
                 std::hint::black_box(&memory);
+            }
+            Mode::MemoryRamp { mib, step } => {
+                let (mib, step) = (*mib as usize, *step);
+                let stop = Arc::clone(&stop);
+                let held = Arc::clone(&ramp);
+                threads.push(
+                    thread::Builder::new()
+                        .name("demo-ramp".into())
+                        .spawn(move || {
+                            // At most `mib` chunks, whatever the deadline:
+                            // the bound is the count, not the time.
+                            for _ in 0..mib {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let mut chunk = vec![0_u8; 1 << 20];
+                                for page in (0..chunk.len()).step_by(4096) {
+                                    chunk[page] = 1;
+                                }
+                                std::hint::black_box(&chunk);
+                                held.lock().unwrap().push(chunk);
+                                nap(&stop, step);
+                            }
+                        })?,
+                );
             }
             Mode::Threads { count } => {
                 for index in 0..*count {
@@ -491,6 +562,7 @@ impl Workload {
             stop,
             threads,
             _memory: memory,
+            _ramp: ramp,
             children,
         })
     }

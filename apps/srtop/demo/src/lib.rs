@@ -27,10 +27,15 @@
 //!   under matched workloads and sampling, the RTT envelope over real SSH, an
 //!   unchanged fake source's idle wire, and the synthetic scale source.
 //!
+//! * [`guided`] (PX-096): the disposable workers of the opt-in guided demo
+//!   that srtop's `--guided-demo` steps walk through, run to their deadline
+//!   and swept by their owner token.
+//!
 //! This is a separate package from srtop: srtop's package must stay free of
 //! process creation, signals and outbound sockets (PX-008), and nothing here is
 //! linked into it.
 
+pub mod guided;
 pub mod harness;
 pub mod relay;
 pub mod scenario;

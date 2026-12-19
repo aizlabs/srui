@@ -943,11 +943,15 @@ struct ProcessExplorerDashboardGateTests {
             _ = try await boxB.helper(["busy", name, "90"], detached: true)
             try await b.waitFor("\(name) in B", timeout: 30) { b.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == name } }
             var seenInA = false
+            let revisionA = a.revision
             for _ in 0..<10 {
                 seenInA = seenInA || a.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == name }
                 try await Task.sleep(for: .seconds(1))
             }
-            ledger.check("isolation-listing", !seenInA, "a worker started on B (\(name)) is listed in B's window and never in A's over 10 s: \(seenInA ? "LISTED IN A" : "not in A")")
+            // A must have been live meanwhile, or an empty listing in A proves nothing (PR #151 review).
+            ledger.check("isolation-listing", DashboardGatePredicates.isolatedListing(
+                             seenInA: seenInA, aConnected: a.status == .connected, revisionBefore: revisionA, revisionAfter: a.revision),
+                         "a worker started on B (\(name)) is listed in B's window and never in A's over 10 s: \(seenInA ? "LISTED IN A" : "not in A"); A meanwhile \(a.status), revision \(revisionA) -> \(a.revision)")
             // B's selection, history and intent.
             let rows = b.tableRows()
             let index = try #require(rows.firstIndex { $0.cells.count > 1 && $0.cells[1] == name })
@@ -967,6 +971,14 @@ struct ProcessExplorerDashboardGateTests {
             ledger.check("isolation-state", leaked.isEmpty && a.text(Self.inspectorProcess) == inspectorA && a.text(Self.historyLine) == historyA
                             && (a.node(GateSeries.drillGraph)?.valueDescription ?? "") == drillA,
                          "B: \"\(b.text(Self.inspectorProcess))\", \"\(b.text(Self.actionsStatus))\"; A unchanged: inspector \"\(a.text(Self.inspectorProcess))\", history \"\(a.text(Self.historyLine))\", actions \"\(a.text(Self.actionsStatus))\"; A lines naming B's worker or intent: \(leaked)")
+            // B's intent kept apart: only meaningful when B has one (PR #151 review).
+            let intentB = b.text(Self.actionsStatus)
+            if intentB.contains("Prepared #") {
+                ledger.check("isolation-intent", !a.text(Self.actionsStatus).contains("Prepared #") && !a.text(Self.actionsStatus).contains(name),
+                             "B \"\(intentB)\"; A \"\(a.text(Self.actionsStatus))\"")
+            } else {
+                ledger.notExercised("isolation-intent", "B could not prepare an intent: \"\(intentB)\"")
+            }
             let identityA = a.window?.sessionIdentityText ?? "", identityB = b.window?.sessionIdentityText ?? ""
             ledger.check("isolation-identity", identityA != identityB && identityA.contains(config.host) && identityB.contains(peerConfig.host)
                             && a.window?.tabbingIdentifier != b.window?.tabbingIdentifier,
@@ -1143,7 +1155,7 @@ struct ProcessExplorerDashboardGateTests {
         ledger.measure("E1_local_typing_ms", Self.list(typing.local))
         ledger.measure("E1_remote_filter_result_ms", Self.list(typing.remote))
         ledger.measure("E1_local_median_ms", String(format: "%.2f", localMedian))
-        ledger.check("E1d", (local.max() ?? 0) <= localBudgetMs,
+        ledger.check("E1d", DashboardGatePredicates.localFeedback(local, budget: localBudgetMs),
                      String(format: "local selection and typing feedback max %.2f ms, median %.2f ms (limit 50 ms at every RTT; the drift against 0 ms added RTT, limit 20 ms, is compared across runs)", local.max() ?? 0, localMedian))
 
         // (c) the CPU panel against the harness's own /proc/stat reads.
@@ -1284,7 +1296,7 @@ struct ProcessExplorerDashboardGateTests {
         // (b) the fallback's values against the published samples and the reference.
         let reference = try await box.samples("/home/srui/rdash/log/e2-sampler.jsonl")
         let fallback = GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: GateSeries.utcDay())["CPU busy"] ?? []
-        var exact = true, compared = 0, worst = 0.0
+        var exact = true, compared = 0, worst = 0.0, unmatched = 0
         var mismatches: [String] = []
         if config.profile == .metrics, let snapshot = session.graph(GateSeries.cpuGraph),
            let series = snapshot.series.first(where: { $0.label == "CPU busy" }) {
@@ -1293,7 +1305,13 @@ struct ProcessExplorerDashboardGateTests {
                 let published = series.samples.filter {
                     MetricsFormat.sampleClock(epochUnixMs: snapshot.epochUnixMs, offset: Int64($0.offset)) == clock
                 }
-                guard !published.isEmpty else { continue }
+                // A fallback row with no published sample of its second is a mismatch, never skipped
+                // (PR #151 review): the native series holds every sample its last 60 rows show.
+                guard !published.isEmpty else {
+                    unmatched += 1
+                    if mismatches.count < 4 { mismatches.append("\(clock) fallback \"\(row.text)\" published nothing") }
+                    continue
+                }
                 compared += 1
                 // Two items can share a second (the last value before a pause and the pause's gap):
                 // the row is one of them.
@@ -1318,9 +1336,10 @@ struct ProcessExplorerDashboardGateTests {
         let referencePass = Self.fractionWithin(fallback, reference, interval: interval, tolerance: tolerance)
         let referenced = referencePass.count
         worst = referencePass.worst
-        ledger.check("E2b", (config.profile == .fallback || (exact && compared > 0)) && referencePass.count > 0 && referencePass.fraction == 1,
+        ledger.check("E2b", (config.profile == .fallback || DashboardGatePredicates.fallbackMatchesPublished(compared: compared, unmatched: unmatched, exact: exact))
+                        && referencePass.count > 0 && referencePass.fraction == 1,
                      String(format: "%@; %d fallback rows against the /proc/stat reference: %.0f%% within ±2 pp (median deviation %.2f pp, worst %.2f pp; rows are timed to the second)",
-                            config.profile == .metrics ? "\(compared) fallback rows matched the published samples \(exact ? "exactly" : "NOT exactly: \(mismatches)")" : "no published samples on this client (numeric fallback only)",
+                            config.profile == .metrics ? "\(compared) fallback rows matched the published samples \(exact ? "exactly" : "NOT exactly: \(mismatches)"), \(unmatched) without a published sample" : "no published samples on this client (numeric fallback only)",
                             referenced, referencePass.fraction * 100, referencePass.median, worst))
 
         // (c) the pause is a labelled gap with its duration, never a zero.
@@ -1328,11 +1347,11 @@ struct ProcessExplorerDashboardGateTests {
         let gaps = points.filter { $0.gap?.contains("paused") == true }
         let fallbackGaps = (GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: GateSeries.utcDay())["CPU busy"] ?? [])
             .filter { $0.text.hasPrefix("paused") }
-        let durations = fallbackGaps.compactMap { Double($0.text.split(separator: " ").last.map { String($0.dropLast()) } ?? "") }
         let zeros = points.filter { $0.value == 0 && $0.at >= pauseFrom - interval && $0.at <= pauseTo + interval }.count
         let interpolated = points.filter { $0.value != nil && $0.at > pauseFrom + interval && $0.at < pauseTo - interval }.count
-        ledger.check("E2c", !fallbackGaps.isEmpty && !durations.isEmpty && durations.allSatisfy { abs($0 - 3 * interval) <= interval + 1 }
-                        && zeros == 0 && interpolated == 0,
+        ledger.check("E2c", DashboardGatePredicates.pauseShown(
+                            fallbackGaps: fallbackGaps.map(\.text), nativeGaps: config.profile == .metrics ? gaps.count : nil,
+                            pause: 3 * interval, interval: interval, zeros: zeros, interpolated: interpolated),
                      "pause of \(3 * interval) s: \(gaps.count) paused gap item(s) in the series, fallback rows \(fallbackGaps.map(\.text)); \(zeros) zero values and \(interpolated) values inside the pause; panel summary while paused: \"\(pausedLine)\"; sampling line: \"\(samplingLine)\"")
 
         // (d) the recording start, and after the worker's exit the history stays, read-only.
@@ -1364,21 +1383,22 @@ struct ProcessExplorerDashboardGateTests {
 
         // (e) retained samples within section 7's caps.
         var counts: [String] = []
-        var within = true
+        var retained: [(graph: UInt64, count: Int, cap: Int)] = []
         for graph in [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph, GateSeries.drillGraph] {
             let fallbackRows = GateSeries.fallbackRows(session, graph, day: GateSeries.utcDay())
             for (label, rows) in fallbackRows {
                 counts.append("#\(graph) \(label) fallback \(rows.count)")
-                within = within && rows.count <= 60
+                retained.append((graph, rows.count, 60))
             }
             if config.profile == .metrics, let snapshot = session.graph(graph) {
                 for series in snapshot.series {
                     counts.append("#\(graph) \(series.label) \(series.samples.count)")
-                    within = within && series.samples.count <= 900
+                    retained.append((graph, series.samples.count, 900))
                 }
             }
         }
-        ledger.check("E2e", within, "retained: \(counts.joined(separator: ", ")) (caps: 900 samples per series, 60 fallback rows per series)")
+        ledger.check("E2e", DashboardGatePredicates.retainedWithinCaps(retained, required: GateSeries.cpuGraph),
+                     "retained: \(counts.joined(separator: ", ")) (caps: 900 samples per series, 60 fallback rows per series; the CPU panel's required)")
     }
 
     /// E2(a)'s judgement, `DashboardGateTransitions.judge` (unit tested by
@@ -1417,14 +1437,14 @@ struct ProcessExplorerDashboardGateTests {
         let config = session.config
         let interval = config.interval
         var structureChanges: [String] = []
-        var once = true
+        var changeCounts: [Int] = []
         func structural(_ what: String, _ act: () async throws -> Void) async throws {
             let from = session.tap?.inbound.count ?? 0
             try await act()
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
             let count = (session.tap?.inbound ?? []).dropFirst(from).filter(\.structural).count
             structureChanges.append("\(what): \(count)")
-            once = once && count == 1
+            changeCounts.append(count)
         }
         // Expand the two device panels, with the harness reading /proc meanwhile.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-first.jsonl", "60", "100"], detached: true)
@@ -1469,7 +1489,7 @@ struct ProcessExplorerDashboardGateTests {
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
         let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
-        var falseZeros: [String] = []
+        var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {
                 guard let first = points.first, first.value == 0 else { continue }
@@ -1482,12 +1502,17 @@ struct ProcessExplorerDashboardGateTests {
                     if let device { return table[device].map { Double($0[index]) * scale } }
                     return table.values.map { Double($0[index]) * scale }.reduce(0, +)
                 }
-                let moved = GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter) ?? 0
-                if moved >= 1024 { falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved)) }
+                // No read covering the first item's interval settles nothing (PR #151 review: it was
+                // read as no bytes moved).
+                switch DashboardGatePredicates.firstZero(moved: GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter)) {
+                case .settled: break
+                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved))
+                case .unsettled: unsettled.append("\(label) first 0 B/s with no harness read of its interval")
+                }
             }
         }
-        ledger.check("E3c", falseZeros.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
+        ledger.check("E3c", falseZeros.isEmpty && unsettled.isEmpty,
+                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)
@@ -1564,14 +1589,16 @@ struct ProcessExplorerDashboardGateTests {
         // bytes, rdash-* are the workers). “srtop's network namespace” names a scope, not a cause.
         let processWords = ["python3", "rdash", "PID "]
         let named = (summaries + deviceLines).filter { line in processWords.contains { line.contains($0) } }
-        ledger.check("E3d", named.isEmpty, named.isEmpty ? "no panel or section line names a process" : "lines naming a process: \(named)")
+        ledger.check("E3d", DashboardGatePredicates.namesNoProcess(summaries: summaries, lines: deviceLines, words: processWords),
+                     (named.isEmpty ? "no panel or section line names a process" : "lines naming a process: \(named)")
+                        + " (\(summaries.filter { !$0.isEmpty }.count) of \(summaries.count) panel summaries and \(deviceLines.count) section lines read)")
 
         // (e) structure changed exactly once per change; per-sample traffic under the bound.
         let window = (session.tap?.inbound ?? []).dropFirst(trafficFrom)
         let dashboardRate = Double(window.filter(\.dashboard).reduce(0) { $0 + $1.bytes }) / trafficSeconds
         let sectionsRate = Double(window.filter(\.sections).reduce(0) { $0 + $1.bytes }) / trafficSeconds
         let allRate = Double(window.reduce(0) { $0 + $1.bytes }) / trafficSeconds
-        ledger.check("E3e", once && dashboardRate <= 8192,
+        ledger.check("E3e", DashboardGatePredicates.structureAndTraffic(changes: changeCounts, dashboardRate: dashboardRate, bound: 8192),
                      String(format: "structural transactions per change: %@; during the transfers (%.0f s, Disk and Network expanded, one device series each) the dashboard's own transactions %.0f B/s (bound 8,192 B/s); the disk and network sections %.0f B/s and all transactions %.0f B/s, reported beside it (A12)",
                             structureChanges.joined(separator: ", "), trafficSeconds, dashboardRate, sectionsRate, allRate))
     }
@@ -1630,7 +1657,7 @@ struct ProcessExplorerDashboardGateTests {
         let short = try await Self.cutAndResume(session, clock: clock, rtt: rtt, detached: 10, label: "E4 short cut", ledger: ledger)
         ledger.check("E4c-short", short.events == ["connecting", "ready"] && short.completed <= 12 * rtt + 3,
                      String(format: "after a 10 s cut: attempt %@ (RESUME_OK needs no resynchronization), complete %.2f s after the reconnect (limit 12 × RTT %.0f ms + 3 s = %.2f s)",
-                            "\(short.events)", short.completed, rtt * 1000, 12 * rtt + 3))
+                            "\(short.events)", short.completed, rtt * 1000, 12 * rtt + 3) + "; " + short.currency)
         let viewportAfter = table.rows(in: table.visibleRect)
         // The committed filter text (the status line's row counts move with the host).
         func committed(_ line: String) -> String { line.split(separator: "\"").dropFirst().first.map(String.init) ?? line }
@@ -1665,7 +1692,7 @@ struct ProcessExplorerDashboardGateTests {
             let longCut = try await Self.cutAndResume(session, clock: clock, rtt: rtt, detached: Double(needed), label: "E4 long cut", ledger: ledger)
             ledger.check("E4c-long", longCut.events.contains("resynchronizing") && longCut.events.last == "ready" && longCut.completed <= 12 * rtt + 3,
                          String(format: "after a %d s cut (2 × the 1,024-entry journal at %.2f commits/s): attempt %@, complete %.2f s after the reconnect (limit %.2f s)",
-                                needed, commitRate, "\(longCut.events)", longCut.completed, 12 * rtt + 3))
+                                needed, commitRate, "\(longCut.events)", longCut.completed, 12 * rtt + 3) + "; " + longCut.currency)
         }
 
         // Replacement: an intent prepared for a live owned worker (PR #151 review: the busy worker
@@ -1732,6 +1759,8 @@ struct ProcessExplorerDashboardGateTests {
         let completed: Double
         let cutBox: Double
         let reconnectBox: Double
+        /// The panels (c) waited for, and what was missing if they never all became current.
+        let currency: String
     }
 
     /// Cuts the transport at the relay, checks the stale window, waits `detached` seconds and
@@ -1743,6 +1772,16 @@ struct ProcessExplorerDashboardGateTests {
         let window = session.window
         let generations = session.taps.count
         let summariesBefore = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
+        // (c)'s panels: every one that showed series before the cut, with each of its series
+        // (PR #151 review), recorded so the run can be re-judged.
+        let panelGraphs: [(String, UInt64)] = [("CPU", GateSeries.cpuGraph), ("Memory", GateSeries.memoryGraph),
+                                               ("Disk", GateSeries.diskGraph), ("Network", GateSeries.networkGraph)]
+        func observePanels() -> [String: [String: [GatePoint]]] {
+            Dictionary(uniqueKeysWithValues: panelGraphs.map { ($0.0, GateSeries.read(session, $0.1)) })
+        }
+        let expected = DashboardGateCurrency.expanded(observePanels())
+        ledger.measure("\(label) panels before the cut",
+                       expected.keys.sorted().map { "\($0): \(expected[$0]!.sorted().joined(separator: " | "))" }.joined(separator: "; "))
         let cutAt = try await session.relay.cut()
         try await session.waitFor("stale", timeout: 15) { (session.window?.subtitle ?? "").contains("(stale)") }
         let staleAfter = Date().timeIntervalSince1970 - cutAt
@@ -1790,30 +1829,41 @@ struct ProcessExplorerDashboardGateTests {
         let listed = table.numberOfRows
         // With fewer than two rows neither selection check can show anything: not exercised.
         let exercised = listed >= 2 && automationRefused != nil
-        let staleCheck = (exercised && selectionHeld && automationRefused == true && !zeroed && sentWhileStale == 0,
+        let kept = DashboardGatePredicates.valuesKept(before: summariesBefore, stale: summariesStale)
+        let staleCheck = (exercised && selectionHeld && automationRefused == true && kept && !zeroed && sentWhileStale == 0,
                           "while stale (\(listed) rows listed): the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not exercised"); Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
         // Reconnect.
         let reconnectAt = Date().timeIntervalSince1970
         var connectedAt: Double?, clearedAt: Double?
         session.reconnect()
-        try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
-            let now = Date().timeIntervalSince1970
-            if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
-            if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
-            guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
-            let graphs = [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph]
-            return graphs.allSatisfy { graph in
-                let series = GateSeries.read(session, graph)
-                return series.isEmpty || series.values.contains { ($0.last?.at ?? 0) > clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0) }
+        // Current: subtitle cleared and every panel expanded before the cut still showing each of
+        // its series, each with a sample newer than the reconnect (a fallback row's second + 0.5 s
+        // only when its whole second is after it); complete at the later of those times.
+        let tracker = DashboardGateCurrency.Tracker(
+            expected: expected, after: clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0))
+        do {
+            try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
+                let now = Date().timeIntervalSince1970
+                if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
+                if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
+                guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
+                return tracker.observe(observePanels(), at: now)
             }
+        } catch {
+            // Never current: (c) fails with what was missing, and the run goes on.
+            ledger.measure("\(label) not current", "\(error)")
         }
-        let completed = Date().timeIntervalSince1970 - reconnectAt
+        let completed = tracker.completedAt.map { max($0, clearedAt ?? $0) - reconnectAt } ?? .infinity
         // The click on Prepare while stale must not have been kept and sent after the resume.
         try await Task.sleep(for: .milliseconds(Int(2 * session.config.interval * 1000)))
         let replayed = session.text(actionsStatus).contains("Prepared #")
         // The selection part of E4(b) on its own, so its result is visible whatever Prepare shows.
-        ledger.check("E4b-selection \(label)", exercised && selectionHeld && automationRefused == true,
-                     "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")")
+        let selectionDetail = "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")"
+        if exercised {
+            ledger.check("E4b-selection \(label)", selectionHeld && automationRefused == true, selectionDetail)
+        } else {
+            ledger.notExercised("E4b-selection \(label)", selectionDetail)
+        }
         ledger.check("E4b \(label)", staleCheck.0 && !replayed && !prepareEnabled,
                      staleCheck.1 + "; after the resume the stale click had prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
         // Phases (verification round 2): the attempt's transport made, its first server frame (SSH
@@ -1828,7 +1878,7 @@ struct ProcessExplorerDashboardGateTests {
                                                       (session.tap?.inbound ?? []).filter { $0.at >= reconnectAt }.reduce(0) { $0 + $1.bytes }))
         if session.window !== window { try session.present() }
         return CutResult(events: session.recorder.events(of: session.taps.count), completed: completed,
-                         cutBox: clock.toBox(cutAt), reconnectBox: clock.toBox(reconnectAt))
+                         cutBox: clock.toBox(cutAt), reconnectBox: clock.toBox(reconnectAt), currency: tracker.detail)
     }
 
     // MARK: Numbers

@@ -19,6 +19,19 @@ re-checkable. Runs written before the PR #151 review corrections (their checks c
   1 s tolerance, which cannot tell a lost or invented row from rounding. Those runs recorded
   neither the samples bracketing the cut nor the fallback rows' ids that now decide it (the
   harness records both since the PR #151 review), so a passing E4e of theirs is not re-checkable.
+- E4c (`E4c-short`, `E4c-long`) took a window as current when any series of each panel had a
+  sample newer than the reconnect, and a panel with no series at all as current. The harness now
+  requires every panel that showed series before the cut, and every one of those series, to show
+  a newer sample. Those runs recorded neither which series a panel showed before the cut nor
+  which were current, so a passing E4c of theirs is not re-checkable (a failing one stands: the
+  stricter rule can only end later).
+- The collection judgements the PR #151 review made strict (none passes on an empty input, none
+  takes any for every) are re-checked from the recorded detail where it shows the input: E1d
+  (a feedback time was measured), E2b (with the metrics profile, all 60 fallback rows matched a
+  published sample), E2c (every gap row's duration in seconds; a native paused gap with the
+  metrics profile), E2e (the CPU panel's series retained), E3c (a series beginning at 0 B/s whose
+  harness read was not recorded is not re-checkable), E3d (the E3b record's panel summaries and
+  section lines were read) and E3e (the dashboard's own traffic was measured).
 
   python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
 """
@@ -28,7 +41,44 @@ import re
 import statistics
 import sys
 
-def reevaluate(checks):
+def recheck(check, checks, profile):
+    """A passing old record under the strict collection rules: True (passes), False (fails) or
+    None (the record does not show the input)."""
+    i, d = check["id"], check["detail"]
+    if i.startswith("E4c-"):
+        return None
+    if i == "E1d":
+        m = re.search(r"max ([0-9.]+) ms", d)
+        return None if m is None or float(m.group(1)) <= 0 else True
+    if i == "E2b":
+        if profile != "metrics":
+            return True
+        m = re.match(r"(\d+) fallback rows matched the published samples exactly", d)
+        return None if m is None or int(m.group(1)) != 60 else True
+    if i == "E2c":
+        native = re.search(r"(\d+) paused gap item", d)
+        rows = re.search(r"fallback rows \[(.*?)\];", d)
+        if native is None or rows is None:
+            return None
+        texts = re.findall(r'"([^"]*)"', rows.group(1))
+        durations = [t for t in texts if re.fullmatch(r".* \d+(\.\d+)?s", t)]
+        return bool(texts) and len(durations) == len(texts) and (profile != "metrics" or int(native.group(1)) > 0)
+    if i == "E2e":
+        return re.search(r"#160 [^,]* [1-9]\d*", d) is not None or None
+    if i == "E3c":
+        return None if "first item 0 B/s" in d else True
+    if i == "E3d":
+        e3b = next((c["detail"] for c in checks if c["id"] == "E3b"), "")
+        summaries = re.search(r'panel summaries: \["([^"]+)", "([^"]+)"\]', e3b)
+        lines = re.search(r"section lines: \[(.+)\]$", e3b)
+        return True if summaries and lines else None
+    if i == "E3e":
+        m = re.search(r"the dashboard's own transactions (\d+) B/s", d)
+        return None if m is None or int(m.group(1)) <= 0 else True
+    return True
+
+
+def reevaluate(checks, profile):
     """The run's checks as {id, status, detail}, the corrected rules applied to old records."""
     out = []
     for c in checks:
@@ -48,7 +98,10 @@ def reevaluate(checks):
             out.append({"id": "E4e-history", "status": "not exercised",
                         "detail": "the run read only the host CPU series, not the selected process's history"})
         else:
-            out.append({"id": c["id"], "status": "pass" if c["pass"] else "fail", "detail": c["detail"]})
+            status = "fail"
+            if c["pass"]:
+                status = {True: "pass", False: "fail", None: "not re-checkable"}[recheck(c, checks, profile)]
+            out.append({"id": c["id"], "status": status, "detail": c["detail"]})
     return out
 
 
@@ -57,7 +110,7 @@ for path in sorted(glob.glob(sys.argv[1] + "/*.json")):
     data = json.load(open(path))
     if "checks" not in data:
         continue
-    data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"])]
+    data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"], data.get("profile"))]
     for c in data["checks"]:
         c["pass"] = c.pop("pass_")
     runs.append(data)

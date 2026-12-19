@@ -1,0 +1,191 @@
+//
+// DashboardGatePredicatesTests.swift
+// SRUITests
+//
+// PX-073-G02, PR #151 review: the live gate's collection judgements (DashboardGatePredicates and
+// DashboardGateCurrency) never pass on an empty input, never accept "any" for "every", and require
+// what they judge to be present.
+//
+
+import Foundation
+import Testing
+
+struct DashboardGatePredicatesTests {
+    static let reconnect = 1000.0
+
+    static func samples(_ times: [Double]) -> [GatePoint] {
+        times.map { GatePoint(at: $0, value: 1, gap: nil, text: "1") }
+    }
+
+    /// CPU and Memory expanded (one and two series), Disk and Network compact.
+    static let before: [String: [String: [GatePoint]]] = [
+        "CPU": ["CPU busy": samples([998, 999])],
+        "Memory": ["Memory used": samples([998, 999]), "Swap used": samples([998, 999])],
+        "Disk": [:], "Network": [:],
+    ]
+
+    static var expected: DashboardGateCurrency.Panels { DashboardGateCurrency.expanded(before) }
+
+    static func current(cpu: [Double] = [999, 1001], memory: [Double]? = [999, 1001], swap: [Double]? = [999, 1001]) -> [String: [String: [GatePoint]]] {
+        var memoryPanel: [String: [GatePoint]] = [:]
+        if let memory { memoryPanel["Memory used"] = samples(memory) }
+        if let swap { memoryPanel["Swap used"] = samples(swap) }
+        return ["CPU": ["CPU busy": samples(cpu)], "Memory": memoryPanel, "Disk": [:], "Network": [:]]
+    }
+
+    // MARK: E4(c) currency
+
+    @Test("the panels expanded before the cut are the ones with series, each with all of them")
+    func expandedPanels() {
+        #expect(Self.expected == ["CPU": ["CPU busy"], "Memory": ["Memory used", "Swap used"]])
+    }
+
+    @Test("every expanded panel and every series with a newer sample is current")
+    func allCurrentPasses() {
+        #expect(DashboardGateCurrency.judge(expected: Self.expected, observed: Self.current(), after: Self.reconnect).current)
+    }
+
+    @Test("an empty observation, or nothing captured before the cut, is never current")
+    func emptyIsNotCurrent() {
+        #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: [:], after: Self.reconnect).current)
+        #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: ["CPU": [:], "Memory": [:]], after: Self.reconnect).current)
+        #expect(!DashboardGateCurrency.judge(expected: [:], observed: Self.current(), after: Self.reconnect).current)
+        #expect(DashboardGateCurrency.expanded(["CPU": [:], "Memory": ["Memory used": []]]).isEmpty)
+    }
+
+    @Test("one of a panel's two series current is not enough")
+    func oneOfTwoSeriesFails() {
+        let verdict = DashboardGateCurrency.judge(expected: Self.expected, observed: Self.current(swap: [999]), after: Self.reconnect)
+        #expect(!verdict.current)
+        #expect(verdict.behind == ["Memory/Swap used"])
+    }
+
+    @Test("a panel or a series gone after the reconnect is not current")
+    func missingPanelOrSeriesFails() {
+        var noMemory = Self.current()
+        noMemory["Memory"] = [:]
+        let panel = DashboardGateCurrency.judge(expected: Self.expected, observed: noMemory, after: Self.reconnect)
+        #expect(!panel.current && panel.missing == ["Memory"])
+        noMemory.removeValue(forKey: "Memory")
+        #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: noMemory, after: Self.reconnect).current)
+        let series = DashboardGateCurrency.judge(expected: Self.expected, observed: Self.current(swap: nil), after: Self.reconnect)
+        #expect(!series.current && series.missing == ["Memory/Swap used"])
+    }
+
+    @Test("a sample at the reconnect itself is not newer than it")
+    func atTheReconnectIsNotNewer() {
+        #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: Self.current(cpu: [999, 1000]), after: Self.reconnect).current)
+    }
+
+    @Test("completion is the later of the series' first current times, once all are current")
+    func completionIsTheLaterTime() {
+        let tracker = DashboardGateCurrency.Tracker(expected: Self.expected, after: Self.reconnect)
+        #expect(!tracker.observe(Self.current(cpu: [999], memory: [999], swap: [999]), at: 1.0))
+        #expect(!tracker.observe(Self.current(cpu: [999, 1001], memory: [999], swap: [999]), at: 2.0))
+        #expect(!tracker.observe(Self.current(cpu: [999, 1001], memory: [999, 1002], swap: [999]), at: 3.0))
+        #expect(tracker.completedAt == nil)
+        #expect(tracker.observe(Self.current(cpu: [999, 1001], memory: [999, 1002], swap: [999, 1003]), at: 4.5))
+        #expect(tracker.completedAt == 4.5)
+        #expect(tracker.firstCurrent == ["CPU/CPU busy": 2.0, "Memory/Memory used": 3.0, "Memory/Swap used": 4.5])
+        // A series current early does not end the wait while another panel lags.
+        let lagging = DashboardGateCurrency.Tracker(expected: Self.expected, after: Self.reconnect)
+        #expect(!lagging.observe(Self.current(cpu: [1001], memory: [1001], swap: [999]), at: 1.0))
+        #expect(!lagging.observe(Self.current(cpu: [1001], memory: nil, swap: [1003]), at: 2.0))
+        #expect(lagging.observe(Self.current(cpu: [1001], memory: [1001], swap: [1003]), at: 3.0))
+        // Memory used went missing at 2.0, so its current time starts again at 3.0.
+        #expect(lagging.completedAt == 3.0 && lagging.firstCurrent["Memory/Memory used"] == 3.0)
+        #expect(lagging.detail.hasPrefix("panels expanded before the cut: CPU [CPU busy]; Memory [Memory used, Swap used]"))
+    }
+
+    @Test("a tracker with nothing captured never completes, and says so")
+    func emptyTrackerNeverCompletes() {
+        let tracker = DashboardGateCurrency.Tracker(expected: [:], after: Self.reconnect)
+        #expect(!tracker.observe(Self.current(), at: 1))
+        #expect(tracker.completedAt == nil)
+        #expect(tracker.detail.contains("NONE captured"))
+    }
+
+    // MARK: The other predicates
+
+    @Test("E1(d): no feedback measured is not within the budget")
+    func localFeedback() {
+        #expect(!DashboardGatePredicates.localFeedback([], budget: 50))
+        #expect(DashboardGatePredicates.localFeedback([1, 49.9], budget: 50))
+        #expect(!DashboardGatePredicates.localFeedback([1, 50.1], budget: 50))
+    }
+
+    @Test("E2(b): a fallback row without a published sample fails; nothing compared fails")
+    func fallbackMatches() {
+        #expect(DashboardGatePredicates.fallbackMatchesPublished(compared: 60, unmatched: 0, exact: true))
+        #expect(!DashboardGatePredicates.fallbackMatchesPublished(compared: 59, unmatched: 1, exact: true))
+        #expect(!DashboardGatePredicates.fallbackMatchesPublished(compared: 0, unmatched: 0, exact: true))
+        #expect(!DashboardGatePredicates.fallbackMatchesPublished(compared: 60, unmatched: 0, exact: false))
+    }
+
+    @Test("E2(c): every gap row needs a duration near the pause; metrics needs a native gap")
+    func pauseShown() {
+        func shown(_ rows: [String], native: Int? = 1, zeros: Int = 0, inside: Int = 0) -> Bool {
+            DashboardGatePredicates.pauseShown(fallbackGaps: rows, nativeGaps: native, pause: 3, interval: 1, zeros: zeros, interpolated: inside)
+        }
+        #expect(shown(["paused 3s"]))
+        #expect(shown(["paused 3s"], native: nil))
+        #expect(!shown([]))
+        #expect(!shown(["paused 3s", "paused"]), "a gap row without a duration")
+        #expect(!shown(["paused 1m"]), "a duration not in seconds")
+        #expect(!shown(["paused 6s"]))
+        #expect(!shown(["paused 3s"], native: 0), "no native gap with the metrics profile")
+        #expect(!shown(["paused 3s"], zeros: 1))
+        #expect(!shown(["paused 3s"], inside: 1))
+    }
+
+    @Test("E2(e): nothing retained is not within the caps; the CPU panel's series must be there")
+    func retained() {
+        #expect(!DashboardGatePredicates.retainedWithinCaps([], required: 160))
+        #expect(!DashboardGatePredicates.retainedWithinCaps([(166, 60, 60)], required: 160))
+        #expect(!DashboardGatePredicates.retainedWithinCaps([(160, 0, 60)], required: 160))
+        #expect(DashboardGatePredicates.retainedWithinCaps([(160, 60, 60), (160, 900, 900)], required: 160))
+        #expect(!DashboardGatePredicates.retainedWithinCaps([(160, 60, 60), (166, 61, 60)], required: 160))
+    }
+
+    @Test("E3(c): a first zero with no harness read of its interval is unsettled, not a pass")
+    func firstZero() {
+        #expect(DashboardGatePredicates.firstZero(moved: nil) == .unsettled)
+        #expect(DashboardGatePredicates.firstZero(moved: 100) == .settled)
+        #expect(DashboardGatePredicates.firstZero(moved: 4096) == .falseZero(4096))
+    }
+
+    @Test("E3(d): no lines read is not a pass")
+    func namesNoProcess() {
+        let words = ["python3", "rdash", "PID "]
+        #expect(DashboardGatePredicates.namesNoProcess(summaries: ["Disk: 1 B/s", "Network: 2 B/s"], lines: ["Disks: 1 read"], words: words))
+        #expect(!DashboardGatePredicates.namesNoProcess(summaries: [], lines: [], words: words))
+        #expect(!DashboardGatePredicates.namesNoProcess(summaries: ["Disk: 1 B/s", ""], lines: ["Disks: 1 read"], words: words))
+        #expect(!DashboardGatePredicates.namesNoProcess(summaries: ["Disk: 1 B/s", "Network: 2 B/s"], lines: [], words: words))
+        #expect(!DashboardGatePredicates.namesNoProcess(summaries: ["Disk: 1 B/s", "Network: 2 B/s"], lines: ["rdash-d writes"], words: words))
+    }
+
+    @Test("E3(e): no change measured, or no dashboard traffic measured, is not a pass")
+    func structureAndTraffic() {
+        #expect(DashboardGatePredicates.structureAndTraffic(changes: [1, 1], dashboardRate: 700, bound: 8192))
+        #expect(!DashboardGatePredicates.structureAndTraffic(changes: [], dashboardRate: 700, bound: 8192))
+        #expect(!DashboardGatePredicates.structureAndTraffic(changes: [1, 2], dashboardRate: 700, bound: 8192))
+        #expect(!DashboardGatePredicates.structureAndTraffic(changes: [1, 1], dashboardRate: 0, bound: 8192))
+        #expect(!DashboardGatePredicates.structureAndTraffic(changes: [1, 1], dashboardRate: 9000, bound: 8192))
+    }
+
+    @Test("E4(b): summaries not read before the cut, or changed while stale, are not kept")
+    func valuesKept() {
+        #expect(DashboardGatePredicates.valuesKept(before: ["CPU: 3%", "Memory: 1 GiB"], stale: ["CPU: 3%", "Memory: 1 GiB"]))
+        #expect(!DashboardGatePredicates.valuesKept(before: ["", ""], stale: ["", ""]))
+        #expect(!DashboardGatePredicates.valuesKept(before: [], stale: []))
+        #expect(!DashboardGatePredicates.valuesKept(before: ["CPU: 3%", "Memory: 1 GiB"], stale: ["CPU: 0.0%", "Memory: 1 GiB"]))
+    }
+
+    @Test("isolation: an A that applied nothing meanwhile shows nothing either way")
+    func isolatedListing() {
+        #expect(DashboardGatePredicates.isolatedListing(seenInA: false, aConnected: true, revisionBefore: 10, revisionAfter: 20))
+        #expect(!DashboardGatePredicates.isolatedListing(seenInA: false, aConnected: true, revisionBefore: 10, revisionAfter: 10))
+        #expect(!DashboardGatePredicates.isolatedListing(seenInA: false, aConnected: false, revisionBefore: 10, revisionAfter: 20))
+        #expect(!DashboardGatePredicates.isolatedListing(seenInA: true, aConnected: true, revisionBefore: 10, revisionAfter: 20))
+    }
+}

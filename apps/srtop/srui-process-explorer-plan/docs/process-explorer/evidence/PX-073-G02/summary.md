@@ -1,38 +1,38 @@
 | Run | Added RTT ms | Baseline RTT ms | Profile | Interval | Window | Cap | Criteria passed | Failed | Not exercised or not re-checkable |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| e1e4-metrics-0-r1 | 0 | 88.0 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-0-r2 | 0 | 100.6 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-0-r3 | 0 | 38.9 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-128k-r2 | 100 | 33.3 | metrics | 1000 ms | wide | 128 KiB/s | 11 of 14 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-128k-r3 | 100 | 45.9 | metrics | 1000 ms | wide | 128 KiB/s | 11 of 14 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-128k | 100 | 30.8 | metrics | 1000 ms | wide | 128 KiB/s | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-r1 | 100 | 47.5 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-r2 | 100 | 39.2 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-100-r3 | 100 | 39.9 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-300-r1 | 300 | 38.1 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-300-r2 | 300 | 43.3 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-300-r3 | 300 | 32.9 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-600-r1 | 600 | 35.7 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-600-r2 | 600 | 44.7 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e1e4-metrics-600-r3 | 600 | 31.8 | metrics | 1000 ms | wide | - | 10 of 13 | E4b E4 short cut | E4e, E4e-history |
-| e2e3-metrics-0-r2 | 0 | 34.6 | metrics | 1000 ms | wide | - | 8 of 10 | E2d | E2a |
-| e2e3-metrics-0-r3 | 0 | 36.3 | metrics | 1000 ms | wide | - | 8 of 10 | E2d | E2a |
-| e4sel-metrics-0-r1 | 0 | 33.4 | metrics | 1000 ms | wide | - | 11 of 14 | E4b E4 short cut | E4e, E4e-history |
-| e4sel-metrics-0-r2 | 0 | 38.8 | metrics | 1000 ms | wide | - | 11 of 14 | E4b E4 short cut | E4e, E4e-history |
-| e4sel-metrics-0-r3 | 0 | 30.9 | metrics | 1000 ms | wide | - | 11 of 14 | E4b E4 short cut | E4e, E4e-history |
-| full-fallback-0-r2 | 0 | 39.4 | fallback | 1000 ms | wide | - | 18 of 24 | E2d, E3c, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-fallback-0-r3 | 0 | 32.8 | fallback | 1000 ms | wide | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-fallback-0 | 0 | 32.8 | fallback | 1000 ms | wide | - | 18 of 23 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-fallback-300-r2 | 300 | 36.7 | fallback | 1000 ms | wide | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-fallback-300-r3 | 300 | 33.4 | fallback | 1000 ms | wide | - | 18 of 24 | E2d, E4b E4 short cut, E4c-short | E2a, E4e, E4e-history |
-| full-fallback-300 | 300 | 43.4 | fallback | 1000 ms | wide | - | 18 of 23 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-0-2s-r2 | 0 | 37.2 | metrics | 2000 ms | wide | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-0-2s-r3 | 0 | 32.0 | metrics | 2000 ms | wide | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-0-2s | 0 | 41.4 | metrics | 2000 ms | wide | - | 18 of 23 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-0-long | 0 | 47.4 | metrics | 1000 ms | wide | - | 19 of 26 | E2d, E4b E4 short cut, E4b E4 long cut | E2a, E4e, E4e-history, E4f-intent |
-| full-metrics-100-compact-r2 | 100 | 43.1 | metrics | 1000 ms | compact | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-100-compact-r3 | 100 | 38.0 | metrics | 1000 ms | compact | - | 19 of 24 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
-| full-metrics-100-compact | 100 | 32.8 | metrics | 1000 ms | compact | - | 18 of 23 | E2d, E4b E4 short cut | E2a, E4e, E4e-history |
+| e1e4-metrics-0-r1 | 0 | 88.0 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-0-r2 | 0 | 100.6 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-0-r3 | 0 | 38.9 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-128k-r2 | 100 | 33.3 | metrics | 1000 ms | wide | 128 KiB/s | 10 of 14 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-128k-r3 | 100 | 45.9 | metrics | 1000 ms | wide | 128 KiB/s | 10 of 14 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-128k | 100 | 30.8 | metrics | 1000 ms | wide | 128 KiB/s | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-r1 | 100 | 47.5 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-r2 | 100 | 39.2 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-100-r3 | 100 | 39.9 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-300-r1 | 300 | 38.1 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-300-r2 | 300 | 43.3 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-300-r3 | 300 | 32.9 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-600-r1 | 600 | 35.7 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-600-r2 | 600 | 44.7 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e1e4-metrics-600-r3 | 600 | 31.8 | metrics | 1000 ms | wide | - | 9 of 13 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e2e3-metrics-0-r2 | 0 | 34.6 | metrics | 1000 ms | wide | - | 7 of 10 | E2d | E2a, E3c |
+| e2e3-metrics-0-r3 | 0 | 36.3 | metrics | 1000 ms | wide | - | 7 of 10 | E2d | E2a, E3c |
+| e4sel-metrics-0-r1 | 0 | 33.4 | metrics | 1000 ms | wide | - | 10 of 14 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e4sel-metrics-0-r2 | 0 | 38.8 | metrics | 1000 ms | wide | - | 10 of 14 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| e4sel-metrics-0-r3 | 0 | 30.9 | metrics | 1000 ms | wide | - | 10 of 14 | E4b E4 short cut | E4c-short, E4e, E4e-history |
+| full-fallback-0-r2 | 0 | 39.4 | fallback | 1000 ms | wide | - | 17 of 24 | E2d, E3c, E4b E4 short cut | E2a, E4c-short, E4e, E4e-history |
+| full-fallback-0-r3 | 0 | 32.8 | fallback | 1000 ms | wide | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-fallback-0 | 0 | 32.8 | fallback | 1000 ms | wide | - | 16 of 23 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-fallback-300-r2 | 300 | 36.7 | fallback | 1000 ms | wide | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-fallback-300-r3 | 300 | 33.4 | fallback | 1000 ms | wide | - | 17 of 24 | E2d, E4b E4 short cut, E4c-short | E2a, E3c, E4e, E4e-history |
+| full-fallback-300 | 300 | 43.4 | fallback | 1000 ms | wide | - | 16 of 23 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-0-2s-r2 | 0 | 37.2 | metrics | 2000 ms | wide | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-0-2s-r3 | 0 | 32.0 | metrics | 2000 ms | wide | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-0-2s | 0 | 41.4 | metrics | 2000 ms | wide | - | 16 of 23 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-0-long | 0 | 47.4 | metrics | 1000 ms | wide | - | 16 of 26 | E2d, E4b E4 short cut, E4b E4 long cut | E2a, E3c, E4c-short, E4e, E4e-history, E4c-long, E4f-intent |
+| full-metrics-100-compact-r2 | 100 | 43.1 | metrics | 1000 ms | compact | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-100-compact-r3 | 100 | 38.0 | metrics | 1000 ms | compact | - | 17 of 24 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
+| full-metrics-100-compact | 100 | 32.8 | metrics | 1000 ms | compact | - | 16 of 23 | E2d, E4b E4 short cut | E2a, E3c, E4c-short, E4e, E4e-history |
 
 | Criterion | Runs | Passed | Failed | Not exercised | Not re-checkable | Failed or not exercised in |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -48,14 +48,14 @@
 | E2e | 15 | 15 | 0 | 0 | 0 | - |
 | E3a | 15 | 15 | 0 | 0 | 0 | - |
 | E3b | 15 | 15 | 0 | 0 | 0 | - |
-| E3c | 15 | 14 | 1 | 0 | 0 | full-fallback-0-r2 |
+| E3c | 15 | 0 | 1 | 0 | 14 | full-fallback-0-r2 |
 | E3d | 15 | 15 | 0 | 0 | 0 | - |
 | E3e | 15 | 15 | 0 | 0 | 0 | - |
 | E4a | 32 | 32 | 0 | 0 | 0 | - |
 | E4b | 32 | 0 | 32 | 0 | 0 | e1e4-metrics-0-r1, e1e4-metrics-0-r2, e1e4-metrics-0-r3, e1e4-metrics-100-128k, e1e4-metrics-100-128k-r2, e1e4-metrics-100-128k-r3, e1e4-metrics-100-r1, e1e4-metrics-100-r2, e1e4-metrics-100-r3, e1e4-metrics-300-r1, e1e4-metrics-300-r2, e1e4-metrics-300-r3, e1e4-metrics-600-r1, e1e4-metrics-600-r2, e1e4-metrics-600-r3, e4sel-metrics-0-r1, e4sel-metrics-0-r2, e4sel-metrics-0-r3, full-fallback-0, full-fallback-0-r2, full-fallback-0-r3, full-fallback-300, full-fallback-300-r2, full-fallback-300-r3, full-metrics-0-2s, full-metrics-0-2s-r2, full-metrics-0-2s-r3, full-metrics-0-long, full-metrics-100-compact, full-metrics-100-compact-r2, full-metrics-100-compact-r3 |
 | E4b-selection | 13 | 13 | 0 | 0 | 0 | - |
-| E4c-long | 1 | 1 | 0 | 0 | 0 | - |
-| E4c-short | 31 | 30 | 1 | 0 | 0 | full-fallback-300-r3 |
+| E4c-long | 1 | 0 | 0 | 0 | 1 | - |
+| E4c-short | 31 | 0 | 1 | 0 | 30 | full-fallback-300-r3 |
 | E4d | 31 | 31 | 0 | 0 | 0 | - |
 | E4e | 31 | 0 | 0 | 0 | 31 | - |
 | E4e-history | 31 | 0 | 0 | 31 | 0 | e1e4-metrics-0-r1, e1e4-metrics-0-r2, e1e4-metrics-0-r3, e1e4-metrics-100-128k, e1e4-metrics-100-128k-r2, e1e4-metrics-100-128k-r3, e1e4-metrics-100-r1, e1e4-metrics-100-r2, e1e4-metrics-100-r3, e1e4-metrics-300-r1, e1e4-metrics-300-r2, e1e4-metrics-300-r3, e1e4-metrics-600-r1, e1e4-metrics-600-r2, e1e4-metrics-600-r3, e4sel-metrics-0-r1, e4sel-metrics-0-r2, e4sel-metrics-0-r3, full-fallback-0, full-fallback-0-r2, full-fallback-0-r3, full-fallback-300, full-fallback-300-r2, full-fallback-300-r3, full-metrics-0-2s, full-metrics-0-2s-r2, full-metrics-0-2s-r3, full-metrics-0-long, full-metrics-100-compact, full-metrics-100-compact-r2, full-metrics-100-compact-r3 |

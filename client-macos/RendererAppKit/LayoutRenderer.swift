@@ -442,6 +442,16 @@ public final class LayoutRenderer {
 
     private func attach(_ childHandle: RenderHandle, node: Node, to parent: RenderHandle) {
         let child = childHandle.view
+        // A Text that is a pane, or is under a Scroll pane, wraps at its pane's width (PX-070-G03);
+        // an explicit `shrink` keeps the compression resistance it set.
+        if childHandle.nodeType == .text, node.getProperty(.shrink) == nil,
+           let field = child as? NSTextField, let pane = splitPane(containing: childHandle) {
+            if pane === childHandle {
+                field.setContentCompressionResistancePriority(SplitPaneView.paneTextCompressionPriority, for: .horizontal)
+            } else if pane.nodeType == .scroll {
+                field.setContentCompressionResistancePriority(SplitPaneView.scrollPaneTextCompressionPriority, for: .horizontal)
+            }
+        }
         if let split = parent.view as? SemanticSplitView {
             controlFactory.attachSplitPane(childHandle, node: node, to: split)
             return
@@ -617,6 +627,19 @@ public final class LayoutRenderer {
             parentID = parent.parentID
         }
         return false
+    }
+
+    /// The handle that is a pane of the nearest Split above `handle` (`handle` itself when it is
+    /// a pane), or `nil` outside every Split.
+    private func splitPane(containing handle: RenderHandle) -> RenderHandle? {
+        var current = handle
+        while let id = current.parentID, let parent = registry.handle(for: id) {
+            if parent.nodeType == .split {
+                return current
+            }
+            current = parent
+        }
+        return nil
     }
 
     private func tearDown() {

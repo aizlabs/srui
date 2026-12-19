@@ -402,6 +402,125 @@ struct SplitRenderingTests {
         #expect(h.sent == 0)
     }
 
+    // MARK: - Pane content follows the pane's width (PX-070-G03; §10, §22.4)
+
+    static let longLine = String(repeating: "a line wider than any pane wraps at the pane's width ", count: 8)
+
+    /// `view`'s alignment rect in window coordinates (a text field's frame reaches past it).
+    static func windowRect(_ view: NSView) -> NSRect {
+        view.superview!.convert(view.alignmentRect(forFrame: view.frame), to: nil)
+    }
+
+    /// The field shows all of its text: wrapped inside `pane` horizontally, its wrapped height
+    /// inside its frame.
+    static func expectWrapped(_ field: NSTextField, in pane: NSView, _ when: String) {
+        let rect = windowRect(field), paneRect = pane.convert(pane.bounds, to: nil)
+        #expect(rect.minX >= paneRect.minX - 0.5 && rect.maxX <= paneRect.maxX + 0.5,
+                "\(when): the text \(rect) stays inside its pane \(paneRect)")
+        let wrapped = field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.frame.width, height: 100_000))
+        #expect(wrapped.height <= field.frame.height + 1, "\(when): wrapped height \(wrapped.height) fits the frame \(field.frame.height)")
+        #expect(field.frame.height > 40, "\(when): the line wrapped onto several lines: \(field.frame)")
+    }
+
+    @Test
+    func aTextWiderThanItsPaneWrapsAtThePanesWidth() throws {
+        for axis in [EnumToken.splitAxisSideBySide, .splitAxisStacked] {
+            let h = try Harness(Self.base(axis: axis, panes: [
+                .createNode(id: Self.paneA, nodeType: .text, parentID: Self.splitID, properties: [(.text, .string(Self.longLine))]),
+                Self.text(Self.paneB),
+            ]))
+            defer { h.tearDown() }
+            let field = try #require(h.renderer.registry.view(for: Self.paneA) as? NSTextField)
+            let pane = try #require(h.paneView(Self.paneA))
+            for width in [CGFloat(1240), 840, 560] {
+                h.place(size: NSSize(width: width, height: 640))
+                Self.expectWrapped(field, in: pane, "\(axis) at \(width)")
+                #expect(abs(h.proportion(Self.paneA) - 0.5) < 0.01, "\(axis) at \(width): the line moved no divider: \(h.proportion(Self.paneA))")
+            }
+            #expect(h.sent == 0)
+        }
+    }
+
+    /// A Scroll pane holding a fill Column with a long line and, when `rigidWidth` is given, a
+    /// Text with that minimum width (content that cannot narrow).
+    static func scrollPane(axis: EnumToken, rigidWidth: Double?) -> [SemanticModel.Operation] {
+        var panes: [SemanticModel.Operation] = [
+            .createNode(id: 20, nodeType: .scroll, parentID: splitID),
+            .createNode(id: 21, nodeType: .column, parentID: 20,
+                        properties: [(.horizontalAlignment, .enumToken(.horizontalAlignmentFill))]),
+            .createNode(id: 22, nodeType: .text, parentID: 21, properties: [(.text, .string(longLine))]),
+        ]
+        if let rigidWidth {
+            panes.append(.createNode(id: 23, nodeType: .text, parentID: 21, properties: [
+                (.text, .string("rigid")), (.minimumSize, .size(Size(width: rigidWidth, height: 0))),
+            ]))
+        }
+        return base(axis: axis, panes: panes + [text(paneB)])
+    }
+
+    @Test
+    func aScrollPaneWrapsItsTextAtThePanesWidth() throws {
+        for axis in [EnumToken.splitAxisSideBySide, .splitAxisStacked] {
+            let h = try Harness(Self.scrollPane(axis: axis, rigidWidth: nil))
+            defer { h.tearDown() }
+            let scrollView = try #require(h.renderer.registry.view(for: NodeId(20)) as? NSScrollView)
+            let field = try #require(h.renderer.registry.view(for: NodeId(22)) as? NSTextField)
+            let pane = try #require(h.paneView(NodeId(20)))
+            for width in [CGFloat(1240), 840, 560] {
+                h.place(size: NSSize(width: width, height: 640))
+                let when = "\(axis) at \(width)"
+                let paneRect = pane.convert(pane.bounds, to: nil)
+                let scrollRect = scrollView.convert(scrollView.bounds, to: nil)
+                #expect(abs(scrollRect.width - paneRect.width) < 0.5 && abs(scrollRect.minX - paneRect.minX) < 0.5,
+                        "\(when): the scroll view \(scrollRect) keeps its pane's width \(paneRect)")
+                Self.expectWrapped(field, in: scrollView.contentView, when)
+                #expect(scrollView.documentView!.frame.width <= scrollView.contentView.bounds.width + 0.5,
+                        "\(when): nothing to scroll sideways: \(scrollView.documentView!.frame)")
+                #expect(abs(h.proportion(NodeId(20)) - 0.5) < 0.01, "\(when): no divider moved: \(h.proportion(NodeId(20)))")
+            }
+            // The divider still moves locally, sends nothing, and the text follows it.
+            try h.drag(divider: 0, by: -80)
+            h.layout()
+            Self.expectWrapped(field, in: scrollView.contentView, "\(axis) after a drag")
+            #expect(h.sent == 0)
+        }
+    }
+
+    @Test
+    func aScrollPaneScrollsWhatCannotNarrowSidewaysWithoutMovingADivider() throws {
+        for axis in [EnumToken.splitAxisSideBySide, .splitAxisStacked] {
+            let h = try Harness(Self.scrollPane(axis: axis, rigidWidth: 900))
+            defer { h.tearDown() }
+            let scrollView = try #require(h.renderer.registry.view(for: NodeId(20)) as? NSScrollView)
+            let document = try #require(scrollView.documentView)
+            let rigid = try #require(h.renderer.registry.view(for: NodeId(23)))
+            let pane = try #require(h.paneView(NodeId(20)))
+            let clip = scrollView.contentView
+            for width in [CGFloat(1240), 840, 560] {
+                h.place(size: NSSize(width: width, height: 640))
+                let when = "\(axis) at \(width)"
+                let paneRect = pane.convert(pane.bounds, to: nil)
+                let scrollRect = scrollView.convert(scrollView.bounds, to: nil)
+                #expect(abs(scrollRect.width - paneRect.width) < 0.5, "\(when): the scroll view \(scrollRect) keeps its pane's width \(paneRect)")
+                #expect(abs(h.proportion(NodeId(20)) - 0.5) < 0.01, "\(when): the 900 pt minimum moved no divider: \(h.proportion(NodeId(20)))")
+                #expect(scrollView.hasHorizontalScroller)
+                #expect(document.frame.width >= 900 - 0.5, "\(when): document \(document.frame)")
+                if clip.bounds.width < 900 {
+                    // Scrolled sideways to its end, the document shows the rigid line's end.
+                    clip.scroll(to: NSPoint(x: document.frame.width - clip.bounds.width, y: clip.bounds.minY))
+                    scrollView.reflectScrolledClipView(clip)
+                    let shown = clip.convert(clip.bounds, to: nil), rigidRect = Self.windowRect(rigid)
+                    #expect(rigidRect.maxX <= shown.maxX + 0.5 && rigidRect.maxX >= shown.maxX - 40,
+                            "\(when): scrolled sideways, the rigid line's end \(rigidRect) is shown in \(shown)")
+                    clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY))
+                    scrollView.reflectScrolledClipView(clip)
+                } else {
+                    #expect(document.frame.width <= clip.bounds.width + 0.5, "\(when): \(document.frame) in \(clip.bounds)")
+                }
+            }
+            #expect(h.sent == 0)
+        }
+    }
     // MARK: - Accessibility (suites 10 and 12, §22.8)
 
     @Test

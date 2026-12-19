@@ -1023,16 +1023,14 @@ struct ProcessExplorerDashboardGateTests {
         }
     }
 
-    // MARK: Split-pane clipping (PX-073-G01's generic SplitRendering limitation)
+    // MARK: Split-pane clipping (PX-073-G01's generic SplitRendering limitation, PX-070-G03)
 
-    /// For the nodes the tasks read, whether their content is wider than what their pane shows.
+    /// For the nodes the tasks read, whether their content is wider than what their pane shows
+    /// (`SplitPaneReach`: a wrapped line, or one inside a document that scrolls sideways, is shown).
     @MainActor
     static func clippingCheck(_ session: GateSession, ledger: GateLedger, when: String) async throws {
         guard let registry = session.renderer?.registry, let window = session.window,
               let split = registry.view(for: NodeId(splitID)) as? NSSplitView else { return }
-        window.contentView?.layoutSubtreeIfNeeded()
-        var clipped: [String] = []
-        var checked = 0
         let nodes: [(String, UInt64)] = [
             ("inspector process line", inspectorProcess), ("inspector details", inspectorDetails),
             ("inspector metrics", 59), ("history line", historyLine), ("filter status", filterStatus),
@@ -1041,21 +1039,8 @@ struct ProcessExplorerDashboardGateTests {
             ("disk graph", GateSeries.diskGraph), ("network graph", GateSeries.networkGraph),
             ("drill-down graph", GateSeries.drillGraph), ("process table", 5),
         ]
-        for (name, id) in nodes {
-            guard let view = registry.view(for: NodeId(id)), !view.isHiddenOrHasHiddenAncestor,
-                  let pane = split.arrangedSubviews.first(where: { view.isDescendant(of: $0) }) else { continue }
-            checked += 1
-            let paneRect = pane.convert(pane.bounds, to: nil)
-            let frame = view.convert(view.bounds, to: nil)
-            var needed = frame.width
-            if let field = view as? NSTextField, let cell = field.cell {
-                needed = max(needed, cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: frame.height)).width)
-            }
-            let rightEdge = frame.minX + needed
-            if rightEdge > paneRect.maxX + 0.5 {
-                clipped.append("\(name) needs \(Int(needed)) pt from x=\(Int(frame.minX - paneRect.minX)), pane \(Int(paneRect.width)) pt")
-            }
-        }
+        let (checked, clipped) = SplitPaneReach.check(
+            split: split, nodes: nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
         ledger.measure("split_clipping_\(session.config.windowName)_\(when)",
                        "window \(Int(window.frame.width))x\(Int(window.frame.height)); checked \(checked) nodes; clipped: \(clipped.isEmpty ? "none" : clipped.joined(separator: "; "))")
     }

@@ -409,6 +409,16 @@ pub const SAVED_VIEWS_RESERVE_BYTES: usize = 6144;
 /// (15,748 bytes).
 pub const HISTORY_VIEW_RESERVE_BYTES: usize = 20_480;
 
+/// What the threshold alerts list is charged in the row ceiling (PX-093),
+/// only once it is installed: its column, the status at
+/// [`crate::alerts_view::MAX_STATUS_BYTES`], the two tables with their
+/// headings, [`crate::alerts::MAX_ALERT_RULES`] rule rows and
+/// [`crate::alerts::MAX_ALERTS`] alert rows of every cell at
+/// [`crate::alerts_view::MAX_CELL_BYTES`].
+/// `the_widest_alerts_view_fits_its_reserve` measures it on the encoder
+/// (31,778 bytes).
+pub const ALERTS_VIEW_RESERVE_BYTES: usize = 36_864;
+
 /// Bytes reserved for the meter layout controls in a catch-up snapshot
 /// (PX-070): their row, the twenty-three buttons with their widest labels and
 /// descriptions, and the layout status at
@@ -785,6 +795,12 @@ pub struct ProcessView {
     /// time and published controls and rows, bounded by
     /// [`crate::history_view::MAX_ROWS`].
     history_view: Option<crate::history_view::HistoryView>,
+    /// The threshold rules and their alerts (PX-093), when srtop was
+    /// started with `--alert-rule`: server-side, bounded by
+    /// [`crate::alerts`], evaluated on every scan this view accepts.
+    alerts: Option<crate::alerts::Alerts>,
+    /// The alerts list (PX-093), installed with the rules.
+    alerts_view: Option<crate::alerts_view::AlertsView>,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1102,6 +1118,8 @@ impl ProcessView {
                 device_selection: [None, None],
                 carried_panels: crate::panel_layout::PanelLayout::default(),
                 history_view: None,
+                alerts: None,
+                alerts_view: None,
             },
             snapshot,
         ))
@@ -1389,6 +1407,18 @@ impl ProcessView {
         // transaction, and only when what it shows changed (PX-091).
         let applied = match applied {
             Ok(mut refreshed) => match self.publish_history_view(session) {
+                Ok(published) => {
+                    refreshed.transactions += usize::from(published);
+                    Ok(refreshed)
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        // The alerts list follows the same sample, in its own transaction,
+        // and only when what it shows changed (PX-093).
+        let applied = match applied {
+            Ok(mut refreshed) => match self.publish_alerts_view(session) {
                 Ok(published) => {
                     refreshed.transactions += usize::from(published);
                     Ok(refreshed)
@@ -1702,8 +1732,10 @@ impl ProcessView {
         if confirmed_empty && retention.is_global() {
             // Every row is kept on this path, so nothing has left: no tag is
             // retired and no tombstone recorded (PX-020, PX-021). The history
-            // records a collector error for every watched process (PX-090).
+            // records a collector error for every watched process (PX-090),
+            // and every alert subject is unknown (PX-093).
             self.record_history(None);
+            self.record_alerts(None);
             return self.publish_status_only(session, source_status, snapshot, rejected, summary);
         }
         // A watched process this generation no longer holds leaves a
@@ -1730,12 +1762,17 @@ impl ProcessView {
                     Departure::NotObserved(_) => None,
                 }
             });
-            self.record_departures(
+            let recorded = self.record_departures(
                 |item| confirmed_ids.contains(&item) || unconfirmed.contains(&item),
                 &evicted_ids,
                 &evidence,
                 snapshot.sampled_at.0,
-            )
+            );
+            // The alerts take this scan (PX-093), with the same evidence: a
+            // tracked instance it does not list ends only on an established
+            // exit.
+            self.record_alerts(Some((snapshot, &evidence)));
+            recorded
         };
         // A tagged process this generation no longer holds keeps a
         // historical tag (PX-020): its tombstone. The set before is held
@@ -4268,6 +4305,14 @@ impl ProcessView {
         if let Err(error) = self.publish_history_view(session) {
             eprintln!("srtop: history view not published: {error}");
         }
+        // Nothing is evaluated while paused: every open alert is unknown
+        // (PX-093).
+        if let Some(alerts) = &mut self.alerts {
+            alerts.pause(now);
+        }
+        if let Err(error) = self.publish_alerts_view(session) {
+            eprintln!("srtop: alerts not published: {error}");
+        }
         let published = self.publish_sampling(session);
         // Frozen rows are not the latest scan: no action may be prepared or
         // confirmed on them (PX-028).
@@ -4512,7 +4557,13 @@ impl ProcessView {
         } else {
             0
         };
-        dashboard + history_view
+        // The alerts list (PX-093), likewise only once installed.
+        let alerts_view = if self.alerts_view.is_some() {
+            ALERTS_VIEW_RESERVE_BYTES
+        } else {
+            0
+        };
+        dashboard + history_view + alerts_view
     }
 
     /// The host dashboard, once installed (PX-073-G01).
@@ -5031,6 +5082,89 @@ impl ProcessView {
         };
         let now_ms = history.recording().offset_ms(now);
         view.publish(session, history, now_ms)
+    }
+
+    /// Installs the threshold rules (PX-093) on a new timeline started now
+    /// on this view's monotonic clock, and their list under the process
+    /// region, in one transaction. Installing them a second time is refused.
+    pub fn install_alerts(
+        &mut self,
+        session: &Session,
+        rules: Vec<crate::alerts::Rule>,
+    ) -> Result<(), SessionError> {
+        let started_at = SystemTime::now();
+        let recording =
+            Recording::new(RecordingId::fresh(started_at), started_at, self.clock.now());
+        let alerts = crate::alerts::Alerts::new(rules, recording)
+            .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
+        self.install_alerts_with(session, alerts)
+    }
+
+    /// [`Self::install_alerts`] with alerts the caller made, so a test fixes
+    /// their timeline.
+    pub fn install_alerts_with(
+        &mut self,
+        session: &Session,
+        alerts: crate::alerts::Alerts,
+    ) -> Result<(), SessionError> {
+        if self.alerts.is_some() {
+            return Err(SessionError::InvalidInput(
+                "the threshold alerts are already installed".to_string(),
+            ));
+        }
+        let parent = crate::dashboard::process_parent(session);
+        self.alerts_view = Some(crate::alerts_view::AlertsView::create(
+            session, parent, &alerts,
+        )?);
+        self.alerts = Some(alerts);
+        Ok(())
+    }
+
+    /// The threshold rules and their alerts, once installed (PX-093).
+    pub fn alerts(&self) -> Option<&crate::alerts::Alerts> {
+        self.alerts.as_ref()
+    }
+
+    /// The alerts list as the client holds it (PX-093).
+    pub fn alerts_view(&self) -> Option<&crate::alerts_view::AlertsView> {
+        self.alerts_view.as_ref()
+    }
+
+    /// Has the alerts, if installed, evaluate this scan (PX-093): `None` for
+    /// a scan this view could not use, which reads nothing.
+    fn record_alerts(&mut self, scan: Option<(&ProcessSnapshot, &Evidence<'_>)>) {
+        let now = self.clock.now();
+        let interval = self.sampling.interval();
+        let ids = &self.ids;
+        let Some(alerts) = &mut self.alerts else {
+            return;
+        };
+        match scan {
+            None => alerts.evaluate(now, interval, crate::alerts::Scan::Failed),
+            // Each record under the key the projection anchored for its row
+            // (PX-093, Codex review of PR #147): a scan that briefly could not
+            // read the host, boot or PID namespace names the same instances,
+            // and one that read a different value names different ones.
+            Some((snapshot, evidence)) => alerts.evaluate_keyed(
+                now,
+                interval,
+                crate::history::host_readings(&snapshot.system),
+                snapshot
+                    .records
+                    .iter()
+                    .map(|record| (ids.anchored(&record.key), record)),
+                &|key| evidence.departure(key),
+            ),
+        }
+    }
+
+    /// Publishes the alerts list as it should be now (PX-093): one
+    /// transaction when what it shows changed, nothing otherwise.
+    fn publish_alerts_view(&mut self, session: &Session) -> Result<bool, SessionError> {
+        let (Some(view), Some(alerts)) = (&mut self.alerts_view, &self.alerts) else {
+            return Ok(false);
+        };
+        view.publish(session, alerts)
     }
 
     /// The inspector's history line for the current target (PX-090).

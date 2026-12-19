@@ -281,7 +281,12 @@ pub fn step_target(history: &History, at: Option<u64>, step: Step) -> Option<u64
 /// The wall-clock time of `offset`, to the millisecond: `08:00:12.250 UTC`,
 /// or with the date when `dated`.
 pub(crate) fn clock(history: &History, offset: u64, dated: bool) -> String {
-    let time = history.recording().time_at(offset);
+    clock_at(history.recording(), offset, dated)
+}
+
+/// [`clock`] on any recording's timeline (PX-093's alerts have their own).
+pub(crate) fn clock_at(recording: &crate::history::Recording, offset: u64, dated: bool) -> String {
+    let time = recording.time_at(offset);
     let millis = time
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.subsec_millis());
@@ -702,7 +707,7 @@ struct Planned {
 
 /// Turns `held` rows of `model` into `target` rows: updated in place when
 /// their count is the same, otherwise replaced whole with fresh item IDs.
-fn plan_rows(
+pub(crate) fn plan_rows(
     model: ModelId,
     held: &[Vec<String>],
     target: &[Vec<String>],

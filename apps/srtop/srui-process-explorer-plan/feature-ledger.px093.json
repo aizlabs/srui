@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-093",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop evaluates user-defined CPU and memory threshold rules (--alert-rule, at most 8, parsed into numbers at start) on every scan it accepts, server-side, with duration, hysteresis, cooldown and host or process-instance scope; unread figures, failed or incomplete scans, pauses and unread spans are unknown, never above or below; alerts are keyed by the whole ProcessKey and listed in two read-only standard tables; nothing is stopped, launched, sent or notified and no process action is touched; pressure rules are refused until PX-057; no protocol, registry, renderer, SDK, client product code or dependency change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX093-001",
+      "feature": "A threshold rule is data: --alert-rule RULE (repeatable, at most 8, needs a process source) is parsed at start into two enumerations and four integers (scope=host|process, metric=cpu|memory, above, for, hysteresis, cooldown); only ASCII letters, digits and = , . % within 160 bytes, each known key at most once, bounded values; anything else, and metric=pressure (no pressure-stall indicators until PX-057), is refused before a socket exists; nothing of the argument's text is kept, shown or run",
+      "scope": "PX-093/apps/srtop src/alerts.rs Rule::parse, parse_rules, RuleError; src/main.rs --alert-rule; tests no_rule_can_hold_text_that_runs, whatever_parses_is_only_the_grammars_tokens, a_rule_is_parsed_into_numbers_and_described_from_them; tests/continuity_test.rs an_alert_rule_outside_the_grammar_is_refused_without_publishing_a_socket",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-093",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-093.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX093-002",
+      "feature": "Every rule is evaluated server-side on each scan the view accepts, from the figures the table shows (process CPU share and resident memory per process instance, host CPU busy share and memory used): a breach is a read strictly above the threshold, fires once every read for the rule's duration was above, resolves at the first read at or below the threshold minus the hysteresis, and cannot start again for the same rule and subject during the cooldown",
+      "scope": "PX-093/apps/srtop src/alerts.rs Alerts::evaluate, observe, fire, resolve; src/refresh.rs record_alerts; tests duration_counts_consecutive_reads_above_and_fires_once, hysteresis_keeps_firing_until_the_clear_level, cooldown_ignores_breaches_until_it_ends; tests/alerts_test.rs duration_and_hysteresis_fire_and_resolve_through_the_refresh_path, cooldown_counts_no_breach_until_it_ends",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-093",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-093.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX093-003",
+      "feature": "Unknown is recorded across gaps and never fires or resolves: an unread figure, a failed scan, a pause, an instance an incomplete scan does not list and a span of STALE_AFTER_INTERVALS intervals no scan read drop a pending breach (its duration counts again from the next read above) and turn a firing alert unknown with its reason and start until a read says above (the unknown span counted and listed) or at or below the clear level; each rule says how many subjects the last scan could not read and why",
+      "scope": "PX-093/apps/srtop src/alerts.rs Alerts::unknown, unknown_all, pause, alert_unknown, close_unknown, Tally; src/refresh.rs pause_view, status-only path; tests no_alert_fires_during_an_unknown_gap, an_open_alert_is_unknown_across_a_gap_and_never_resolves_in_it, a_silence_before_a_gap_counts_toward_the_unknown_limit, a_gap_never_shortens_a_cooldown; tests/alerts_test.rs nothing_fires_or_resolves_while_a_subject_is_unknown",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-093",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-093.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX093-004",
+      "feature": "An alert belongs to one process instance's whole ProcessKey, anchored as the projection keys the table's row (a host, boot or PID namespace a scan briefly could not read keeps its last observed value; one read as a different value is a different instance): a newer process under a reused PID is a different subject whose breach is its own alert, and the old alert ends only when a scan establishes the exit (the same evidence PX-021 uses); an alert unknown for 15 minutes ends as not read, never as exited, also at the scan that reads it again",
+      "scope": "PX-093/apps/srtop src/alerts.rs Subject, Alerts::end, expire, Scan::Read departure; src/refresh.rs apply_sample (Evidence); tests a_pid_replacement_never_inherits_an_alert, an_alert_unknown_past_the_limit_ends_before_a_recovered_read; src/projection.rs SessionItemIds::anchored; tests/alerts_test.rs an_alert_never_attaches_to_a_pid_replacement, a_scan_that_cannot_read_a_global_identity_keeps_every_alert_subject, a_global_identity_that_changes_is_a_different_instance",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-093",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-093.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX093-005",
+      "feature": "Alerts are surfaced in an in-app list of standard controls with no input (a status Text and the read-only Threshold rules and Alerts tables, nodes 220-223, models 7-8), published in its own commit only when something shown changes; no rule or alert stops, signals, launches, sends, notifies or touches a process action (the alerts modules name none, read as tokens); at most 16 tracked subjects (the excess counted) and 20 alerts (the oldest closed one evicted, never an open one), one comparison per rule and record per scan, ALERTS_VIEW_RESERVE_BYTES charged in the row ceiling once installed; the unchanged generic client over a real localhost SSH subsystem shows both tables, with and without the metrics profile",
+      "scope": "PX-093/apps/srtop src/alerts_view.rs; src/refresh.rs ALERTS_VIEW_RESERVE_BYTES, publish_alerts_view, dashboard_reserve; src/lib.rs install_alerts; tests/alerts_test.rs an_alert_invokes_no_process_action_and_commits_only_the_list, an_unchanging_host_stays_an_idle_wire, evaluation_cost_is_one_pass_bounded_by_rules_and_records, the_alerts_modules_name_no_process_action_or_handler; tests/refresh_test.rs the_alerts_reserve_lowers_the_ceiling_only_once_installed; tests/continuity_test.rs a_real_srtop_lists_threshold_alerts_at_the_wire; client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift thresholdAlerts*",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-093",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-093.md"
+      ]
+    }
+  ]
+}

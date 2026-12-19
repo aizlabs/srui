@@ -2555,6 +2555,29 @@
       "status": "planned"
     },
     {
+      "id": "PX-093-G01",
+      "key": "pressurealerts",
+      "phase": "J",
+      "title": "Add pressure threshold rules once pressure-stall data exists",
+      "depends_on": [
+        "PX-093",
+        "PX-057"
+      ],
+      "file": "tickets/PX-093-G01-pressurealerts.md",
+      "refs": "D1 §§6–8, 12, 22, 29; D2 T9–T11, T16, T21",
+      "sources": "",
+      "gate": "none",
+      "build": "Continuation of PX-093 (orchestrator decision 2026-12-18). PX-093 refuses `metric=pressure` at start because srtop collects no pressure-stall indicators until PX-057 exists. Once PX-057 publishes pressure readings, add pressure threshold rules to PX-093's `--alert-rule` grammar for exactly the pressure figures PX-057 exposes, named with PX-057's resources, some/full meanings, averaging windows and host or cgroup scope (never a generic utilization percentage), and evaluate them server-side on each scan srtop accepts with PX-093's semantics unchanged: a breach is a read strictly above the threshold, fires once it has lasted `for`, resolves at or below the threshold minus the hysteresis, and cannot start again for the same rule and subject during the cooldown. An unsupported (kernel without pressure accounting), unavailable, denied, failed, paused or unread pressure figure, and a span no scan read, is unknown, never zero, below or above: a pending breach is dropped and an open alert is shown unknown with its reason, so nothing fires or resolves across it. Remove the `metric=pressure` refusal only for the figures PX-057's source actually provides; a rule naming a figure the source does not provide is still refused before a socket exists, with the reason. Keep PX-093's bounds (rule count, tracked subjects, alerts kept, one comparison per rule and reading per scan) and its read-only list; raise `ALERTS_VIEW_RESERVE_BYTES` only if the widest list, measured on the encoder, needs it.",
+      "verify": "Fake pressure samples prove duration, hysteresis and cooldown semantics and no firing or resolution during unknown gaps (unsupported kernel, unavailable or denied figure, failed scan, pause, stale span); a host without pressure support is shown as unknown, never as zero pressure, and a cgroup-scope figure is never evaluated or shown as host-wide. The grammar still refuses executable text, unknown keys and pressure figures the source does not provide before a socket exists, and no rule can invoke ProcessActions (the alerts modules still name no process action, read as tokens). Alerts stay keyed by the whole subject and an unchanging host stays an idle wire. The widest list fits its reserve. Native evidence over a real localhost SSH subsystem in the unchanged generic client; on Linux, a live run reading the kernel's real pressure files where it provides them.",
+      "out": "No pressure collector beyond PX-057's, no host configuration change to enable pressure accounting, no automatic remediation (no process stopped or signalled, nothing launched, sent over a network or notified), no process action, no rule text kept, shown or executed, no change to PX-093's CPU and memory semantics, and no protocol, registry, renderer or SDK change.",
+      "status": "planned",
+      "size": "M",
+      "deps": [
+        "alerts",
+        "psi"
+      ]
+    },
+    {
       "key": "export",
       "phase": "J",
       "title": "Export an explicitly selected diagnostic snapshot",
@@ -3718,6 +3741,7 @@
     "PX-075",
     "PX-076",
     "PX-057",
+    "PX-093-G01",
     "PX-058",
     "PX-059",
     "PX-060",

@@ -7,7 +7,8 @@
 //! process tree, PX-019 threads, PX-020 tags, PX-021 last-observed records,
 //! PX-069 saved views, §§6.3, 26–27; PX-070 meter layout, §§7.4, 10–12;
 //! PX-054 host memory detail; PX-055 disk activity, §§6–8, 12, 22, 29;
-//! PX-090 opt-in history of the watched processes, §§17–18, 20.4–20.5, 26).
+//! PX-090 opt-in history of the watched processes, §§17–18, 20.4–20.5, 26;
+//! PX-093 threshold observations, §§6–8, 12, 22, 29).
 //! No process
 //! is ever opened for control: the only client-input handlers are the sort
 //! buttons', the filter input's, the column chooser buttons', the search
@@ -22,6 +23,8 @@
 //! only moves local focus; it adds no handler.
 
 pub mod actions;
+pub mod alerts;
+pub mod alerts_view;
 pub mod catalogue;
 pub mod command;
 pub mod dashboard;
@@ -789,6 +792,21 @@ pub fn install_dashboard(
         refresh::device_selected(&network_selection, session, event);
     });
     Ok(())
+}
+
+// The alerts list's nodes stay below the action panels' range (PX-093);
+// checked here because the alerts modules name nothing of the actions.
+const _: () = assert!(alerts_view::ALERTS_TABLE.get() < actions::PANEL_RANGE_START);
+
+/// Installs the threshold rules and their read-only list (PX-093) under the
+/// process region. No handler is installed: the list has no control, a rule
+/// is numbers and fixed words, and evaluating one touches no process.
+pub fn install_alerts(
+    session: &Session,
+    view: &refresh::SharedView,
+    rules: Vec<alerts::Rule>,
+) -> Result<(), SessionError> {
+    refresh::lock_view(view).install_alerts(session, rules)
 }
 
 /// Installs the Live/History view (PX-091) under the process region, in

@@ -498,6 +498,26 @@ impl Client {
             .collect()
     }
 
+    /// A model's rows as cell texts, in order (PX-093).
+    fn model_rows(&self, model: srui_sdk::ModelId) -> Vec<Vec<String>> {
+        let Some(model) = self.replica.get_model(model) else {
+            return Vec::new();
+        };
+        (0..model.item_count)
+            .filter_map(|index| model.get_item_by_index(index))
+            .map(|item| match &item.value {
+                Value::List(cells) => cells
+                    .iter()
+                    .map(|cell| match cell {
+                        Value::String(text) => text.clone(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect(),
+                other => panic!("a row is a list: {other:?}"),
+            })
+            .collect()
+    }
+
     fn item_of(&self, pid: u64) -> Option<ItemId> {
         self.rows()
             .into_iter()
@@ -1125,6 +1145,144 @@ fn an_unusable_process_history_window_is_refused_without_publishing_a_socket() {
         drop(client);
         server.stop();
     }
+}
+
+/// PX-093: a rule outside the grammar, a ninth rule, a rule without a
+/// process source and a pressure rule are refused before a socket exists;
+/// eight rules start.
+#[test]
+fn an_alert_rule_outside_the_grammar_is_refused_without_publishing_a_socket() {
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let rule = "scope=host,metric=cpu,above=50";
+    let mut nine = vec!["--fake-source"];
+    for _ in 0..9 {
+        nine.extend(["--alert-rule", rule]);
+    }
+    for options in [
+        vec!["--alert-rule", rule],
+        vec!["--fake-source", "--alert-rule"],
+        vec!["--fake-source", "--alert-rule", ""],
+        vec![
+            "--fake-source",
+            "--alert-rule",
+            "scope=host,metric=cpu,above=50;touch /tmp/px093",
+        ],
+        vec![
+            "--fake-source",
+            "--alert-rule",
+            "scope=host,metric=cpu,above=$(id)",
+        ],
+        vec![
+            "--fake-source",
+            "--alert-rule",
+            "scope=host,metric=cpu,above=50,exec=sh",
+        ],
+        vec![
+            "--fake-source",
+            "--alert-rule",
+            "scope=host,metric=pressure,above=10",
+        ],
+        nine,
+    ] {
+        let exit = Command::new(env!("CARGO_BIN_EXE_srtop"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(&options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!exit.success(), "{options:?} must be refused");
+        assert!(!socket.exists(), "{options:?} published a socket");
+    }
+    assert!(!Path::new("/tmp/px093").exists(), "nothing of a rule ran");
+    let mut eight = vec!["--fake-source"];
+    for _ in 0..8 {
+        eight.extend(["--alert-rule", rule]);
+    }
+    let server = Server::start(&socket, &eight);
+    let client = Client::hello(&socket);
+    let rules = client.model_rows(srui_process_explorer::alerts_view::RULES_MODEL);
+    assert_eq!(rules.len(), 8);
+    assert_eq!(rules[7][0], "R8");
+    drop(client);
+    server.stop();
+}
+
+/// PX-093 at the wire: a real `srtop --fake-source` with two process rules
+/// lists, in its read-only tables, an alert per rule for PID 4101 (250% of
+/// one CPU, 1,234,567 bytes resident), none for PID 4102 (known zeros), and
+/// the helper whose figures it could not read as unknown, never as an alert.
+/// Without a rule no alerts node exists.
+#[test]
+fn a_real_srtop_lists_threshold_alerts_at_the_wire() {
+    use srui_process_explorer::alerts_view::{
+        ALERTS_MODEL, ALERTS_STATUS, ALERTS_VIEW, RULES_MODEL,
+    };
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let server = Server::start(&socket, &["--fake-source"]);
+    let client = Client::hello(&socket);
+    assert!(client.replica.get_node(ALERTS_VIEW).is_none(), "opt-in");
+    drop(client);
+    server.stop();
+    let log = directory.0.join("srtop.log");
+    let server = Server::start_logged(
+        &socket,
+        &[
+            "--fake-source",
+            "--refresh-interval-ms",
+            "200",
+            "--alert-rule",
+            "scope=process,metric=cpu,above=100,for=1s",
+            "--alert-rule",
+            "scope=process,metric=memory,above=1MiB,hysteresis=1KiB",
+        ],
+        &log,
+    );
+    let mut client = Client::hello(&socket);
+    client.until("both alerts", |client| {
+        client.model_rows(ALERTS_MODEL).len() == 2
+    });
+    let rules = client.model_rows(RULES_MODEL);
+    assert_eq!(
+        rules[0],
+        [
+            "R1",
+            "process CPU share of one CPU above 100.0% for 1 s; resolves at or below 100.0%; cooldown 0 s",
+            "2 of 3 processes read; unknown for 1 (warming up 1)",
+            "1 firing, 0 unknown, 0 closed",
+        ]
+    );
+    assert_eq!(
+        rules[1][2],
+        "2 of 3 processes read; unknown for 1 (permission denied 1)"
+    );
+    let alerts = client.model_rows(ALERTS_MODEL);
+    assert_eq!(alerts[0][..3], ["#2", "R1", "PID 4101 · worker"]);
+    assert!(alerts[0][4].starts_with("firing since "), "{:?}", alerts[0]);
+    assert!(alerts[0][5].starts_with("250.0% at "), "{:?}", alerts[0]);
+    assert_eq!(alerts[1][..3], ["#1", "R2", "PID 4101 · worker"]);
+    assert!(alerts[1][5].starts_with("1234567 B at "), "{:?}", alerts[1]);
+    assert_eq!(alerts[0][3], alerts[1][3], "one instance");
+    assert!(client
+        .text(ALERTS_STATUS)
+        .contains("; 2 firing, 0 unknown, 0 closed. Observations only: "));
+    // The fixture is constant: the list stays as it is.
+    let revision = client.revision();
+    thread::sleep(Duration::from_millis(1000));
+    client.until("a later commit or none", |_| true);
+    assert_eq!(client.model_rows(ALERTS_MODEL), alerts);
+    assert!(client.revision() >= revision);
+    drop(client);
+    server.stop();
+    let output = fs::read_to_string(&log).unwrap();
+    assert!(
+        !output.contains("scope="),
+        "no rule text is logged: {output}"
+    );
 }
 
 /// PX-073-G01: the host dashboard is opt-in (`--dashboard`, which needs a

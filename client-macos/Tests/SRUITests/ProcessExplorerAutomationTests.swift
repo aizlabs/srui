@@ -473,6 +473,82 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    // PX-093: the threshold alerts list's node identities (apps/srtop/src/alerts_view.rs).
+    fileprivate static let alertsStatusID = NodeId(221)
+    fileprivate static let alertsRulesID = NodeId(222)
+    fileprivate static let alertsTableID = NodeId(223)
+
+    /// PX-093: with `--alert-rule` the unchanged generic client over SSH shows the rules and the
+    /// alerts as read-only standard tables, located semantically by their labels: one alert per
+    /// rule for the fixture's PID 4101 (250% of one CPU, 1,234,567 bytes resident), none for PID
+    /// 4102 (known zeros), and the helper's unread figures counted as unknown, never as an alert.
+    /// With `--actions dry-run` Prepare stays exactly as usable as without alerts.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func thresholdAlertsAreListedReadOnlyInTheGenericClient() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--actions", "dry-run", "--refresh-interval-ms", "250",
+                "--alert-rule", "scope=process,metric=cpu,above=100,for=1s",
+                "--alert-rule", "scope=process,metric=memory,above=1MiB",
+            ]
+        ) { client in
+            try await Self.exerciseAlerts(client, evidence: "px093-alerts")
+            #expect(
+                (client.renderer.registry.view(for: Self.historyPrepareID) as? NSButton) != nil,
+                "the action controls exist beside the alerts"
+            )
+        }
+    }
+
+    /// PX-093: a client without the metrics profile gets the same standard tables.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func thresholdAlertsWorkForAClientWithoutTheMetricsProfile() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--refresh-interval-ms", "250",
+                "--alert-rule", "scope=process,metric=cpu,above=100,for=1s",
+                "--alert-rule", "scope=process,metric=memory,above=1MiB",
+            ],
+            clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
+        ) { client in
+            try await Self.exerciseAlerts(client, evidence: "px093-alerts-base-client")
+        }
+    }
+
+    @MainActor
+    fileprivate static func exerciseAlerts(_ client: AutomationClient, evidence: String) async throws {
+        try await client.waitUntilReady(NodeId(5), Self.alertsRulesID, Self.alertsTableID)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let rulesTable = try client.locate(role: .table, label: "Threshold rules")
+        let alertsTable = try client.locate(role: .table, label: "Alerts")
+        #expect(rulesTable.id == Self.alertsRulesID && alertsTable.id == Self.alertsTableID)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "two alerts") {
+            ((try? client.semanticRows(of: Self.alertsTableID)) ?? []).count == 2
+        }
+        let alerts = try client.semanticRows(of: Self.alertsTableID)
+        for alert in alerts {
+            #expect(alert.cells.count == 6, "\(alert.cells)")
+            #expect(alert.cells[2] == "PID 4101 · worker", "\(alert.cells)")
+            #expect(alert.cells[3].hasPrefix("instance "), "\(alert.cells)")
+            #expect(alert.cells[4].hasPrefix("firing since ") && alert.cells[4].hasSuffix(" UTC"), "\(alert.cells)")
+        }
+        #expect(Set(alerts.map { $0.cells[1] }) == ["R1", "R2"], "\(alerts.map(\.cells))")
+        #expect(alerts.contains { $0.cells[5].hasPrefix("250.0% at ") }, "\(alerts.map(\.cells))")
+        #expect(alerts.contains { $0.cells[5].hasPrefix("1234567 B at ") }, "\(alerts.map(\.cells))")
+        let rules = try client.semanticRows(of: Self.alertsRulesID)
+        #expect(rules.count == 2)
+        #expect(rules.first?.cells[2] == "2 of 3 processes read; unknown for 1 (warming up 1)", "\(rules.map(\.cells))")
+        #expect(rules.last?.cells[2] == "2 of 3 processes read; unknown for 1 (permission denied 1)", "\(rules.map(\.cells))")
+        let status = inspector.snapshot().node(Self.alertsStatusID)?.text ?? ""
+        #expect(status.contains("; 2 firing, 0 unknown, 0 closed. Observations only: "), "\(status)")
+        let registry = client.renderer.registry
+        #expect(registry.handle(for: Self.alertsTableID) != nil && registry.handle(for: Self.alertsRulesID) != nil)
+        print("PX-093 alerts evidence (\(evidence)): status \(status); rules \(rules.map(\.cells)); alerts \(alerts.map(\.cells))")
+    }
+
     @MainActor
     fileprivate static func exerciseHistoryView(_ client: AutomationClient, actions: Bool, evidence: String) async throws {
         try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.historyTableID)

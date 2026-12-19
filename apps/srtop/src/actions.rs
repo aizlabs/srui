@@ -1920,8 +1920,10 @@ impl ActionGate {
     /// lines for it (PX-031-G01): the Prepare button and the shown panel's
     /// Confirm to disable, and Prepare's description, each only where it
     /// differs from what this gate last published. Recorded here, ahead of
-    /// the view's commit, so no publication of this gate in between (a
-    /// Cancel's) enables them again. Nothing is enabled here: only
+    /// the view's commit, so no later publication of this gate enables them
+    /// again; none lands in between, since every publisher of this gate, a
+    /// Cancel too, holds the view's lock, which the view keeps until it has
+    /// committed what this returns. Nothing is enabled here: only
     /// [`Self::publish`] enables a control, once [`Self::hold_for`] has
     /// recorded a live target. Nothing is returned before the controls are
     /// created.
@@ -2330,8 +2332,13 @@ pub fn confirm_requested(
 }
 
 /// Dispatches one `ACTIVATE` on Cancel (PX-028). Nothing the event carries
-/// is read.
-pub fn cancel_requested(gate: &Mutex<ActionGate>, session: &Session) {
+/// is read. Holds `view`'s lock while it deletes the panel, so a Cancel never
+/// lands between a view's planning of the panel's Confirm (PX-031-G01) and
+/// the commit that publishes it, which would then name a deleted node and
+/// roll back with everything committed alongside it.
+pub fn cancel_requested(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, session: &Session) {
+    // The view, then the gate: the order every holder of both takes them.
+    let _view = lock_view(view);
     let mut gate = lock_actions(gate);
     gate.cancel();
     if let Err(error) = gate.publish(session) {

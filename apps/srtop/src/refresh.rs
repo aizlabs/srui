@@ -6248,6 +6248,10 @@ fn commit_reaching(
             }
         }
         let chunk = &plan[start..end];
+        // Test-only: whatever another thread does between this plan's
+        // planning and its commit, outside the session's transaction.
+        #[cfg(test)]
+        commit_fault::before_commit();
         match session.transaction(|ui| {
             // Test-only: a failed session commit, injected here so tests can
             // exercise what a plan that stops partway leaves behind. A
@@ -6370,6 +6374,24 @@ mod commit_fault {
             }
             None => false,
         })
+    }
+
+    thread_local! {
+        static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `hook` once, on this thread, just before the next transaction
+    /// attempt: after its plan was made, with the view's lock still held.
+    pub(super) fn arm_before_commit(hook: impl FnOnce() + 'static) {
+        BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the armed hook, if any.
+    pub(super) fn before_commit() {
+        if let Some(hook) = BEFORE_COMMIT.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
@@ -12902,5 +12924,153 @@ mod tag_accounting_tests {
             i5.len(),
             i3.len()
         );
+    }
+}
+
+/// PX-031-G01 (Codex review of PR #153): a Cancel that arrives while a view
+/// is publishing a plan that disables the shown panel's Confirm waits for
+/// that commit, so it can neither delete the panel under the plan nor roll
+/// back the inspector line committed with it.
+#[cfg(test)]
+mod cancel_publication_tests {
+    use super::*;
+    use crate::actions::{lock_actions, ActionGate, ActionMode, DryRunExecutor, SharedActions};
+    use crate::inspector::{DetailRead, DetailRequest};
+    use crate::source::{
+        BootId, CappedRecords, Completeness, CpuUsage, CreationToken, DisplayName,
+        FakeProcessSource, HostId, Lineage, Observed, PidNamespaceId, ProcessRecord, SnapshotTime,
+        SourceId,
+    };
+    use std::sync::mpsc;
+
+    const CLIENT: &[u8] = b"cancel-publication-client";
+    const ME: u32 = 1000;
+
+    fn record(pid: u32, name: &str) -> ProcessRecord {
+        ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
+            lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
+            owner: Observed::Known(ME),
+            key: ProcessKey {
+                source: SourceId("cancel-publication".into()),
+                host: Observed::Known(HostId("h".into())),
+                boot: Observed::Known(BootId("b".into())),
+                pid_namespace: Observed::Known(PidNamespaceId(1)),
+                pid: Observed::Known(pid),
+                creation: CreationToken::Opaque(name.into()),
+                thread: None,
+            },
+            kind: crate::source::KIND_NOT_COLLECTED,
+            display_name: DisplayName::from(name),
+            resident: Observed::Known(4096),
+            cpu: CpuUsage::WarmingUp,
+        }
+    }
+
+    struct Host;
+
+    impl ProcessSource for Host {
+        fn status_text(&self) -> &str {
+            "Read-only · Cancel-publication fixture"
+        }
+
+        fn accounts(&self) -> crate::owner::Accounts {
+            crate::owner::Accounts::fixed(ME, &[(ME, "alice")])
+        }
+
+        fn snapshot(&mut self) -> ProcessSnapshot {
+            ProcessSnapshot {
+                source: SourceId("cancel-publication".into()),
+                sampled_at: SnapshotTime(SystemTime::UNIX_EPOCH),
+                records: vec![record(1, "init"), record(4101, "worker")],
+                vanished: 0,
+                capped: CappedRecords::none(),
+                completeness: Completeness::Complete,
+                system: FakeProcessSource::system(),
+                threads: crate::source::ThreadScan::NotProvided,
+            }
+        }
+    }
+
+    fn text(session: &Session, node: NodeId) -> Option<String> {
+        session.with_store(|store| match store.get_node(node)?.get_property(TEXT) {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_cancel_during_a_confirm_disabling_commit_waits_for_it() {
+        let session = Arc::new(Session::mint());
+        let (view, _) = crate::start_from_source(&session, &mut Host).unwrap();
+        let view: SharedView = Arc::new(Mutex::new(view));
+        crate::install_inspector(&session, &view, None);
+        let gate: SharedActions = Arc::new(Mutex::new(ActionGate::new(
+            ActionMode::DryRun,
+            Arc::new(DryRunExecutor::default()),
+        )));
+        crate::install_actions(&session, &view, &gate).unwrap();
+        let (item, key) = {
+            let view = lock_view(&view);
+            let row = view
+                .rows
+                .iter()
+                .find(|row| row.key.pid == Observed::Known(4101))
+                .unwrap();
+            (row.item_id, row.key.clone())
+        };
+        lock_view(&view)
+            .select_item(&session, CLIENT, Some(item))
+            .unwrap();
+        let event = srui_protocol::Event {
+            client_instance_id: CLIENT.to_vec(),
+            ..Default::default()
+        };
+        crate::actions::prepare_requested(&gate, &view, &session, &event);
+        let panel = lock_actions(&gate).pending_panel().expect("prepared");
+
+        // Between the detail read's plan, which disables the panel's
+        // Confirm, and its commit, a Cancel arrives on another thread. The
+        // window is left open long enough for a Cancel that does not wait
+        // for the view to delete the panel; one that waits finishes after
+        // the commit, whatever the window.
+        let cancel: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let (hook_gate, hook_view, hook_session, hook_cancel) = (
+            Arc::clone(&gate),
+            Arc::clone(&view),
+            Arc::clone(&session),
+            Arc::clone(&cancel),
+        );
+        commit_fault::arm_before_commit(move || {
+            let (started, has_started) = mpsc::channel();
+            let (done, is_done) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                crate::actions::cancel_requested(&hook_gate, &hook_view, &hook_session);
+                let _ = done.send(());
+            });
+            has_started.recv().unwrap();
+            let _ = is_done.recv_timeout(Duration::from_secs(1));
+            *hook_cancel.lock().unwrap() = Some(thread);
+        });
+        let request = DetailRequest {
+            key,
+            generation: lock_view(&view).inspector().generation(),
+        };
+        let read = lock_view(&view).details_read(&session, &request, DetailRead::Ended);
+        let thread = cancel.lock().unwrap().take().expect("the hook ran");
+        thread.join().unwrap();
+
+        read.expect("the detail read's commit is not rolled back");
+        let status = text(&session, INSPECTOR_STATUS).unwrap();
+        assert!(
+            status.ends_with("a historical record: no action applies to it"),
+            "{status}"
+        );
+        assert!(
+            session.with_store(|store| store.get_node(panel.row).is_none()),
+            "the Cancel deleted the panel, after the commit"
+        );
+        assert!(lock_actions(&gate).pending().is_none(), "cancelled");
     }
 }

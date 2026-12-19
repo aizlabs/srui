@@ -231,10 +231,12 @@ cmd_matrix() {
     matrix_runs "$mode"
     return 0
   fi
-  while IFS= read -r line; do
+  # The list arrives on fd 3 and every run's stdin is /dev/null, so no run can consume the list
+  # (a run that did would end the matrix early and look like success).
+  while IFS= read -r line <&3; do
     read -r -a words <<<"$line"
-    cmd_native "${words[@]}" || failures=$((failures + 1))
-  done < <(matrix_runs "$mode")
+    cmd_native "${words[@]}" </dev/null || failures=$((failures + 1))
+  done 3< <(matrix_runs "$mode")
   note "matrix $mode: $failures run(s) failed"
   [ "$failures" -eq 0 ]
 }

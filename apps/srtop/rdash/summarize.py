@@ -2,6 +2,16 @@
 """PX-073-G02: the gate's native runs (one JSON per run, as `gate.sh native` writes them) as
 Markdown tables: each run, each criterion across runs, latency by condition, and traffic.
 
+Each check is reported as pass, fail, not exercised (the run could not set it up) or not
+re-checkable. Runs written before the PR #151 review corrections (their checks carry no
+`exercised` field) are re-evaluated by the corrected rules where their record allows it:
+
+- E4f is split into the replacement itself (`E4f`) and the old intent's cleanup (`E4f-intent`),
+  which is exercised only if an intent was prepared before the restart ("Prepared #" in the
+  recorded `intent before`).
+- E2a measured its latency at a sample that need not show the new state, and those runs kept no
+  per-sample series, so their E2a is not re-checkable.
+
   python3 -I apps/srtop/rdash/summarize.py EVIDENCE_DIR/native > summary.md
 """
 import glob
@@ -10,11 +20,34 @@ import re
 import statistics
 import sys
 
+def reevaluate(checks):
+    """The run's checks as {id, status, detail}, the corrected rules applied to old records."""
+    out = []
+    for c in checks:
+        if "exercised" in c:
+            status = "pass" if c["pass"] else ("fail" if c["exercised"] else "not exercised")
+            out.append({"id": c["id"], "status": status, "detail": c["detail"]})
+        elif c["id"] == "E4f":
+            out.append({"id": "E4f", "status": "pass" if c["pass"] else "fail", "detail": c["detail"]})
+            before = re.search(r'intent before "(.*?)", after', c["detail"])
+            prepared = before is not None and "Prepared #" in before.group(1)
+            out.append({"id": "E4f-intent", "status": ("pass" if c["pass"] else "fail") if prepared else "not exercised",
+                        "detail": c["detail"]})
+        elif c["id"] == "E2a":
+            out.append({"id": "E2a", "status": "not re-checkable", "detail": c["detail"]})
+        else:
+            out.append({"id": c["id"], "status": "pass" if c["pass"] else "fail", "detail": c["detail"]})
+    return out
+
+
 runs = []
 for path in sorted(glob.glob(sys.argv[1] + "/*.json")):
     data = json.load(open(path))
     if "checks" not in data:
         continue
+    data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"])]
+    for c in data["checks"]:
+        c["pass"] = c.pop("pass_")
     runs.append(data)
 
 def num(pattern, text, cast=float):
@@ -34,15 +67,16 @@ def dist2(values):
     return f"{min(values):.2f} / {statistics.median(values):.2f} / {max(values):.2f}"
 
 out = []
-out.append("| Run | Added RTT ms | Baseline RTT ms | Profile | Interval | Window | Cap | Criteria passed | Failed |")
-out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+out.append("| Run | Added RTT ms | Baseline RTT ms | Profile | Interval | Window | Cap | Criteria passed | Failed | Not exercised or not re-checkable |")
+out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
 for r in runs:
     m = r["measurements"]
     base = num(r"^([0-9.]+)", m.get("baseline_rtt_ms", ""))
-    failed = [c["id"] for c in r["checks"] if not c["pass"]]
+    failed = [c["id"] for c in r["checks"] if c["status"] == "fail"]
+    other = [c["id"] for c in r["checks"] if c["status"] not in ("pass", "fail")]
     passed = sum(1 for c in r["checks"] if c["pass"])
     cap = r["rate_bytes_per_sec"]
-    out.append(f"| {r['label']} | {r['rtt_added_ms']} | {base:.1f} | {r['profile']} | {r['interval_ms']} ms | {r['window']} | {'-' if cap is None else str(cap // 1024) + ' KiB/s'} | {passed} of {len(r['checks'])} | {', '.join(failed) or 'none'} |")
+    out.append(f"| {r['label']} | {r['rtt_added_ms']} | {base:.1f} | {r['profile']} | {r['interval_ms']} ms | {r['window']} | {'-' if cap is None else str(cap // 1024) + ' KiB/s'} | {passed} of {len(r['checks'])} | {', '.join(failed) or 'none'} | {', '.join(other) or '-'} |")
 
 # Per-criterion outcomes across runs.
 by = {}
@@ -51,12 +85,13 @@ for r in runs:
         key = c["id"].split(" ")[0]
         by.setdefault(key, []).append((r, c))
 out.append("")
-out.append("| Criterion | Runs | Passed | Failed in |")
-out.append("| --- | --- | --- | --- |")
+out.append("| Criterion | Runs | Passed | Failed | Not exercised | Not re-checkable | Failed or not exercised in |")
+out.append("| --- | --- | --- | --- | --- | --- | --- |")
 for key in sorted(by):
     rows = by[key]
-    failed = sorted({r["label"] for r, c in rows if not c["pass"]})
-    out.append(f"| {key} | {len(rows)} | {sum(1 for _, c in rows if c['pass'])} | {', '.join(failed) or '-'} |")
+    count = lambda status: sum(1 for _, c in rows if c["status"] == status)
+    named = sorted({r["label"] for r, c in rows if c["status"] in ("fail", "not exercised")})
+    out.append(f"| {key} | {len(rows)} | {count('pass')} | {count('fail')} | {count('not exercised')} | {count('not re-checkable')} | {', '.join(named) or '-'} |")
 
 # Latency by condition (metrics profile, wide, 1 s, no cap).
 out.append("")

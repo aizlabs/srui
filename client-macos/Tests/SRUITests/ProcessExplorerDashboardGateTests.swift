@@ -110,6 +110,8 @@ struct GateCheck: Sendable {
     let id: String
     let pass: Bool
     let detail: String
+    /// False when the run could not set the criterion up: never counted as a pass.
+    var exercised = true
 }
 
 @MainActor
@@ -120,6 +122,12 @@ final class GateLedger {
     func check(_ id: String, _ pass: Bool, _ detail: String) {
         checks.append(GateCheck(id: id, pass: pass, detail: detail))
         print("PX-073-G02 gate evidence: \(pass ? "PASS" : "FAIL") \(id): \(detail)")
+    }
+
+    /// A criterion this run could not set up: recorded as not exercised and as not passed.
+    func notExercised(_ id: String, _ detail: String) {
+        checks.append(GateCheck(id: id, pass: false, detail: detail, exercised: false))
+        print("PX-073-G02 gate evidence: NOT EXERCISED \(id): \(detail)")
     }
 
     func measure(_ key: String, _ value: String) {
@@ -134,7 +142,7 @@ final class GateLedger {
             return String(array.dropFirst().dropLast())
         }
         let checks = self.checks.map {
-            "{\"id\": \(quote($0.id)), \"pass\": \($0.pass), \"detail\": \(quote($0.detail))}"
+            "{\"id\": \(quote($0.id)), \"pass\": \($0.pass), \"exercised\": \($0.exercised), \"detail\": \(quote($0.detail))}"
         }
         let measures = measurements.keys.sorted().map { "\(quote($0)): \(quote(measurements[$0] ?? ""))" }
         return """
@@ -894,7 +902,7 @@ struct ProcessExplorerDashboardGateTests {
         let json = ledger.json(config: config)
         try json.write(to: config.evidence.appendingPathComponent("\(config.label).json"), atomically: true, encoding: .utf8)
         let failed = ledger.checks.filter { !$0.pass }
-        print("PX-073-G02 gate summary (\(config.label)): \(ledger.checks.count - failed.count) of \(ledger.checks.count) criteria passed; failed: \(failed.map(\.id))")
+        print("PX-073-G02 gate summary (\(config.label)): \(ledger.checks.count - failed.count) of \(ledger.checks.count) criteria passed; failed: \(failed.filter(\.exercised).map(\.id)); not exercised: \(failed.filter { !$0.exercised }.map(\.id))")
         if let failure { throw failure }
         for check in ledger.checks {
             #expect(check.pass, "\(check.id): \(check.detail)")
@@ -1251,6 +1259,13 @@ struct ProcessExplorerDashboardGateTests {
         let log = try await box.log(name)
         let transitions = log.filter { $0.word == "busy" || $0.word == "idle" }.map { ($0.word, $0.at) }
         let uncertainty = config.profile == .fallback ? 0.5 : 0
+        // The per-sample series and the worker's own times, kept so E2(a) can be re-evaluated.
+        func series(_ points: [GatePoint]) -> String {
+            points.map { String(format: "%.3f:%@", $0.at, $0.value.map { String(format: "%.2f", $0) } ?? ($0.gap ?? "gap")) }.joined(separator: " ")
+        }
+        ledger.measure("E2a_logged_transitions", transitions.map { String(format: "%@:%.3f", $0.0, $0.1) }.joined(separator: " "))
+        ledger.measure("E2a_host_series", series(host.points("CPU busy")))
+        ledger.measure("E2a_process_series", series(process.points("CPU")))
         let hostSeen = Self.transitions(host.points("CPU busy"), transitions, interval: interval, uncertainty: uncertainty)
         let processSeen = Self.transitions(process.points("CPU"), transitions, interval: interval, uncertainty: uncertainty)
         ledger.check("E2a", hostSeen.seen >= 3 && processSeen.seen >= 3,
@@ -1363,25 +1378,44 @@ struct ProcessExplorerDashboardGateTests {
     @MainActor
     static func transitions(_ points: [GatePoint], _ logged: [(String, Double)], interval: Double, uncertainty: Double)
         -> (seen: Int, tried: Int, detail: String) {
+        // PR #151 review: the latency is measured at the first sample that shows the new state,
+        // never at an earlier sample. A sample shows it once it has left the old phase's range
+        // (its fully-old samples) by at least a tenth of the swing between the two levels.
         let values = points.filter { $0.value != nil }
         guard values.count > 4, let low = values.compactMap(\.value).min(), let high = values.compactMap(\.value).max() else {
             return (0, logged.count, "no samples")
         }
-        let middle = (low + high) / 2
+        let step = (high - low) / 10
         var seen = 0, tried = 0
         var notes: [String] = []
-        for (word, at) in logged where at > (values.first?.at ?? 0) + interval && at < (values.last?.at ?? 0) - 2 * interval {
+        var lags: [String] = []
+        var previous: Double?
+        for (word, at) in logged {
+            defer { previous = at }
+            guard at > (values.first?.at ?? 0) + interval, at < (values.last?.at ?? 0) - 2 * interval else { continue }
             tried += 1
-            guard let index = values.firstIndex(where: { $0.at >= at - uncertainty }), index > 0, index + 1 < values.count else { continue }
-            let before = values[index - 1].value!, after = values[index + 1].value!
-            let lag = values[index].at - at
-            let onTime = lag <= interval + uncertainty + 0.05
-            let moved = word == "busy" ? (before < middle && after > middle) : (before > middle && after < middle)
-            if onTime && moved { seen += 1 } else {
-                notes.append(String(format: "%@ at %.1f: lag %.2f s, before %.1f after %.1f", word, at.truncatingRemainder(dividingBy: 1000), lag, before, after))
+            let start = previous ?? (at - 10)
+            let old = values.filter { $0.at - interval >= start && $0.at <= at }.compactMap(\.value)
+            guard let oldEdge = word == "busy" ? old.max() : old.min() else {
+                notes.append(String(format: "%@ at %.1f: no fully-old sample before it", word, at.truncatingRemainder(dividingBy: 1000)))
+                continue
+            }
+            let shown = values.first { point in
+                guard point.at >= at - uncertainty, let value = point.value else { return false }
+                return word == "busy" ? value >= oldEdge + step : value <= oldEdge - step
+            }
+            guard let shown else {
+                notes.append(String(format: "%@ at %.1f: never shown", word, at.truncatingRemainder(dividingBy: 1000)))
+                continue
+            }
+            let lag = shown.at - at
+            lags.append(String(format: "%.2f", lag))
+            if lag <= interval + uncertainty { seen += 1 } else {
+                notes.append(String(format: "%@ at %.1f: first shown %.2f s later (%.1f, old phase edge %.1f)", word, at.truncatingRemainder(dividingBy: 1000), lag, shown.value ?? .nan, oldEdge))
             }
         }
-        return (seen, tried, String(format: "levels %.1f..%.1f", low, high) + (notes.isEmpty ? "" : "; missed: " + notes.joined(separator: "; ")))
+        return (seen, tried, String(format: "levels %.1f..%.1f; lags at the first sample showing the new state [%@]", low, high, lags.joined(separator: ", "))
+            + (notes.isEmpty ? "" : "; missed: " + notes.joined(separator: "; ")))
     }
 
     @MainActor
@@ -1649,12 +1683,27 @@ struct ProcessExplorerDashboardGateTests {
                                 needed, commitRate, "\(longCut.events)", longCut.completed, 12 * rtt + 3))
         }
 
-        // Replacement: an intent prepared, srtop restarted while attached.
-        if session.node(prepare)?.state.enabled == true {
-            try await session.activate(prepare)
-            try await Task.sleep(for: .seconds(2))
+        // Replacement: an intent prepared for a live owned worker (PR #151 review: the busy worker
+        // may have ended during the long cut), srtop restarted while attached.
+        let target = "rdash-r-\(Int.random(in: 1000...9999))"
+        _ = try await box.helper(["idle", target, "120"], detached: true)
+        try? await session.waitFor("\(target) listed", timeout: 30) {
+            session.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == target }
+        }
+        if let index = session.tableRows().firstIndex(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
+            session.nativeTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            try? await session.waitFor("\(target) inspected", timeout: 20) {
+                session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true
+            }
+            if session.node(prepare)?.state.enabled == true {
+                try await session.activate(prepare)
+                try? await session.waitFor("an intent for \(target)", timeout: 20) {
+                    session.text(actionsStatus).contains("Prepared #") && session.text(actionsStatus).contains(target)
+                }
+            }
         }
         let intentBefore = session.text(actionsStatus)
+        let prepared = intentBefore.contains("Prepared #") && intentBefore.contains(target)
         let identityBefore = session.window?.sessionIdentityText ?? ""
         let historyBefore = session.text(historyLine)
         let generations = session.taps.count
@@ -1677,9 +1726,16 @@ struct ProcessExplorerDashboardGateTests {
         let intentAfter = session.text(actionsStatus)
         let confirmEnabled = intentAfter.contains("Prepared #")
         ledger.check("E4f", events.contains("replaced") && identityAfter != identityBefore && !identityAfter.isEmpty
-                        && session.text(historyLine) != historyBefore && !confirmEnabled,
-                     String(format: "attempt %@ rebuilt in %.2f s; identity \"%@\" -> \"%@\"; history \"%@\" -> \"%@\"; intent before \"%@\", after \"%@\"",
-                            "\(events)", rebuilt, identityBefore, identityAfter, historyBefore, session.text(historyLine), intentBefore, intentAfter))
+                        && session.text(historyLine) != historyBefore,
+                     String(format: "attempt %@ rebuilt in %.2f s; identity \"%@\" -> \"%@\"; history \"%@\" -> \"%@\"",
+                            "\(events)", rebuilt, identityBefore, identityAfter, historyBefore, session.text(historyLine)))
+        // No old intent survives: only meaningful when one existed before the restart.
+        let intentDetail = "intent before \"\(intentBefore)\", after \"\(intentAfter)\""
+        if prepared {
+            ledger.check("E4f-intent", !confirmEnabled, intentDetail)
+        } else {
+            ledger.notExercised("E4f-intent", "no intent could be prepared for \(target) before the restart; " + intentDetail)
+        }
         // E3(c) at a fresh start: the CPU series of the new incarnation begins warming up.
         try await session.waitFor("the new CPU series", timeout: 20) { !(GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []).isEmpty }
         let first = (GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []).first?.text ?? "none"

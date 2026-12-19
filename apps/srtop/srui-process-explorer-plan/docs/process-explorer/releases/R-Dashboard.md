@@ -80,7 +80,7 @@ runs (the other two of the three ways section 11.3 requires) are the person's, n
 | E1 | (c) CPU panel median of 10 samples within ±2 pp of the reference | **pass** 31/31 | differences 0.00-0.19 pp (panel medians 25.5-25.7% busy of 4 CPUs) |
 | E1 | (d) local feedback ≤ 50 ms at every RTT, ≤ 20 ms above 0 ms | **pass** 31/31 | max 2.2-11.1 ms at +0, 21.6 ms at +600 (10.6 ms above +0's highest); medians 0.56-2.16 ms |
 | E1 | (e) inspector result within RTT + interval + 250 ms | **pass** 31/31 | 61-209 ms at +0, 170-265 at +100, 369-436 at +300, 676-835 at +600, 60-75 at 2 s (limits 1,281-2,291 ms) |
-| E2 | (a) ≥ 3 transitions within one interval, host series and history | **pass** 15/15 | host series 7 of 7 (7 of 8 at 2 s); process history 6 of 6 or 6 of 7 (7 of 8 at 2 s) |
+| E2 | (a) ≥ 3 transitions within one interval, host series and history | **not re-checkable** (15 runs) | recorded as passing (host series 7 of 7, 7 of 8 at 2 s; process history 6 of 6 to 7 of 8), but under a latency rule the PR #151 review found could understate the lag: it was measured at a sample that need not show the new state. The runs kept no per-sample series, so they cannot be re-checked. The harness now measures at the first sample showing the new state and records the series; the rerun is PX-073-G06's |
 | E2 | (b) fallback = published samples exactly, ±2 pp of the reference | **pass** 15/15 | all 60 rows exact (metrics profile); every row within ±2 pp of the reference, worst 0.40-1.44 pp (rows timed to the second) |
 | E2 | (c) a 3-interval pause is a labelled gap with its duration, no zero | **pass** 15/15 | fallback `paused 3s` (`paused 6s` at 2 s); no value inside the pause |
 | E2 | (d) history viewable after exit, recording start shown, **no action enabled** | **fail** 0/15 | history kept and "exited: read-only, no action applies to it"; the server refuses Prepare ("Refused: the process left; ... nothing was requested") but **Prepare stays published enabled** (PX-031-G01) |
@@ -95,7 +95,7 @@ runs (the other two of the three ways section 11.3 requires) are the person's, n
 | E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **fail** 30/31 + 1/1 | resume 1.32-2.08 s at +0, 2.19-4.11 at +100, 4.33-5.08 at +300, 7.35-7.40 at +600 (limits 3.4-10.7 s); **one numeric-fallback run at +300 ms took 10.74 s** against 7.00 s (`full-fallback-300-r3`; the cause is not determined: "connected" (SSH, the SRUI handshake and the resume together) came 6.73 s after the reconnect, under the limit, and every panel was current 4.01 s later, where the other five +300 ms runs took 0.28-0.88 s for that step; nothing timed the phases separately and the Mac was loaded (load average about 10), so the harness under load and the client's resume are both plausible. The harness now records the phases (PX-073-G06)); resync after the 480 s cut 2.82 s (limit 3.57 s) |
 | E4 | (d) selection, filter and viewport kept after `RESUME_OK` | **pass** 31/31 | |
 | E4 | (e) detached samples kept, none invented | **pass** 31/31 | 10-11 samples for 10.0-10.6 s detached at 1 s; at 2 s, 5 samples for 10.0-10.1 s detached (5.0-5.1 expected), no gap, spacing one interval |
-| E4 | (f) new incarnation shown, history restarts, no old intent | **pass** 31/31 | rebuilt 1.05-7.14 s after the reconnect |
+| E4 | (f) new incarnation shown, history restarts, no old intent | **pass** 31/31 (replacement); old intent: **pass** 30/31, **not exercised** 1 | rebuilt 1.05-7.14 s after the reconnect; a prepared intent existed before the restart and none after in 30 runs; in `full-metrics-0-long` the selected worker had ended during the long cut and the Prepare before the restart was refused, so no intent existed and the cleanup was not exercised (PR #151 review). The harness now prepares the intent on a fresh owned worker and records the cleanup as not exercised if none is prepared |
 
 Two-host isolation, numeric fallback (the wire profile decline), a 2 s interval, a compact window
 and 128 KiB/s each ran three times; they pass and fail as above. Every RTT-scaled check has the same
@@ -185,7 +185,7 @@ absence does not suppress or delay the four core panels, which were all present 
 
 The decision is the user's (PX-073-G06 records it). Evidence:
 
-- **Workflows.** E1, E3 (but for E3(c), not observed live) and most of E2 and E4 pass at every
+- **Workflows.** E1, E3 (but for E3(c), not observed live) and most of E2 and E4 pass (E2(a) not re-checkable) at every
   RTT, both profiles, both intervals, a compact window and 128 KiB/s; the two consistent failures
   are about the Prepare button's enabled state and occur with or without the dashboard whenever
   actions are offered (R1 offers none). One resume at +300 ms in a numeric-fallback run missed its

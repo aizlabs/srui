@@ -15,6 +15,16 @@ Rerun the selected ticket acceptance checks from the clean candidate, including 
 
 Add checks for an affected shared component, an explicit acceptance/release requirement or a concrete regression, and state the reason. Baseline and setup-reference command examples are not a mandatory full-repository checklist. An unrelated check excluded from the profile is not an acceptance gap. Once review and selected checks finish, return the concise verdict without optional extra audits; only relevant changes or unresolved failures justify reruns. Configured delivery hooks remain the orchestrator's separate responsibility.
 
+## Cloud VM evidence
+
+Run the orchestrator's [Cloud VM evidence](../process-explorer-orchestrator/SKILL.md#cloud-vm-evidence) step in addition to the devbox, on fresh boxes deployed from the candidate commit (`apps/srtop/cloudbox/cloudbox.sh`):
+
+- the ticket's Linux/live acceptance checks on a fresh cloudbox (`SRTOP_BOX=cloudbox` for `r0-scenario.sh` and `live-checks.sh`); for a ticket whose acceptance is fake-source only, a short live smoke of the new behavior on the VM;
+- release gates: their measurement protocols on the cloudbox as the named VM, and two named boxes for two-host isolation;
+- a spot interruption (`cloudbox.sh status` exits 2) makes that run incomplete: retry on a new box, never count it;
+- always `down` every box and `sweep`, even after a failure, and put the environment (`cloudbox.sh info`) and teardown proof (`aws ec2 describe-*` on `tag:Project=srui-cloudbox` empty) in the report;
+- an AWS outage or credential failure is `blocked` for the cloud step, recorded separately from the other results with the failed command; never skipped silently.
+
 ## Independence
 
 Start from the candidate implementation commit in a fresh worktree or clean checkout. Do not reuse the implementer's conversation, unstaged state, build assumptions, or conclusions. Read only the assigned ticket, scoped verification profile, authoritative SRUI design sections it cites, revision-specific baseline, verified dependency evidence, and candidate diff.

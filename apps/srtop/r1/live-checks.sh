@@ -16,6 +16,11 @@
 # test (SRTOP_DEVBOX_REV, default HEAD) in anything the image contains, is refused. The state
 # directory is the box's own ($SRTOP_DEVBOX_STATE); ~/.ssh and the user's known_hosts are never
 # read for trust or written.
+#
+#   SRTOP_BOX=cloudbox SRTOP_CLOUDBOX_NAME=N apps/srtop/r1/live-checks.sh
+#                                 the same checks against the EC2 cloudbox N (apps/srtop/cloudbox),
+#                                 already up and deployed with the revision under test; the box is
+#                                 left running (`cloudbox.sh down` ends it)
 set -euo pipefail
 
 R1_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -60,10 +65,35 @@ trap 'exit 143' TERM
 
 [ "$(uname -s)" = Darwin ] || die "the client is the macOS AppKit client; run this on a Mac"
 [ "$(id -u)" -ne 0 ] || die "run as your own user, never as root"
+revision=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$REV^{commit}") || die "no such revision: $REV"
+
+cloudbox=""
+if [ "${SRTOP_BOX:-devbox}" = cloudbox ]; then
+  # The cloudbox is the operator's to start and stop; it must run the srtop under test.
+  cloudbox=$REPO_ROOT/apps/srtop/cloudbox/cloudbox.sh
+  NAME=${SRTOP_CLOUDBOX_NAME:-default}
+  redeploy="SRTOP_CLOUDBOX_REV=$REV apps/srtop/cloudbox/cloudbox.sh deploy --name $NAME"
+  inputs=(apps/srtop/Cargo.toml apps/srtop/Cargo.lock apps/srtop/src apps/srtop/demo/Cargo.toml
+          apps/srtop/demo/Cargo.lock apps/srtop/demo/src server-rust protocol)
+  git -C "$REPO_ROOT" diff --quiet "$revision" -- "${inputs[@]}" \
+    || die "the working tree changes what is deployed since $REV; commit it, then: $redeploy"
+  label=$("$cloudbox" exec "$NAME" cat /etc/srui-cloudbox/revision) || die "cloudbox $NAME is not reachable or not deployed"
+  git -C "$REPO_ROOT" cat-file -e "$label^{commit}" 2>/dev/null \
+    || die "cloudbox $NAME runs $label, which this clone does not have; redeploy: $redeploy"
+  git -C "$REPO_ROOT" diff --quiet "$label" "$revision" -- "${inputs[@]}" \
+    || die "cloudbox $NAME runs $label, which differs from $revision in srtop's sources; redeploy: $redeploy"
+  docker=$cloudbox
+  HOST=$("$cloudbox" get host --name "$NAME")
+  PORT=22
+  KEY=$("$cloudbox" get key --name "$NAME")
+  KNOWN_HOSTS=$("$cloudbox" get known_hosts --name "$NAME")
+else
 docker=$(command -v docker) || die "docker is required (Docker Desktop must be running)"
 docker info >/dev/null 2>&1 || die "docker is not running"
+HOST=127.0.0.1
+KEY=$STATE_DIR/id_ed25519
+KNOWN_HOSTS=$STATE_DIR/known_hosts
 
-revision=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$REV^{commit}") || die "no such revision: $REV"
 rebuild="SRTOP_DEVBOX_REV=$REV apps/srtop/devbox/devbox.sh build"
 git -C "$REPO_ROOT" diff --quiet "$revision" -- "${IMAGE_INPUTS[@]}" \
   || die "the working tree changes what goes into the image since $REV; commit it, then: $rebuild"
@@ -75,6 +105,7 @@ if docker image inspect "$IMAGE" >/dev/null 2>&1; then
   git -C "$REPO_ROOT" diff --quiet "$label" "$revision" -- "${IMAGE_INPUTS[@]}" \
     || die "$IMAGE was built from $label, which differs from $revision in what goes into the image; rebuild it: $rebuild"
 fi
+fi
 
 evidence=${PX026G01_EVIDENCE_DIR:-}
 if [ -z "$evidence" ]; then
@@ -83,22 +114,28 @@ fi
 mkdir -p "$evidence"
 export PX026G01_EVIDENCE_DIR=$evidence
 
-started=1
-SRTOP_DEVBOX_REV=$REV "$DEVBOX_DIR/devbox.sh" up
-label=$(docker image inspect -f '{{index .Config.Labels "org.srui.revision"}}' "$IMAGE")
+if [ -z "$cloudbox" ]; then
+  started=1
+  SRTOP_DEVBOX_REV=$REV "$DEVBOX_DIR/devbox.sh" up
+  label=$(docker image inspect -f '{{index .Config.Labels "org.srui.revision"}}' "$IMAGE")
+fi
 
 # The exact environment these checks ran against. Versions only: no key, no known_hosts entry.
 {
   echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "revision_under_test: $revision"
-  echo "image: $IMAGE id $(docker image inspect -f '{{.Id}}' "$IMAGE") label org.srui.revision=$label"
-  echo "image_bases: $(grep -E '^FROM ' "$DEVBOX_DIR/Dockerfile" | tr '\n' ' ')"
-  echo "box_kernel: $(docker exec "$NAME" uname -srm)"
-  echo "box_os: $(docker exec "$NAME" sh -c '. /etc/os-release && echo "$PRETTY_NAME"') debian_version $(docker exec "$NAME" cat /etc/debian_version)"
-  echo "box_packages: $(docker exec "$NAME" dpkg-query -W -f '${Package}=${Version} ' openssh-server procps)"
-  echo "box_binaries: $(docker exec "$NAME" sha256sum /usr/local/bin/srtop /usr/local/bin/srui-ssh-bridge | awk '{printf "%s=%s ", $2, $1}')"
-  echo "box_srtop_args: $(docker exec "$NAME" sh -c 'echo "$SRTOP_ARGS"')"
-  echo "docker: $(docker version -f 'client {{.Client.Version}} server {{.Server.Version}} {{.Server.KernelVersion}}')"
+  if [ -n "$cloudbox" ]; then
+    echo "cloudbox: $NAME $("$cloudbox" get type --name "$NAME") market $("$cloudbox" get market --name "$NAME") ami $("$cloudbox" get ami --name "$NAME") deployed $label"
+  else
+    echo "image: $IMAGE id $(docker image inspect -f '{{.Id}}' "$IMAGE") label org.srui.revision=$label"
+    echo "image_bases: $(grep -E '^FROM ' "$DEVBOX_DIR/Dockerfile" | tr '\n' ' ')"
+  fi
+  echo "box_kernel: $("$docker" exec "$NAME" uname -srm)"
+  echo "box_os: $("$docker" exec "$NAME" sh -c '. /etc/os-release && echo "$PRETTY_NAME"') debian_version $("$docker" exec "$NAME" cat /etc/debian_version)"
+  echo "box_packages: $("$docker" exec "$NAME" dpkg-query -W -f '${Package}=${Version} ' openssh-server procps)"
+  echo "box_binaries: $("$docker" exec "$NAME" sha256sum /usr/local/bin/srtop /usr/local/bin/srui-ssh-bridge | awk '{printf "%s=%s ", $2, $1}')"
+  echo "box_srtop_args: $("$docker" exec "$NAME" sh -c 'echo "$SRTOP_ARGS"')"
+  [ -n "$cloudbox" ] || echo "docker: $(docker version -f 'client {{.Client.Version}} server {{.Server.Version}} {{.Server.KernelVersion}}')"
   echo "macos: $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m)"
   echo "swift: $(swift --version 2>&1 | head -1)"
   echo "xcode: $(xcodebuild -version 2>/dev/null | tr '\n' ' ' || echo none)"
@@ -107,9 +144,10 @@ label=$(docker image inspect -f '{{index .Config.Labels "org.srui.revision"}}' "
 echo "live-checks: environment"
 cat "$evidence/environment.txt"
 
+export SRTOP_R0_DEVBOX_HOST=$HOST
 export SRTOP_R0_DEVBOX_PORT=$PORT
-export SRTOP_R0_DEVBOX_KEY=$STATE_DIR/id_ed25519
-export SRTOP_R0_DEVBOX_KNOWN_HOSTS=$STATE_DIR/known_hosts
+export SRTOP_R0_DEVBOX_KEY=$KEY
+export SRTOP_R0_DEVBOX_KNOWN_HOSTS=$KNOWN_HOSTS
 export SRTOP_R0_DOCKER=$docker
 export SRTOP_R0_DEVBOX_CONTAINER=$NAME
 
@@ -160,5 +198,10 @@ if ! "$R1_DIR/privacy-audit.sh" "${audited[@]}"; then
   [ "$status" -eq 0 ] && status=1
 fi
 
+# A spot interruption during the run makes it incomplete, whatever the tests said.
+if [ -n "$cloudbox" ] && ! "$cloudbox" status --name "$NAME" >/dev/null; then
+  echo "live-checks: cloudbox $NAME was interrupted or is not running; the run is incomplete and must be retried" >&2
+  status=1
+fi
 echo "live-checks: evidence in $evidence; status $status"
 exit "$status"

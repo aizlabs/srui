@@ -477,6 +477,139 @@ fn main() {
         fs::write(out_dir.join(name), &bytes).expect("write malformed split vector");
         println!("Wrote {name} ({} bytes)", bytes.len());
     }
+
+    // 26–30. Per-column units and sensitivity of a Table or Tree (PX-094-G01; §4 inv. 13, §8).
+    for (name, message) in malformed_column_metadata_vectors() {
+        let bytes = encode_framed(&message).expect("encode framed malformed column vector");
+        fs::write(out_dir.join(name), &bytes).expect("write malformed column vector");
+        println!("Wrote {name} ({} bytes)", bytes.len());
+    }
+}
+
+fn string_value(text: &str) -> Value {
+    Value {
+        value: Some(value::Value::StringValue(text.to_string())),
+    }
+}
+
+fn enum_value(enum_id: StandardEnum, value_id: u32) -> Value {
+    Value {
+        value: Some(value::Value::EnumValue(EnumValue {
+            enum_id: enum_id as u32,
+            value_id,
+        })),
+    }
+}
+
+fn list_value(values: Vec<Value>) -> Value {
+    Value {
+        value: Some(value::Value::ListValue(ValueList { values })),
+    }
+}
+
+fn set_property_transaction(property: StandardProperty, value: Value) -> SruiMessage {
+    SruiMessage {
+        msg: Some(srui_message::Msg::Transaction(Transaction {
+            base_revision: 7,
+            new_revision: 8,
+            priority: 0,
+            operations: vec![Operation {
+                op: Some(operation::Op::SetProperty(SetPropertyOp {
+                    node_id: 2,
+                    property: standard_property(property),
+                    value: Some(value),
+                })),
+            }],
+        })),
+    }
+}
+
+/// Malformed `column_units` / `column_sensitivities` vectors (PX-094-G01):
+///
+/// - `malformed_column_units_unknown_token.bin`: entry 1 is `bits_per_second`, outside the closed
+///   unit set (refused at decode);
+/// - `malformed_column_units_non_string_entry.bin`: entry 1 is an unsigned integer (decode);
+/// - `malformed_column_sensitivities_unknown_value.bin`: entry 1 is `ColumnSensitivity` value 3,
+///   which the enum does not define (decode);
+/// - `malformed_column_sensitivities_not_a_list.bin`: a bare `sensitive` token, not a list
+///   (decode);
+/// - `malformed_column_units_length_mismatch.bin`: creates a Surface and a Table with three
+///   `columns` and three `column_units`, then sets `columns` alone to two entries. It decodes (a
+///   stateless decoder cannot know the node's other properties); applying it refuses operation 2
+///   with `column_metadata_length_mismatch`, committing nothing.
+fn malformed_column_metadata_vectors() -> [(&'static str, SruiMessage); 5] {
+    let units = StandardProperty::PropertyColumnUnits;
+    let sensitivities = StandardProperty::PropertyColumnSensitivities;
+    let sensitivity = StandardEnum::EnumColumnSensitivity;
+    let unknown_token = set_property_transaction(
+        units,
+        list_value(vec![string_value("none"), string_value("bits_per_second")]),
+    );
+    let non_string = set_property_transaction(
+        units,
+        list_value(vec![
+            string_value("none"),
+            Value {
+                value: Some(value::Value::UintValue(3)),
+            },
+        ]),
+    );
+    let unknown_value = set_property_transaction(
+        sensitivities,
+        list_value(vec![enum_value(sensitivity, 1), enum_value(sensitivity, 3)]),
+    );
+    let not_a_list = set_property_transaction(sensitivities, enum_value(sensitivity, 2));
+
+    let three = |make: fn(&str) -> Value, a: &str, b: &str, c: &str| {
+        list_value(vec![make(a), make(b), make(c)])
+    };
+    let mut table = create_node_op(2, StandardNodeType::NodeTypeTable, 1);
+    if let Some(operation::Op::CreateNode(CreateNodeOp {
+        node: Some(record), ..
+    })) = table.op.as_mut()
+    {
+        record.properties = vec![
+            Property {
+                property: standard_property(StandardProperty::PropertyColumns),
+                value: Some(three(string_value, "Command", "PID", "CPU")),
+            },
+            Property {
+                property: standard_property(units),
+                value: Some(three(string_value, "none", "none", "percent")),
+            },
+        ];
+    }
+    let mismatch = SruiMessage {
+        msg: Some(srui_message::Msg::Transaction(Transaction {
+            base_revision: 0,
+            new_revision: 1,
+            priority: 0,
+            operations: vec![
+                create_node_op(1, StandardNodeType::NodeTypeSurface, 0),
+                table,
+                Operation {
+                    op: Some(operation::Op::SetProperty(SetPropertyOp {
+                        node_id: 2,
+                        property: standard_property(StandardProperty::PropertyColumns),
+                        value: Some(list_value(vec![
+                            string_value("Command"),
+                            string_value("PID"),
+                        ])),
+                    })),
+                },
+            ],
+        })),
+    };
+    [
+        ("malformed_column_units_unknown_token.bin", unknown_token),
+        ("malformed_column_units_non_string_entry.bin", non_string),
+        (
+            "malformed_column_sensitivities_unknown_value.bin",
+            unknown_value,
+        ),
+        ("malformed_column_sensitivities_not_a_list.bin", not_a_list),
+        ("malformed_column_units_length_mismatch.bin", mismatch),
+    ]
 }
 
 fn standard_property(id: StandardProperty) -> Option<PropertyRef> {

@@ -13,6 +13,11 @@ pub enum ValueConversionError {
     InvalidShortcut(String),
     /// A standard `split_axis` property value outside the `SplitAxis` enum (§4 inv. 13).
     InvalidSplitAxis(String),
+    /// A standard `column_units` value that is not a list of known unit tokens (§4 inv. 13).
+    InvalidColumnUnits(String),
+    /// A standard `column_sensitivities` value that is not a list of `ColumnSensitivity` values
+    /// (§4 inv. 13).
+    InvalidColumnSensitivities(String),
 }
 
 impl fmt::Display for ValueConversionError {
@@ -27,6 +32,10 @@ impl fmt::Display for ValueConversionError {
             Self::InvalidNestedStructure(msg) => write!(f, "invalid nested structure: {}", msg),
             Self::InvalidShortcut(msg) => write!(f, "invalid shortcut: {}", msg),
             Self::InvalidSplitAxis(msg) => write!(f, "invalid split_axis: {}", msg),
+            Self::InvalidColumnUnits(msg) => write!(f, "invalid column_units: {}", msg),
+            Self::InvalidColumnSensitivities(msg) => {
+                write!(f, "invalid column_sensitivities: {}", msg)
+            }
         }
     }
 }
@@ -68,13 +77,33 @@ pub fn validate_decoded_split_axis(
         .map_err(|e| ValueConversionError::InvalidSplitAxis(e.to_string()))
 }
 
-/// Every decode-time standard-property check: `shortcut` and `split_axis` (§4 inv. 13, §26).
+/// Decode-time check of the standard `column_units` and `column_sensitivities` properties
+/// (§4 inv. 13, §8).
+///
+/// Called on the same wire paths as [`validate_decoded_shortcut`]. The store repeats it, plus
+/// node-type admission and the length check against `columns`, at apply.
+pub fn validate_decoded_column_metadata(
+    property: PropertyRef,
+    value: &Value,
+) -> Result<(), ValueConversionError> {
+    crate::columns::check_column_metadata_value(property, value).map_err(|reason| {
+        if property == PropertyRef::COLUMN_UNITS {
+            ValueConversionError::InvalidColumnUnits(reason)
+        } else {
+            ValueConversionError::InvalidColumnSensitivities(reason)
+        }
+    })
+}
+
+/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
+/// `column_sensitivities` (§4 inv. 13, §26).
 pub fn validate_decoded_property(
     property: PropertyRef,
     value: &Value,
 ) -> Result<(), ValueConversionError> {
     validate_decoded_shortcut(property, value)?;
-    validate_decoded_split_axis(property, value)
+    validate_decoded_split_axis(property, value)?;
+    validate_decoded_column_metadata(property, value)
 }
 
 // In-Memory -> Wire Proto (borrowed: avoids cloning the full domain Value tree)

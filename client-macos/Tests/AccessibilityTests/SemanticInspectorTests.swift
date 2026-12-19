@@ -79,6 +79,56 @@ struct SemanticInspectorTests {
         #expect(field.shortcutDisplay == nil)
     }
 
+    /// PX-094-G01 (§8, §22.9, §32 suite 11): a Table or Tree snapshot carries each column's
+    /// declared unit and sensitivity, undeclared where the collection declares none (never
+    /// public), and the raw lists stay in `properties`.
+    @Test("Snapshot exposes each column's unit and sensitivity, undeclared when absent")
+    func snapshotExposesColumnMetadata() throws {
+        let units = Value.list([.string("none"), .string("percent"), .string("none")])
+        let sensitivities = Value.list([
+            .enumToken(.columnSensitivityPublic), .enumToken(.columnSensitivityPublic),
+            .enumToken(.columnSensitivitySensitive),
+        ])
+        var store = SemanticStore()
+        try store.createNode(id: NodeId(1), nodeType: .surface)
+        try store.createNode(id: NodeId(2), nodeType: .table, parentID: NodeId(1), properties: [
+            (.columns, .list([.string("Command"), .string("CPU"), .string("Arguments")])),
+            (.columnUnits, units), (.columnSensitivities, sensitivities),
+        ])
+        try store.createNode(id: NodeId(3), nodeType: .tree, parentID: NodeId(1), properties: [
+            (.columns, .list([.string("Name"), .string("Size")])),
+            (.columnUnits, .list([.string("none"), .string("bytes")])),
+        ])
+        try store.createNode(id: NodeId(4), nodeType: .table, parentID: NodeId(1), properties: [
+            (.columns, .list([.string("Path")])),
+        ])
+        try store.createNode(id: NodeId(5), nodeType: .text, parentID: NodeId(1))
+        let source = SemanticInspectionSourceSnapshot(
+            transaction: TransactionSnapshot(store: store, revision: Revision(1)),
+            epoch: SemanticInspectionEpoch(1)
+        )
+        let snapshot = makeInspector(source: source).snapshot()
+
+        let table = try #require(snapshot.node(NodeId(2)))
+        #expect(table.columnMetadata == [
+            ColumnMetadata(unit: .declared(.none), sensitivity: .public),
+            ColumnMetadata(unit: .declared(.percent), sensitivity: .public),
+            ColumnMetadata(unit: .declared(.none), sensitivity: .sensitive),
+        ])
+        #expect(table.properties[.columnUnits] == units)
+        #expect(table.properties[.columnSensitivities] == sensitivities)
+
+        let tree = try #require(snapshot.node(NodeId(3)))
+        #expect(tree.columnMetadata == [
+            ColumnMetadata(unit: .declared(.none), sensitivity: .undeclared),
+            ColumnMetadata(unit: .declared(.bytes), sensitivity: .undeclared),
+        ])
+
+        let bare = try #require(snapshot.node(NodeId(4)))
+        #expect(bare.columnMetadata == [ColumnMetadata(unit: .undeclared, sensitivity: .undeclared)])
+        #expect(try #require(snapshot.node(NodeId(5))).columnMetadata.isEmpty)
+    }
+
     @Test("Each query takes a fresh source while old snapshots remain immutable")
     func freshAndImmutableSnapshots() throws {
         let firstSource = try makeSource(buttonLabel: "Before", revision: 1, epoch: 9)

@@ -91,6 +91,8 @@ enum StandardProperty {
   PROPERTY_DESCENDANT_COUNT = 33;
   PROPERTY_KEEP_VISIBLE = 34;
   PROPERTY_SPLIT_AXIS = 35;
+  PROPERTY_COLUMN_UNITS = 36;
+  PROPERTY_COLUMN_SENSITIVITIES = 37;
 }
 
 enum TextRole {
@@ -194,6 +196,12 @@ enum SplitAxis {
   SPLIT_AXIS_STACKED = 2;
 }
 
+enum ColumnSensitivity {
+  COLUMN_SENSITIVITY_UNSPECIFIED = 0;
+  COLUMN_SENSITIVITY_PUBLIC = 1;
+  COLUMN_SENSITIVITY_SENSITIVE = 2;
+}
+
 enum StandardEvent {
   EVENT_UNSPECIFIED = 0;
   // Semantic Events (§7.6)
@@ -226,6 +234,7 @@ enum StandardEnum {
   ENUM_SELECTION_MODE = 11;
   ENUM_VALIDATION_STATE = 12;
   ENUM_SPLIT_AXIS = 13;
+  ENUM_COLUMN_SENSITIVITY = 14;
 }
 
 enum StandardOperation {

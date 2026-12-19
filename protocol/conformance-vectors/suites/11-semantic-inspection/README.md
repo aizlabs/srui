@@ -23,6 +23,8 @@ registry-owned `EVENT_TEXT_EDIT`; `setValue` is not an alias for text entry.
 
 Shortcuts (PX-016-G01): `SemanticInspectorTests` asserts each node snapshot carries its canonical `shortcut` and the platform-formatted `shortcutDisplay` (none for a reserved combination), and that a shortcut adds no advertised event type.
 
+Column units and sensitivity (PX-094-G01): `SemanticInspectorTests` asserts a `Table` or `Tree` node snapshot carries `columnMetadata`, one declared unit and sensitivity per column, `undeclared` where the collection declares none (never public), and the raw `column_units` and `column_sensitivities` in `properties`; other node types carry none.
+
 ## Runners
 
 **Swift**

@@ -1,0 +1,98 @@
+{
+  "name": "column_metadata_batch_length_mismatch_rejected",
+  "description": "A BATCH_PROPERTY_SET that gives column_sensitivities four entries while columns keeps three is refused (§8, §12.1).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§8",
+    "§12.1"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Table",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "columns": [
+              "Command",
+              "PID",
+              "CPU"
+            ],
+            "column_units": [
+              "none",
+              "none",
+              "percent"
+            ],
+            "column_sensitivities": [
+              {
+                "enum": "ColumnSensitivity",
+                "value": "sensitive"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              },
+              {
+                "enum": "ColumnSensitivity",
+                "value": "public"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 2,
+        "properties": {
+          "column_sensitivities": [
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            },
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            },
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            },
+            {
+              "enum": "ColumnSensitivity",
+              "value": "public"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "column_metadata_length_mismatch",
+    "failed_op_index": 0,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

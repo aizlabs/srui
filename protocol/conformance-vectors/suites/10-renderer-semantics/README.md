@@ -19,6 +19,8 @@ Hierarchical Tree (PX-018-G01): `HierarchicalTreeTests` asserts native outline l
 
 Split (PX-070-G02): `SplitRenderingTests` mounts real `NSSplitView`s in a Surface window and asserts that a divider move or accessibility adjustment originates nothing (no interaction, range request or terminal traffic); a content commit keeps the divider in place without a remount; a remount with the same panes restores the proportions; inserting a pane keeps the first divider's proportion and removing one keeps the others'; a window resize scales the panes and keeps the user's proportions; a pane's `minimum_size` stops a divider; `preferred_size` and `grow` seed the first lengths only; a collapsed child collapses its pane (and comes back in place) while `hidden` keeps its space; changing `split_axis` is classified structure-affecting for that `Split` and pane hints as layout; and remembered proportions are dropped with their `Split`.
 
+Column units and sensitivity (PX-094-G01): `ColumnMetadataRenderingTests` mounts a real `NSTableView` and `NSOutlineView`, makes a local selection and a local pan, then commits setting, changing (`BATCH_PROPERTY_SET`) and clearing `column_units` and `column_sensitivities`: each commit is classified `metadataOnly`, never structure-affecting, and leaves the scroll view, table view and adapter identities, headings, column identifiers and widths, row count, cells, selection and scroll origin unchanged, with no interaction and no range request. A collection mounted with the lists renders exactly like one without them.
+
 ## Runners
 
 **Swift**
@@ -32,6 +34,7 @@ swift test --package-path client-macos --filter NativeTextEditorAdapterTests
 swift test --package-path client-macos --filter ShortcutRoutingTests
 swift test --package-path client-macos --filter HierarchicalTreeTests
 swift test --package-path client-macos --filter SplitRenderingTests
+swift test --package-path client-macos --filter ColumnMetadataRenderingTests
 ```
 
 **Rust** — `N/A`: Renderer semantics are AppKit-only; RendererAppKit cannot build on Linux.

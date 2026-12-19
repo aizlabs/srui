@@ -162,7 +162,10 @@ public final class LayoutRenderer {
                     nodeID,
                     in: newStore
                 ) else { continue }
-                if isCollectionProperty(property) {
+                if isColumnMetadataProperty(property) {
+                    // Replica-only metadata: the renderer draws nothing from it (PX-094-G01).
+                    continue
+                } else if isCollectionProperty(property) {
                     affectedCollectionNodeIDs.insert(nodeID)
                 } else if promotedNodeIDs.contains(nodeID), property == .value {
                     continue
@@ -178,7 +181,9 @@ public final class LayoutRenderer {
                     in: newStore
                 ) else { continue }
                 for property in properties {
-                    if isCollectionProperty(property.property) {
+                    if isColumnMetadataProperty(property.property) {
+                        continue
+                    } else if isCollectionProperty(property.property) {
                         affectedCollectionNodeIDs.insert(nodeID)
                     } else if promotedNodeIDs.contains(nodeID), property.property == .value {
                         continue

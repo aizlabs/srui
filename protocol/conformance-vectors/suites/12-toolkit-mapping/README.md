@@ -19,6 +19,8 @@ Hierarchical Tree (PX-018-G01): a model-backed `Tree` maps to `NSOutlineView` wi
 
 Split (PX-070-G02): `Split` maps to `NSSplitView` (`SemanticSplitView`): `side_by_side` (and an absent axis) to a vertical-divider split view, `stacked` to a horizontal-divider one (`ControlFactoryTests`, `SplitRenderingTests`). The accessibility tree exposes an `AXSplitGroup` labelled from the `Split`'s `label` whose splitters (`AXSplitter`) carry the divider position as their value and support increment and decrement; AppKit's own splitters, which expose a value but no working increment, are replaced rather than duplicated.
 
+Column units and sensitivity (PX-094-G01) have no toolkit mapping: `NSTableView` and `NSOutlineView` columns are unchanged by them (`ColumnMetadataRenderingTests`).
+
 ## Runners
 
 **Swift**
@@ -28,6 +30,7 @@ swift test --package-path client-macos --filter ControlFactoryTests
 swift test --package-path client-macos --filter ShortcutRoutingTests
 swift test --package-path client-macos --filter HierarchicalTreeTests
 swift test --package-path client-macos --filter SplitRenderingTests
+swift test --package-path client-macos --filter ColumnMetadataRenderingTests
 ```
 
 **Rust** — `N/A`: Native toolkit mapping is renderer-side and informative (§22.4); the server has no half.

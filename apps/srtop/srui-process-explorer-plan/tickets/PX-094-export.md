@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-094 — Export an explicitly selected diagnostic snapshot
 
 **Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-093
+**Dependencies:** PX-093, PX-094-G01
 **Read:** D1 §§6.3, 8, 26–27; D2 T32, T35
 
 ### Standing execution contract
@@ -38,6 +38,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 Add a trusted local client command that saves explicitly selected, already materialized semantic data through a user-chosen Save destination. Label export scope, source, capture time, missing ranges, schema version, and units; offer CSV and structured JSON. Requesting full data must use bounded normal range retrieval and explicit scope, not pretend the cache is complete.
 Redact sensitive fields by default and neutralize spreadsheet-formula prefixes in CSV. This is a local user-initiated operation; the server cannot choose a local path or trigger writes. No generic remote-file capability is implied.
+User decisions 2026-12-18 (recorded with PX-094-G01): units and sensitivity come only from the PX-094-G01 properties `column_units` and `column_sensitivities`, never from a heading or cell text. Undeclared columns (no `column_sensitivities` entry) are excluded from export unless the user ticks each one explicitly, and the file records that it was included undeclared. Sensitive columns are redacted unless the user ticks them for that export only, and the file header lists them. Export covers collections only (`Table`, `Tree`, `List`); `Text` nodes are never exported. When srtop declares the lists, its column reorder (refresh.rs `Effect::Columns`, PX-068) must restate both `column_units` and `column_sensitivities` in the same commit as `columns`; every replica and the SDK refuse a commit that sets or clears `columns` without restating each list the node keeps (`column_metadata_not_restated`, PX-094-G01 verification finding F1), so a sensitive column never reads as public after a reorder. PX-094 adds a test that a reorder with declared lists commits and keeps each column's unit and sensitivity with its heading. A column index past a list's end reads as undeclared (F2).
 
 ### Out of scope
 

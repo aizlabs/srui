@@ -274,16 +274,20 @@ impl UiTransaction {
     /// this method, ignores the error and lets the transaction commit is refused again by the
     /// commit path's own settlement. After a success, calling it again is a no-op.
     ///
-    /// It first runs [`UiTransaction::check_model_trees`], so a transaction that leaves a touched
-    /// hierarchical model malformed is refused on every SDK and sessiond commit path (§8).
+    /// It first runs [`UiTransaction::check_model_trees`] and
+    /// [`UiTransaction::check_column_metadata`], so a transaction that leaves a touched
+    /// hierarchical model malformed, or a touched `Table`/`Tree` with column lists of another
+    /// length than `columns`, is refused on every SDK and sessiond commit path (§8).
     pub fn settle_promoted_selections(&mut self) -> Result<(), StoreError> {
         // A refusal that failed the transaction closed (a swallowed extension-profile refusal)
         // is returned on every commit path, so its staged operations never commit.
         if let Some(error) = self.failed_closed() {
             return Err(error.clone());
         }
-        // Every commit path settles here, so the hierarchical shape check rides along (§8).
+        // Every commit path settles here, so the hierarchical shape check and the column-list
+        // length check ride along (§8).
         self.check_model_trees()?;
+        self.check_column_metadata()?;
         if !self.promotions.dirty {
             return Ok(());
         }

@@ -9,6 +9,9 @@
 #                                   checked against dashboard.md section 2), and let B reach A on
 #                                   the transfer ports (A's tagged security group, B's /32 only)
 #   gate.sh install                 copy box_helper.py to both boxes again (after a change)
+#   gate.sh configure               check boxes that are already up for the gate: the revision
+#                                   deployed is $SRTOP_RDASH_REV's, srtop runs with the gate's
+#                                   arguments (restarted with them if not), the pinned btop is on A
 #   gate.sh env                     the environment record (versions, hardware, RTT) on stdout
 #   gate.sh native LABEL [K=V...]   one native run of ProcessExplorerDashboardGateTests; K=V set
 #                                   PX073G02_* (RTT_MS, RATE, PROFILE, INTERVAL_MS, TASKS, WINDOW)
@@ -22,7 +25,13 @@
 #   gate.sh audit                   privacy-audit every evidence file
 #   gate.sh down                    `cloudbox.sh down` both, `sweep`, and the describe-* proof
 #
-# Evidence: $SRUI_RDASH_EVIDENCE_DIR (default a new directory under ${TMPDIR:-/tmp}). Each box's
+# Every command that changes or uses the boxes holds a lock on the pair (in cloudbox.sh's state
+# directory) for its duration, so two gates, or a gate and a checklist session, never share boxes.
+# A box is used only once its deployed revision is $SRTOP_RDASH_REV's and srtop runs with the
+# gate's arguments: set SRTOP_RDASH_REV to the deployed revision, or deploy again, if HEAD moved.
+#
+# Evidence: $SRUI_RDASH_EVIDENCE_DIR (default a new directory under ${TMPDIR:-/tmp}, made once per
+# command and named on stderr: a matrix's runs all land in it). Each box's
 # state stays in cloudbox.sh's own directory, outside the checkout; ssh never reads ~/.ssh. On the
 # box everything runs as the unprivileged `srui` account; `root` is used only by cloudbox.sh's own
 # provisioning and to write srtop's argument file. Run `gate.sh down` after every use, whatever
@@ -64,15 +73,75 @@ wait_bounded() { # PID SECONDS WHAT
 
 [ "$(id -u)" -ne 0 ] || die "run as your own user, never as root"
 
-evidence_dir() {
+# The evidence root, made once in this shell before any command that writes evidence runs
+# (PR #151 review: made inside `$(evidence_dir)`, the default was a new directory per call, lost
+# with the subshell, so a matrix scattered its runs). evidence_dir only prints it.
+init_evidence() {
   if [ -z "$EVIDENCE" ]; then
     EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/srui-rdash.XXXXXX")
+    note "evidence goes to $EVIDENCE (set SRUI_RDASH_EVIDENCE_DIR to choose)"
   fi
   mkdir -p "$EVIDENCE"
+}
+evidence_dir() {
+  [ -n "$EVIDENCE" ] || die "internal: the evidence directory was not initialised"
   echo "$EVIDENCE"
 }
 
+# The lock on this pair of boxes. A gate.sh started by a command that holds it (the checklist
+# session, or `session`) inherits it through SRTOP_RDASH_LOCK and does not take it again.
+STATE_ROOT=${SRTOP_CLOUDBOX_STATE:-$HOME/.codex/srtop-cloudbox}
+LOCK=$STATE_ROOT/.rdash-$A-$B.lock
+LOCK_HELD=""
+lock_boxes() {
+  [ "${SRTOP_RDASH_LOCK:-}" = "$LOCK" ] && return 0
+  mkdir -p "$STATE_ROOT"
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    local holder
+    holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+    [ -n "$holder" ] || die "$LOCK is being taken or was left without a pid; remove it if no gate or session runs"
+    ! kill -0 "$holder" 2>/dev/null || die "boxes $A and $B are in use by pid $holder ($LOCK)"
+    note "taking over the lock pid $holder left ($LOCK)"
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || die "could not take $LOCK"
+  fi
+  echo "$$" >"$LOCK/pid"
+  LOCK_HELD=1
+  export SRTOP_RDASH_LOCK=$LOCK
+}
+
+# What this shell started and must end, whatever ends it (an error, ^C): btop's relay and ssh,
+# their FIFOs, and the lock.
+CLEAN_PIDS=() CLEAN_FILES=()
+cleanup() {
+  local pid file
+  for pid in ${CLEAN_PIDS[@]+"${CLEAN_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  for file in ${CLEAN_FILES[@]+"${CLEAN_FILES[@]}"}; do rm -f "$file"; done
+  if [ -n "$LOCK_HELD" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$LOCK"; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 get() { "$CLOUDBOX" get "$1" --name "$2"; }
+
+# The full revision SRTOP_RDASH_REV names, and the one deployed on BOX.
+wanted_revision() { git -C "$REPO_ROOT" rev-parse --verify --quiet "$REV^{commit}" || die "no such revision: $REV"; }
+check_revision() { # BOX
+  local want got
+  want=$(wanted_revision) || return 1
+  got=$("$CLOUDBOX" exec "$1" cat /etc/srui-cloudbox/revision) || { note "could not read the revision deployed on $1"; return 1; }
+  [ "$got" = "$want" ] || { note "box $1 runs revision $got, not $want ($REV): run gate.sh deploy, or set SRTOP_RDASH_REV=$got"; return 1; }
+}
+
+# The arguments the one srtop on BOX (owned by srui) runs with, after its socket.
+running_args() { # BOX
+  local lines
+  lines=$("$CLOUDBOX" ssh --name "$1" 'pgrep -a -u srui -x srtop') || { note "no srtop runs on $1"; return 1; }
+  [ "$(printf '%s\n' "$lines" | wc -l | tr -d ' ')" = 1 ] || { note "more than one srtop on $1: $lines"; return 1; }
+  printf '%s\n' "$lines" | sed -E 's/^[0-9]+ [^ ]*srtop --socket [^ ]+ //'
+}
 
 # The tagged instance's private address, read through the EC2 API with the project tag filter.
 private_ip() {
@@ -80,9 +149,35 @@ private_ip() {
     --filters Name=tag:Project,Values=srui-cloudbox --query 'Reservations[].Instances[].PrivateIpAddress' --output text
 }
 
-set_args() { # BOX ARGS: srtop's recorded arguments, then a fresh srtop with them
-  "$CLOUDBOX" exec "$1" sh -c 'printf "%s\n" "$1" >/etc/srui-cloudbox/srtop-args' sh "$2"
-  "$CLOUDBOX" restart-srtop --name "$1" >/dev/null
+# BOX ARGS: srtop's recorded arguments, a fresh srtop with them, and proof that it runs with
+# them. Explicit statuses throughout: it also runs where errexit is off (a matrix's `|| ...`).
+set_args() {
+  "$CLOUDBOX" exec "$1" sh -c 'printf "%s\n" "$1" >/etc/srui-cloudbox/srtop-args' sh "$2" || return 1
+  "$CLOUDBOX" restart-srtop --name "$1" >/dev/null || return 1
+  local got
+  got=$(running_args "$1") || return 1
+  [ "$got" = "$2" ] || { note "srtop on $1 runs with '$got', not '$2'"; return 1; }
+}
+
+# A box that is up already, made ready for the gate (the checklist session's reuse path): the
+# revision checked, srtop restarted with the gate's arguments unless it runs with them already,
+# the helper installed, btop present on A.
+cmd_configure() {
+  local box want="$GATE_ARGS --refresh-interval-ms 1000" got
+  # Both revisions first: a refusal changes nothing on either box.
+  for box in "$A" "$B"; do
+    check_revision "$box" || die "box $box is not ready for the gate"
+  done
+  for box in "$A" "$B"; do
+    got=$(running_args "$box" || true)
+    if [ "$got" != "$want" ]; then
+      note "srtop on $box runs with '${got:-nothing}'; restarting it with '$want'"
+      set_args "$box" "$want" || die "could not give srtop on $box the gate's arguments"
+    fi
+  done
+  cmd_install
+  "$CLOUDBOX" ssh --name "$A" 'test -x rdash/btop' || die "no btop on $A: run gate.sh deploy"
+  note "boxes $A and $B are ready: revision $(wanted_revision), srtop $want"
 }
 
 cmd_up() {
@@ -121,16 +216,22 @@ cmd_install() {
 }
 
 cmd_env() {
-  local out
+  local out revision host market type az
   out=$(evidence_dir)/environment.txt
+  # Values computed before the record is written, so a failed lookup ends the command instead of
+  # leaving an empty field (a substitution inside echo's arguments cannot fail the script).
+  revision=$(wanted_revision)
+  host=$(get host "$A")
   {
     echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "revision_under_test: $(git -C "$REPO_ROOT" rev-parse "$REV")"
+    echo "revision_under_test: $revision"
     echo "srtop_args: $GATE_ARGS --refresh-interval-ms 1000|2000 (per run)"
     for box in "$A" "$B"; do
       echo "--- box $box"
-      "$CLOUDBOX" info --name "$box" | grep -v '^instance:' || true
-      echo "market: $(get market "$box") type: $(get type "$box") az: $(get az "$box")"
+      "$CLOUDBOX" info --name "$box" | sed '/^instance:/d'
+      market=$(get market "$box") type=$(get type "$box")
+      az=$(get az "$box")
+      echo "market: $market type: $type az: $az"
     done
     echo "--- btop on $A"
     "$CLOUDBOX" ssh --name "$A" 'sha256sum rdash/btop | cut -c1-64; rdash/btop --version | head -1'
@@ -141,7 +242,7 @@ cmd_env() {
     echo "swift: $(swift --version 2>/dev/null | head -1)"
     echo "client_ssh: $(ssh -V 2>&1)"
     echo "relay: $RELAY sha256 $(shasum -a 256 "$RELAY" | cut -c1-64)"
-    echo "baseline_rtt_tcp_connect_ms: $(baseline_rtt "$(get host "$A")")"
+    echo "baseline_rtt_tcp_connect_ms: $(baseline_rtt "$host")"
   } | sed 's/[[:space:]]*$//' >"$out"
   cat "$out"
 }
@@ -172,17 +273,29 @@ build() {
   swift build --package-path "$REPO_ROOT/client-macos" --build-tests >&2
 }
 
+# A's connection details for the native tests, each looked up on its own so a failed lookup
+# fails the run instead of passing an empty value (inside one `env` command line it could not).
+box_env() { # BOX PREFIX
+  local host key known
+  host=$(get host "$1") && key=$(get key "$1") && known=$(get known_hosts "$1") || return 1
+  [ -n "$host" ] && [ -n "$key" ] && [ -n "$known" ] || { note "box $1 has no host, key or known_hosts"; return 1; }
+  printf '%s\n' "PX073G02_${2}HOST=$host" "PX073G02_${2}KEY=$key" "PX073G02_${2}KNOWN_HOSTS=$known"
+}
+
 # One native run: PX073G02_* from the arguments, srtop restarted fresh at the run's interval.
+# Explicit statuses throughout: in a matrix it runs under `||`, where errexit is off.
 cmd_native() {
-  local label=$1 dir log status interval=1000 kv
+  local label=$1 dir log status interval=1000 kv ip line
   shift
   dir=$(evidence_dir)/native
-  mkdir -p "$dir"
-  local -a env_args=(
-    PX073G02_CLOUDBOX="$CLOUDBOX" PX073G02_BOX="$A" PX073G02_PEER="$B"
-    PX073G02_HOST="$(get host "$A")" PX073G02_KEY="$(get key "$A")" PX073G02_KNOWN_HOSTS="$(get known_hosts "$A")"
-    PX073G02_PRIVATE_IP="$(private_ip "$A")" PX073G02_RELAY="$RELAY" PX073G02_EVIDENCE="$dir" PX073G02_LABEL="$label"
-  )
+  mkdir -p "$dir" || return 1
+  local -a env_args=(PX073G02_CLOUDBOX="$CLOUDBOX" PX073G02_BOX="$A" PX073G02_PEER="$B"
+                     PX073G02_RELAY="$RELAY" PX073G02_EVIDENCE="$dir" PX073G02_LABEL="$label")
+  while IFS= read -r line; do env_args+=("$line"); done < <(box_env "$A" "" || echo FAILED)
+  [[ " ${env_args[*]} " != *" FAILED "* ]] || { note "$label: box $A's connection details could not be read"; return 1; }
+  ip=$(private_ip "$A") || { note "$label: no private address for $A"; return 1; }
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { note "$label: no private address for $A: $ip"; return 1; }
+  env_args+=(PX073G02_PRIVATE_IP="$ip")
   for kv in "$@"; do
     case "$kv" in
       INTERVAL_MS=*) interval=${kv#*=} ;;
@@ -192,7 +305,8 @@ cmd_native() {
     env_args+=("PX073G02_$kv")
   done
   env_args+=(PX073G02_INTERVAL_MS="$interval")
-  set_args "$A" "$GATE_ARGS --refresh-interval-ms $interval"
+  check_revision "$A" || { note "$label: not run"; return 1; }
+  set_args "$A" "$GATE_ARGS --refresh-interval-ms $interval" || { note "$label: srtop could not be restarted with the run's arguments; not run"; return 1; }
   "$CLOUDBOX" status --name "$A" >/dev/null || die "box $A was interrupted; the run would not count"
   log=$dir/$label.log
   note "native run $label: $*"
@@ -267,7 +381,12 @@ cmd_btop() {
   local dir interval host key kh fifo out port start end usage
   dir=$(evidence_dir)/btop
   mkdir -p "$dir"
-  host=$(get host "$A") key=$(get key "$A") kh=$(get known_hosts "$A")
+  host=$(get host "$A")
+  key=$(get key "$A")
+  kh=$(get known_hosts "$A")
+  # The btop deploy fetched (and digest-checked); without it every figure below would be an ssh
+  # error's.
+  "$CLOUDBOX" ssh --name "$A" 'test -x rdash/btop' || die "no btop on $A: run gate.sh deploy"
   "$CLOUDBOX" ssh --name "$A" python3 -I /home/srui/rdash/box_helper.py stop >/dev/null || true
   for interval in 1000 2000; do
     for rep in 1 2 3; do
@@ -277,6 +396,7 @@ cmd_btop() {
       mkfifo "$fifo"
       "$RELAY" tcp-relay --upstream "$host:22" --rtt-ms 0 <"$fifo" >"$out" 2>"$dir/$tag.relay.err" &
       local relay_pid=$!
+      CLEAN_PIDS+=("$relay_pid") CLEAN_FILES+=("$fifo")
       exec 7>"$fifo"
       for _ in $(seq 1 50); do grep -q '^ready' "$out" 2>/dev/null && break; sleep 0.1; done
       port=$(sed -n 's/^ready port=\([0-9]*\) .*/\1/p' "$out")
@@ -297,6 +417,10 @@ cmd_btop() {
         srui@127.0.0.1 "stty cols 120 rows 40 && exec env TERM=xterm-256color LANG=C.UTF-8 LC_ALL=C.UTF-8 /home/srui/rdash/btop -u $interval" \
         <"$keys" 2>"$dir/$tag.ssh.err" & echo $! >"$ssh_pidfile"; wait ) | wc -c >"$dir/$tag.tty-bytes" &
       local ssh_pid=$!
+      CLEAN_PIDS+=("$ssh_pid") CLEAN_FILES+=("$keys" "$ssh_pidfile")
+      # ssh itself too, once it has written its pid (an error before then leaves no ssh).
+      for _ in $(seq 1 50); do [ -s "$ssh_pidfile" ] && break; sleep 0.1; done
+      [ -s "$ssh_pidfile" ] && CLEAN_PIDS+=("$(cat "$ssh_pidfile")")
       exec 8>"$keys"
       sleep 10
       echo traffic >&7; sleep 0.3; start=$(grep '^traffic' "$out" | tail -1)
@@ -315,6 +439,9 @@ cmd_btop() {
       # The relay ends when its input closes.
       wait_bounded "$relay_pid" 10 "the relay ($tag)"
       rm -f "$fifo" "$keys" "$ssh_pidfile"
+      # All ended and reaped: nothing for the exit handler to signal (a pid kept past here could
+      # name an unrelated process by then).
+      CLEAN_PIDS=() CLEAN_FILES=()
       {
         echo "tag: $tag interval_ms: $interval terminal: 120x40 window_s: $((tty_end - tty_start))"
         echo "relay_at_window_start: $start"
@@ -332,12 +459,16 @@ cmd_btop() {
 # PX-027's RTT matrix of the SRUI session against the dashboard srtop on A, through the counting
 # relay (srtop-demo showcase, now able to address a cloudbox).
 cmd_rtt() {
-  local dir
+  local dir host key kh
   dir=$(evidence_dir)/rtt
   mkdir -p "$dir/ssh-logs"
-  set_args "$A" "$GATE_ARGS --refresh-interval-ms 1000"
-  "$RELAY" showcase rtt --docker "$CLOUDBOX" --container "$A" --host "$(get host "$A")" --port 22 \
-    --host-key-alias "$(get host "$A")" --key "$(get key "$A")" --known-hosts "$(get known_hosts "$A")" \
+  check_revision "$A" || die "box $A is not ready for the gate"
+  set_args "$A" "$GATE_ARGS --refresh-interval-ms 1000" || die "srtop on $A could not be given the gate's arguments"
+  host=$(get host "$A")
+  key=$(get key "$A")
+  kh=$(get known_hosts "$A")
+  "$RELAY" showcase rtt --docker "$CLOUDBOX" --container "$A" --host "$host" --port 22 \
+    --host-key-alias "$host" --key "$key" --known-hosts "$kh" \
     --logs "$dir/ssh-logs" --out "$dir/rtt.md" --interval-ms 1000 --runs 3 --warmup-ms 1000 \
     --duration-ms 5000 --workloads busy --rtts 0,100,300,600
 }
@@ -348,12 +479,16 @@ cmd_isolation() {
   mkdir -p "$dir"
   log=$dir/isolation.log
   # Fresh srtops: a session keeps an earlier client's filter and selection.
-  set_args "$A" "$GATE_ARGS --refresh-interval-ms 1000"
-  set_args "$B" "$GATE_ARGS --refresh-interval-ms 1000"
+  local box line
+  local -a env_args=()
+  for box in "$A" "$B"; do check_revision "$box" || die "box $box is not ready for the gate"; done
+  for box in "$A" "$B"; do
+    set_args "$box" "$GATE_ARGS --refresh-interval-ms 1000" || die "srtop on $box could not be given the gate's arguments"
+  done
+  while IFS= read -r line; do env_args+=("$line"); done < <(box_env "$A" "" && box_env "$B" PEER_ || echo FAILED)
+  [[ " ${env_args[*]} " != *" FAILED "* ]] || die "the boxes' connection details could not be read"
   set +e
-  env PX073G02_CLOUDBOX="$CLOUDBOX" PX073G02_BOX="$A" PX073G02_PEER="$B" \
-    PX073G02_HOST="$(get host "$A")" PX073G02_KEY="$(get key "$A")" PX073G02_KNOWN_HOSTS="$(get known_hosts "$A")" \
-    PX073G02_PEER_HOST="$(get host "$B")" PX073G02_PEER_KEY="$(get key "$B")" PX073G02_PEER_KNOWN_HOSTS="$(get known_hosts "$B")" \
+  env PX073G02_CLOUDBOX="$CLOUDBOX" PX073G02_BOX="$A" PX073G02_PEER="$B" "${env_args[@]}" \
     PX073G02_RELAY="$RELAY" PX073G02_EVIDENCE="$dir" PX073G02_LABEL=isolation \
     swift test --skip-build --package-path "$REPO_ROOT/client-macos" \
     --filter 'ProcessExplorerDashboardGateTests/twoHostsKeepSelectionHistoryAndIntentApart' >"$log" 2>&1
@@ -370,9 +505,14 @@ cmd_session() {
 }
 
 cmd_audit() {
-  local dir files=()
+  local dir files=() listing
+  # An audit of a new, empty default directory would pass having read nothing.
+  [ -n "${SRUI_RDASH_EVIDENCE_DIR:-}" ] || die "audit reads SRUI_RDASH_EVIDENCE_DIR; set it to the evidence to audit"
+  EVIDENCE=$SRUI_RDASH_EVIDENCE_DIR
   dir=$(evidence_dir)
-  while IFS= read -r file; do files+=("$file"); done < <(find "$dir" -type f ! -name '.*' | sort)
+  listing=$(find "$dir" -type f ! -name '.*' | sort) || die "could not list $dir"
+  while IFS= read -r file; do [ -z "$file" ] || files+=("$file"); done <<<"$listing"
+  [ ${#files[@]} -gt 0 ] || die "no evidence files under $dir"
   "$REPO_ROOT/apps/srtop/r1/privacy-audit.sh" "${files[@]}"
 }
 
@@ -386,26 +526,50 @@ cmd_down() {
     fi
   done
   SRTOP_CLOUDBOX_REGION=$region "$CLOUDBOX" sweep || status=1
-  local filter=Name=tag:Project,Values=srui-cloudbox
+  local filter=Name=tag:Project,Values=srui-cloudbox found
   echo "--- tagged Project=srui-cloudbox in $region after down and sweep"
+  # Each lookup's failure is said, and fails the command: an empty answer from a failed call must
+  # never read as "nothing left" (PR #151 review).
+  tagged() { # LABEL AWS-ARGS...
+    local label=$1
+    shift
+    if found=$(aws "$@" --region "$region" --output text); then
+      echo "$label: $(printf '%s' "$found" | tr '\n' ' ')"
+    else
+      echo "$label: LOOKUP FAILED (not proven empty)"
+      status=1
+    fi
+  }
   # shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
-  echo "instances (not terminated): $(aws ec2 describe-instances --region "$region" --filters "$filter" \
+  tagged "instances (not terminated)" ec2 describe-instances --filters "$filter" \
     Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
-    --query 'Reservations[].Instances[].[InstanceId,Tags[?Key==`Name`]|[0].Value]' --output text | tr '\n' ' ')"
-  echo "security groups: $(aws ec2 describe-security-groups --region "$region" --filters "$filter" --query 'SecurityGroups[].GroupId' --output text)"
-  echo "key pairs: $(aws ec2 describe-key-pairs --region "$region" --filters "$filter" --query 'KeyPairs[].KeyName' --output text)"
-  echo "volumes: $(aws ec2 describe-volumes --region "$region" --filters "$filter" --query 'Volumes[].VolumeId' --output text)"
-  echo "spot requests (open/active): $(aws ec2 describe-spot-instance-requests --region "$region" --filters "$filter" \
-    Name=state,Values=open,active --query 'SpotInstanceRequests[].SpotInstanceRequestId' --output text)"
+    --query 'Reservations[].Instances[].[InstanceId,Tags[?Key==`Name`]|[0].Value]'
+  tagged "security groups" ec2 describe-security-groups --filters "$filter" --query 'SecurityGroups[].GroupId'
+  tagged "key pairs" ec2 describe-key-pairs --filters "$filter" --query 'KeyPairs[].KeyName'
+  tagged "volumes" ec2 describe-volumes --filters "$filter" --query 'Volumes[].VolumeId'
+  tagged "spot requests (open/active)" ec2 describe-spot-instance-requests --filters "$filter" \
+    Name=state,Values=open,active --query 'SpotInstanceRequests[].SpotInstanceRequestId'
   return "$status"
 }
 
 command=${1:-}
 [ $# -gt 0 ] && shift
+# The evidence root is made here, in this shell, before any command that writes evidence; the
+# boxes are locked before any command that changes or uses them. `down` is never locked (it is
+# the way out), `session` locks in the session script itself.
+case "$command" in
+  env|native|btop|rtt|isolation) init_evidence ;;
+  matrix) case " $* " in *" --list "*) ;; *) init_evidence ;; esac ;;
+esac
+case "$command" in
+  up|deploy|install|configure|native|btop|rtt|isolation) lock_boxes ;;
+  matrix) case " $* " in *" --list "*) ;; *) lock_boxes ;; esac ;;
+esac
 case "$command" in
   up) cmd_up ;;
   deploy) cmd_deploy ;;
   install) cmd_install ;;
+  configure) cmd_configure ;;
   env) cmd_env ;;
   build) build ;;
   native) [ $# -ge 1 ] || die "native needs a LABEL"; cmd_native "$@" ;;
@@ -416,5 +580,5 @@ case "$command" in
   session) cmd_session ;;
   audit) cmd_audit ;;
   down) cmd_down ;;
-  *) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

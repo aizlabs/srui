@@ -42,6 +42,7 @@ re-checkable. Runs written before the PR #151 review corrections (their checks c
 """
 import glob
 import json
+import os
 import re
 import statistics
 import sys
@@ -112,15 +113,26 @@ def reevaluate(checks, profile):
     return out
 
 
+if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
+    sys.exit("usage: summarize.py EVIDENCE_DIR/native")
 runs = []
-for path in sorted(glob.glob(sys.argv[1] + "/*.json")):
-    data = json.load(open(path))
+skipped = []
+for path in sorted(glob.glob(glob.escape(sys.argv[1]) + "/*.json")):
+    with open(path, encoding="utf-8") as source:
+        data = json.load(source)
     if "checks" not in data:
+        skipped.append(path)
         continue
     data["checks"] = [dict(c, pass_=c["status"] == "pass") for c in reevaluate(data["checks"], data.get("profile"))]
     for c in data["checks"]:
         c["pass"] = c.pop("pass_")
     runs.append(data)
+# Nothing is left out silently (PR #151 review): a JSON file that is no run's record is named, and
+# a directory with no runs is an error, not an empty summary.
+if skipped:
+    print(f"summarize: {len(skipped)} file(s) hold no checks and are not runs: {', '.join(skipped)}", file=sys.stderr)
+if not runs:
+    sys.exit(f"summarize: no run records under {sys.argv[1]}")
 
 def num(pattern, text, cast=float):
     m = re.search(pattern, text)

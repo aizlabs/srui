@@ -7,7 +7,11 @@
 # (apps/srtop/r1/ssh-config-alias.sh, asked first, restored byte for byte at the end). Then it
 # opens the client's Connections window and reads workload commands until you press Enter on an
 # empty line or type `done`. Whatever ends it (Enter, an error, ^C, a closed Terminal) it quits
-# the client, removes the alias, stops the relay and runs `gate.sh down`.
+# the client, removes the alias, stops the relay and runs `gate.sh down`. Boxes that are already
+# up are used only after `gate.sh configure` has checked their revision and given srtop the
+# gate's arguments (the dashboard). The session holds gate.sh's lock on the pair of boxes, so it
+# never runs beside a gate run on them; a workload command that fails says so and the session
+# goes on.
 #
 #   apps/srtop/rdash/checklist-session.sh
 #
@@ -40,6 +44,20 @@ die() { echo "checklist-session: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] && [ -z "${SUDO_USER:-}" ] || die "run it as your own user, never as root or under sudo"
 case "$RTT" in ''|*[!0-9]*) die "SRTOP_RDASH_SESSION_RTT_MS must be whole milliseconds" ;; esac
 
+# gate.sh's lock on this pair of boxes (the same directory and rules as its lock_boxes): taken
+# here for the whole session and inherited by every gate.sh it starts.
+LOCK=$STATE_ROOT/.rdash-$A-$B.lock
+mkdir -p "$STATE_ROOT"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+  [ -n "$holder" ] || die "$LOCK is being taken or was left without a pid; remove it if no gate or session runs"
+  ! kill -0 "$holder" 2>/dev/null || die "boxes $A and $B are in use by pid $holder ($LOCK)"
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || die "could not take $LOCK"
+fi
+echo "$$" >"$LOCK/pid"
+export SRTOP_RDASH_LOCK=$LOCK
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/srui-rdash-session.XXXXXX")
 ALIAS_STATE=$WORK/alias
 mkdir -m 700 "$ALIAS_STATE"
@@ -53,10 +71,16 @@ teardown() {
   fi
   "$ALIAS" remove "$ALIAS_STATE"
   exec 7>&- 2>/dev/null
-  [ -n "$relay_pid" ] && wait "$relay_pid" 2>/dev/null
+  # The relay ends when its input closes; it is ended after 10 s if not.
+  if [ -n "$relay_pid" ]; then
+    for _ in $(seq 1 10); do kill -0 "$relay_pid" 2>/dev/null || break; sleep 1; done
+    kill "$relay_pid" 2>/dev/null
+    wait "$relay_pid" 2>/dev/null
+  fi
   rm -rf "$WORK"
   # Both boxes end, whatever happened; gate.sh down prints what is left tagged.
   [ -n "$boxes" ] && "$GATE" down
+  [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
 }
 trap teardown EXIT
 trap 'exit 129' HUP
@@ -68,8 +92,10 @@ if [ ! -d "$STATE_ROOT/$A" ] || [ ! -d "$STATE_ROOT/$B" ]; then
   "$GATE" up
   "$GATE" deploy
 else
+  # Boxes that are up may have been deployed by plain cloudbox.sh (R1's arguments, no dashboard)
+  # or at another revision: checked, and srtop restarted with the gate's arguments (PR #151 review).
   echo "checklist-session: using the running boxes $A and $B"
-  "$GATE" install
+  "$GATE" configure
 fi
 "$GATE" build >/dev/null
 if [ ! -x "$PREFIX/bin/srui-client" ]; then
@@ -103,18 +129,29 @@ printf '%s\n' "" \
   "  busy  trend  disk  net  cut  replace  done (or an empty line)"
 
 helper() { "$CLOUDBOX" exec -d -u srui "$1" python3 -I /home/srui/rdash/box_helper.py "${@:2}"; }
-while printf 'session> ' && read -r command; do
-  case "$command" in
+net() {
+  local ip
+  ip=$(aws ec2 describe-instances --region "$("$CLOUDBOX" get region --name "$A")" \
+    --instance-ids "$("$CLOUDBOX" get instance_id --name "$A")" --filters Name=tag:Project,Values=srui-cloudbox \
+    --query 'Reservations[].Instances[].PrivateIpAddress' --output text) || return 1
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "checklist-session: no private address for $A: $ip" >&2; return 1; }
+  helper "$A" net-recv 47300 60 && sleep 2 && helper "$B" net-send "$ip" 47300 256 10240
+}
+# A command's failure is said and the session goes on: under errexit it would end the session and
+# take both boxes down in the middle of a person's run.
+workload() {
+  case "$1" in
     busy) helper "$A" busy "rdash-b-$((RANDOM % 9000 + 1000))" 100 && echo "started" ;;
     trend) helper "$A" trend "rdash-t-$((RANDOM % 9000 + 1000))" 80 10 && echo "started: 10 s busy, 10 s idle, for 80 s" ;;
     disk) helper "$A" disk 512 8 24 && echo "started: about 24 s" ;;
-    net)
-      ip=$(aws ec2 describe-instances --region "$("$CLOUDBOX" get region --name "$A")" \
-        --instance-ids "$("$CLOUDBOX" get instance_id --name "$A")" --filters Name=tag:Project,Values=srui-cloudbox \
-        --query 'Reservations[].Instances[].PrivateIpAddress' --output text)
-      helper "$A" net-recv 47300 60 && sleep 2 && helper "$B" net-send "$ip" 47300 256 10240 && echo "started: about 26 s" ;;
-    cut) echo cut >&7; sleep 0.3; tail -1 "$WORK/relay.out" ;;
+    net) net && echo "started: about 26 s" ;;
+    cut) echo cut >&7 && sleep 0.3 && tail -1 "$WORK/relay.out" ;;
     replace) "$CLOUDBOX" restart-srtop --name "$A" ;;
+  esac
+}
+while printf 'session> ' && read -r command; do
+  case "$command" in
+    busy|trend|disk|net|cut|replace) workload "$command" || echo "checklist-session: '$command' failed (see above); the session goes on" ;;
     ''|done) break ;;
     *) echo "commands: busy trend disk net cut replace done" ;;
   esac

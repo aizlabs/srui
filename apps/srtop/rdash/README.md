@@ -10,7 +10,7 @@ raw logs stay outside the repository.
 
 | File | What it is |
 | --- | --- |
-| `gate.sh` | The harness: `up`, `deploy`, `env`, `native`, `matrix`, `btop`, `rtt`, `isolation`, `session`, `audit`, `down` (its header) |
+| `gate.sh` | The harness: `up`, `deploy`, `install`, `configure`, `env`, `native`, `matrix`, `btop`, `rtt`, `isolation`, `session`, `audit`, `down` (its header). Every command that changes or uses the boxes holds a lock on the pair; a box is used only at `SRTOP_RDASH_REV`'s revision with srtop running the gate's arguments |
 | `box_helper.py` | The box side, run as `srui`: the section 11.2 workloads (bounded, owned, ended by `stop`), the harness's own `/proc` reads (`sampler`), CPU and memory of named processes (`usage`), the digest-checked btop download (`fetch-btop`), a clock for the offset |
 | `../../../client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift` | E1-E4 through the in-process T35 driver in the unchanged generic client behind the real ConnectionManager, and two-host isolation; one configuration per run, every criterion recorded with its numbers |
 | `summarize.py` | The native runs' JSON files as the Markdown tables of the published summary |

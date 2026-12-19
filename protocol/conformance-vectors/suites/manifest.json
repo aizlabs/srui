@@ -18,7 +18,7 @@
       "status": "active",
       "vectors": {
         "dir": "suites/01-core-state-machine/vectors",
-        "count": 102
+        "count": 114
       },
       "rust": [
         [
@@ -40,6 +40,16 @@
           "srui-semantic-tree",
           "--test",
           "split_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "column_metadata_test"
         ]
       ],
       "swift": [
@@ -58,6 +68,14 @@
           "client-macos",
           "--filter",
           "SplitStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataStoreTests"
         ]
       ]
     },
@@ -112,6 +130,26 @@
           "srui-semantic-tree",
           "--test",
           "split_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "column_metadata_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-sdk",
+          "--test",
+          "column_metadata_test"
         ]
       ],
       "swift": [
@@ -178,6 +216,22 @@
           "client-macos",
           "--filter",
           "SplitRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataRenderingTests"
         ]
       ],
       "gaps": [
@@ -603,6 +657,16 @@
           "srui-sessiond",
           "--test",
           "snapshot_framing_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-sessiond",
+          "--test",
+          "column_metadata_reconnect_test"
         ]
       ],
       "swift": [
@@ -732,6 +796,16 @@
           "srui-semantic-tree",
           "--test",
           "split_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "column_metadata_test"
         ]
       ],
       "swift": [
@@ -798,6 +872,14 @@
           "client-macos",
           "--filter",
           "SplitStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataStoreTests"
         ]
       ]
     },
@@ -876,6 +958,14 @@
           "client-macos",
           "--filter",
           "SplitRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataRenderingTests"
         ]
       ],
       "not_applicable": {
@@ -974,6 +1064,14 @@
           "client-macos",
           "--filter",
           "SplitRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ColumnMetadataRenderingTests"
         ]
       ],
       "not_applicable": {

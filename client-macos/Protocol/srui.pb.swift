@@ -221,6 +221,8 @@ public nonisolated enum Srui_Protocol_StandardProperty: SwiftProtobuf.Enum, Swif
   case propertyDescendantCount // = 33
   case propertyKeepVisible // = 34
   case propertySplitAxis // = 35
+  case propertyColumnUnits // = 36
+  case propertyColumnSensitivities // = 37
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -265,6 +267,8 @@ public nonisolated enum Srui_Protocol_StandardProperty: SwiftProtobuf.Enum, Swif
     case 33: self = .propertyDescendantCount
     case 34: self = .propertyKeepVisible
     case 35: self = .propertySplitAxis
+    case 36: self = .propertyColumnUnits
+    case 37: self = .propertyColumnSensitivities
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -307,6 +311,8 @@ public nonisolated enum Srui_Protocol_StandardProperty: SwiftProtobuf.Enum, Swif
     case .propertyDescendantCount: return 33
     case .propertyKeepVisible: return 34
     case .propertySplitAxis: return 35
+    case .propertyColumnUnits: return 36
+    case .propertyColumnSensitivities: return 37
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -349,6 +355,8 @@ public nonisolated enum Srui_Protocol_StandardProperty: SwiftProtobuf.Enum, Swif
     .propertyDescendantCount,
     .propertyKeepVisible,
     .propertySplitAxis,
+    .propertyColumnUnits,
+    .propertyColumnSensitivities,
   ]
 
 }
@@ -939,6 +947,44 @@ public nonisolated enum Srui_Protocol_SplitAxis: SwiftProtobuf.Enum, Swift.CaseI
 
 }
 
+public nonisolated enum Srui_Protocol_ColumnSensitivity: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case unspecified // = 0
+  case `public` // = 1
+  case sensitive // = 2
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .public
+    case 2: self = .sensitive
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .public: return 1
+    case .sensitive: return 2
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Srui_Protocol_ColumnSensitivity] = [
+    .unspecified,
+    .public,
+    .sensitive,
+  ]
+
+}
+
 public nonisolated enum Srui_Protocol_StandardEvent: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case eventUnspecified // = 0
@@ -1033,6 +1079,7 @@ public nonisolated enum Srui_Protocol_StandardEnum: SwiftProtobuf.Enum, Swift.Ca
   case enumSelectionMode // = 11
   case enumValidationState // = 12
   case enumSplitAxis // = 13
+  case enumColumnSensitivity // = 14
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1055,6 +1102,7 @@ public nonisolated enum Srui_Protocol_StandardEnum: SwiftProtobuf.Enum, Swift.Ca
     case 11: self = .enumSelectionMode
     case 12: self = .enumValidationState
     case 13: self = .enumSplitAxis
+    case 14: self = .enumColumnSensitivity
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1075,6 +1123,7 @@ public nonisolated enum Srui_Protocol_StandardEnum: SwiftProtobuf.Enum, Swift.Ca
     case .enumSelectionMode: return 11
     case .enumValidationState: return 12
     case .enumSplitAxis: return 13
+    case .enumColumnSensitivity: return 14
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1095,6 +1144,7 @@ public nonisolated enum Srui_Protocol_StandardEnum: SwiftProtobuf.Enum, Swift.Ca
     .enumSelectionMode,
     .enumValidationState,
     .enumSplitAxis,
+    .enumColumnSensitivity,
   ]
 
 }
@@ -2911,7 +2961,7 @@ nonisolated extension Srui_Protocol_StandardNodeType: SwiftProtobuf._ProtoNamePr
 }
 
 nonisolated extension Srui_Protocol_StandardProperty: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROPERTY_UNSPECIFIED\0\u{1}PROPERTY_LABEL\0\u{1}PROPERTY_ACCESSIBLE_DESCRIPTION\0\u{1}PROPERTY_ROLE\0\u{1}PROPERTY_VALUE_DESCRIPTION\0\u{1}PROPERTY_ACTIONS\0\u{1}PROPERTY_VISIBILITY\0\u{1}PROPERTY_ENABLED\0\u{1}PROPERTY_READ_ONLY\0\u{1}PROPERTY_BUSY\0\u{1}PROPERTY_SELECTED\0\u{1}PROPERTY_VALIDATION_STATE\0\u{1}PROPERTY_TEXT\0\u{1}PROPERTY_VALUE\0\u{1}PROPERTY_PLACEHOLDER\0\u{1}PROPERTY_RESOURCE\0\u{1}PROPERTY_ITEMS\0\u{1}PROPERTY_MODEL_REF\0\u{1}PROPERTY_HORIZONTAL_ALIGNMENT\0\u{1}PROPERTY_VERTICAL_ALIGNMENT\0\u{1}PROPERTY_GROW\0\u{1}PROPERTY_SHRINK\0\u{1}PROPERTY_MINIMUM_SIZE\0\u{1}PROPERTY_MAXIMUM_SIZE\0\u{1}PROPERTY_PREFERRED_SIZE\0\u{1}PROPERTY_SPACING_ROLE\0\u{1}PROPERTY_PADDING_ROLE\0\u{1}PROPERTY_PRESENTATION_HINT\0\u{1}PROPERTY_ACTION_KEY\0\u{1}PROPERTY_COLUMNS\0\u{1}PROPERTY_SELECTION_MODE\0\u{1}PROPERTY_SHORTCUT\0\u{1}PROPERTY_TREE_DEPTH\0\u{1}PROPERTY_DESCENDANT_COUNT\0\u{1}PROPERTY_KEEP_VISIBLE\0\u{1}PROPERTY_SPLIT_AXIS\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PROPERTY_UNSPECIFIED\0\u{1}PROPERTY_LABEL\0\u{1}PROPERTY_ACCESSIBLE_DESCRIPTION\0\u{1}PROPERTY_ROLE\0\u{1}PROPERTY_VALUE_DESCRIPTION\0\u{1}PROPERTY_ACTIONS\0\u{1}PROPERTY_VISIBILITY\0\u{1}PROPERTY_ENABLED\0\u{1}PROPERTY_READ_ONLY\0\u{1}PROPERTY_BUSY\0\u{1}PROPERTY_SELECTED\0\u{1}PROPERTY_VALIDATION_STATE\0\u{1}PROPERTY_TEXT\0\u{1}PROPERTY_VALUE\0\u{1}PROPERTY_PLACEHOLDER\0\u{1}PROPERTY_RESOURCE\0\u{1}PROPERTY_ITEMS\0\u{1}PROPERTY_MODEL_REF\0\u{1}PROPERTY_HORIZONTAL_ALIGNMENT\0\u{1}PROPERTY_VERTICAL_ALIGNMENT\0\u{1}PROPERTY_GROW\0\u{1}PROPERTY_SHRINK\0\u{1}PROPERTY_MINIMUM_SIZE\0\u{1}PROPERTY_MAXIMUM_SIZE\0\u{1}PROPERTY_PREFERRED_SIZE\0\u{1}PROPERTY_SPACING_ROLE\0\u{1}PROPERTY_PADDING_ROLE\0\u{1}PROPERTY_PRESENTATION_HINT\0\u{1}PROPERTY_ACTION_KEY\0\u{1}PROPERTY_COLUMNS\0\u{1}PROPERTY_SELECTION_MODE\0\u{1}PROPERTY_SHORTCUT\0\u{1}PROPERTY_TREE_DEPTH\0\u{1}PROPERTY_DESCENDANT_COUNT\0\u{1}PROPERTY_KEEP_VISIBLE\0\u{1}PROPERTY_SPLIT_AXIS\0\u{1}PROPERTY_COLUMN_UNITS\0\u{1}PROPERTY_COLUMN_SENSITIVITIES\0")
 }
 
 nonisolated extension Srui_Protocol_TextRole: SwiftProtobuf._ProtoNameProviding {
@@ -2966,12 +3016,16 @@ nonisolated extension Srui_Protocol_SplitAxis: SwiftProtobuf._ProtoNameProviding
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SPLIT_AXIS_UNSPECIFIED\0\u{1}SPLIT_AXIS_SIDE_BY_SIDE\0\u{1}SPLIT_AXIS_STACKED\0")
 }
 
+nonisolated extension Srui_Protocol_ColumnSensitivity: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0COLUMN_SENSITIVITY_UNSPECIFIED\0\u{1}COLUMN_SENSITIVITY_PUBLIC\0\u{1}COLUMN_SENSITIVITY_SENSITIVE\0")
+}
+
 nonisolated extension Srui_Protocol_StandardEvent: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0EVENT_UNSPECIFIED\0\u{1}EVENT_ACTIVATE\0\u{1}EVENT_VALUE_CHANGED\0\u{1}EVENT_SELECTION_CHANGED\0\u{1}EVENT_EXPANSION_CHANGED\0\u{1}EVENT_TEXT_EDIT\0\u{1}EVENT_VIEWPORT_CHANGED\0\u{1}EVENT_POINTER_DOWN\0\u{1}EVENT_POINTER_UP\0\u{1}EVENT_POINTER_MOVE\0\u{1}EVENT_POINTER_CANCEL\0\u{1}EVENT_POINTER_SCROLL\0")
 }
 
 nonisolated extension Srui_Protocol_StandardEnum: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0ENUM_UNSPECIFIED\0\u{1}ENUM_TEXT_ROLE\0\u{1}ENUM_ACTION_ROLE\0\u{1}ENUM_INPUT_ROLE\0\u{1}ENUM_IMPORTANCE\0\u{1}ENUM_TOGGLE_PRESENTATION_HINT\0\u{1}ENUM_VISIBILITY\0\u{1}ENUM_SPACING_ROLE\0\u{1}ENUM_PADDING_ROLE\0\u{1}ENUM_HORIZONTAL_ALIGNMENT\0\u{1}ENUM_VERTICAL_ALIGNMENT\0\u{1}ENUM_SELECTION_MODE\0\u{1}ENUM_VALIDATION_STATE\0\u{1}ENUM_SPLIT_AXIS\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0ENUM_UNSPECIFIED\0\u{1}ENUM_TEXT_ROLE\0\u{1}ENUM_ACTION_ROLE\0\u{1}ENUM_INPUT_ROLE\0\u{1}ENUM_IMPORTANCE\0\u{1}ENUM_TOGGLE_PRESENTATION_HINT\0\u{1}ENUM_VISIBILITY\0\u{1}ENUM_SPACING_ROLE\0\u{1}ENUM_PADDING_ROLE\0\u{1}ENUM_HORIZONTAL_ALIGNMENT\0\u{1}ENUM_VERTICAL_ALIGNMENT\0\u{1}ENUM_SELECTION_MODE\0\u{1}ENUM_VALIDATION_STATE\0\u{1}ENUM_SPLIT_AXIS\0\u{1}ENUM_COLUMN_SENSITIVITY\0")
 }
 
 nonisolated extension Srui_Protocol_StandardOperation: SwiftProtobuf._ProtoNameProviding {

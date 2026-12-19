@@ -19,6 +19,8 @@ Hierarchical model limits (PX-018-G01): `max_model_tree_depth` (default 256 leve
 
 Split (PX-070-G02): at most 8 panes per `Split` (`MAX_SPLIT_PANES`) and a closed `SplitAxis` value set. `malformed_split_axis_unknown_value.bin` (`SplitAxis` value 3) is refused on decode by Rust and by both Swift decode paths with the same reason (`invalid split_axis: …`). `malformed_split_ninth_pane.bin` creates a `Surface`, a `Split` and nine panes: it is protobuf-valid and decodes on every path, because a stateless decoder cannot know a parent's type, and applying it refuses operation 10 with `max_split_panes_exceeded`, committing nothing (`split_test`, `SplitStoreTests`). Nested `Split`s count toward `max_tree_depth`.
 
+Column units and sensitivity (PX-094-G01): a closed unit set and a closed `ColumnSensitivity` value set, bounded by `max_list_elements` like `columns`. `malformed_column_units_unknown_token.bin` (`bits_per_second`), `malformed_column_units_non_string_entry.bin` (an unsigned integer entry), `malformed_column_sensitivities_unknown_value.bin` (`ColumnSensitivity` value 3) and `malformed_column_sensitivities_not_a_list.bin` (a bare token) are refused on decode by Rust and by both Swift decode paths with the same reason; the offending token is never echoed. `malformed_column_units_length_mismatch.bin` decodes on every path and applying it refuses operation 2, a `columns` change alone, with `column_metadata_length_mismatch`, committing nothing (`column_metadata_test`, `ColumnMetadataStoreTests`).
+
 ## Runners
 
 **Rust**
@@ -31,6 +33,7 @@ cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test s
 cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test model_tree_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-sdk --test tree_model_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test split_test
+cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test column_metadata_test
 ```
 
 **Swift**
@@ -44,4 +47,5 @@ swift test --package-path client-macos --filter SecurityLimitsConformanceTests
 swift test --package-path client-macos --filter ShortcutStoreTests
 swift test --package-path client-macos --filter ModelTreeStoreTests
 swift test --package-path client-macos --filter SplitStoreTests
+swift test --package-path client-macos --filter ColumnMetadataStoreTests
 ```

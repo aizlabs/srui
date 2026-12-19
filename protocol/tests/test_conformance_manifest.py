@@ -261,6 +261,20 @@ STATE_MACHINE_VECTORS_ADDED_AFTER_SPLIT = (
     "101_split_axis_on_table_set_rejected.json",
     "102_split_axis_unknown_value_rejected.json",
     "103_split_axis_wrong_enum_rejected.json",
+    # PX-094-G01: per-column units and sensitivity of a Table or Tree (§4 inv. 13, §8, §12.1).
+    "104_column_metadata_table_and_tree_success.json",
+    "105_column_metadata_separate_operations_success.json",
+    "106_column_metadata_on_list_rejected.json",
+    "107_column_units_unknown_token_rejected.json",
+    "108_column_sensitivities_wrong_enum_rejected.json",
+    "109_column_metadata_length_mismatch_on_create_rejected.json",
+    "110_columns_change_alone_rejected.json",
+    "111_column_metadata_cleared_then_columns_change_success.json",
+    "112_column_metadata_batch_length_mismatch_rejected.json",
+    # PX-094-G01 verification F1: a columns change must restate every list the node keeps.
+    "113_columns_reorder_not_restated_rejected.json",
+    "114_columns_reorder_restating_lists_success.json",
+    "115_columns_clear_restating_one_list_rejected.json",
 )
 
 # Suite 3 vectors added after the split; the original suite 3 vector is one of the 49.

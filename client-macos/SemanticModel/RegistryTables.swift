@@ -96,6 +96,8 @@ public let standardPropertiesTable: [(id: UInt32, name: String)] = [
     (33, "descendant_count"),
     (34, "keep_visible"),
     (35, "split_axis"),
+    (36, "column_units"),
+    (37, "column_sensitivities"),
 ]
 
 /// Runtime value kinds declared by the standard property registry.
@@ -150,6 +152,8 @@ public func standardPropertyValueType(_ property: PropertyRef) -> StandardProper
     case 33: return .unsignedInt
     case 34: return .any
     case 35: return .enumToken
+    case 36: return .list
+    case 37: return .list
     default: return nil
     }
 }
@@ -198,6 +202,7 @@ public let standardEnumsTable: [(id: UInt32, name: String)] = [
     (11, "SelectionMode"),
     (12, "ValidationState"),
     (13, "SplitAxis"),
+    (14, "ColumnSensitivity"),
 ]
 
 // MARK: - Lookup Functions
@@ -309,6 +314,8 @@ public func lookupStandardProperty(_ name: String) -> UInt32? {
     case "descendant_count": return 33
     case "keep_visible": return 34
     case "split_axis": return 35
+    case "column_units": return 36
+    case "column_sensitivities": return 37
     default: return nil
     }
 }
@@ -350,6 +357,8 @@ public func lookupStandardPropertyName(_ id: UInt32) -> String? {
     case 33: return "descendant_count"
     case 34: return "keep_visible"
     case 35: return "split_axis"
+    case 36: return "column_units"
+    case 37: return "column_sensitivities"
     default: return nil
     }
 }
@@ -453,6 +462,7 @@ public func lookupStandardEnum(_ name: String) -> UInt32? {
     case "SelectionMode": return 11
     case "ValidationState": return 12
     case "SplitAxis": return 13
+    case "ColumnSensitivity": return 14
     default: return nil
     }
 }
@@ -472,6 +482,7 @@ public func lookupStandardEnumName(_ id: UInt32) -> String? {
     case 11: return "SelectionMode"
     case 12: return "ValidationState"
     case 13: return "SplitAxis"
+    case 14: return "ColumnSensitivity"
     default: return nil
     }
 }
@@ -583,6 +594,12 @@ public func lookupStandardEnumValue(enumID: UInt32, valueName: String) -> UInt32
         case "stacked": return 2
         default: return nil
         }
+    case 14:
+        switch valueName {
+        case "public": return 1
+        case "sensitive": return 2
+        default: return nil
+        }
     default: return nil
     }
 }
@@ -638,6 +655,8 @@ public func lookupStandardEnumValueName(enumID: UInt32, valueID: UInt32) -> Stri
     case (12, 3): return "error"
     case (13, 1): return "side_by_side"
     case (13, 2): return "stacked"
+    case (14, 1): return "public"
+    case (14, 2): return "sensitive"
     default: return nil
     }
 }
@@ -747,6 +766,12 @@ public func resolveStandardEnumValue(enumName: String, valueName: String) -> Enu
         switch valueName {
         case "side_by_side": return EnumToken(enumID: 13, valueID: 1)
         case "stacked": return EnumToken(enumID: 13, valueID: 2)
+        default: return nil
+        }
+    case "ColumnSensitivity", "EnumColumnSensitivity":
+        switch valueName {
+        case "public": return EnumToken(enumID: 14, valueID: 1)
+        case "sensitive": return EnumToken(enumID: 14, valueID: 2)
         default: return nil
         }
     default: return nil
@@ -908,6 +933,10 @@ extension PropertyRef {
     public static let KEEP_VISIBLE = PropertyRef.standard(34)
     public static let splitAxis = PropertyRef.standard(35)
     public static let SPLIT_AXIS = PropertyRef.standard(35)
+    public static let columnUnits = PropertyRef.standard(36)
+    public static let COLUMN_UNITS = PropertyRef.standard(36)
+    public static let columnSensitivities = PropertyRef.standard(37)
+    public static let COLUMN_SENSITIVITIES = PropertyRef.standard(37)
 }
 
 // MARK: - Standard EnumToken Constants
@@ -1011,6 +1040,10 @@ extension EnumToken {
     public static let SPLIT_AXIS_SIDE_BY_SIDE = EnumToken(enumID: 13, valueID: 1)
     public static let splitAxisStacked = EnumToken(enumID: 13, valueID: 2)
     public static let SPLIT_AXIS_STACKED = EnumToken(enumID: 13, valueID: 2)
+    public static let columnSensitivityPublic = EnumToken(enumID: 14, valueID: 1)
+    public static let COLUMN_SENSITIVITY_PUBLIC = EnumToken(enumID: 14, valueID: 1)
+    public static let columnSensitivitySensitive = EnumToken(enumID: 14, valueID: 2)
+    public static let COLUMN_SENSITIVITY_SENSITIVE = EnumToken(enumID: 14, valueID: 2)
 }
 
 // MARK: - Typed Standard Enums
@@ -1242,6 +1275,22 @@ public enum StandardSplitAxis: UInt32, CaseIterable, Sendable {
 
     public init?(enumToken: EnumToken) {
         guard enumToken.enumID == 13 else { return nil }
+        self.init(rawValue: enumToken.valueID)
+    }
+}
+
+public enum StandardColumnSensitivity: UInt32, CaseIterable, Sendable {
+    case `public` = 1
+    case sensitive = 2
+
+    public static let standardEnumID: UInt32 = 14
+
+    public var enumToken: EnumToken {
+        EnumToken(enumID: 14, valueID: self.rawValue)
+    }
+
+    public init?(enumToken: EnumToken) {
+        guard enumToken.enumID == 14 else { return nil }
         self.init(rawValue: enumToken.valueID)
     }
 }

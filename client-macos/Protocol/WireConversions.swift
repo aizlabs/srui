@@ -147,10 +147,22 @@ func validateDecodedSplitAxis(_ property: PropertyRef, _ value: Value) throws {
     }
 }
 
-/// Every decode-time standard-property check: `shortcut` and `split_axis`.
+/// Refuses a malformed standard `column_units` or `column_sensitivities` value on these wire
+/// conversions, as `ProtocolDecoder` and the Rust `validate_decoded_column_metadata` do
+/// (§4 inv. 13, §8).
+func validateDecodedColumnMetadata(_ property: PropertyRef, _ value: Value) throws {
+    guard let reason = columnMetadataRefusal(property, value) else { return }
+    throw property == .columnUnits
+        ? ValueConversionError.invalidColumnUnits(reason)
+        : ValueConversionError.invalidColumnSensitivities(reason)
+}
+
+/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
+/// `column_sensitivities`.
 func validateDecodedStandardProperty(_ property: PropertyRef, _ value: Value) throws {
     try validateDecodedShortcut(property, value)
     try validateDecodedSplitAxis(property, value)
+    try validateDecodedColumnMetadata(property, value)
 }
 
 // MARK: - Property <-> SRUIProperty

@@ -440,6 +440,19 @@ properties:
     enum_types: [SplitAxis]
     description: "Pane axis of a Split (§7.3, §10, §22.4): side_by_side lays its panes out left to right with vertical dividers, stacked lays them out top to bottom with horizontal dividers. Absent means side_by_side. Admitted only on Split and refused on every other node type; a value outside SplitAxis is refused at decode and apply (§4 inv. 13). Changing it rebuilds that Split's panes. Each child of a Split is one pane, in child order, at most 8 panes per Split (§26); pane sizing uses each child's existing layout hints, never pixel geometry. Divider positions are local interaction state: never sent, never set by the server (§7.6, §22.5)."
 
+  # Collection column metadata (§4 inv. 13, §6.3, §8, §26)
+  - id: 36
+    name: column_units
+    category: control_specific
+    value_type: list
+    description: "Optional per-column unit of a Table or Tree (§8): a list parallel to columns, one unit token per column, from the closed set none (text and identifiers), count, bytes, bytes_per_second, percent, seconds, milliseconds, hertz, watts, degrees_celsius (the metrics profile's spellings; no free-text unit). A unit describes a cell's typed numeric value; a non-numeric cell in a unit column (an unavailable, denied or stale marker) stays display text and is never read as zero. Admitted only on Table and Tree. A non-list value, a non-string entry or an unknown token is refused at decode and apply; while both are present at the end of a commit its length equals that of columns, so a commit that changes columns alone to another length is refused (§4 inv. 13, §12.1, §26). Metadata only: the renderer draws nothing from it. Fallback: a client without support ignores it; a supporting client reports every column of a collection without it as unit undeclared."
+
+  - id: 37
+    name: column_sensitivities
+    category: control_specific
+    value_type: list
+    description: "Optional per-column sensitivity of a Table or Tree (§8): a list parallel to columns, one ColumnSensitivity value (public or sensitive) per column, telling a local client command such as export which columns hold sensitive content. Admitted only on Table and Tree. A non-list value, a non-enum entry or a value outside ColumnSensitivity is refused at decode and apply; while both are present at the end of a commit its length equals that of columns, so a commit that changes columns alone to another length is refused (§4 inv. 13, §12.1, §26). Metadata only: the renderer draws nothing from it. Fallback: a client without support ignores it; a supporting client reports every column of a collection without it as sensitivity undeclared, never as public."
+
 enums:
   - id: 1
     name: TextRole
@@ -652,6 +665,17 @@ enums:
       - id: 2
         name: stacked
         description: "Panes top to bottom, separated by horizontal dividers"
+
+  - id: 14
+    name: ColumnSensitivity
+    description: "Sensitivity of one Table or Tree column, the entries of column_sensitivities (§8)"
+    values:
+      - id: 1
+        name: public
+        description: "The column holds no sensitive content"
+      - id: 2
+        name: sensitive
+        description: "The column may hold sensitive content (arguments, environment, paths)"
 
 events:
   # Semantic Events (§7.6)

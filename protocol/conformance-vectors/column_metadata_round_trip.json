@@ -1,0 +1,27 @@
+{
+  "description": "SDK -> wire -> Swift replica round trip of per-column units and sensitivity (PX-094-G01; §8). transaction_hex is the framed SruiMessage{Transaction 0->1} the Rust SDK builds (server-rust/sdk/tests/column_metadata_test.rs asserts it byte for byte); the Swift ColumnMetadataStoreTests decode it, apply it to a replica and compare columnMetadata(of:) with column_metadata. null means undeclared, never public.",
+  "transaction_hex": "b50232b20210011a230a210a1f08011202100120ffffffff0f2a110a021001120b320950726f6365737365731ab9010ab6010ab301080212021012180120ffffffff0f2a390a02101d12338201300a093207436f6d6d616e640a0532035049440a0532034350550a0832064d656d6f72790a0b3209417267756d656e74732a350a021024122f82012c0a0632046e6f6e650a0632046e6f6e650a09320770657263656e740a07320562797465730a0632046e6f6e652a310a021025122b8201280a065204080e10010a065204080e10010a065204080e10010a065204080e10010a065204080e10021a4d0a4b0a49080312021013180120ffffffff0f2a1b0a02101d12158201120a0632044e616d650a083206557074696d652a1c0a02102412168201130a0632046e6f6e650a0932077365636f6e6473",
+  "collections": [
+    {
+      "node_id": 2,
+      "node_type": "Table",
+      "columns": ["Command", "PID", "CPU", "Memory", "Arguments"],
+      "column_metadata": [
+        {"unit": "none", "sensitivity": "public"},
+        {"unit": "none", "sensitivity": "public"},
+        {"unit": "percent", "sensitivity": "public"},
+        {"unit": "bytes", "sensitivity": "public"},
+        {"unit": "none", "sensitivity": "sensitive"}
+      ]
+    },
+    {
+      "node_id": 3,
+      "node_type": "Tree",
+      "columns": ["Name", "Uptime"],
+      "column_metadata": [
+        {"unit": "none", "sensitivity": null},
+        {"unit": "seconds", "sensitivity": null}
+      ]
+    }
+  ]
+}

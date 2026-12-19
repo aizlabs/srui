@@ -8,7 +8,9 @@
 //! - **§8 Hierarchical models**: the same settlement first checks the `tree_depth` /
 //!   `descendant_count` shape of every model the transaction touched
 //!   ([`UiTransaction::check_model_trees`]), so a subtree edit is judged as a whole, exactly as a
-//!   wire commit is.
+//!   wire commit is. It then compares the `column_units` and `column_sensitivities` of every
+//!   node whose column lists the transaction touched with its `columns`
+//!   ([`UiTransaction::check_column_metadata`], PX-094-G01).
 //! - **§12.1 Commit validators** (PX-072-G01): after that settlement, every commit runs the
 //!   session's registered [`crate::commit::CommitValidator`]s on the staged commit; a refusal
 //!   discards it. A recorded operation that failed to apply fails the transaction closed even when
@@ -29,7 +31,7 @@
 //! - **Lock-Safety & Reentrancy**: Handler invocations are executed outside internal mutex locks so handlers can freely
 //!   execute nested transactions (`session.transaction(...)`) or dispatch further events without risk of deadlock.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,8 +40,8 @@ use crate::metrics::SessionLedger;
 use crate::selection::PromotionTracker;
 use srui_resources::{PublishOutcome, ResourceEntry, ResourceError, ResourceStore};
 use srui_semantic_tree::{
-    Event, EventValidationError, ModelId, Node, NodeId, Operation, PropertyRef, ResourceHash,
-    Revision, SemanticStore, StoreError, TxnError, TypeRef, Value,
+    ColumnTouch, Event, EventValidationError, ModelId, Node, NodeId, Operation, PropertyRef,
+    ResourceHash, Revision, SemanticStore, StoreError, TxnError, TypeRef, Value,
 };
 use thiserror::Error;
 
@@ -167,6 +169,9 @@ pub struct UiTransaction {
     pub(crate) promotions: PromotionTracker,
     /// Collection models this transaction edited, whose hierarchical shape is checked at commit.
     touched_models: BTreeSet<ModelId>,
+    /// Nodes whose `columns`, `column_units` or `column_sensitivities` this transaction set or
+    /// cleared, and which, checked at commit (§8, PX-094-G01).
+    touched_column_nodes: BTreeMap<NodeId, ColumnTouch>,
     /// A refusal that must fail the whole transaction even if the closure swallows it: an
     /// extension check such as [`crate::metrics::MetricsProfile::transaction`] sets it, and the
     /// commit path's settlement returns it ([`UiTransaction::settle_promoted_selections`]).
@@ -198,6 +203,7 @@ impl UiTransaction {
             max_ops,
             promotions: PromotionTracker::default(),
             touched_models: BTreeSet::new(),
+            touched_column_nodes: BTreeMap::new(),
             failed: None,
             metrics_checked_ops: 0,
             unapplied_ops: Vec::new(),
@@ -254,6 +260,32 @@ impl UiTransaction {
             self.staged.validate_model_tree(model)?;
         }
         Ok(())
+    }
+
+    /// Checks that every node whose column lists this transaction touched holds `column_units`
+    /// and `column_sensitivities` as long as its `columns` (§4 inv. 13, §8, PX-094-G01).
+    ///
+    /// Runs at commit from [`Self::settle_promoted_selections`], as a wire commit checks after the
+    /// last operation touching the node, so the lists and `columns` may change in separate calls
+    /// and a transaction that changes `columns` alone to another length is refused. A transaction
+    /// that sets or clears `columns` must also set or clear each list the node keeps
+    /// (`column_metadata_not_restated`), so a reorder restates both lists. Nodes are checked in
+    /// `NodeId` order, so the reported error is deterministic.
+    pub fn check_column_metadata(&self) -> Result<(), StoreError> {
+        for (&node, &touch) in &self.touched_column_nodes {
+            self.staged.validate_column_metadata_commit(node, touch)?;
+        }
+        Ok(())
+    }
+
+    /// Remembers the node whose column properties `op` touches, and which, if any.
+    fn observe_columns(&mut self, op: &Operation) {
+        if let Some((node, touch)) = op.column_metadata_touch() {
+            self.touched_column_nodes
+                .entry(node)
+                .or_default()
+                .merge(touch);
+        }
     }
 
     /// Records an operation, enforcing the `max_transaction_operations` limit (§26).
@@ -390,6 +422,7 @@ impl UiTransaction {
         if let Some(model) = op.model_id() {
             self.touched_models.insert(model);
         }
+        self.observe_columns(op);
         let result = op.apply(&mut self.staged);
         self.note_applied(result)
     }
@@ -417,6 +450,7 @@ impl StoreMut for UiTransaction {
         self.record_op()?;
         let op = Operation::create_node(id, node_type, parent_id, child_index, props.clone());
         self.promotions.observe(&op);
+        self.observe_columns(&op);
         self.operations.push(op);
         let result = self
             .staged
@@ -433,6 +467,7 @@ impl StoreMut for UiTransaction {
         self.record_op()?;
         let op = Operation::set_property(node, prop, val.clone());
         self.promotions.observe(&op);
+        self.observe_columns(&op);
         self.operations.push(op);
         let result = self.staged.set_property(node, prop, val);
         self.note_applied(result)
@@ -446,6 +481,7 @@ impl StoreMut for UiTransaction {
         self.record_op()?;
         let op = Operation::clear_property(node, prop);
         self.promotions.observe(&op);
+        self.observe_columns(&op);
         self.operations.push(op);
         let result = self.staged.clear_property(node, prop);
         self.note_applied(result)

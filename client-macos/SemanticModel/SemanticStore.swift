@@ -30,6 +30,12 @@
 // SET_PROPERTY, BATCH_PROPERTY_SET), and a CREATE_NODE or MOVE_NODE that would give a Split more
 // than `maxSplitPanes` children is refused. Same rules, order and codes as the Rust store.
 //
+// Per-column metadata of a Table or Tree (§4 inv. 13, §8, §26; `ColumnMetadata.swift`):
+// `column_units` and `column_sensitivities` must parse and are admitted on no other node type
+// (CREATE_NODE, SET_PROPERTY, BATCH_PROPERTY_SET; value first, then type), and
+// `validateColumnMetadataLengths(_:)` compares them with `columns` after the last operation of a
+// transaction that touches any of the three. Same rules, order and codes as the Rust store.
+//
 // Architectural Invariants (§4):
 // - Invariant 2: The client retains a non-authoritative replica of committed semantic UI state
 //   plus local presentation state. The replica exists only to render, interact, inspect, cache,
@@ -460,6 +466,18 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
     case splitAxisNotAdmitted(nodeID: NodeId, nodeType: TypeRef)
     /// A Split already holds `maxSplitPanes` panes, so it cannot gain another (§26).
     case maxSplitPanesExceeded(splitID: NodeId, limit: Int)
+    /// A `column_units` value is not a list of unit tokens from the closed set (§4 inv. 13, §8).
+    case invalidColumnUnits(nodeID: NodeId, reason: String)
+    /// A `column_sensitivities` value is not a list of ColumnSensitivity values (§4 inv. 13).
+    case invalidColumnSensitivities(nodeID: NodeId, reason: String)
+    /// `column_units` or `column_sensitivities` was set on a node type other than Table or Tree.
+    case columnMetadataNotAdmitted(nodeID: NodeId, nodeType: TypeRef, property: String)
+    /// At the end of a commit, `column_units` or `column_sensitivities` has a length other than
+    /// that of `columns` (§4 inv. 13, §8, §12.1).
+    case columnMetadataLengthMismatch(nodeID: NodeId, property: String, length: Int, columns: Int)
+    /// A commit set or cleared `columns` but not `column_units` or `column_sensitivities`, which
+    /// the node still holds (§4 inv. 13, §8, §12.1).
+    case columnMetadataNotRestated(nodeID: NodeId, property: String)
     /// A model item's `tree_depth` reaches the configured `maxModelTreeDepth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     case maxModelTreeDepthExceeded(modelID: ModelId, index: UInt64, limit: Int, treeDepth: UInt64)
@@ -533,6 +551,16 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
             return "node \(nodeID) of type \(nodeType) does not admit split_axis; only a Split does"
         case .maxSplitPanesExceeded(let splitID, let limit):
             return "split \(splitID) already holds \(limit) panes, the most a Split admits (§26)"
+        case .invalidColumnUnits(let nodeID, let reason):
+            return "invalid column_units on node \(nodeID): \(reason)"
+        case .invalidColumnSensitivities(let nodeID, let reason):
+            return "invalid column_sensitivities on node \(nodeID): \(reason)"
+        case .columnMetadataNotAdmitted(let nodeID, let nodeType, let property):
+            return "node \(nodeID) of type \(nodeType) does not admit \(property); only a Table or Tree does"
+        case .columnMetadataLengthMismatch(let nodeID, let property, let length, let columns):
+            return "\(property) on node \(nodeID) has \(length) entries but columns has \(columns)"
+        case .columnMetadataNotRestated(let nodeID, let property):
+            return "columns on node \(nodeID) changed but \(property) was not set or cleared in the same commit"
         case .maxModelTreeDepthExceeded(let modelID, let index, let limit, let treeDepth):
             return "model tree depth limit exceeded: item at index \(index) of model \(modelID) has tree_depth \(treeDepth), but max_model_tree_depth is \(limit) levels"
         case .invalidModelTree(let modelID, let index, let violation):
@@ -576,6 +604,11 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
         case .invalidSplitAxis: return "invalid_split_axis"
         case .splitAxisNotAdmitted: return "split_axis_not_admitted"
         case .maxSplitPanesExceeded: return "max_split_panes_exceeded"
+        case .invalidColumnUnits: return "invalid_column_units"
+        case .invalidColumnSensitivities: return "invalid_column_sensitivities"
+        case .columnMetadataNotAdmitted: return "column_metadata_not_admitted"
+        case .columnMetadataLengthMismatch: return "column_metadata_length_mismatch"
+        case .columnMetadataNotRestated: return "column_metadata_not_restated"
         case .maxModelTreeDepthExceeded: return "max_model_tree_depth_exceeded"
         case .invalidModelTree(_, _, let violation): return violation.conformanceCode
         case .operationError: return "operation_error"
@@ -725,6 +758,36 @@ public enum StoreOperation: Equatable, Sendable {
         }
     }
 
+    /// The node whose `columns`, `column_units` or `column_sensitivities` this operation sets or
+    /// clears, if any (§8): the lengths are compared after its last such operation.
+    public var columnMetadataNodeID: NodeId? {
+        columnMetadataTouch?.node
+    }
+
+    /// The node whose column properties this operation sets or clears, and which (§8). A
+    /// CREATE_NODE that sets any of them counts as setting all three, as in the Rust store.
+    public var columnMetadataTouch: (node: NodeId, touch: ColumnTouch)? {
+        var touch = ColumnTouch()
+        let node: NodeId
+        switch self {
+        case .createNode(let id, _, _, _, let properties):
+            guard properties.contains(where: { affectsColumnMetadataLength($0.property) }) else {
+                return nil
+            }
+            touch.created = true
+            node = id
+        case .batchPropertySet(let id, let properties):
+            for property in properties { touch.note(property.property) }
+            node = id
+        case .setProperty(let id, let property, _), .clearProperty(let id, let property):
+            touch.note(property)
+            node = id
+        default:
+            return nil
+        }
+        return touch == ColumnTouch() ? nil : (node, touch)
+    }
+
     /// The collection model this operation edits, if it is a model operation (§8, §13).
     public var modelID: ModelId? {
         switch self {
@@ -751,23 +814,40 @@ public enum StoreOperation: Equatable, Sendable {
 /// Convenience alias matching protocol terminology (§13).
 public typealias Operation = StoreOperation
 
-/// Maps the index of the last operation touching each collection model to that model (§8, §12.1).
+/// Maps the index of the last operation touching each collection model to that model, and lists
+/// the nodes whose column lists the transaction touched by their last touching index (§8, §12.1).
 ///
 /// A model's `tree_depth`/`descendant_count` shape can only be judged once the transaction has
 /// finished editing it: inserting a child needs the `MODEL_INSERT` and the ancestors'
 /// `MODEL_UPDATE` together. Checking after that model's last operation keeps a deterministic
 /// operation index, identical to the Rust store's.
+///
+/// `columns`, `column_units` and `column_sensitivities` may be changed by separate operations of
+/// one commit and the rule holds at the end of the commit (PX-094-G01), so they are compared once
+/// after the last operation (`finish(_:)`), node by node in last-touch order; a refusal names the
+/// last operation that touched the node's column lists, as the Rust store does.
 public struct ModelTreeCheckpoints: Sendable {
     private let lastTouch: [Int: ModelId]
+    private let columnTouches: [(index: Int, node: NodeId, touch: ColumnTouch)]
 
     public init(_ operations: [StoreOperation]) {
         var last: [ModelId: Int] = [:]
+        var lastColumns: [NodeId: (index: Int, touch: ColumnTouch)] = [:]
         for (idx, op) in operations.enumerated() {
             if let id = op.modelID { last[id] = idx }
+            if let (node, touch) = op.columnMetadataTouch {
+                var entry = lastColumns[node] ?? (idx, ColumnTouch())
+                entry.index = idx
+                entry.touch.merge(touch)
+                lastColumns[node] = entry
+            }
         }
         var byIndex: [Int: ModelId] = [:]
         for (id, idx) in last { byIndex[idx] = id }
         lastTouch = byIndex
+        columnTouches = lastColumns
+            .map { (index: $0.value.index, node: $0.key, touch: $0.value.touch) }
+            .sorted { $0.index < $1.index }
     }
 
     /// Validates the model whose last touch is operation `idx`, if any.
@@ -775,6 +855,22 @@ public struct ModelTreeCheckpoints: Sendable {
         if let id = lastTouch[idx] {
             try staged.validateModelTree(id)
         }
+    }
+
+    /// After the last operation: validates each touched node's column lists against its
+    /// `columns`, in last-touch order (§8). Returns the first refusal with the index of the last
+    /// operation that touched that node's column lists, or `nil`.
+    public func finish(_ staged: SemanticStore) -> (opIndex: Int, error: StoreError)? {
+        for touch in columnTouches {
+            do {
+                try staged.validateColumnMetadataCommit(touch.node, touch: touch.touch)
+            } catch let error as StoreError {
+                return (touch.index, error)
+            } catch {
+                return (touch.index, .operationError(error.localizedDescription))
+            }
+        }
+        return nil
     }
 }
 
@@ -1014,9 +1110,12 @@ public struct SemanticStore: Equatable, Sendable {
     /// Applies a single mutation operation directly to this store (§13).
     public mutating func apply(_ operation: StoreOperation) throws {
         try operation.apply(to: &self)
-        // A lone operation is its own last touch of the model it edits (§8).
+        // A lone operation is its own last touch of the model or columns it edits (§8).
         if let model = operation.modelID {
             try validateModelTree(model)
+        }
+        if let (node, touch) = operation.columnMetadataTouch {
+            try validateColumnMetadataCommit(node, touch: touch)
         }
     }
 
@@ -1034,6 +1133,9 @@ public struct SemanticStore: Equatable, Sendable {
         for (idx, op) in operations.enumerated() {
             try op.apply(to: &staged)
             try checkpoints.check(staged, afterOperation: idx)
+        }
+        if let refusal = checkpoints.finish(staged) {
+            throw refusal.error
         }
         self.commitStaging(staged)
     }
@@ -1070,7 +1172,7 @@ public struct SemanticStore: Equatable, Sendable {
         // `shortcut` and `split_axis` have their own validators, which also check the value
         // kind, so they report `invalid_shortcut` / `invalid_split_axis` exactly as the Rust store
         // does (§4 inv. 13).
-        guard property != .shortcut, property != .splitAxis,
+        guard property != .shortcut, property != .splitAxis, !isColumnMetadataProperty(property),
               let expected = standardPropertyValueType(property), expected != .any else {
             return
         }
@@ -1156,6 +1258,68 @@ public struct SemanticStore: Equatable, Sendable {
         }
         guard isSplit(nodeType) else {
             throw StoreError.splitAxisNotAdmitted(nodeID: nodeID, nodeType: nodeType)
+        }
+    }
+
+    /// Validates one `column_units` or `column_sensitivities` value, then the node type's
+    /// admission (§4 inv. 13, §8). Same order as `split_axis` and as the Rust store. Any other
+    /// property is accepted.
+    private func validateColumnMetadataValue(
+        nodeID: NodeId,
+        nodeType: TypeRef,
+        property: PropertyRef,
+        value: Value
+    ) throws {
+        guard isColumnMetadataProperty(property) else { return }
+        if let reason = columnMetadataRefusal(property, value) {
+            throw property == .columnUnits
+                ? StoreError.invalidColumnUnits(nodeID: nodeID, reason: reason)
+                : StoreError.invalidColumnSensitivities(nodeID: nodeID, reason: reason)
+        }
+        guard admitsColumnMetadata(nodeType) else {
+            throw StoreError.columnMetadataNotAdmitted(
+                nodeID: nodeID,
+                nodeType: nodeType,
+                property: columnMetadataPropertyName(property)
+            )
+        }
+    }
+
+    /// Checks that a Table or Tree whose `columns` is present holds `column_units` and
+    /// `column_sensitivities` of the same length, when present (§4 inv. 13, §8, §12.1).
+    ///
+    /// Transaction appliers call this after the last operation of a transaction that touches the
+    /// node's `columns`, `column_units` or `column_sensitivities`, exactly as the Rust store does.
+    /// A node that no longer exists, or holds no `columns` list, has nothing to compare.
+    public func validateColumnMetadataLengths(_ id: NodeId) throws {
+        guard let node = nodes[id], case .list(let columns)? = node.properties[.columns] else {
+            return
+        }
+        for property in [PropertyRef.columnUnits, .columnSensitivities] {
+            if case .list(let list)? = node.properties[property], list.count != columns.count {
+                throw StoreError.columnMetadataLengthMismatch(
+                    nodeID: id,
+                    property: columnMetadataPropertyName(property),
+                    length: list.count,
+                    columns: columns.count
+                )
+            }
+        }
+    }
+
+    /// The end-of-commit column rules for one node the commit touched (§4 inv. 13, §8, §12.1),
+    /// as the Rust store: first the lengths, then, when the commit set or cleared `columns` without
+    /// creating the node, that it also set or cleared each of `column_units` and
+    /// `column_sensitivities` the node still holds (`column_metadata_not_restated`,
+    /// `column_units` first; verification finding F1).
+    public func validateColumnMetadataCommit(_ id: NodeId, touch: ColumnTouch) throws {
+        try validateColumnMetadataLengths(id)
+        guard let node = nodes[id], touch.columns, !touch.created else { return }
+        for property in [PropertyRef.columnUnits, .columnSensitivities]
+        where node.properties[property] != nil && !touch.restates(property) {
+            throw StoreError.columnMetadataNotRestated(
+                nodeID: id, property: columnMetadataPropertyName(property)
+            )
         }
     }
 
@@ -1305,8 +1469,13 @@ public struct SemanticStore: Equatable, Sendable {
             keepVisible: properties.last(where: { $0.0 == .keepVisible })?.1,
             modelRef: properties.last(where: { $0.0 == .modelRef })?.1
         )
-        for (prop, val) in properties where prop == .splitAxis {
-            try validateSplitAxisValue(nodeID: id, nodeType: nodeType, value: val)
+        for (prop, val) in properties {
+            if prop == .splitAxis {
+                try validateSplitAxisValue(nodeID: id, nodeType: nodeType, value: val)
+            }
+            try validateColumnMetadataValue(
+                nodeID: id, nodeType: nodeType, property: prop, value: val
+            )
         }
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: id, nodeType: nodeType, value: val)
@@ -1445,6 +1614,9 @@ public struct SemanticStore: Equatable, Sendable {
         if property == .splitAxis {
             try validateSplitAxisValue(nodeID: nodeID, nodeType: node.nodeType, value: value)
         }
+        try validateColumnMetadataValue(
+            nodeID: nodeID, nodeType: node.nodeType, property: property, value: value
+        )
         if property == .value {
             try validateCollectionSelection(
                 nodeID: nodeID,
@@ -1526,8 +1698,13 @@ public struct SemanticStore: Equatable, Sendable {
                 ?? node.properties[.keepVisible],
             modelRef: properties.last(where: { $0.0 == .modelRef })?.1 ?? node.properties[.modelRef]
         )
-        for (prop, val) in properties where prop == .splitAxis {
-            try validateSplitAxisValue(nodeID: nodeID, nodeType: node.nodeType, value: val)
+        for (prop, val) in properties {
+            if prop == .splitAxis {
+                try validateSplitAxisValue(nodeID: nodeID, nodeType: node.nodeType, value: val)
+            }
+            try validateColumnMetadataValue(
+                nodeID: nodeID, nodeType: node.nodeType, property: prop, value: val
+            )
         }
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: nodeID, nodeType: node.nodeType, value: val)

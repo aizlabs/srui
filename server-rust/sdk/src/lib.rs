@@ -13,6 +13,9 @@
 //! `columns` and reports local disclosure through [`Tree::on_expansion_changed`] (§7.6, §22.5).
 //! [`Split`] builds the standard user-resizable pane container with its `split_axis`
 //! ([`SplitAxis`]); each child is a pane, at most [`MAX_SPLIT_PANES`] (§7.3, §10, §22.4, §26).
+//! `Table` and `Tree` declare per-column units ([`ColumnUnit`]) and sensitivity
+//! ([`ColumnSensitivity`]) through `column_units`/`column_sensitivities` builders and
+//! `set_`/`clear_` methods, lists parallel to `columns` that the store checks (§4 inv. 13, §8).
 //! [`metrics`] publishes the optional retained metrics profile `io.github.aizlabs.srui.metrics/1`
 //! in a session-assigned namespace: bounded sample series with gaps, exact retention and the
 //! Standard Widget fallback, refused before commit when a profile rule breaks (§6.4, §11.1, §13,
@@ -51,6 +54,9 @@ pub use srui_semantic_tree::{
 
 // The standard Split container (§7.3, §10, §22.4, §26)
 pub use srui_semantic_tree::MAX_SPLIT_PANES;
+
+// Per-column metadata of a Table or Tree (§8)
+pub use srui_semantic_tree::{column_metadata, ColumnMetadata, ColumnUnit};
 
 // Resource CAS API (§14)
 pub use srui_resources::{
@@ -108,6 +114,11 @@ pub const SELECTION_MODE: PropertyRef = PropertyRef::SELECTION_MODE;
 pub const KEEP_VISIBLE: PropertyRef = PropertyRef::KEEP_VISIBLE;
 /// Property reference for `split_axis`, the pane axis of a `Split` (§10, §22.4).
 pub const SPLIT_AXIS: PropertyRef = PropertyRef::SPLIT_AXIS;
+/// Property reference for `column_units`, per-column units of a `Table` or `Tree` (§8).
+pub const COLUMN_UNITS: PropertyRef = PropertyRef::COLUMN_UNITS;
+/// Property reference for `column_sensitivities`, per-column sensitivity of a `Table` or `Tree`
+/// (§8).
+pub const COLUMN_SENSITIVITIES: PropertyRef = PropertyRef::COLUMN_SENSITIVITIES;
 /// Property reference for `horizontal_alignment` (§7.4).
 pub const HORIZONTAL_ALIGNMENT: PropertyRef = PropertyRef::HORIZONTAL_ALIGNMENT;
 /// Property reference for `vertical_alignment` (§7.4).

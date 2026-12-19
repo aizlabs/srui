@@ -146,7 +146,7 @@ Before using an unqualified full-coverage claim, the release report must name th
 
 ### J. Go beyond the baseline
 
-**PX-090–PX-097 plus PX-092-G01 and PX-093-G01 · 10 tickets · expansion.** Sampled history, comparisons, threshold observations, export and isolated multi-host use.
+**PX-090–PX-097 plus PX-092-G01, PX-093-G01 and PX-094-G01 · 11 tickets · expansion.** Sampled history, comparisons, threshold observations, export and isolated multi-host use.
 
 ### K. Administrative parity without a root daemon
 
@@ -3218,16 +3218,41 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
-#### PX-094 — Export an explicitly selected diagnostic snapshot
+#### PX-094-G01 — Declare collection column units and sensitivity for local export
 
 **Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** none
 **Dependencies:** PX-093
+**Read:** D1 §§4 inv. 13, 6.3, 8, 26, 32; registry Table (18), Tree (19), columns (29)
+
+##### Build
+
+Generic prerequisite of PX-094, found missing by PX-094 on 2026-12-18. A `Table` or `Tree` publishes `columns` (property 29) as heading strings only, and model item cells are untyped display values (`CollectionCells.cellString`), so the generic client cannot know which column holds sensitive content (process arguments, environment, paths) or what unit a numeric cell is in; PX-094 must not guess either from a heading or from cell text. User decision 2026-12-18: the user approved this standard registry addition and chose option C, two plain lists, over the record encodings A and B, because it is lighter and matches `columns`; it amends the earlier one-record-per-column wording. Add two optional standard properties, admitted on `Table` and `Tree` only, each a list parallel to `columns` and independently optional: `column_units` (property 36), one token per column from a closed set (`none` for text and identifiers, `count`, `bytes`, `bytes_per_second`, `percent`, `seconds`, `milliseconds`, `hertz`, `watts`, `degrees_celsius`; the metrics profile's spellings where they overlap, no free-text unit), and `column_sensitivities` (property 37), one value per column of a new enum `ColumnSensitivity` (enum 14: `public`, `sensitive`). A declared unit describes a cell's typed numeric value; a non-numeric cell in a unit column (an unavailable, denied or stale marker) stays display text with no numeric value and is never read as zero. While `columns` and a list are both present at the end of a commit their lengths are equal; a mismatch, including a commit that changes `columns` alone, is refused at apply and never silently invalidated, following the store-validation precedent (checked once after the commit's last operation, reported at the last operation that touched the node's column lists). A non-list value, a wrong entry type, an unknown unit token, a value outside `ColumnSensitivity`, a length mismatch with `columns`, and either property on any other node type fail explicitly at decode and at apply on every path (node records, `SET_PROPERTY`, `BATCH_PROPERTY_SET`) with named errors (§4 inv. 13), within the §26 bounds `columns` already has. The renderer draws nothing from them (DirtyClassifier treats setting, changing or clearing them as metadata that rebuilds no view and changes no cell, column, selection or scroll position); the Swift replica keeps them so a local client command can read them, and the T35 inspection snapshot shows them. SDK builders, set and clear on `Table` and `Tree`. Registry (properties 35 to 37, enums 13 to 14), `spec/registries.md`, the `build.rs` count asserts and the generated Swift tables are updated through codegen. Fallback: a client without support ignores both and renders unchanged; a client with support reports every column of a collection without `column_units` as unit undeclared and without `column_sensitivities` as sensitivity undeclared, never as public. No application-specific client path; srtop adopts them in PX-094.
+
+##### Out of scope
+
+No export command, Save panel, file format or redaction UI (PX-094). No per-row or per-cell sensitivity, no sensitivity for `Text`, `RichText` or other non-collection nodes, no free-text or locale-formatted units, no change to the metrics profile, no srtop change, and no local file, clipboard or remote-file capability.
+
+##### Verification / acceptance criteria
+
+Rust and Swift tests plus conformance vectors: suite 2 (accepted on `Table` and `Tree`, refused on every other node type; a length different from `columns` is refused at apply, including a commit that changes `columns` alone), suite 9 (negative malformed vectors for a wrong entry type, a non-list value, an unknown unit token and a value outside `ColumnSensitivity`, refused on both the Rust and the Swift decode paths, and a `columns` change alone refused at apply), suites 10 and 12 (setting, changing and clearing them in a live table rebuilds no view and changes no cell, heading, selection or scroll position), suite 11 (each column's unit and sensitivity appear in the inspection snapshot) and suite 8 (they survive a snapshot rebuild and a journal resume). A round trip SDK to wire to Swift replica preserves every unit and sensitivity exactly. A collection without them reads as undeclared for every column through the client API, never as public; a client without the capability renders the table unchanged.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-094-G01.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-094 — Export an explicitly selected diagnostic snapshot
+
+**Phase:** J · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-093, PX-094-G01
 **Read:** D1 §§6.3, 8, 26–27; D2 T32, T35
 
 ##### Build
 
 Add a trusted local client command that saves explicitly selected, already materialized semantic data through a user-chosen Save destination. Label export scope, source, capture time, missing ranges, schema version, and units; offer CSV and structured JSON. Requesting full data must use bounded normal range retrieval and explicit scope, not pretend the cache is complete.
 Redact sensitive fields by default and neutralize spreadsheet-formula prefixes in CSV. This is a local user-initiated operation; the server cannot choose a local path or trigger writes. No generic remote-file capability is implied.
+User decisions 2026-12-18 (recorded with PX-094-G01): units and sensitivity come only from the PX-094-G01 properties `column_units` and `column_sensitivities`, never from a heading or cell text. Undeclared columns (no `column_sensitivities` entry) are excluded from export unless the user ticks each one explicitly, and the file records that it was included undeclared. Sensitive columns are redacted unless the user ticks them for that export only, and the file header lists them. Export covers collections only (`Table`, `Tree`, `List`); `Text` nodes are never exported. When srtop declares the lists, its column reorder (refresh.rs `Effect::Columns`, PX-068) must restate both `column_units` and `column_sensitivities` in the same commit as `columns`; every replica and the SDK refuse a commit that sets or clears `columns` without restating each list the node keeps (`column_metadata_not_restated`, PX-094-G01 verification finding F1), so a sensitive column never reads as public after a reorder. PX-094 adds a test that a reorder with declared lists commits and keeps each column's unit and sensitivity with its heading. A column index past a list's end reads as undeclared (F2).
 
 ##### Out of scope
 

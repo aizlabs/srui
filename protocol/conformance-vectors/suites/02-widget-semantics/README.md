@@ -19,6 +19,8 @@ Tree disclosure (PX-018-G01): `Tree` now originates `EXPANSION_CHANGED` (§7.6) 
 
 Split (PX-070-G02): `split_test` and `SplitStoreTests` accept a `Split` with 1 to 8 panes on either axis, refuse a ninth pane with the transaction rolled back, accept `split_axis` on `Split` and refuse it on every other registry node type, and refuse an unknown `SplitAxis` value; `widgets_test` covers the SDK `Split` builder with its axis and panes. §7.6 gives `Split` an optional `VALUE_CHANGED`; it is deliberately not originated, because divider positions are local (§22.5): `WidgetSemanticsConformanceTests.splitDividerMovesOriginateNoInteraction` and `SplitRenderingTests` assert that neither a divider move nor an accessibility adjustment originates any interaction. `Split` is the one SHOULD-tier type the renderer constructs; the others stay refused.
 
+Column units and sensitivity (PX-094-G01): `column_metadata_test` (Rust) and `ColumnMetadataStoreTests` (Swift) accept `column_units` and `column_sensitivities` on `Table` and `Tree` and refuse them on every other registry node type (`column_metadata_not_admitted`) on `CREATE_NODE`, `SET_PROPERTY` and `BATCH_PROPERTY_SET`; refuse a list of another length than `columns` at the end of the commit, including a commit that changes `columns` alone, on every apply entry point; refuse a commit that sets or clears `columns` without restating every list the node keeps (`column_metadata_not_restated`, verification finding F1), also through the SDK and sessiond; and report a collection without them as undeclared for every column, never public. The SDK `column_metadata_test` covers the `Table`/`Tree` builders, set and clear, and refuses an SDK transaction that changes `columns` alone. `ColumnMetadataRenderingTests` asserts the renderer draws nothing from them.
+
 ## Runners
 
 **Rust**
@@ -28,6 +30,8 @@ cargo test --manifest-path server-rust/Cargo.toml -p srui-sdk --test widgets_tes
 cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test shortcut_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-sdk --test tree_model_test
 cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test split_test
+cargo test --manifest-path server-rust/Cargo.toml -p srui-semantic-tree --test column_metadata_test
+cargo test --manifest-path server-rust/Cargo.toml -p srui-sdk --test column_metadata_test
 ```
 
 **Swift**
@@ -41,6 +45,8 @@ swift test --package-path client-macos --filter ShortcutRoutingTests
 swift test --package-path client-macos --filter HierarchicalTreeTests
 swift test --package-path client-macos --filter SplitStoreTests
 swift test --package-path client-macos --filter SplitRenderingTests
+swift test --package-path client-macos --filter ColumnMetadataStoreTests
+swift test --package-path client-macos --filter ColumnMetadataRenderingTests
 ```
 
 ## Open gaps

@@ -399,8 +399,18 @@ fn test_standard_registry_lookups() {
         PropertyRef::SPLIT_AXIS
     );
     assert_eq!(PropertyRef::SPLIT_AXIS, PropertyRef::standard(35));
-    assert_eq!(STANDARD_PROPERTIES.len(), 35);
-    assert_eq!(STANDARD_ENUMS.len(), 13);
+    assert_eq!(
+        resolve_standard_property("column_units").unwrap(),
+        PropertyRef::COLUMN_UNITS
+    );
+    assert_eq!(PropertyRef::COLUMN_UNITS, PropertyRef::standard(36));
+    assert_eq!(
+        resolve_standard_property("column_sensitivities").unwrap(),
+        PropertyRef::COLUMN_SENSITIVITIES
+    );
+    assert_eq!(PropertyRef::COLUMN_SENSITIVITIES, PropertyRef::standard(37));
+    assert_eq!(STANDARD_PROPERTIES.len(), 37);
+    assert_eq!(STANDARD_ENUMS.len(), 14);
 
     // Check all 27 standard node types round-trip with their names
     for (id, name) in STANDARD_NODE_TYPES {

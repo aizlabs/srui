@@ -325,6 +325,9 @@ public final class TransactionApplier: @unchecked Sendable {
                 return .failure(.opFailed(opIndex: idx, source: .operationError(error.localizedDescription)))
             }
         }
+        if let refusal = checkpoints.finish(staged) {
+            return .failure(.opFailed(opIndex: refusal.opIndex, source: refusal.error))
+        }
 
         _store.commitStaging(staged, newRevision: newRevision)
         _lastAppliedRevision = newRevision
@@ -530,6 +533,9 @@ public final class TransactionApplier: @unchecked Sendable {
                     .opFailed(opIndex: idx, source: .operationError(error.localizedDescription))
                 )
             }
+        }
+        if let refusal = checkpoints.finish(staged) {
+            return .failure(.opFailed(opIndex: refusal.opIndex, source: refusal.error))
         }
 
         var committed = SemanticStore(limits: limits, revision: .initial)

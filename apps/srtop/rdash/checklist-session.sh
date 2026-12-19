@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # PX-073-G02: sets up, and afterwards takes down, what CHECKLIST.md needs: two cloudboxes running
-# the dashboard srtop (gate.sh up and deploy, unless they are already up), the installed client
-# (apps/srtop/r1/srui-r1-install.sh), the transport relay on this Mac in front of box A's SSH port
+# the dashboard srtop (gate.sh up and deploy, unless they are already up), this checkout's
+# installed client (client-check.sh: asks [y/N] before it installs or updates it with
+# apps/srtop/r1/srui-r1-install.sh, and stops without changing it on no), the transport relay on this Mac in front of box A's SSH port
 # (srtop-demo tcp-relay, $SRTOP_RDASH_SESSION_RTT_MS added, default 0), and a marked
 # `srtop-devbox` ssh_config alias pointing at the relay with box A's own key and known_hosts
 # (apps/srtop/r1/ssh-config-alias.sh, asked first, restored byte for byte at the end). Then it
@@ -65,6 +66,11 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The client first, so declining an install or update costs no box (PX-073-G05). It asks [y/N]
+# before running the installer and never replaces a client without a yes.
+"$RDASH_DIR/client-check.sh" "$PREFIX" "$(git -C "$REPO_ROOT" rev-parse HEAD)" \
+  || die "no client change was approved; nothing was started"
+
 boxes=1
 if [ ! -d "$STATE_ROOT/$A" ] || [ ! -d "$STATE_ROOT/$B" ]; then
   "$GATE" up
@@ -74,14 +80,6 @@ else
   "$GATE" install
 fi
 "$GATE" build >/dev/null
-if [ ! -x "$PREFIX/bin/srui-client" ]; then
-  "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" install
-elif [ "$(sed -n 's/^revision=//p' "$PREFIX/current/MANIFEST" 2>/dev/null)" != "$(git -C "$REPO_ROOT" rev-parse HEAD)" ]; then
-  # An older client may lack --decline-profile (PX-073-G05) and would ignore it: the checklist
-  # runs the client of this checkout. The release it replaces stays as `previous` (rollback).
-  echo "checklist-session: the installed client is not this checkout's; updating it"
-  "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" update
-fi
 
 host=$("$CLOUDBOX" get host --name "$A")
 mkfifo "$WORK/relay.in"

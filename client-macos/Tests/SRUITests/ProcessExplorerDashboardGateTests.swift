@@ -860,12 +860,18 @@ struct ProcessExplorerDashboardGateTests {
         let relay = try await GateRelay.start(config)
         let session = try GateSession(config: config, relay: relay)
         var failure: (any Error)?
-        do {
-            try await session.connect()
+        // PX-073-G05: every CLIENT_HELLO and CLIENT_RESUME of every attempt matches the
+        // configuration (fallback: none offers the metrics profile; metrics: every one does).
+        func offerMatches() -> (pass: Bool, detail: String) {
             let offered = session.taps.reduce(0) { $0 + $1.offeredHandshakes }
             let declined = session.taps.reduce(0) { $0 + $1.declinedHandshakes }
-            try #require(config.profile == .metrics ? offered > 0 && declined == 0 : declined > 0 && offered == 0,
-                         "\(config.profile) client: \(offered) handshake(s) offered the metrics profile, \(declined) did not")
+            return (config.profile == .metrics ? offered > 0 && declined == 0 : declined > 0 && offered == 0,
+                    "\(config.profile) client, \(session.taps.count) attempt(s): \(offered) handshake(s) offered the metrics profile, \(declined) did not")
+        }
+        do {
+            try await session.connect()
+            let first = offerMatches()
+            try #require(first.pass, "\(first.detail)")
             try await Self.waitForDashboard(session)
             let background = "background"
             _ = try await box.helper(["background", "1500"], detached: true)
@@ -894,6 +900,9 @@ struct ProcessExplorerDashboardGateTests {
         _ = try? await box.helper(["stop"])
         await session.shutdown()
         await relay.stop()
+        // Including every resume after E4's cuts and the replacement's reattach.
+        let offer = offerMatches()
+        ledger.check("profile_offer", offer.pass, offer.detail)
         let json = ledger.json(config: config)
         try json.write(to: config.evidence.appendingPathComponent("\(config.label).json"), atomically: true, encoding: .utf8)
         let failed = ledger.checks.filter { !$0.pass }

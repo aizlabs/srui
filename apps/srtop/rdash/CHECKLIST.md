@@ -20,8 +20,12 @@ saw or heard it yourself.
    apps/srtop/rdash/checklist-session.sh
    ```
 
-   It starts two cloudboxes (or uses running ones), deploys the dashboard srtop, installs the
-   client if it is not installed, starts the transport relay, asks before it adds a marked
+   It first checks that the installed client is this checkout's (one built from `HEAD`, with or
+   without local client edits): if none is installed, or it is another revision, it asks
+   `[y/N]` before it installs or updates it (a release build of a few minutes; on update the old
+   client becomes `previous`), and on no it stops without changing anything and prints the
+   command to run. Item 17 needs this checkout's client. Then it starts two cloudboxes (or uses
+   running ones), deploys the dashboard srtop, starts the transport relay, asks before it adds a marked
    `srtop-devbox` block to `~/.ssh/config` (pointing at the relay, with the box's own key and
    known_hosts), and opens the Connections window. When you press Enter at its prompt, or on any
    error or ^C, it quits the client, removes exactly that block, and takes both boxes down.

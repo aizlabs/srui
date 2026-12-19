@@ -33,7 +33,7 @@
     {
       "feature_id": "SRUI-PX073G05-003",
       "feature": "Against the real srtop --dashboard over the real localhost SSH subsystem, through the production ConnectionManager attempt path, a client launched with --decline-profile io.github.aizlabs.srui.metrics/1 renders all five graphs (four panels and the drill-down) as their Standard Widget fallback tables (native NSTableView, rows filled) with no MetricsGraphView anywhere, before and after a CLIENT_RESUME; without the option the same path draws every graph natively and mounts no fallback table. The R-Dashboard gate's fallback client and the person's checklist item 17 (checklist-session.sh fallback) use the same launch option",
-      "scope": "PX-073-G05/client-macos Tests/SRUITests/ProcessExplorerDeclinedProfileTests.swift; Tests/SRUITests/ProcessExplorerDashboardGateTests.swift GateSession, GateTap; apps/srtop/rdash/checklist-session.sh, CHECKLIST.md item 17, README.md, gate.sh",
+      "scope": "PX-073-G05/client-macos Tests/SRUITests/ProcessExplorerDeclinedProfileTests.swift; Tests/SRUITests/ProcessExplorerDashboardGateTests.swift GateSession, GateTap; apps/srtop/rdash/checklist-session.sh, client-check.sh (asks [y/N] before installing or updating the client; HEAD-modified counts as this checkout's), selftest.sh, CHECKLIST.md setup and item 17, README.md, gate.sh",
       "source_refs": ["D1", "MP", "DB"],
       "owner": "PX-073-G05",
       "status": "in_progress",

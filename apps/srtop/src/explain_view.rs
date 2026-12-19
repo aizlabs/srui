@@ -93,18 +93,38 @@ pub const MAX_CELL_BYTES: usize = 320;
 pub const MAX_OBSERVATION_CELL_BYTES: usize = 64;
 pub const MAX_STATUS_BYTES: usize = 512;
 
+/// The most bytes of a task's name Linux keeps (`TASK_COMM_LEN` 16, less
+/// its terminating NUL): what `/proc/<pid>/stat`'s `comm`, and so srtop's
+/// procfs name column, shows of a longer executable name.
+pub const LINUX_COMM_BYTES: usize = 15;
+
+/// What the guide has the user type in 'Filter processes' to find the demo's
+/// workers (PX-096, Codex review of PR #150): the worker binary
+/// `srtop-demo-worker` as Linux shows it, cut to [`LINUX_COMM_BYTES`]. The
+/// procfs source attaches no command text, so the full binary name matches
+/// nothing there; the filter is a substring match, so this also matches a
+/// source that shows the full name. The demo's tests check that it is the
+/// worker binary's name cut by that rule.
+pub const GUIDE_WORKER_FILTER: &str = "srtop-demo-work";
+const _: () = assert!(GUIDE_WORKER_FILTER.len() <= LINUX_COMM_BYTES);
+
+/// Where [`guide_rows`] puts [`GUIDE_WORKER_FILTER`] in a step.
+const FILTER_PLACEHOLDER: &str = "{filter}";
+
 /// The guided demo (`--guided-demo`): fixed steps over the disposable
-/// workers of `srtop-demo guided` (apps/srtop/demo) and this view. Every
-/// name in quotes is a semantic label a local inspection client can find.
+/// workers of `srtop-demo guided` (apps/srtop/demo) and this view, on a
+/// Linux host, where srtop reads live processes. Every name in quotes is a
+/// semantic label a local inspection client can find. Both workers show
+/// the same name, so a row is told apart by the PID the demo printed.
 pub const GUIDE_STEPS: [[&str; 3]; 7] = [
     [
         "1",
-        "On the srtop host run srtop-demo guided. It starts two disposable workers it owns: one spins one CPU thread, one grows to 64 MiB resident. Each ends by itself within 60 s.",
+        "On the srtop host (Linux) run srtop-demo guided. It starts two disposable workers it owns: one spins one CPU thread, one grows to 64 MiB resident. Each ends by itself within 60 s.",
         "Its output names the owner token and each worker's PID.",
     ],
     [
         "2",
-        "Type srtop-demo-worker in 'Filter processes', then select the cpu worker's row in 'Processes'.",
+        "Type {filter} in 'Filter processes' (Linux shows a name cut to 15 bytes), then select in 'Processes' the row with the cpu worker's PID.",
         "The inspector names that PID, and its process history line says it is being recorded.",
     ],
     [
@@ -114,7 +134,7 @@ pub const GUIDE_STEPS: [[&str; 3]; 7] = [
     ],
     [
         "4",
-        "Select the memory-ramp worker's row and wait for five scans.",
+        "Select the row with the memory-ramp worker's PID and wait for five scans.",
         "Increasing sampled resident memory, while the worker grows; once it holds 64 MiB the rise stops and the summary disappears.",
     ],
     [
@@ -336,11 +356,21 @@ pub fn definition_rows() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The fixed rows of Guided demo steps.
+/// The fixed rows of Guided demo steps, with [`GUIDE_WORKER_FILTER`] in
+/// place of its placeholder.
 pub fn guide_rows() -> Vec<Vec<String>> {
     GUIDE_STEPS
         .iter()
-        .map(|row| row.iter().map(|cell| cut(cell, MAX_CELL_BYTES)).collect())
+        .map(|row| {
+            row.iter()
+                .map(|cell| {
+                    cut(
+                        &cell.replace(FILTER_PLACEHOLDER, GUIDE_WORKER_FILTER),
+                        MAX_CELL_BYTES,
+                    )
+                })
+                .collect()
+        })
         .collect()
 }
 

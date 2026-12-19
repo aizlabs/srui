@@ -98,7 +98,8 @@ pub fn run(exe: &Path, duration: Duration, out: &mut dyn Write) -> Result<Report
     say(
         out,
         format!(
-            "guide: in srtop started with --process-history 120 --guided-demo, follow 'Guided demo steps'; the workers end by themselves within {} ms",
+            "guide: in srtop started with --process-history 120 --guided-demo, follow 'Guided demo steps': filter {}, then pick each worker by the PID above; the workers end by themselves within {} ms",
+            srui_process_explorer::explain_view::GUIDE_WORKER_FILTER,
             duration.as_millis()
         ),
     );

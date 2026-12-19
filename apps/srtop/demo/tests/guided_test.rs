@@ -16,6 +16,10 @@ use srtop_demo::{
         OWNER_ENV,
     },
 };
+use srui_process_explorer::{
+    explain_view::{GUIDE_WORKER_FILTER, LINUX_COMM_BYTES},
+    filter::FilterQuery,
+};
 use std::{
     io::{BufRead, BufReader},
     os::unix::process::ExitStatusExt,
@@ -138,6 +142,46 @@ fn the_guided_workers_are_bounded_and_every_ramp_limit_is_refused_past_its_bound
     assert!(out.is_empty(), "nothing was started or printed");
 }
 
+/// PX-096 Codex review (PR #150): the filter srtop's guide names is the
+/// worker binary's name as Linux shows a task's name, cut to
+/// `LINUX_COMM_BYTES`, so the two cannot drift apart. On Linux the running
+/// worker's own `/proc/<pid>/stat`, read the way srtop's procfs source reads
+/// it, matches the guide's filter.
+#[test]
+fn the_guides_filter_is_the_worker_name_linux_shows() {
+    let name = worker_exe().file_name().unwrap().to_str().unwrap();
+    assert_eq!(name, "srtop-demo-worker");
+    let shown = &name[..name.len().min(LINUX_COMM_BYTES)];
+    assert_eq!(GUIDE_WORKER_FILTER, shown);
+    let query = FilterQuery::parse(GUIDE_WORKER_FILTER);
+    assert!(query.matches_name_and_command(shown, None));
+    assert!(query.matches_name_and_command(name, None));
+    #[cfg(target_os = "linux")]
+    {
+        let owner = fresh_owner();
+        let worker = DemoWorker::spawn(worker_exe(), &ramp(&owner, 1, 50, 5_000)).unwrap();
+        let pid = worker.pid();
+        // Until it has exec'd the child carries the test binary's name.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stat = loop {
+            let bytes = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+            let stat = srui_process_explorer::procfs::parse_stat(pid, &bytes).unwrap();
+            if stat.display_name.as_str() == GUIDE_WORKER_FILTER || Instant::now() >= deadline {
+                break stat;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(stat.display_name.as_str(), GUIDE_WORKER_FILTER);
+        assert!(query.matches_name_and_command(stat.display_name.as_str(), None));
+        drop(worker);
+        none_live(&owner, Duration::from_secs(3));
+        println!(
+            "PX-096 live comm evidence: PID {pid} shown as {:?}",
+            stat.display_name.as_str()
+        );
+    }
+}
+
 /// The ramp rises step by step, then holds: never more than its bound.
 #[test]
 fn a_memory_ramp_worker_rises_then_holds_within_its_bound() {
@@ -202,6 +246,11 @@ fn the_guided_demo_runs_to_its_deadline_and_leaves_nothing() {
     assert_eq!(lines[0], format!("owner {}", report.owner));
     assert!(lines[1].starts_with("worker cpu ") && lines[2].starts_with("worker memory-ramp "));
     assert!(lines[3].contains("--guided-demo") && lines[3].contains("'Guided demo steps'"));
+    assert!(
+        lines[3].contains(&format!("filter {GUIDE_WORKER_FILTER},")),
+        "{}",
+        lines[3]
+    );
     assert_eq!(
         lines.last().copied(),
         Some(format!("cleanup owner={} live=0", report.owner).as_str())

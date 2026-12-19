@@ -607,6 +607,57 @@ fn an_unchanging_history_without_a_summary_stays_an_idle_wire() {
     assert_eq!(explain, 0, "no explanations commit: {revision}");
 }
 
+/// PX-096 Codex review (PR #150): Linux keeps a task's name to 15 bytes, so
+/// procfs shows the demo worker `srtop-demo-worker` as `srtop-demo-work`
+/// and attaches no command text. The filter the guide has the user type must
+/// match that record; the full binary name would hide both workers.
+#[test]
+fn the_guides_filter_matches_the_name_procfs_shows_for_a_demo_worker() {
+    use srui_process_explorer::explain_view::{guide_rows, GUIDE_WORKER_FILTER, LINUX_COMM_BYTES};
+    use srui_process_explorer::filter::FilterQuery;
+    use srui_process_explorer::procfs::parse_stat;
+    // A `/proc/<pid>/stat` line as Linux writes it for the running worker:
+    // `comm` cut to 15 bytes, then fields 3 onwards (start time 123456).
+    let line = b"4242 (srtop-demo-work) R 1 4242 4242 0 -1 4194304 120 0 0 0 95 5 0 0 20 0 2 0 123456 9000000 300 18446744073709551615";
+    let stat = parse_stat(4242, line).expect("a well-formed stat line");
+    let shown = stat.display_name.as_str().to_string();
+    assert_eq!(shown, "srtop-demo-work");
+    assert!(shown.len() <= LINUX_COMM_BYTES);
+    let record = ProcessRecord {
+        state: STATE_NOT_COLLECTED,
+        kind: KIND_NOT_COLLECTED,
+        lineage: Lineage::new(1, 4242),
+        owner: Observed::Known(ME),
+        key: key(4242, "d"),
+        display_name: stat.display_name,
+        resident: Observed::Known(MIB),
+        cpu: CpuUsage::WarmingUp,
+    };
+    assert_eq!(
+        record.command_text(),
+        None,
+        "procfs attaches no command text"
+    );
+    assert!(FilterQuery::parse(GUIDE_WORKER_FILTER).matches_record(&record));
+    // The binary's full name, which the guide must not ask for, hides it.
+    assert!(!FilterQuery::parse("srtop-demo-worker").matches_record(&record));
+    // A source that shows the full name still matches (substring).
+    assert!(
+        FilterQuery::parse(GUIDE_WORKER_FILTER).matches_name_and_command("srtop-demo-worker", None)
+    );
+    // The guide's step names exactly this filter, and never the full name.
+    let rows = guide_rows();
+    assert!(
+        rows[1][1].starts_with(&format!("Type {GUIDE_WORKER_FILTER} in 'Filter processes'")),
+        "{:?}",
+        rows[1]
+    );
+    for cell in rows.iter().flatten() {
+        assert!(!cell.contains("srtop-demo-worker"), "{cell}");
+        assert!(!cell.contains("{filter}"), "{cell}");
+    }
+}
+
 #[test]
 fn the_explanation_modules_name_no_process_action_or_handler() {
     use proc_macro2::{TokenStream, TokenTree};

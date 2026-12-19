@@ -103,8 +103,12 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
     /// The collection's columns or their declarations changed after the user chose what to
     /// include, so the ticks no longer name the same columns.
     case columnsChanged(NodeId)
-    /// The collection was removed or bound another model while rows were being gathered.
+    /// The collection was removed while rows were being gathered.
     case collectionChanged(NodeId)
+    /// The collection is bound to another model than the one the user chose (its `model_ref`
+    /// changed after the choice or while rows were gathered), so the choice and any sensitive
+    /// column consent would apply to other data (Codex review, PR #149).
+    case collectionRebound(NodeId)
     /// The encoded file would exceed `CollectionExportLimits.maxBytes`.
     case tooLarge(limit: Int)
     /// The session cannot send range requests now.
@@ -133,6 +137,8 @@ public enum CollectionExportError: Error, Equatable, Sendable, CustomStringConve
             return "the columns of collection \(id.value) changed after they were chosen; choose them again"
         case .collectionChanged(let id):
             return "collection \(id.value) changed while its rows were being gathered"
+        case .collectionRebound:
+            return "the collection changed after you chose it; nothing was written"
         case .tooLarge(let limit):
             return "the export would be larger than \(limit) bytes; nothing was written"
         case .sessionInactive:
@@ -336,6 +342,10 @@ public struct ExportableCollection: Equatable, Sendable {
 /// What the user chose in the export command (an explicit, local action).
 public struct CollectionExportSelection: Equatable, Sendable {
     public let nodeID: NodeId
+    /// The model the collection was bound to when the user chose it. The capture refuses a
+    /// collection bound to any other model (`collectionRebound`), before gathering and on every
+    /// read (Codex review, PR #149).
+    public let modelID: ModelId
     /// The columns as the user saw them when ticking. The export is refused if the collection's
     /// declared columns differ at capture, so a tick can never land on another column.
     public let columnsSeen: [CollectionExportColumn]
@@ -354,6 +364,7 @@ public struct CollectionExportSelection: Equatable, Sendable {
         includeUndeclared: Set<Int> = []
     ) {
         self.nodeID = collection.nodeID
+        self.modelID = collection.modelID
         self.columnsSeen = collection.columns
         self.scope = scope
         self.format = format
@@ -486,9 +497,13 @@ public struct CollectionExportGatherer: Sendable {
         scope: CollectionExportScope,
         limits: CollectionExportLimits,
         expectedColumns: [CollectionExportColumn]?,
+        expectedModelID: ModelId? = nil,
         sessionID: String? = nil
     ) throws {
         let collection = try ExportableCollection.describe(nodeID, in: store)
+        if let expectedModelID, expectedModelID != collection.modelID {
+            throw CollectionExportError.collectionRebound(nodeID)
+        }
         if let expectedColumns, expectedColumns != collection.columns {
             throw CollectionExportError.columnsChanged(nodeID)
         }
@@ -522,9 +537,13 @@ public struct CollectionExportGatherer: Sendable {
         guard revision >= lastRevision else {
             throw CollectionExportError.sessionChanged
         }
-        guard let node = store.getNode(nodeID), node.nodeType == collection.nodeType,
-              node.modelRef == collection.modelID,
-              let model = store.getModel(collection.modelID) else {
+        guard let node = store.getNode(nodeID), node.nodeType == collection.nodeType else {
+            throw CollectionExportError.collectionChanged(nodeID)
+        }
+        guard node.modelRef == collection.modelID else {
+            throw CollectionExportError.collectionRebound(nodeID)
+        }
+        guard let model = store.getModel(collection.modelID) else {
             throw CollectionExportError.collectionChanged(nodeID)
         }
         if ExportableCollection.declaredColumns(of: node) != collection.columns {

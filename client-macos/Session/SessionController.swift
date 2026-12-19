@@ -2128,7 +2128,8 @@ public final class SessionController: @unchecked Sendable {
     /// structure changed and indices are left without a row, another round requests them, at most
     /// `limits.maxRounds` rounds (verification F1). What is left is listed as missing, never
     /// filled in. Refuses a collection whose declared columns differ from `selection.columnsSeen`,
-    /// before or during retrieval.
+    /// or that is bound to another model than `selection.modelID` (`collectionRebound`), before or
+    /// during retrieval, in both scopes.
     public func captureCollectionForExport(
         _ selection: CollectionExportSelection,
         pin given: CollectionExportSessionPin? = nil,
@@ -2143,6 +2144,7 @@ public final class SessionController: @unchecked Sendable {
             scope: selection.scope,
             limits: limits,
             expectedColumns: selection.columnsSeen,
+            expectedModelID: selection.modelID,
             sessionID: pin.sessionID
         )
         guard selection.scope == .allRows else {

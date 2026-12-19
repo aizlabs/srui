@@ -255,7 +255,14 @@ public struct CollectionExportDocument: Codable, Equatable, Sendable {
         capturedAt: Date
     ) throws -> CollectionExportDocument {
         let collection = capture.collection
-        guard selection.nodeID == collection.nodeID, selection.columnsSeen == collection.columns else {
+        guard selection.nodeID == collection.nodeID else {
+            throw CollectionExportError.columnsChanged(collection.nodeID)
+        }
+        // The file's source and identity-scope model are the verified binding the user chose.
+        guard selection.modelID == collection.modelID else {
+            throw CollectionExportError.collectionRebound(collection.nodeID)
+        }
+        guard selection.columnsSeen == collection.columns else {
             throw CollectionExportError.columnsChanged(collection.nodeID)
         }
         let dispositions = collection.columns.map { selection.disposition(of: $0) }

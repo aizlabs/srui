@@ -909,6 +909,120 @@ struct CollectionExportSessionTests {
         await server.close()
     }
 
+    /// When the server rebinds the chosen table to another model (columns unchanged), and the
+    /// export's scope.
+    enum RebindCase: String, CaseIterable, Sendable {
+        case duringOptionsLoaded, duringOptionsAll, duringSaveLoaded, duringSaveAll, betweenWindowsAll
+        case unchangedLoaded, unchangedAll
+
+        var scope: CollectionExportScope {
+            rawValue.hasSuffix("Loaded") ? .loadedRows : .allRows
+        }
+    }
+
+    /// Codex review (PR #149, second thread): a rebind of the chosen collection's `model_ref` to
+    /// another model with the same columns, during the options step, during the Save step or
+    /// between all-rows windows, refuses the export with `collectionRebound` and writes nothing;
+    /// with the binding unchanged the export is written and names the chosen model.
+    @Test("A collection rebound to another model after the choice refuses the export", arguments: RebindCase.allCases)
+    @MainActor
+    func reboundCollectionRefusesTheExport(rebind: RebindCase) async throws {
+        let fixture = try await Fixture()
+        // The chosen model's replica holds 600 rows reading `chosen` (the export's row bound), or
+        // only the first 256 when the rebind happens between windows, so rows are requested.
+        let seeded = rebind == .betweenWindowsAll ? 256 : 600
+        await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: 0, items: (0..<seeded).map {
+            ModelItem(itemID: ItemId(UInt64($0) + 1), value: .list([.string("chosen")]))
+        }, totalCount: nil)])
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "rows seeded") {
+            fixture.applier.currentSnapshot.store.getModel(Self.modelID)?.cachedItemCount == seeded
+        }
+        let rebound = DeletionFlag()
+        let rebindNow: @Sendable () async -> Void = { [fixture] in
+            guard rebound.markOnce() else { return }
+            await fixture.commit([
+                .createModel(id: ModelId(200), modelType: .table, itemCount: 600),
+                .modelResetRange(id: ModelId(200), startIndex: 0, items: (0..<600).map {
+                    ModelItem(itemID: ItemId($0 + 1), value: .list([.string("other model")]))
+                }, totalCount: nil),
+                .setProperty(id: Self.tableID, property: .modelRef, value: .unsignedInt(200)),
+            ])
+        }
+        let applier = fixture.applier
+        let waitForRebind: @MainActor () async throws -> Void = {
+            await rebindNow()
+            try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "rebound") {
+                applier.currentSnapshot.store.getNode(Self.tableID)?.modelRef == ModelId(200)
+            }
+        }
+        await fixture.transport.onRangeRequest { [fixture] request in
+            if rebind == .betweenWindowsAll {
+                await rebindNow()
+                return
+            }
+            let items = (request.startIndex..<(request.startIndex + request.count)).map {
+                ModelItem(itemID: ItemId($0 + 1), value: .list([.string("chosen")]))
+            }
+            await fixture.commit([.modelResetRange(id: Self.modelID, startIndex: request.startIndex, items: items, totalCount: nil)])
+        }
+        let folder = try makeExportFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let destination = folder.appendingPathComponent("rows.json")
+        let interaction = RebindingInteraction(destination: destination, scope: rebind.scope) { step in
+            switch (rebind, step) {
+            case (.duringOptionsLoaded, .options), (.duringOptionsAll, .options),
+                 (.duringSaveLoaded, .save), (.duringSaveAll, .save):
+                try await waitForRebind()
+            default:
+                break
+            }
+        }
+        var limits = Self.answeredLimits
+        if rebind == .betweenWindowsAll { limits.pageTimeout = .seconds(5) }
+        let outcome = await CollectionExportCommand.run(
+            controller: fixture.controller, endpoint: "alice@host", interaction: interaction, limits: limits
+        )
+        #expect(interaction.error == nil, "\(String(describing: interaction.error))")
+        switch rebind {
+        case .unchangedLoaded, .unchangedAll:
+            #expect({ if case .exported = outcome { return true }; return false }(), "\(outcome)")
+            let document = try CollectionExportEncoding.decodeJSON(Data(contentsOf: destination))
+            #expect(document.source.modelID == Self.modelID.value && document.identityScope.modelID == Self.modelID.value)
+            #expect(document.rows.allSatisfy { $0.cells == [.text("chosen")] } && document.rows.count == 600)
+        default:
+            #expect(outcome == .failed(CollectionExportError.collectionRebound(Self.tableID).description), "\(rebind): \(outcome)")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty, "\(rebind)")
+        }
+        await fixture.stop()
+    }
+
+    /// The user, scripted: chooses the fixture's table in `scope` as JSON, running `during` at each
+    /// of the two choices.
+    @MainActor
+    final class RebindingInteraction: CollectionExportInteraction {
+        let destination: URL
+        let scope: CollectionExportScope
+        let during: @MainActor (ChoiceStep) async throws -> Void
+        private(set) var error: (any Error)?
+
+        init(destination: URL, scope: CollectionExportScope, during: @escaping @MainActor (ChoiceStep) async throws -> Void) {
+            self.destination = destination
+            self.scope = scope
+            self.during = during
+        }
+
+        func chooseSelection(from collections: [ExportableCollection], preferred: NodeId?) async -> CollectionExportSelection? {
+            let chosen = collections.first { $0.nodeID == CollectionExportSessionTests.tableID }
+            do { try await during(.options) } catch { self.error = error }
+            return chosen.map { CollectionExportSelection(collection: $0, scope: scope, format: .json) }
+        }
+
+        func chooseDestination(suggestedName: String, format: CollectionExportFormat) async -> URL? {
+            do { try await during(.save) } catch { self.error = error }
+            return destination
+        }
+    }
+
     @Test("The options form starts with every sensitive and undeclared column unticked")
     @MainActor
     func optionsFormDefaults() throws {

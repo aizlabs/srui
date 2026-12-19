@@ -435,6 +435,42 @@ struct CollectionExportTests {
         }
     }
 
+    /// Codex review (PR #149): a collection rebound to another model with the same columns is
+    /// refused when gathering starts, on any later read, and when the document is built.
+    @Test("A collection rebound to another model is refused at each layer")
+    func reboundCollectionIsRefused() throws {
+        var store = try fixtureStore()
+        let chosen = try ExportableCollection.describe(declaredID, in: store)
+        let selection = CollectionExportSelection(collection: chosen, scope: .loadedRows, format: .json)
+        #expect(selection.modelID == declaredModel)
+        var gatherer = try CollectionExportGatherer(
+            store: store, revision: 1, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+            expectedColumns: selection.columnsSeen, expectedModelID: selection.modelID
+        )
+        // The server binds the table to the bare table's model; the columns stay the same.
+        _ = try store.setProperty(nodeID: declaredID, property: .modelRef, value: .unsignedInt(bareModel.value))
+        #expect(throws: CollectionExportError.collectionRebound(declaredID)) {
+            _ = try CollectionExportGatherer(
+                store: store, revision: 2, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+                expectedColumns: selection.columnsSeen, expectedModelID: selection.modelID
+            )
+        }
+        #expect(throws: CollectionExportError.collectionRebound(declaredID)) {
+            try gatherer.absorb(store: store, revision: 2, window: nil)
+        }
+        let unchecked = try CollectionExportGatherer(
+            store: store, revision: 2, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+            expectedColumns: selection.columnsSeen
+        )
+        #expect(throws: CollectionExportError.collectionRebound(declaredID)) {
+            _ = try CollectionExportDocument.make(
+                capture: unchecked.finish(), selection: selection, source: source, capturedAt: fixedDate
+            )
+        }
+        #expect(CollectionExportError.collectionRebound(declaredID).description
+            == "the collection changed after you chose it; nothing was written")
+    }
+
     @Test("An all-rows gatherer asks only for missing windows inside the bound and records why rows are missing")
     func gathererWindows() throws {
         var store = try fixtureStore(declaredItemCount: 20)

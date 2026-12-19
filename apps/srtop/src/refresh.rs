@@ -383,8 +383,10 @@ pub const TAGS_RESERVE_BYTES: usize = 4096;
 /// The action controls' allowance in the catch-up snapshot (PX-028): the
 /// row, the three buttons with their fixed labels and descriptions, the
 /// Confirm label at [`crate::actions::MAX_CONFIRM_LABEL_BYTES`], the
-/// actions status at [`crate::actions::MAX_ACTIONS_STATUS_BYTES`] and the
-/// observed outcome at [`crate::actions::MAX_OBSERVED_BYTES`] (PX-031), each
+/// actions status at [`crate::actions::MAX_ACTIONS_STATUS_BYTES`], the
+/// observed outcome at [`crate::actions::MAX_OBSERVED_BYTES`] (PX-031) and
+/// Prepare's description at
+/// [`crate::actions::MAX_PREPARE_DESCRIPTION_BYTES`] (PX-031-G01), each
 /// with the cut mark. Charged whether or not the instance was started with
 /// `--actions`, so the controls never change which rows fit.
 pub const ACTIONS_RESERVE_BYTES: usize = 4096;
@@ -3276,7 +3278,7 @@ impl ProcessView {
             &self.last_seen,
         );
         let published = &self.inspector_published;
-        [
+        let lines: Vec<Planned> = [
             (INSPECTOR_STATUS, target.status, &published.status),
             (INSPECTOR_PROCESS, target.process, &published.process),
             (INSPECTOR_DETAILS, target.details, &published.details),
@@ -3287,7 +3289,59 @@ impl ProcessView {
         .into_iter()
         .filter(|(_, now, was)| now != *was)
         .map(|(node, text, _)| Planned::new(Effect::InspectorText { node, text }))
-        .collect()
+        .collect();
+        let mut planned = self.ineligible_target_effects(unfiltered, unconfirmed);
+        // One unit with the inspector's status line, which says the target
+        // is a historical record (PX-031-G01): no revision shows that line
+        // with an action enabled for it. Its lines come first in `lines`.
+        let with_status = matches!(
+            lines.first().map(|line| &line.effect),
+            Some(Effect::InspectorText { node, .. }) if *node == INSPECTOR_STATUS
+        );
+        let count = planned.len();
+        for (index, effect) in planned.iter_mut().enumerate() {
+            effect.joins_next = index + 1 < count || with_status;
+        }
+        planned.extend(lines);
+        planned
+    }
+
+    /// Prepare and the shown Confirm disabled, and Prepare's description
+    /// saying why, when no action applies to the inspector's target as a
+    /// plan publishing `unfiltered` rows, `unconfirmed` of them kept, leaves
+    /// it (PX-031-G01): not the latest scan's own listed instance, or a
+    /// listed one a detail read found exited. The gate records the reason
+    /// now; only what it last published differently is planned, so an
+    /// unchanged target plans nothing. Never enables a control: the gate
+    /// does that, after this view tells it the target is live. Takes the
+    /// gate's lock after this view's, the order every holder of both takes
+    /// them.
+    fn ineligible_target_effects(
+        &self,
+        unfiltered: &[Row],
+        unconfirmed: &HashSet<ItemId>,
+    ) -> Vec<Planned> {
+        let Some(gate) = &self.actions else {
+            return Vec::new();
+        };
+        let Some(key) = self.inspector.selected_row().map(|row| &row.key) else {
+            return Vec::new();
+        };
+        let state = self.state_in(key, unfiltered, unconfirmed);
+        let Some(reason) = crate::actions::ineligible(&state, self.inspector.read_exit(key)) else {
+            return Vec::new();
+        };
+        let controls = crate::actions::lock_actions(gate).ineligible_target_controls(&reason);
+        controls
+            .disable
+            .into_iter()
+            .map(|node| Planned::new(Effect::ActionDisabled(node)))
+            .chain(
+                controls
+                    .prepare_description
+                    .map(|text| Planned::new(Effect::PrepareDescription(text))),
+            )
+            .collect()
     }
 
     /// Applies one table selection (PX-013). `item` is the only thing the
@@ -3990,11 +4044,6 @@ impl ProcessView {
         for tombstone in retagged {
             self.last_seen.record(tombstone);
         }
-    }
-
-    /// Whether `row`, a row of this view, is one the latest scan confirmed.
-    fn confirmed(&self, row: &Row) -> bool {
-        !self.unconfirmed.contains(&row.item_id)
     }
 
     /// The published process row a tag request acts on (PX-020): the row
@@ -5453,11 +5502,33 @@ impl crate::actions::ActionTargets for ProcessView {
         }
     }
 
+    /// A detail read found the inspector's target exited while its row is
+    /// still listed (PX-021): what the inspector calls a historical record.
+    fn departed(&self, key: &ProcessKey) -> bool {
+        self.inspector.read_exit(key)
+    }
+
     fn state_of(&self, key: &ProcessKey) -> crate::actions::TargetState {
+        self.state_in(key, &self.unfiltered_rows, &self.unconfirmed)
+    }
+}
+
+impl ProcessView {
+    /// What a scan whose rows are `unfiltered`, `unconfirmed` of them kept
+    /// from an earlier scan, says about `key` (PX-028): the published rows'
+    /// [`crate::actions::ActionTargets::state_of`], and what a plan about to
+    /// publish other rows says (PX-031-G01).
+    fn state_in(
+        &self,
+        key: &ProcessKey,
+        unfiltered: &[Row],
+        unconfirmed: &HashSet<ItemId>,
+    ) -> crate::actions::TargetState {
         use crate::actions::TargetState;
         use crate::source::Observed;
-        if let Some(row) = self.unfiltered_rows.iter().find(|row| &row.key == key) {
-            if !self.confirmed(row) {
+        let confirmed = |row: &Row| !unconfirmed.contains(&row.item_id);
+        if let Some(row) = unfiltered.iter().find(|row| &row.key == key) {
+            if !confirmed(row) {
                 return TargetState::Unconfirmed;
             }
             return TargetState::Current {
@@ -5471,8 +5542,8 @@ impl crate::actions::ActionTargets for ProcessView {
         // and PID namespace, confirmed by the latest scan.
         let replaced = matches!(key.pid, Observed::Known(_))
             && key.thread.is_none()
-            && self.unfiltered_rows.iter().any(|row| {
-                self.confirmed(row)
+            && unfiltered.iter().any(|row| {
+                confirmed(row)
                     && row.key.thread.is_none()
                     && row.key.source == key.source
                     && row.key.host == key.host
@@ -6056,7 +6127,9 @@ fn count(plan: &[Planned], result: &mut Refreshed) {
             | Effect::SearchEnabled { .. }
             | Effect::SearchValue { .. }
             | Effect::Promote(..)
-            | Effect::InspectorText { .. } => result.controls += 1,
+            | Effect::InspectorText { .. }
+            | Effect::ActionDisabled(_)
+            | Effect::PrepareDescription(_) => result.controls += 1,
             Effect::KeepVisible(..) | Effect::ClearKeepVisible(_) | Effect::Withdraw(_) => {
                 result.controls += 1
             }
@@ -6720,6 +6793,12 @@ enum Effect {
         node: NodeId,
         text: String,
     },
+    /// Prepare or a shown Confirm disabled, with the inspector's line for a
+    /// target no action applies to (PX-031-G01).
+    ActionDisabled(NodeId),
+    /// Prepare's accessible description set to say why no action applies
+    /// to the inspector's target (PX-031-G01).
+    PrepareDescription(String),
     /// The sampling status text set (PX-015).
     SamplingStatus(String),
     /// The Pause view/Resume view button's label set (PX-015).
@@ -6892,6 +6971,14 @@ impl Planned {
             Effect::InspectorText { node, text } => {
                 Operation::set_property(*node, TEXT, Value::String(text.clone()))
             }
+            Effect::ActionDisabled(node) => {
+                Operation::set_property(*node, ENABLED, Value::Bool(false))
+            }
+            Effect::PrepareDescription(text) => Operation::set_property(
+                crate::ACTION_PREPARE,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                Value::String(text.clone()),
+            ),
             Effect::SamplingStatus(text) => {
                 Operation::set_property(SAMPLING_STATUS, TEXT, Value::String(text.clone()))
             }
@@ -6983,6 +7070,8 @@ impl Effect {
             Self::OwnerStatus(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::OwnerValue { value, .. } => VALUE_FRAMING_BYTES + value.len(),
             Self::InspectorText { text, .. } => VALUE_FRAMING_BYTES + text.len(),
+            Self::ActionDisabled(_) => VALUE_FRAMING_BYTES + SCALAR_VALUE_BYTES,
+            Self::PrepareDescription(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::SamplingStatus(text) | Self::SamplingLabel(text) | Self::SamplingValue(text) => {
                 VALUE_FRAMING_BYTES + text.len()
             }
@@ -7093,6 +7182,9 @@ impl Effect {
                 }
             }
             Self::OwnerValue { .. } | Self::SamplingValue(_) => {}
+            // The action gate reads what the store holds when it next
+            // publishes (PX-031-G01): nothing of this view records them.
+            Self::ActionDisabled(_) | Self::PrepareDescription(_) => {}
             Self::SamplingStatus(text) => sampling.status.clone_from(text),
             Self::SamplingLabel(label) => sampling.pause_label.clone_from(label),
             Self::SamplingEnabled(enabled) => sampling.refresh_enabled = *enabled,

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-031-G01",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop prerequisite found by PX-073-G02 (dashboard.md section 11.3 E2(d)): Prepare and the shown Confirm are published disabled, with the reason in Prepare's accessible description, whenever the inspector's target is historical, exited, replaced, unconfirmed or unknown, in the same transaction as the inspector's line; the server-side refusal, the action policy, the executor and identity binding are unchanged; no protocol, registry, SDK, runtime or client change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX031G01-001",
+      "feature": "While the process the server resolved as selected is, by its full ProcessKey, a historical record (TargetState::Historical, or a listed row a detail read found exited), an instance whose PID another process holds (Replaced), a row the latest scan did not confirm (Unconfirmed) or one the server does not know (Unknown), ActionGate::view publishes Prepare and the shown panel's Confirm not enabled, Prepare's accessible_description ending 'Unavailable for the selected process: <the refusal's own text>.' (bounded to MAX_PREPARE_DESCRIPTION_BYTES 512, inside ACTIONS_RESERVE_BYTES) and, with nothing else to report, the status 'No action applies to the selected process: ...'; selecting a live target, including the process now holding the old PID, enables Prepare again with its own description; Prepare and Confirm still refuse the old target with the unchanged Refusal and text, and another owner, a protected PID or a thread are still Prepare's to refuse",
+      "scope": "PX-031-G01/apps/srtop/src/actions.rs ineligible, target_of, ActionTargets::departed, ActionGate::hold_for, target, view_for, prepare_description_for, ActionsView::prepare_description, create_controls, publish_view; src/refresh.rs impl ActionTargets for ProcessView departed, state_of, ProcessView::state_in; src/actions.rs tests a_target_no_action_applies_to_publishes_prepare_and_confirm_disabled_with_why, the_widest_action_controls_fit_their_snapshot_reserve; tests/actions_test.rs no_revision_shows_an_action_enabled_for_a_target_no_action_applies_to, a_resumed_view_refuses_actions_until_its_first_sample_is_published, a_sample_discarded_for_its_epoch_does_not_end_the_resume_hold, a_first_scan_that_confirms_nothing_ends_the_resume_and_leaves_every_row_unconfirmed",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-031-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-031-G01.md"]
+    },
+    {
+      "feature_id": "SRUI-PX031G01-002",
+      "feature": "No client revision shows such a target's inspector line with an action enabled for it: the view plans Prepare's and the shown Confirm's ENABLED=false and Prepare's description (Effect::ActionDisabled, Effect::PrepareDescription) as one unit with the inspector's status line, from the rows the plan publishes, wherever the inspector is published (a sample, a failed scan, a republication, a selection, a detail read, a pause); only what the gate last published differently is planned, so a target that stays historical plans nothing more, and nothing is ever enabled by it; the gate records the reason before that commit, so no publication of its own in between enables them again",
+      "scope": "PX-031-G01/apps/srtop/src/refresh.rs ProcessView::inspector_effects, ineligible_target_effects, Effect::ActionDisabled, Effect::PrepareDescription; src/actions.rs ActionGate::ineligible_target_controls, TargetControls; tests/actions_test.rs no_revision_shows_an_action_enabled_for_a_target_no_action_applies_to, a_detail_read_that_finds_the_target_exited_disables_its_actions_in_the_same_revision; src/actions.rs the_controls_planned_for_an_ineligible_target_only_disable_what_is_published",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-031-G01",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-031-G01.md"]
+    }
+  ]
+}

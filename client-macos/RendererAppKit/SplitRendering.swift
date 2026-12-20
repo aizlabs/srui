@@ -15,11 +15,25 @@
 //   edges filling the pane (249.5) and staying inside it (249.8), both just below NSSplitView's
 //   default holding priority (250) that keeps the divider positions. Flexible content (hugging
 //   249; a Row/Column pane's stack hugging is lowered to 249) fills its pane, rigid content
-//   (`grow == 0`, hugging 499) keeps its natural size, content wider than a narrow pane is
-//   clipped, and no hint pulls a divider: a hint never becomes a pixel mandate (§10).
+//   (`grow == 0`, hugging 499) keeps its natural size, and no hint pulls a divider: a hint never
+//   becomes a pixel mandate (§10).
 //   The holding priority is left at AppKit's default on purpose: above 250 it outranks the
 //   enclosing NSStackView's own 250-priority edge constraints, and every divider move then lands
 //   short by the stack's edge inset (measured: 20 points inside a Surface).
+// - A pane's content follows the pane's width (PX-070-G03; §10, §22.4). In a pane that is a
+//   `Scroll`, the document takes the visible width at 500, as a constant the pane keeps at the
+//   clip view's width, instead of being held to the scroll view's width: a relation to the clip
+//   view lets the document pull the scroll view, the pane and a divider either way, and nothing
+//   else in the document can, so the scroll view fills its pane. Text under it resists
+//   horizontal compression at 400 (above every stack's hugging, so it is never squeezed while
+//   there is room), so a line wider than the pane wraps at the pane's width (Text wraps by
+//   word); content that cannot narrow (a table's or graph's minimum, a control's title at 750)
+//   widens the document instead, and the pane scrolls sideways; Text beside such content in a
+//   filling Column then wraps at the document's width. A Text that is itself a pane resists
+//   compression at 249, below the pane's fill and contain priorities, and wraps the same way;
+//   an explicit `shrink` keeps its own priority. Other content wider than its pane (a Row or
+//   Column pane's rigid children) is still clipped at the pane's edge. Vertical sizing is
+//   unchanged.
 // - Until the user moves a divider, pane lengths come from the hints at every length of the
 //   split view: a pane's `preferred_size` along the axis claims that length, and the other
 //   panes share the rest in proportion to their `grow` (absent or zero counts as 1). Once the
@@ -50,8 +64,9 @@ import SemanticModel
 /// The child is pinned to the pane's leading and top edges. Its trailing and bottom edges fill
 /// the pane at `fillPriority` and stay inside it at `containPriority`, both below NSSplitView's
 /// default holding priority (250), so neither the child's hugging nor its compression resistance
-/// moves a divider; content larger than a narrow pane is clipped. The child's `minimum_size` is repeated
-/// on the pane as a required constraint, so a divider stops there.
+/// moves a divider. Text under the pane wraps to the pane's width and a `Scroll` pane scrolls
+/// sideways (PX-070-G03); other content larger than a narrow pane is clipped. The child's
+/// `minimum_size` is repeated on the pane as a required constraint, so a divider stops there.
 @MainActor
 public final class SplitPaneView: NSView {
     /// The child node this pane holds.
@@ -82,6 +97,69 @@ public final class SplitPaneView: NSView {
     /// Keeps the child inside the pane when it fits, without letting its compression resistance
     /// widen the pane.
     static let containPriority = NSLayoutConstraint.Priority(rawValue: 249.8)
+    /// Horizontal compression resistance of a Text that is itself a pane (PX-070-G03): below
+    /// `fillPriority` and `containPriority`, so a line wider than its pane wraps at the pane's
+    /// width rather than running past the pane's edge.
+    static let paneTextCompressionPriority = NSLayoutConstraint.Priority(rawValue: 249)
+    /// Horizontal compression resistance of a Text under a `Scroll` pane (PX-070-G03): above
+    /// every stack's hugging (at most 250), so Text is never squeezed while the document has room,
+    /// and below `scrollDocumentFollowPriority`, so a line wider than the pane wraps.
+    static let scrollPaneTextCompressionPriority = NSLayoutConstraint.Priority(rawValue: 400)
+    /// A `Scroll` pane's document takes the scroll view's visible width at this priority
+    /// (PX-070-G03): above `scrollPaneTextCompressionPriority`, below a control's compression
+    /// resistance (750) and every required minimum size, which widen the document instead.
+    static let scrollDocumentFollowPriority = NSLayoutConstraint.Priority(rawValue: 500)
+
+    /// The `Scroll` pane's document width, a constant kept at the clip view's width
+    /// (`followClipWidth()`). A constant rather than any relation to the clip view: a document
+    /// that cannot narrow must widen itself and never pull the clip view, and with it the pane
+    /// and a divider, wider; nor may a narrow document pull them narrower.
+    private var documentWidth: NSLayoutConstraint?
+    private weak var scrollContent: NSScrollView?
+
+    /// Lets a `Scroll` that is this pane's content scroll sideways (PX-070-G03): its document
+    /// takes the visible width at `scrollDocumentFollowPriority`, instead of being held to the
+    /// scroll view's width, which let the document's widest line push the scroll view past the
+    /// pane.
+    func letScrollContentScrollSideways() {
+        guard documentWidth == nil, let scrollView = subviews.first as? NSScrollView,
+              let document = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        NSLayoutConstraint.deactivate(clip.constraints.filter {
+            $0.identifier == ControlFactory.scrollDocumentWidthIdentifier
+        })
+        let width = document.widthAnchor.constraint(equalToConstant: clip.bounds.width)
+        width.priority = Self.scrollDocumentFollowPriority
+        width.isActive = true
+        documentWidth = width
+        scrollContent = scrollView
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        clip.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(clipFrameDidChange(_:)),
+            name: NSView.frameDidChangeNotification, object: clip
+        )
+    }
+
+    @objc private func clipFrameDidChange(_ notification: Notification) {
+        followClipWidth()
+    }
+
+    /// Moves the document's width to the clip view's current width; the next layout pass wraps
+    /// the document's Text to it.
+    private func followClipWidth() {
+        guard let documentWidth, let clip = scrollContent?.contentView else { return }
+        let width = clip.bounds.width
+        if abs(documentWidth.constant - width) > 0.5 {
+            documentWidth.constant = width
+        }
+    }
+
+    public override func layout() {
+        super.layout()
+        followClipWidth()
+    }
 
     init(nodeID: NodeId, content: NSView) {
         self.nodeID = nodeID

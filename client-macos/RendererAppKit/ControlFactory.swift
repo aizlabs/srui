@@ -82,6 +82,14 @@ public final class ControlFactory {
     /// new selection report; every List/Table/Tree adapter consults it before a user change.
     public internal(set) var allowsUserSelectionChange = true
 
+    /// Whether action controls may show as enabled (PX-022-G03). `LayoutRenderer` clears it while
+    /// its session windows carry a client-owned status: the session generates no new semantic event
+    /// until a continuity decision (§18) and keeps no click for later, so a Button or Toggle shows as
+    /// not enabled, natively and to accessibility (§22.8), instead of taking a click that is dropped.
+    /// Each control's server-published `enabled` stays in `RenderHandle.publishedEnabled`, so
+    /// reopening restores it rather than enabling all. See `holdsActionWhileStale(_:)`.
+    public internal(set) var allowsEventSendingControls = true
+
     /// Key-equivalent hook every Surface window's content view consults first (PX-016-G01).
     /// `LayoutRenderer` points it at its `ShortcutRouter`.
     public var shortcutKeyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?
@@ -339,11 +347,17 @@ public final class ControlFactory {
             documentStack.spacing = 8
             documentStack.translatesAutoresizingMaskIntoConstraints = false
             scrollView.documentView = documentStack
+            // Holds the document to the scroll view's width; a Split pane replaces these two
+            // (`SplitPaneView.letScrollContentScrollSideways`, PX-070-G03).
+            let trailing = documentStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor)
+            let width = documentStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor)
+            trailing.identifier = Self.scrollDocumentWidthIdentifier
+            width.identifier = Self.scrollDocumentWidthIdentifier
             NSLayoutConstraint.activate([
                 documentStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-                documentStack.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+                trailing,
                 documentStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-                documentStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+                width,
             ])
             result = (scrollView, nil, nil, nil)
 
@@ -378,7 +392,35 @@ public final class ControlFactory {
             textAdapter: textAdapter
         )
         apply(node: node, to: handle, store: store)
+        if Self.holdsActionWhileStale(handle.nodeType) {
+            // A node without `enabled` is enabled, but not in a stale window (PX-022-G03).
+            applyEnabledState(to: handle)
+        }
         return handle
+    }
+
+    /// Standard node types shown not enabled while the session is stale (PX-022-G03): a Button's
+    /// ACTIVATE and a Toggle's VALUE_CHANGED (§7.6, §7.7) are discrete events that a detached
+    /// session drops (§18). TextInput and TextArea stay editable: their edit is pending text state
+    /// the client keeps and replays when the same session resumes (§18.3, §22.6), not a dropped
+    /// event. List/Table/Tree selection is held by `allowsUserSelectionChange` (PX-022-G02), and
+    /// they send no other user event.
+    public static func holdsActionWhileStale(_ nodeType: TypeRef) -> Bool {
+        nodeType == .button || nodeType == .toggle
+    }
+
+    /// Shows `handle`'s server-published `enabled` state, or not enabled for an action control while
+    /// `allowsEventSendingControls` is false (PX-022-G03). The semantic replica is not touched; an
+    /// `NSControl`'s accessibility enabled state follows `isEnabled` (§22.8).
+    func applyEnabledState(to handle: RenderHandle) {
+        let enabled = handle.publishedEnabled
+            && (allowsEventSendingControls || !Self.holdsActionWhileStale(handle.nodeType))
+        if let adapter = handle.textAdapter {
+            adapter.applyEnabled(enabled)
+        }
+        if let control = handle.view as? NSControl {
+            control.isEnabled = enabled
+        }
     }
 
     /// Property entries of `node` in the order they are applied to a handle.
@@ -493,13 +535,8 @@ public final class ControlFactory {
             }
 
         case .enabled:
-            let enabled = value?.asBool ?? true
-            if let adapter = handle.textAdapter {
-                adapter.applyEnabled(enabled)
-            }
-            if let control = handle.view as? NSControl {
-                control.isEnabled = enabled
-            }
+            handle.publishedEnabled = value?.asBool ?? true
+            applyEnabledState(to: handle)
 
         case .readOnly:
             let readOnly = value?.asBool ?? false
@@ -1147,6 +1184,9 @@ public final class ControlFactory {
         handle.propertyConstraints[property] = constraints
     }
 
+    /// Identifies a `Scroll` document's width constraints (PX-070-G03).
+    static let scrollDocumentWidthIdentifier = "srui.scroll.document-width"
+
     private static let flexibleHuggingPriority = NSLayoutConstraint.Priority(
         rawValue: NSLayoutConstraint.Priority.defaultLow.rawValue - 1
     )
@@ -1186,6 +1226,10 @@ public final class ControlFactory {
             stack.setHuggingPriority(Self.flexibleHuggingPriority, for: .vertical)
         }
         let pane = split.addPane(content: child.view, nodeID: child.nodeID)
+        // A Scroll pane scrolls sideways rather than outgrowing its pane (PX-070-G03).
+        if child.nodeType == .scroll {
+            pane.letScrollContentScrollSideways()
+        }
         pane.preferredSize = child.layoutMetadata.preferredSize
         pane.minimumSize = child.layoutMetadata.minimumSize
         pane.growWeight = numericValue(node.getProperty(.grow))

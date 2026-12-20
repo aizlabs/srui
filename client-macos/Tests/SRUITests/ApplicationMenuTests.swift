@@ -30,6 +30,21 @@ struct ApplicationMenuTests {
         #expect(quitItem.target === application)
     }
 
+    /// PX-094 (§26): File > Export Collection… is a local command sent to the first responder
+    /// chain (which ends at the application delegate), with no key equivalent a semantic shortcut
+    /// could compete with.
+    @Test("Application menu exposes File > Export Collection…")
+    @MainActor
+    func fileExportCollection() throws {
+        let menu = SRUIApplicationMenu.make(applicationName: "SRUI Test", target: NSApplication.shared)
+        #expect(menu.items.map(\.title) == ["SRUI Test", "File", "Edit"])
+        let file = try #require(menu.items.first { $0.title == "File" }?.submenu)
+        #expect(file.items.map(\.title) == ["Export Collection…"])
+        let export = try #require(file.items.first)
+        #expect(export.action.map(NSStringFromSelector) == "exportCollection:")
+        #expect(export.target == nil && export.keyEquivalent.isEmpty)
+    }
+
     /// PX-016-G01 (§22.5, §22.6): the generic shell's standard Edit menu; every item is sent to
     /// the first responder, so the focused local editor performs it.
     @Test("Application menu exposes the standard Edit menu")

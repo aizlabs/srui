@@ -335,11 +335,12 @@ jobs:
       # AppKit-touching half of the terminal island (§21). `Accessibility` inspects semantic
       # snapshots and must not expose the native controls RendererAppKit builds (§22.9). `Metrics`
       # validates and lays out the metrics profile (PX-073, metrics-profile.md 10.4); MetricsRendering
-      # in RendererAppKit is the only AppKit-touching half.
+      # in RendererAppKit is the only AppKit-touching half. `Export` builds and writes a local
+      # collection export (PX-094); the Save panel in ConnectionManager is its only AppKit half.
       - name: Verify toolkit-free targets do not import AppKit or Cocoa (§1, §21, §22.9)
         run: |
-          if grep -rnE "^[^/]*import (AppKit|Cocoa)" client-macos/SemanticModel client-macos/Text client-macos/Terminal client-macos/Accessibility client-macos/Metrics client-macos/Tests/MetricsTests client-macos/Tests/MetricsFixtureSupport; then
-            echo "Error: SemanticModel, Text, Terminal, Accessibility, and Metrics must never import AppKit or Cocoa"
+          if grep -rnE "^[^/]*import (AppKit|Cocoa)" client-macos/SemanticModel client-macos/Text client-macos/Terminal client-macos/Accessibility client-macos/Metrics client-macos/Export client-macos/Tests/MetricsTests client-macos/Tests/MetricsFixtureSupport client-macos/Tests/ExportTests; then
+            echo "Error: SemanticModel, Text, Terminal, Accessibility, Metrics, and Export must never import AppKit or Cocoa"
             exit 1
           fi
       - name: Test portable LogicalChannelScheduling module

@@ -49,6 +49,7 @@
 // out of the offer, so the server serves the session as one without it (§11.1 fallback).
 //
 
+import AppKit
 import Foundation
 import Observation
 import RendererAppKit
@@ -485,6 +486,10 @@ final class ConnectionSessionContext {
     /// snapshot is applied before ready, as for any fresh attach.
     private(set) var hasBeenReady = false
 
+    /// The controller of the attempt now running on this context, for the local export command
+    /// (PX-094). Weak: the attempt owns it.
+    weak var controller: SessionController?
+
     /// The saved entry whose session this context holds, for its windows' identity line (PX-095).
     /// Its label and endpoint never change for one entry; its session ID is not read from here.
     var identifiedConnection: SavedConnection?
@@ -716,6 +721,7 @@ public final class ConnectionManager {
     @ObservationIgnored private var persistenceTail: Task<String?, Never>?
     @ObservationIgnored private var nextAttemptToken: UInt64 = 0
     @ObservationIgnored private var isShuttingDown = false
+    @ObservationIgnored private var exportInProgress = false
 
     /// `clientCapabilities` is the offer of every attempt; build it with
     /// `ClientProfileOffer.fromLaunchArguments` so a declined profile is refused when it cannot be
@@ -967,6 +973,7 @@ public final class ConnectionManager {
             transactionIngressGate: request.context.transactionIngressGate
         )
         controller.attachRenderer(request.context.renderer)
+        request.context.controller = controller
         configureController?(controller)
         return SessionControllerConnectionAttempt(
             controller: controller,
@@ -1449,6 +1456,31 @@ public final class ConnectionManager {
             text: text,
             groupIdentifier: "org.srui.session.\(connection.id.uuidString)"
         )
+    }
+
+    /// Whether the local export command is running (PX-094); the File menu item is disabled then.
+    public var isExporting: Bool { exportInProgress }
+
+    /// Runs the local export command (PX-094) for the session whose window is `window`, one at a
+    /// time. The source endpoint is the saved entry the client connected to, never a server claim.
+    public func exportCollection(
+        from window: NSWindow?,
+        interaction: any CollectionExportInteraction
+    ) async -> CollectionExportOutcome {
+        guard !exportInProgress else { return .failed("An export is already running.") }
+        guard let window,
+              let context = contexts.values.first(where: { context in
+                  context.renderer.registry.surfaceHandles.contains { $0.window === window }
+              }),
+              let controller = context.controller else {
+            return .failed("Choose a window of a connected session first.")
+        }
+        exportInProgress = true
+        defer { exportInProgress = false }
+        let endpoint = context.identifiedConnection.map {
+            ConnectionEndpoint.displayString(host: $0.host, port: $0.port, user: $0.user)
+        }
+        return await CollectionExportCommand.run(controller: controller, endpoint: endpoint, interaction: interaction)
     }
 
     /// The endpoint of a connection, for an alert that names it (PX-095), or `nil` if unknown.

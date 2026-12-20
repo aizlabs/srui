@@ -46,6 +46,13 @@ public final class LayoutRenderer {
     /// session is not live, so a selection could not be reported (§18), and kept locally it would
     /// disagree with the server's view of the selection after the reconnect (§22.5). Everything
     /// else the window caches stays readable and scrollable.
+    ///
+    /// While it is set, every action control (Button, Toggle) also shows as not enabled, natively
+    /// and to accessibility (PX-022-G03; §18, §22.8): the session sends no new event until a
+    /// continuity decision and keeps no click for later, so an enabled-looking button would take a
+    /// click that goes nowhere. Text inputs stay editable, because an edit is kept and replayed on
+    /// resume (§18.3). Clearing the status shows each control's server-published `enabled` again,
+    /// including a value the server committed while the window was stale.
     public private(set) var sessionWindowStatus: String?
 
     /// Client-owned identity line on every Surface window of this session (PX-095), or `nil`.
@@ -372,6 +379,10 @@ public final class LayoutRenderer {
     public func setSessionWindowStatus(_ status: String?) {
         sessionWindowStatus = status?.isEmpty == false ? status : nil
         controlFactory.allowsUserSelectionChange = sessionWindowStatus == nil
+        controlFactory.allowsEventSendingControls = sessionWindowStatus == nil
+        for handle in registry.allHandles where ControlFactory.holdsActionWhileStale(handle.nodeType) {
+            controlFactory.applyEnabledState(to: handle)
+        }
         for handle in registry.surfaceHandles {
             guard let window = handle.window else { continue }
             applySessionWindowStatus(to: window)
@@ -442,6 +453,7 @@ public final class LayoutRenderer {
 
     private func attach(_ childHandle: RenderHandle, node: Node, to parent: RenderHandle) {
         let child = childHandle.view
+        applySplitPaneTextCompression(to: childHandle, node: node)
         if let split = parent.view as? SemanticSplitView {
             controlFactory.attachSplitPane(childHandle, node: node, to: split)
             return
@@ -526,6 +538,11 @@ public final class LayoutRenderer {
             to: handle,
             store: store
         )
+        // Clearing `shrink` resets compression resistance to the generic default; a Text in a
+        // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).
+        if property == .shrink {
+            applySplitPaneTextCompression(to: handle, node: node)
+        }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that
         // inset as a constant: without a rebuild children stay sized for the previous padding.
         if property == .horizontalAlignment
@@ -617,6 +634,34 @@ public final class LayoutRenderer {
             parentID = parent.parentID
         }
         return false
+    }
+
+    /// A Text that is a pane, or is under a Scroll pane, wraps at its pane's width (PX-070-G03):
+    /// without an explicit `shrink` it resists horizontal compression at the pane-aware priority.
+    /// An explicit `shrink` keeps the compression resistance it set. Runs at attachment and after
+    /// every incremental `shrink` change, so incremental state matches a remount.
+    private func applySplitPaneTextCompression(to handle: RenderHandle, node: Node) {
+        guard handle.nodeType == .text, node.getProperty(.shrink) == nil,
+              let field = handle.view as? NSTextField, let pane = splitPane(containing: handle)
+        else { return }
+        if pane === handle {
+            field.setContentCompressionResistancePriority(SplitPaneView.paneTextCompressionPriority, for: .horizontal)
+        } else if pane.nodeType == .scroll {
+            field.setContentCompressionResistancePriority(SplitPaneView.scrollPaneTextCompressionPriority, for: .horizontal)
+        }
+    }
+
+    /// The handle that is a pane of the nearest Split above `handle` (`handle` itself when it is
+    /// a pane), or `nil` outside every Split.
+    private func splitPane(containing handle: RenderHandle) -> RenderHandle? {
+        var current = handle
+        while let id = current.parentID, let parent = registry.handle(for: id) {
+            if parent.nodeType == .split {
+                return current
+            }
+            current = parent
+        }
+        return nil
     }
 
     private func tearDown() {

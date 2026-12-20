@@ -28,6 +28,9 @@
 //   are dispatched to `MainActor`.
 // - §8 / §22.7 Sparse collections: `ClientModelRangeRequest` is sent on the `.ui` lane and is
 //   not an Event. A copy arriving from the server is a protocol violation.
+// - §6.3 / §8 / §26 Local collection export (PX-094): `captureCollectionForExport` gathers a
+//   collection's rows for a local, user-initiated command, fetching missing windows only through
+//   the same bounded `ClientModelRangeRequest` send; nothing the server sends starts one.
 // - §4 inv. 13: unrecoverable divergence fails explicitly instead of degrading silently.
 // - §26 Client attack-surface controls: inbound transactions are metered by a token bucket on
 //   their own ordered lane, so a hostile update rate propagates backpressure through the
@@ -57,6 +60,7 @@ import Collections
 import Text
 import Terminal
 import Metrics
+import Export
 
 /// Reason a session stopped tracking the authoritative semantic stream (§4 inv. 13, §18).
 public enum SessionFailure: Error, Sendable, CustomStringConvertible {
@@ -232,6 +236,12 @@ public final class SessionContinuityContext: @unchecked Sendable {
             retiredOwnerships.insert(activeOwnership)
             self.activeOwnership = nil
         }
+    }
+
+    /// The ownership of the attempt now active on this context, if any (PX-094: an export tells a
+    /// takeover by another attempt from a lost connection).
+    fileprivate var activeOwnershipForExport: SessionContinuityOwnership? {
+        withLock { activeOwnership }
     }
 
     fileprivate func isActive(
@@ -464,6 +474,62 @@ private struct HandshakeSendOwnership {
 private struct SemanticActionOwnership: Equatable, Sendable {
     var binding: EventOutboxConnectionBinding
     var sessionIncarnation: EventOutboxSessionIncarnation
+}
+
+/// Resumes a bounded range-request send once: with its result, or with `nil` when its deadline
+/// passes first (PX-094).
+private final class ExportTransmissionRace<Result: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Result?, Never>?
+    private var timer: Task<Void, Never>?
+    /// Set by a resume that came before `install` (a cancellation that won the race).
+    private var early: Result??
+
+    func install(_ continuation: CheckedContinuation<Result?, Never>) {
+        lock.lock()
+        if let early {
+            lock.unlock()
+            continuation.resume(returning: early)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func setTimer(_ task: Task<Void, Never>) {
+        lock.lock()
+        timer = task
+        lock.unlock()
+    }
+
+    func resume(with result: Result?) {
+        lock.lock()
+        guard let pending = continuation else {
+            if early == nil { early = .some(result) }
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        lock.unlock()
+        pending.resume(returning: result)
+    }
+
+    func cancelTimer() {
+        lock.lock()
+        let task = timer
+        timer = nil
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
+/// What a local export is bound to (PX-094 verification F2, F2r): the session ID, inspection epoch
+/// and outbox ownership of the controller whose replica the shared applier holds. Opaque except for
+/// the session ID, which becomes the file's identity scope.
+public struct CollectionExportSessionPin: Equatable, Sendable {
+    public let sessionID: String?
+    fileprivate let epoch: SemanticInspectionEpoch
+    fileprivate let ownership: SemanticActionOwnership
 }
 
 private struct OwnedCollectionRangeRequest: Sendable {
@@ -1874,11 +1940,36 @@ public final class SessionController: @unchecked Sendable {
         defer { collectionRangeDispatchDidFinishForTesting?() }
         let request = ownedRequest.request
         let ownership = ownedRequest.ownership
+        switch await transmitCollectionRangeRequest(request, ownership: ownership) {
+        case .sent, .leaseUnavailable:
+            return
+        case .notAllowed:
+            await noteDroppedCollectionRange(request, ownership: ownership)
+        case .sendFailed(let error):
+            await noteDroppedCollectionRange(request, ownership: ownership)
+            SessionDiagnostics.error("Collection range request send failed: \(error)")
+        }
+    }
+
+    private enum CollectionRangeTransmission: Sendable {
+        case sent
+        case leaseUnavailable
+        case notAllowed
+        case sendFailed(any Error)
+    }
+
+    /// Sends one `ClientModelRangeRequest` on the `.ui` lane for `ownership`'s session, if that
+    /// session is still the active one and may use the data plane (§8, §22.7). The one send path of
+    /// both the adapters' viewport requests and an export's window requests (PX-094).
+    private func transmitCollectionRangeRequest(
+        _ request: CollectionRangeRequest,
+        ownership: SemanticActionOwnership
+    ) async -> CollectionRangeTransmission {
         guard let lease = await acquireSharedMutationLease(
             binding: ownership.binding,
             sessionIncarnation: ownership.sessionIncarnation
         ) else {
-            return
+            return .leaseUnavailable
         }
         defer { continuityContext.releaseMutation(lease) }
 
@@ -1890,8 +1981,7 @@ public final class SessionController: @unchecked Sendable {
                 && outboxSessionIncarnation == ownership.sessionIncarnation
         }
         guard allowed else {
-            await noteDroppedCollectionRange(request, ownership: ownership)
-            return
+            return .notAllowed
         }
 
         var envelope = SRUIClientModelRangeRequest()
@@ -1908,10 +1998,256 @@ public final class SessionController: @unchecked Sendable {
                 data: try SRUIFraming.encodeFramed(message),
                 logicalClass: .ui
             )
+            return .sent
         } catch {
-            await noteDroppedCollectionRange(request, ownership: ownership)
-            SessionDiagnostics.error("Collection range request send failed: \(error)")
+            return .sendFailed(error)
         }
+    }
+
+    // MARK: - Local collection export (PX-094)
+
+    /// The collections (`List`, `Table`, `Tree` with a model) of the current replica, in tree
+    /// order, for a local export command to offer. `Text` and other nodes are never offered.
+    public func exportableCollections() -> [ExportableCollection] {
+        ExportableCollection.all(in: applier.currentSnapshot.store)
+    }
+
+    /// Pins this controller's session for a local export (PX-094 verification F2, F2r): its session
+    /// ID, inspection epoch and outbox ownership, which must also be the continuity context's
+    /// active ownership, so the pin names the replica the shared applier holds. Throws
+    /// `sessionInactive` when this controller is stopped, diverged, or no longer the context's
+    /// active controller (another attempt took over the shared replica).
+    public func pinForExport() throws -> CollectionExportSessionPin {
+        guard let pin = currentExportPin() else {
+            throw CollectionExportError.sessionInactive
+        }
+        return pin
+    }
+
+    /// Whether `pin` still names the replica the shared applier holds: the same session, epoch and
+    /// ownership, this controller running and still the context's active controller.
+    public func isExportPinCurrent(_ pin: CollectionExportSessionPin) -> Bool {
+        currentExportPin() == pin
+    }
+
+    /// This controller's export-relevant state, read under one lock.
+    private struct ExportPinState {
+        var sessionID: String?
+        var epoch: SemanticInspectionEpoch
+        var ownership: SemanticActionOwnership?
+        var running: Bool
+        /// A WELCOME or RESUME_OK was adopted and its snapshot is ready: the session is
+        /// established, active and dispatching (PX-094 verification round 3, W5).
+        var established: Bool
+    }
+
+    private func exportPinState() -> ExportPinState {
+        withStateLock {
+            let ownership: SemanticActionOwnership?
+            if let binding = outboxConnectionBinding, let sessionIncarnation = outboxSessionIncarnation {
+                ownership = SemanticActionOwnership(binding: binding, sessionIncarnation: sessionIncarnation)
+            } else {
+                ownership = nil
+            }
+            var active = false
+            if case .active = phase { active = true }
+            return ExportPinState(
+                sessionID: currentSessionId,
+                epoch: semanticInspectionEpoch,
+                ownership: ownership,
+                running: isRunning && !isStopping && !_isDiverged,
+                established: active && eventDispatchEnabled && currentSessionId != nil
+            )
+        }
+    }
+
+    private func currentExportPin() -> CollectionExportSessionPin? {
+        let state = exportPinState()
+        guard state.running, state.established, let ownership = state.ownership,
+              continuityContext.isActive(
+                  binding: ownership.binding,
+                  sessionIncarnation: ownership.sessionIncarnation
+              ) else {
+            return nil
+        }
+        return CollectionExportSessionPin(sessionID: state.sessionID, epoch: state.epoch, ownership: ownership)
+    }
+
+    /// Why `pin` no longer holds (PX-094 verification rounds 3 and 4, W4 and F4): `sessionChanged`
+    /// when the shared replica now belongs to another session, incarnation or epoch, another
+    /// attempt has taken over the context, or this controller is still running but a resync or
+    /// resume is in progress; `connectionLost` only when this controller is no longer running (its
+    /// transport ended, it failed, or it stopped or is stopping) and nothing took its place.
+    private func exportPinFailure(_ pin: CollectionExportSessionPin) -> CollectionExportError {
+        let state = exportPinState()
+        if state.sessionID != pin.sessionID || state.epoch != pin.epoch {
+            return .sessionChanged
+        }
+        if let active = continuityContext.activeOwnershipForExport,
+           active != SessionContinuityOwnership(
+               binding: pin.ownership.binding,
+               sessionIncarnation: pin.ownership.sessionIncarnation
+           ) {
+            return .sessionChanged
+        }
+        if let ownership = state.ownership, ownership != pin.ownership {
+            return .sessionChanged
+        }
+        // Still running but no longer established: a resync (or resume) is in progress on a live
+        // connection, before its snapshot moves the session ID, epoch or incarnation (PX-094
+        // verification round 4, F4).
+        if state.running {
+            return .sessionChanged
+        }
+        return .connectionLost
+    }
+
+    /// Throws why `pin` no longer holds, if it does not (`sessionChanged` or `connectionLost`).
+    public func checkExportPin(_ pin: CollectionExportSessionPin) throws {
+        guard isExportPinCurrent(pin) else {
+            throw exportPinFailure(pin)
+        }
+    }
+
+    /// Gathers the rows of `selection`'s collection for a local, user-initiated export (PX-094;
+    /// §6.3, §8, §26). Only a local command calls this; nothing the server sends can.
+    ///
+    /// The capture is bound to `pin` (`pinForExport()`, taken when the command starts, before the
+    /// user's choices), or to a pin taken now. Every snapshot it reads and every window it sends is
+    /// checked against the pin; a replacement, a full resync, a stop of this controller or another
+    /// attempt taking over the shared replica refuses the export (`sessionChanged`, or
+    /// `sessionInactive` when there is no pin to take), so nothing is written and no file mixes two
+    /// sessions. The capture's session ID, hence the file's identity scope, is the pinned one
+    /// (verification F2, F2r).
+    ///
+    /// Every row the replica already holds is copied from successive immutable snapshots. For
+    /// `.allRows`, each window the cache lacks below `limits.maxRows` is requested, one at a time,
+    /// with the same `ClientModelRangeRequest` the adapters send, and copied when it arrives. The
+    /// send and the wait share the window's bound (`limits.pageTimeout`, within
+    /// `limits.totalTimeout`); a window that does not arrive in time stops retrieval. After each
+    /// round the gatherer re-places every row by its item's index in the latest snapshot; if the
+    /// structure changed and indices are left without a row, another round requests them, at most
+    /// `limits.maxRounds` rounds (verification F1). What is left is listed as missing, never
+    /// filled in. Refuses a collection whose declared columns differ from `selection.columnsSeen`,
+    /// or that is bound to another model than `selection.modelID` (`collectionRebound`), before or
+    /// during retrieval, in both scopes.
+    public func captureCollectionForExport(
+        _ selection: CollectionExportSelection,
+        pin given: CollectionExportSessionPin? = nil,
+        limits: CollectionExportLimits = .standard
+    ) async throws -> CollectionExportCapture {
+        let pin = try given ?? pinForExport()
+        let first = try pinnedExportSnapshot(pin)
+        var gatherer = try CollectionExportGatherer(
+            store: first.store,
+            revision: first.revision.value,
+            nodeID: selection.nodeID,
+            scope: selection.scope,
+            limits: limits,
+            expectedColumns: selection.columnsSeen,
+            expectedModelID: selection.modelID,
+            sessionID: pin.sessionID
+        )
+        guard selection.scope == .allRows else {
+            return gatherer.finish()
+        }
+        let ownership = pin.ownership
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: limits.totalTimeout)
+        var round = 1
+        rounds: while true {
+            while let window = gatherer.nextMissingWindow() {
+                guard clock.now < deadline else {
+                    gatherer.giveUp(on: window, reason: .timeLimit)
+                    gatherer.giveUpRemaining(reason: .timeLimit)
+                    break rounds
+                }
+                try checkExportPin(pin)
+                let request = CollectionRangeRequest(
+                    nodeID: gatherer.collection.nodeID,
+                    modelID: gatherer.collection.modelID,
+                    startIndex: window.lowerBound,
+                    count: UInt64(window.count)
+                )
+                let windowDeadline = min(deadline, clock.now.advanced(by: limits.pageTimeout))
+                var arrived = false
+                switch await transmitCollectionRangeRequest(request, ownership: ownership, until: windowDeadline) {
+                case .sent?:
+                    while true {
+                        let snapshot = try pinnedExportSnapshot(pin)
+                        try gatherer.absorb(store: snapshot.store, revision: snapshot.revision.value, window: window)
+                        if gatherer.holds(window) {
+                            arrived = true
+                            break
+                        }
+                        guard clock.now < windowDeadline else { break }
+                        // lc-debt: polls the replica every 20 ms while a window is outstanding;
+                        // an applier commit notification would wake on arrival instead.
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                case nil:
+                    // The send itself outlived the window's bound.
+                    break
+                case .leaseUnavailable?, .notAllowed?, .sendFailed?:
+                    // The send was refused or failed: the pinned session is unreachable, or it
+                    // was replaced.
+                    throw isExportPinCurrent(pin) ? CollectionExportError.connectionLost : exportPinFailure(pin)
+                }
+                if !arrived {
+                    let reason: CollectionExportMissingRange.Reason = clock.now < deadline ? .notDelivered : .timeLimit
+                    gatherer.giveUp(on: window, reason: reason)
+                    gatherer.giveUpRemaining(reason: reason)
+                    break rounds
+                }
+            }
+            let changed = gatherer.reconcile()
+            guard changed, gatherer.hasMissingRows, round < limits.maxRounds, clock.now < deadline else {
+                break
+            }
+            round += 1
+            gatherer.startNextRound()
+        }
+        // One last read, so the rows are placed by the newest snapshot of the pinned session.
+        let last = try pinnedExportSnapshot(pin)
+        try gatherer.absorb(store: last.store, revision: last.revision.value, window: 0..<0)
+        return gatherer.finish()
+    }
+
+    /// The current replica snapshot, if the shared replica still matches `pin` before and after it
+    /// is read; otherwise `sessionChanged`.
+    private func pinnedExportSnapshot(_ pin: CollectionExportSessionPin) throws -> TransactionSnapshot {
+        try checkExportPin(pin)
+        let snapshot = applier.currentSnapshot
+        try checkExportPin(pin)
+        return snapshot
+    }
+
+    /// `transmitCollectionRangeRequest`, or `nil` if it has not finished by `deadline` or the
+    /// calling task is cancelled (PX-094 verification minor note and W2: the send is bounded by the
+    /// export's window). A send still running then completes in the background; its rows, if any
+    /// arrive, only fill the cache.
+    private func transmitCollectionRangeRequest(
+        _ request: CollectionRangeRequest,
+        ownership: SemanticActionOwnership,
+        until deadline: ContinuousClock.Instant
+    ) async -> CollectionRangeTransmission? {
+        let once = ExportTransmissionRace<CollectionRangeTransmission>()
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CollectionRangeTransmission?, Never>) in
+                once.install(continuation)
+                Task {
+                    once.resume(with: await self.transmitCollectionRangeRequest(request, ownership: ownership))
+                }
+                once.setTimer(Task {
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    once.resume(with: nil)
+                })
+            }
+        } onCancel: {
+            once.resume(with: nil)
+        }
+        once.cancelTimer()
+        return result
     }
 
     private func noteDroppedCollectionRange(

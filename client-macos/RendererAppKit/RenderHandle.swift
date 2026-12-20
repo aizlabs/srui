@@ -69,6 +69,11 @@ public final class RenderHandle {
     public internal(set) var shortcutBinding: AppKitShortcutBinding?
     /// Why the node's `shortcut` is not bound (reserved, invalid or not admitted), if it is not.
     public internal(set) var shortcutDiagnostic: ShortcutDiagnostic?
+    /// The `enabled` state the server last published for this node (§7.3; absent means enabled).
+    /// The native control shows it, except that a stale session window shows a Button or Toggle as
+    /// not enabled and restores this value when live again (PX-022-G03,
+    /// `ControlFactory.applyEnabledState(to:)`).
+    public internal(set) var publishedEnabled = true
 
     internal var propertyConstraints: [PropertyRef: [NSLayoutConstraint]] = [:]
 

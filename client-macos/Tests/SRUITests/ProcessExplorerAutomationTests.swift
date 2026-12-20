@@ -874,6 +874,71 @@ extension ProcessExplorerShellTests {
         if let failure { throw failure }
     }
 
+    /// PX-070-G03: every line and graph PX-073-G02's tasks read is reachable inside its Split pane
+    /// (`SplitPaneReach`: inside the pane, wrapped to it, or in a document that scrolls sideways) in
+    /// a compact (760 x 560) and a wide (1500 x 1100) window, with the panels compact and expanded
+    /// and a process inspected. Before PX-070-G03 a pane's content kept its widest line's width and
+    /// the pane cut it off (PX-073-G02's `clippingCheck` measurement).
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardPaneContentFollowsThePaneWidth() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.dashboardSplitID, Self.dashboardCPUGraphID)
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+            let row = try #require(try client.semanticRows(of: table.id).last)
+            _ = try await table.select(row.itemID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the inspector and history line") {
+                let tree = inspector.snapshot()
+                return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
+                    && !(tree.node(Self.automationHistoryID)?.text ?? "").isEmpty
+            }
+            // The nodes PX-073-G02's `clippingCheck` reads (ProcessExplorerDashboardGateTests).
+            let nodes: [(String, UInt64)] = [
+                ("inspector process line", 56), ("inspector details", 58), ("inspector metrics", 59),
+                ("history line", 149), ("filter status", 27), ("actions status", 87), ("sampling status", 66),
+                ("CPU graph", 160), ("memory graph", 166), ("disk graph", 172), ("network graph", 178),
+                ("drill-down graph", 180), ("process table", 5),
+            ]
+            var report: [String] = []
+            for layout in ["default", "expanded"] {
+                if layout == "expanded" {
+                    for (toggle, label) in [(Self.dashboardDiskToggleID, "Compact Disk panel"), (Self.dashboardNetworkToggleID, "Compact Network panel")] {
+                        NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
+                        try await client.waitForLabel(toggle, label)
+                    }
+                }
+                for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100))] {
+                    Self.resizeDashboardWindow(window, split: split, to: size)
+                    try await Task.sleep(for: .milliseconds(300))
+                    let (checked, clipped) = SplitPaneReach.check(
+                        split: split, nodes: nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
+                    let panes = split.arrangedSubviews.map { "\(Int($0.frame.width))x\(Int($0.frame.height))" }
+                    let line = "\(name) \(layout): window \(Int(window.frame.width))x\(Int(window.frame.height)), panes \(panes); "
+                        + "checked \(checked) nodes; clipped: \(clipped.isEmpty ? "none" : clipped.joined(separator: "; "))"
+                    report.append(line)
+                    print("PX-070-G03 split clipping: \(line)")
+                    // The disk and network graphs are shown only when their panels are expanded.
+                    #expect(checked == (layout == "default" ? 11 : 13), "\(line)")
+                    #expect(clipped.isEmpty, "\(line)")
+                    if let note = try DashboardEvidence.capture(window, name: "px070g03-\(name)-\(layout)") {
+                        print("PX-070-G03 window image (\(name), \(layout)): \(note)")
+                    }
+                }
+            }
+            try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px070g03-split-clipping")
+        }
+    }
+
     @MainActor
     fileprivate static func exerciseDashboard(_ client: AutomationClient, evidence: String) async throws {
         try await client.waitUntilReady(NodeId(5), Self.dashboardSplitID, Self.dashboardCPUGraphID)

@@ -1134,9 +1134,9 @@ pub fn install_actions(
             actions::confirm_requested(&confirm_gate, &confirm_view, session, event, slot);
         });
     }
-    let cancel_gate = std::sync::Arc::clone(gate);
+    let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
     session.on(ACTION_CANCEL, ACTIVATE, move |session, _| {
-        actions::cancel_requested(&cancel_gate, session);
+        actions::cancel_requested(&cancel_gate, &cancel_view, session);
     });
     Ok(())
 }

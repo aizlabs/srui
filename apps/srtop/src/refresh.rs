@@ -384,8 +384,10 @@ pub const TAGS_RESERVE_BYTES: usize = 4096;
 /// The action controls' allowance in the catch-up snapshot (PX-028): the
 /// row, the three buttons with their fixed labels and descriptions, the
 /// Confirm label at [`crate::actions::MAX_CONFIRM_LABEL_BYTES`], the
-/// actions status at [`crate::actions::MAX_ACTIONS_STATUS_BYTES`] and the
-/// observed outcome at [`crate::actions::MAX_OBSERVED_BYTES`] (PX-031), each
+/// actions status at [`crate::actions::MAX_ACTIONS_STATUS_BYTES`], the
+/// observed outcome at [`crate::actions::MAX_OBSERVED_BYTES`] (PX-031) and
+/// Prepare's description at
+/// [`crate::actions::MAX_PREPARE_DESCRIPTION_BYTES`] (PX-031-G01), each
 /// with the cut mark. Charged whether or not the instance was started with
 /// `--actions`, so the controls never change which rows fit.
 pub const ACTIONS_RESERVE_BYTES: usize = 4096;
@@ -3277,7 +3279,7 @@ impl ProcessView {
             &self.last_seen,
         );
         let published = &self.inspector_published;
-        [
+        let lines: Vec<Planned> = [
             (INSPECTOR_STATUS, target.status, &published.status),
             (INSPECTOR_PROCESS, target.process, &published.process),
             (INSPECTOR_DETAILS, target.details, &published.details),
@@ -3288,7 +3290,59 @@ impl ProcessView {
         .into_iter()
         .filter(|(_, now, was)| now != *was)
         .map(|(node, text, _)| Planned::new(Effect::InspectorText { node, text }))
-        .collect()
+        .collect();
+        let mut planned = self.ineligible_target_effects(unfiltered, unconfirmed);
+        // One unit with the inspector's status line, which says the target
+        // is a historical record (PX-031-G01): no revision shows that line
+        // with an action enabled for it. Its lines come first in `lines`.
+        let with_status = matches!(
+            lines.first().map(|line| &line.effect),
+            Some(Effect::InspectorText { node, .. }) if *node == INSPECTOR_STATUS
+        );
+        let count = planned.len();
+        for (index, effect) in planned.iter_mut().enumerate() {
+            effect.joins_next = index + 1 < count || with_status;
+        }
+        planned.extend(lines);
+        planned
+    }
+
+    /// Prepare and the shown Confirm disabled, and Prepare's description
+    /// saying why, when no action applies to the inspector's target as a
+    /// plan publishing `unfiltered` rows, `unconfirmed` of them kept, leaves
+    /// it (PX-031-G01): not the latest scan's own listed instance, or a
+    /// listed one a detail read found exited. The gate records the reason
+    /// now; only what it last published differently is planned, so an
+    /// unchanged target plans nothing. Never enables a control: the gate
+    /// does that, after this view tells it the target is live. Takes the
+    /// gate's lock after this view's, the order every holder of both takes
+    /// them.
+    fn ineligible_target_effects(
+        &self,
+        unfiltered: &[Row],
+        unconfirmed: &HashSet<ItemId>,
+    ) -> Vec<Planned> {
+        let Some(gate) = &self.actions else {
+            return Vec::new();
+        };
+        let Some(key) = self.inspector.selected_row().map(|row| &row.key) else {
+            return Vec::new();
+        };
+        let state = self.state_in(key, unfiltered, unconfirmed);
+        let Some(reason) = crate::actions::ineligible(&state, self.inspector.read_exit(key)) else {
+            return Vec::new();
+        };
+        let controls = crate::actions::lock_actions(gate).ineligible_target_controls(&reason);
+        controls
+            .disable
+            .into_iter()
+            .map(|node| Planned::new(Effect::ActionDisabled(node)))
+            .chain(
+                controls
+                    .prepare_description
+                    .map(|text| Planned::new(Effect::PrepareDescription(text))),
+            )
+            .collect()
     }
 
     /// Applies one table selection (PX-013). `item` is the only thing the
@@ -3991,11 +4045,6 @@ impl ProcessView {
         for tombstone in retagged {
             self.last_seen.record(tombstone);
         }
-    }
-
-    /// Whether `row`, a row of this view, is one the latest scan confirmed.
-    fn confirmed(&self, row: &Row) -> bool {
-        !self.unconfirmed.contains(&row.item_id)
     }
 
     /// The published process row a tag request acts on (PX-020): the row
@@ -5454,11 +5503,33 @@ impl crate::actions::ActionTargets for ProcessView {
         }
     }
 
+    /// A detail read found the inspector's target exited while its row is
+    /// still listed (PX-021): what the inspector calls a historical record.
+    fn departed(&self, key: &ProcessKey) -> bool {
+        self.inspector.read_exit(key)
+    }
+
     fn state_of(&self, key: &ProcessKey) -> crate::actions::TargetState {
+        self.state_in(key, &self.unfiltered_rows, &self.unconfirmed)
+    }
+}
+
+impl ProcessView {
+    /// What a scan whose rows are `unfiltered`, `unconfirmed` of them kept
+    /// from an earlier scan, says about `key` (PX-028): the published rows'
+    /// [`crate::actions::ActionTargets::state_of`], and what a plan about to
+    /// publish other rows says (PX-031-G01).
+    fn state_in(
+        &self,
+        key: &ProcessKey,
+        unfiltered: &[Row],
+        unconfirmed: &HashSet<ItemId>,
+    ) -> crate::actions::TargetState {
         use crate::actions::TargetState;
         use crate::source::Observed;
-        if let Some(row) = self.unfiltered_rows.iter().find(|row| &row.key == key) {
-            if !self.confirmed(row) {
+        let confirmed = |row: &Row| !unconfirmed.contains(&row.item_id);
+        if let Some(row) = unfiltered.iter().find(|row| &row.key == key) {
+            if !confirmed(row) {
                 return TargetState::Unconfirmed;
             }
             return TargetState::Current {
@@ -5472,8 +5543,8 @@ impl crate::actions::ActionTargets for ProcessView {
         // and PID namespace, confirmed by the latest scan.
         let replaced = matches!(key.pid, Observed::Known(_))
             && key.thread.is_none()
-            && self.unfiltered_rows.iter().any(|row| {
-                self.confirmed(row)
+            && unfiltered.iter().any(|row| {
+                confirmed(row)
                     && row.key.thread.is_none()
                     && row.key.source == key.source
                     && row.key.host == key.host
@@ -6057,7 +6128,9 @@ fn count(plan: &[Planned], result: &mut Refreshed) {
             | Effect::SearchEnabled { .. }
             | Effect::SearchValue { .. }
             | Effect::Promote(..)
-            | Effect::InspectorText { .. } => result.controls += 1,
+            | Effect::InspectorText { .. }
+            | Effect::ActionDisabled(_)
+            | Effect::PrepareDescription(_) => result.controls += 1,
             Effect::KeepVisible(..) | Effect::ClearKeepVisible(_) | Effect::Withdraw(_) => {
                 result.controls += 1
             }
@@ -6176,6 +6249,10 @@ fn commit_reaching(
             }
         }
         let chunk = &plan[start..end];
+        // Test-only: whatever another thread does between this plan's
+        // planning and its commit, outside the session's transaction.
+        #[cfg(test)]
+        commit_fault::before_commit();
         match session.transaction(|ui| {
             // Test-only: a failed session commit, injected here so tests can
             // exercise what a plan that stops partway leaves behind. A
@@ -6298,6 +6375,24 @@ mod commit_fault {
             }
             None => false,
         })
+    }
+
+    thread_local! {
+        static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `hook` once, on this thread, just before the next transaction
+    /// attempt: after its plan was made, with the view's lock still held.
+    pub(super) fn arm_before_commit(hook: impl FnOnce() + 'static) {
+        BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs the armed hook, if any.
+    pub(super) fn before_commit() {
+        if let Some(hook) = BEFORE_COMMIT.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
@@ -6721,6 +6816,12 @@ enum Effect {
         node: NodeId,
         text: String,
     },
+    /// Prepare or a shown Confirm disabled, with the inspector's line for a
+    /// target no action applies to (PX-031-G01).
+    ActionDisabled(NodeId),
+    /// Prepare's accessible description set to say why no action applies
+    /// to the inspector's target (PX-031-G01).
+    PrepareDescription(String),
     /// The sampling status text set (PX-015).
     SamplingStatus(String),
     /// The Pause view/Resume view button's label set (PX-015).
@@ -6896,6 +6997,14 @@ impl Planned {
             Effect::InspectorText { node, text } => {
                 Operation::set_property(*node, TEXT, Value::String(text.clone()))
             }
+            Effect::ActionDisabled(node) => {
+                Operation::set_property(*node, ENABLED, Value::Bool(false))
+            }
+            Effect::PrepareDescription(text) => Operation::set_property(
+                crate::ACTION_PREPARE,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                Value::String(text.clone()),
+            ),
             Effect::SamplingStatus(text) => {
                 Operation::set_property(SAMPLING_STATUS, TEXT, Value::String(text.clone()))
             }
@@ -6981,6 +7090,8 @@ impl Effect {
             Self::OwnerStatus(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::OwnerValue { value, .. } => VALUE_FRAMING_BYTES + value.len(),
             Self::InspectorText { text, .. } => VALUE_FRAMING_BYTES + text.len(),
+            Self::ActionDisabled(_) => VALUE_FRAMING_BYTES + SCALAR_VALUE_BYTES,
+            Self::PrepareDescription(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::SamplingStatus(text) | Self::SamplingLabel(text) | Self::SamplingValue(text) => {
                 VALUE_FRAMING_BYTES + text.len()
             }
@@ -7085,6 +7196,9 @@ impl Effect {
                 }
             }
             Self::OwnerValue { .. } | Self::SamplingValue(_) => {}
+            // The action gate reads what the store holds when it next
+            // publishes (PX-031-G01): nothing of this view records them.
+            Self::ActionDisabled(_) | Self::PrepareDescription(_) => {}
             Self::SamplingStatus(text) => sampling.status.clone_from(text),
             Self::SamplingLabel(label) => sampling.pause_label.clone_from(label),
             Self::SamplingEnabled(enabled) => sampling.refresh_enabled = *enabled,
@@ -12897,5 +13011,153 @@ mod tag_accounting_tests {
             i5.len(),
             i3.len()
         );
+    }
+}
+
+/// PX-031-G01 (Codex review of PR #153): a Cancel that arrives while a view
+/// is publishing a plan that disables the shown panel's Confirm waits for
+/// that commit, so it can neither delete the panel under the plan nor roll
+/// back the inspector line committed with it.
+#[cfg(test)]
+mod cancel_publication_tests {
+    use super::*;
+    use crate::actions::{lock_actions, ActionGate, ActionMode, DryRunExecutor, SharedActions};
+    use crate::inspector::{DetailRead, DetailRequest};
+    use crate::source::{
+        BootId, CappedRecords, Completeness, CpuUsage, CreationToken, DisplayName,
+        FakeProcessSource, HostId, Lineage, Observed, PidNamespaceId, ProcessRecord, SnapshotTime,
+        SourceId,
+    };
+    use std::sync::mpsc;
+
+    const CLIENT: &[u8] = b"cancel-publication-client";
+    const ME: u32 = 1000;
+
+    fn record(pid: u32, name: &str) -> ProcessRecord {
+        ProcessRecord {
+            state: crate::source::STATE_NOT_COLLECTED,
+            lineage: Lineage::new(if pid == 1 { 0 } else { 1 }, u64::from(pid)),
+            owner: Observed::Known(ME),
+            key: ProcessKey {
+                source: SourceId("cancel-publication".into()),
+                host: Observed::Known(HostId("h".into())),
+                boot: Observed::Known(BootId("b".into())),
+                pid_namespace: Observed::Known(PidNamespaceId(1)),
+                pid: Observed::Known(pid),
+                creation: CreationToken::Opaque(name.into()),
+                thread: None,
+            },
+            kind: crate::source::KIND_NOT_COLLECTED,
+            display_name: DisplayName::from(name),
+            resident: Observed::Known(4096),
+            cpu: CpuUsage::WarmingUp,
+        }
+    }
+
+    struct Host;
+
+    impl ProcessSource for Host {
+        fn status_text(&self) -> &str {
+            "Read-only · Cancel-publication fixture"
+        }
+
+        fn accounts(&self) -> crate::owner::Accounts {
+            crate::owner::Accounts::fixed(ME, &[(ME, "alice")])
+        }
+
+        fn snapshot(&mut self) -> ProcessSnapshot {
+            ProcessSnapshot {
+                source: SourceId("cancel-publication".into()),
+                sampled_at: SnapshotTime(SystemTime::UNIX_EPOCH),
+                records: vec![record(1, "init"), record(4101, "worker")],
+                vanished: 0,
+                capped: CappedRecords::none(),
+                completeness: Completeness::Complete,
+                system: FakeProcessSource::system(),
+                threads: crate::source::ThreadScan::NotProvided,
+            }
+        }
+    }
+
+    fn text(session: &Session, node: NodeId) -> Option<String> {
+        session.with_store(|store| match store.get_node(node)?.get_property(TEXT) {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_cancel_during_a_confirm_disabling_commit_waits_for_it() {
+        let session = Arc::new(Session::mint());
+        let (view, _) = crate::start_from_source(&session, &mut Host).unwrap();
+        let view: SharedView = Arc::new(Mutex::new(view));
+        crate::install_inspector(&session, &view, None);
+        let gate: SharedActions = Arc::new(Mutex::new(ActionGate::new(
+            ActionMode::DryRun,
+            Arc::new(DryRunExecutor::default()),
+        )));
+        crate::install_actions(&session, &view, &gate).unwrap();
+        let (item, key) = {
+            let view = lock_view(&view);
+            let row = view
+                .rows
+                .iter()
+                .find(|row| row.key.pid == Observed::Known(4101))
+                .unwrap();
+            (row.item_id, row.key.clone())
+        };
+        lock_view(&view)
+            .select_item(&session, CLIENT, Some(item))
+            .unwrap();
+        let event = srui_protocol::Event {
+            client_instance_id: CLIENT.to_vec(),
+            ..Default::default()
+        };
+        crate::actions::prepare_requested(&gate, &view, &session, &event);
+        let panel = lock_actions(&gate).pending_panel().expect("prepared");
+
+        // Between the detail read's plan, which disables the panel's
+        // Confirm, and its commit, a Cancel arrives on another thread. The
+        // window is left open long enough for a Cancel that does not wait
+        // for the view to delete the panel; one that waits finishes after
+        // the commit, whatever the window.
+        let cancel: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let (hook_gate, hook_view, hook_session, hook_cancel) = (
+            Arc::clone(&gate),
+            Arc::clone(&view),
+            Arc::clone(&session),
+            Arc::clone(&cancel),
+        );
+        commit_fault::arm_before_commit(move || {
+            let (started, has_started) = mpsc::channel();
+            let (done, is_done) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                crate::actions::cancel_requested(&hook_gate, &hook_view, &hook_session);
+                let _ = done.send(());
+            });
+            has_started.recv().unwrap();
+            let _ = is_done.recv_timeout(Duration::from_secs(1));
+            *hook_cancel.lock().unwrap() = Some(thread);
+        });
+        let request = DetailRequest {
+            key,
+            generation: lock_view(&view).inspector().generation(),
+        };
+        let read = lock_view(&view).details_read(&session, &request, DetailRead::Ended);
+        let thread = cancel.lock().unwrap().take().expect("the hook ran");
+        thread.join().unwrap();
+
+        read.expect("the detail read's commit is not rolled back");
+        let status = text(&session, INSPECTOR_STATUS).unwrap();
+        assert!(
+            status.ends_with("a historical record: no action applies to it"),
+            "{status}"
+        );
+        assert!(
+            session.with_store(|store| store.get_node(panel.row).is_none()),
+            "the Cancel deleted the panel, after the commit"
+        );
+        assert!(lock_actions(&gate).pending().is_none(), "cancelled");
     }
 }

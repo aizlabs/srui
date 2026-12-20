@@ -9,8 +9,8 @@
 # empty line or type `done`. Whatever ends it (Enter, an error, ^C, a closed Terminal) it quits
 # the client, removes the alias, stops the relay and runs `gate.sh down`. Boxes that are already
 # up are used only after `gate.sh configure` has checked their revision and given srtop the
-# gate's arguments (the dashboard). The session holds gate.sh's lock on the pair of boxes, so it
-# never runs beside a gate run on them; a workload command that fails says so and the session
+# gate's arguments (the dashboard). The session holds gate.sh's lock on each of its two boxes, so
+# it never runs beside a gate run on either; a workload command that fails says so and the session
 # goes on.
 #
 #   apps/srtop/rdash/checklist-session.sh
@@ -44,19 +44,10 @@ die() { echo "checklist-session: $*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] && [ -z "${SUDO_USER:-}" ] || die "run it as your own user, never as root or under sudo"
 case "$RTT" in ''|*[!0-9]*) die "SRTOP_RDASH_SESSION_RTT_MS must be whole milliseconds" ;; esac
 
-# gate.sh's lock on this pair of boxes (the same directory and rules as its lock_boxes): taken
-# here for the whole session and inherited by every gate.sh it starts.
-LOCK=$STATE_ROOT/.rdash-$A-$B.lock
-mkdir -p "$STATE_ROOT"
-if ! mkdir "$LOCK" 2>/dev/null; then
-  holder=$(cat "$LOCK/pid" 2>/dev/null || true)
-  [ -n "$holder" ] || die "$LOCK is being taken or was left without a pid; remove it if no gate or session runs"
-  ! kill -0 "$holder" 2>/dev/null || die "boxes $A and $B are in use by pid $holder ($LOCK)"
-  rm -rf "$LOCK"
-  mkdir "$LOCK" 2>/dev/null || die "could not take $LOCK"
-fi
-echo "$$" >"$LOCK/pid"
-export SRTOP_RDASH_LOCK=$LOCK
+# gate.sh's per-box locks (lock.sh): A's and B's, taken below for the whole session, once its
+# teardown is in place, and inherited by every gate.sh it starts.
+# shellcheck source=apps/srtop/rdash/lock.sh
+. "$RDASH_DIR/lock.sh"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/srui-rdash-session.XXXXXX")
 ALIAS_STATE=$WORK/alias
@@ -80,13 +71,16 @@ teardown() {
   rm -rf "$WORK"
   # Both boxes end, whatever happened; gate.sh down prints what is left tagged.
   [ -n "$boxes" ] && "$GATE" down
-  [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
+  rdash_unlock
 }
 trap teardown EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Locked before anything touches a box; refused, the session ends without taking boxes down
+# (`boxes` is still empty), since another run is using them.
+rdash_lock "$A" "$B" || die "not started: a box it uses is locked (see above)"
 boxes=1
 if [ ! -d "$STATE_ROOT/$A" ] || [ ! -d "$STATE_ROOT/$B" ]; then
   "$GATE" up

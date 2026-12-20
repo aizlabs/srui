@@ -25,8 +25,8 @@
 #   gate.sh audit                   privacy-audit every evidence file
 #   gate.sh down                    `cloudbox.sh down` both, `sweep`, and the describe-* proof
 #
-# Every command that changes or uses the boxes holds a lock on the pair (in cloudbox.sh's state
-# directory) for its duration, so two gates, or a gate and a checklist session, never share boxes.
+# Every command that changes or uses a box holds that box's lock (lock.sh, in cloudbox.sh's state
+# directory) for its duration, so two gates, or a gate and a checklist session, never share a box.
 # A box is used only once its deployed revision is $SRTOP_RDASH_REV's and srtop runs with the
 # gate's arguments: set SRTOP_RDASH_REV to the deployed revision, or deploy again, if HEAD moved.
 #
@@ -88,26 +88,14 @@ evidence_dir() {
   echo "$EVIDENCE"
 }
 
-# The lock on this pair of boxes. A gate.sh started by a command that holds it (the checklist
-# session, or `session`) inherits it through SRTOP_RDASH_LOCK and does not take it again.
+# One lock per box (lock.sh, shared with checklist-session.sh): a command takes the lock of every
+# box it uses, so no two runs or sessions share a box. A gate.sh started under a lock (the
+# checklist session) inherits it through SRTOP_RDASH_LOCK for the boxes it holds.
 STATE_ROOT=${SRTOP_CLOUDBOX_STATE:-$HOME/.codex/srtop-cloudbox}
-LOCK=$STATE_ROOT/.rdash-$A-$B.lock
-LOCK_HELD=""
-lock_boxes() {
-  [ "${SRTOP_RDASH_LOCK:-}" = "$LOCK" ] && return 0
-  mkdir -p "$STATE_ROOT"
-  if ! mkdir "$LOCK" 2>/dev/null; then
-    local holder
-    holder=$(cat "$LOCK/pid" 2>/dev/null || true)
-    [ -n "$holder" ] || die "$LOCK is being taken or was left without a pid; remove it if no gate or session runs"
-    ! kill -0 "$holder" 2>/dev/null || die "boxes $A and $B are in use by pid $holder ($LOCK)"
-    note "taking over the lock pid $holder left ($LOCK)"
-    rm -rf "$LOCK"
-    mkdir "$LOCK" 2>/dev/null || die "could not take $LOCK"
-  fi
-  echo "$$" >"$LOCK/pid"
-  LOCK_HELD=1
-  export SRTOP_RDASH_LOCK=$LOCK
+# shellcheck source=apps/srtop/rdash/lock.sh
+. "$RDASH_DIR/lock.sh"
+lock_boxes() { # BOX...
+  rdash_lock "$@" || die "not run: a box it uses is locked (see above)"
 }
 
 # What this shell started and must end, whatever ends it (an error, ^C): btop's relay and ssh,
@@ -117,7 +105,7 @@ cleanup() {
   local pid file
   for pid in ${CLEAN_PIDS[@]+"${CLEAN_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
   for file in ${CLEAN_FILES[@]+"${CLEAN_FILES[@]}"}; do rm -f "$file"; done
-  if [ -n "$LOCK_HELD" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$LOCK"; fi
+  rdash_unlock
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -562,8 +550,9 @@ case "$command" in
   matrix) case " $* " in *" --list "*) ;; *) init_evidence ;; esac ;;
 esac
 case "$command" in
-  up|deploy|install|configure|native|btop|rtt|isolation) lock_boxes ;;
-  matrix) case " $* " in *" --list "*) ;; *) lock_boxes ;; esac ;;
+  up|deploy|install|configure|native|isolation) lock_boxes "$A" "$B" ;;
+  btop|rtt) lock_boxes "$A" ;;
+  matrix) case " $* " in *" --list "*) ;; *) lock_boxes "$A" "$B" ;; esac ;;
 esac
 case "$command" in
   up) cmd_up ;;

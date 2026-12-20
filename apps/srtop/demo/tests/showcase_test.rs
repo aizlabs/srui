@@ -24,6 +24,7 @@ use srtop_demo::{
     traffic::{
         check_payload_counts, published_interval_ms, tty_size_from_prefix, Distribution, Split,
         SruiPlan, SruiProbe, SruiRun, TcpCountRelay, Transport, TtyProbe, TtyRun, Window,
+        MAX_TCP_RATE, MIN_TCP_RATE,
     },
 };
 use std::{
@@ -572,8 +573,10 @@ fn htop_is_started_at_the_interval_srtop_publishes() {
     let devbox = Devbox {
         docker: "docker".into(),
         container: "c".into(),
+        host: std::net::IpAddr::from([127, 0, 0, 1]),
         // Not 2222, the old fixed alias: the alias must follow the box's port (round 3, F10).
         port: 2242,
+        host_key_alias: None,
         key: PathBuf::from("/k"),
         known_hosts: PathBuf::from("/h"),
         logs: PathBuf::from("/l"),
@@ -618,6 +621,140 @@ fn htop_is_started_at_the_interval_srtop_publishes() {
             .iter()
             .any(|arg| arg == "HostKeyAlias=[127.0.0.1]:2242"));
     }
+    // PX-073-G02: a cloudbox is checked under its own known_hosts name.
+    let cloudbox = Devbox {
+        host: "192.0.2.10".parse().unwrap(),
+        port: 22,
+        host_key_alias: Some("192.0.2.10".into()),
+        ..devbox
+    };
+    let argv = cloudbox.srui_argv("127.0.0.1:4000".parse().unwrap());
+    assert!(argv.iter().any(|arg| arg == "HostKeyAlias=192.0.2.10"));
+    assert!(!argv.iter().any(|arg| arg.contains("[127.0.0.1]")));
+}
+
+/// A server that echoes everything it reads until the client closes.
+fn echo_server() -> (std::net::SocketAddr, thread::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut total = 0;
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    total += read;
+                    if stream.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        total
+    });
+    (address, server)
+}
+
+/// PX-073-G02: a capped relay carries no faster than its rate, each way, and still carries
+/// every byte; an uncapped one is not held back; a rate outside the bounds is refused.
+#[test]
+fn the_tcp_relay_caps_each_direction_at_its_rate() {
+    let bytes = 256 * 1024;
+    for (rate, at_least, at_most) in [
+        (None, Duration::ZERO, Duration::from_millis(400)),
+        // 256 KiB at 512 KiB/s each way: about half a second up and the echo paced behind it.
+        (
+            Some(512 * 1024),
+            Duration::from_millis(450),
+            Duration::from_secs(3),
+        ),
+    ] {
+        let (upstream, server) = echo_server();
+        let mut relay = TcpCountRelay::start_with_rate(upstream, Duration::ZERO, rate).unwrap();
+        assert_eq!(relay.rate(), rate);
+        let mut client = std::net::TcpStream::connect(relay.local_addr()).unwrap();
+        let start = Instant::now();
+        let mut writer = client.try_clone().unwrap();
+        let sender = thread::spawn(move || {
+            writer.write_all(&vec![3_u8; bytes]).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).unwrap();
+        let took = start.elapsed();
+        sender.join().unwrap();
+        assert_eq!(echoed.len(), bytes, "rate {rate:?}: every byte came back");
+        assert_eq!(server.join().unwrap(), bytes);
+        assert!(
+            took >= at_least && took <= at_most,
+            "rate {rate:?}: {bytes} B echoed in {took:?}"
+        );
+        relay.stop();
+    }
+    for rate in [0, MIN_TCP_RATE - 1, MAX_TCP_RATE + 1] {
+        let refused = TcpCountRelay::start_with_rate(
+            "127.0.0.1:9".parse().unwrap(),
+            Duration::ZERO,
+            Some(rate),
+        );
+        assert!(refused.is_err(), "rate {rate} refused");
+    }
+    for rate in [MIN_TCP_RATE, MAX_TCP_RATE] {
+        let mut accepted = TcpCountRelay::start_with_rate(
+            "127.0.0.1:9".parse().unwrap(),
+            Duration::ZERO,
+            Some(rate),
+        )
+        .unwrap();
+        accepted.stop();
+    }
+}
+
+/// PX-073-G02: `cut` ends every live connection with an end of file on both sides and keeps
+/// accepting, so a client can reconnect through the same relay.
+#[test]
+fn the_tcp_relay_cuts_live_connections_and_keeps_accepting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut ends = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut first = [0_u8; 1];
+            stream.read_exact(&mut first).unwrap();
+            stream.write_all(&first).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            ends.push(rest.len());
+        }
+        ends
+    });
+    let mut relay = TcpCountRelay::start(upstream, Duration::from_millis(20)).unwrap();
+    let mut first = std::net::TcpStream::connect(relay.local_addr()).unwrap();
+    first.write_all(b"a").unwrap();
+    let mut echo = [0_u8; 1];
+    first.read_exact(&mut echo).unwrap();
+    assert_eq!(relay.cut(), 1, "one live connection cut");
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut rest = Vec::new();
+    let _ = first.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "the client read end of file");
+    // A second connection through the same relay works.
+    let mut second = std::net::TcpStream::connect(relay.local_addr()).unwrap();
+    second.write_all(b"b").unwrap();
+    second.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"b");
+    second.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(server.join().unwrap(), vec![0, 0]);
+    assert_eq!(relay.accepted(), 2);
+    // Every connection's sockets are released by a cut, so a second cut finds none.
+    relay.cut();
+    assert_eq!(relay.cut(), 0, "nothing left to cut");
+    relay.stop();
 }
 
 #[test]
@@ -993,7 +1130,9 @@ fn a_workload_that_would_outlive_its_workers_is_refused_before_anything_starts()
     let devbox = Devbox {
         docker: "/nonexistent/px027-docker".into(),
         container: "c".into(),
+        host: std::net::IpAddr::from([127, 0, 0, 1]),
         port: 2242,
+        host_key_alias: None,
         key: PathBuf::from("/k"),
         known_hosts: PathBuf::from("/h"),
         logs: PathBuf::from("/l"),

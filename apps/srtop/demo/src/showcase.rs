@@ -57,12 +57,18 @@ const WORKLOAD_SETTLE: Duration = Duration::from_millis(1500);
 /// Sleepers in the busy and churn workloads.
 pub const SLEEPERS: u32 = 200;
 
-/// The devbox as `devbox.sh` runs it.
+/// The devbox as `devbox.sh` runs it, or an EC2 cloudbox as `cloudbox.sh` runs it
+/// (PX-073-G02): `docker` is then `cloudbox.sh` (its docker-exec-compatible `exec`), `host` the
+/// box's address and `host_key_alias` the name its `known_hosts` entry carries.
 #[derive(Debug, Clone)]
 pub struct Devbox {
     pub docker: String,
     pub container: String,
+    /// Where the box's SSH port is: `127.0.0.1` for the devbox's published port.
+    pub host: std::net::IpAddr,
     pub port: u16,
+    /// The box's name in `known_hosts`; `None` is the devbox's `[127.0.0.1]:PORT`.
+    pub host_key_alias: Option<String>,
     pub key: PathBuf,
     pub known_hosts: PathBuf,
     /// Where each run's `ssh` standard error goes (one file per run).
@@ -71,7 +77,14 @@ pub struct Devbox {
 
 impl Devbox {
     fn upstream(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.port))
+        SocketAddr::new(self.host, self.port)
+    }
+
+    /// The name `ssh` checks the box's host key under, whatever port the relay listens on.
+    pub fn host_key_alias(&self) -> String {
+        self.host_key_alias
+            .clone()
+            .unwrap_or_else(|| format!("[127.0.0.1]:{}", self.port))
     }
 
     /// `docker exec CONTAINER ARGS...`, its standard output.
@@ -186,8 +199,9 @@ impl Devbox {
             "UpdateHostKeys=no".into(),
             "BatchMode=yes".into(),
             // The box's own name for its host key in known_hosts, whatever port the relay
-            // listens on: the box's published port, not a fixed 2222 (an isolated box differs).
-            format!("HostKeyAlias=[127.0.0.1]:{}", self.port),
+            // listens on: the box's published port, not a fixed 2222 (an isolated box differs),
+            // or a cloudbox's address (PX-073-G02).
+            format!("HostKeyAlias={}", self.host_key_alias()),
             format!("Ciphers={CIPHER}"),
             "Compression=no".into(),
             "LogLevel=ERROR".into(),

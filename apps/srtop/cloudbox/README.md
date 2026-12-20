@@ -104,10 +104,12 @@ price, AMI, kernel, CPUs, memory, package and binary versions.
 
 ## Limitations
 
-- `showcase-measure.sh` is not wired to the cloudbox: its relay and `srtop-demo showcase`
-  address `127.0.0.1` and restart the box between arms, and measuring through an internet path
-  changes what its byte and latency numbers mean. Run it on the devbox, or on a box reached
-  through a local tunnel, until a ticket defines the VM protocol.
+- `showcase-measure.sh` is not wired to the cloudbox (it builds and restarts the devbox between
+  arms). `srtop-demo showcase` itself addresses a cloudbox since PX-073-G02 (`--docker
+  cloudbox.sh --container NAME --host IP --port 22 --host-key-alias IP`), and the R-Dashboard
+  gate's harness (`../rdash/gate.sh rtt`) runs its RTT matrix that way. Over an internet path the
+  relay's RTT is added to the path's own, which the gate records per run
+  ([../rdash/README.md](../rdash/README.md), dashboard.md A13).
 - The box's process list is a whole Debian VM's (about 100 processes), not the devbox's short
   container list.
 - The operator's public IP is pinned at `up`; a box is unreachable after it changes (`down`

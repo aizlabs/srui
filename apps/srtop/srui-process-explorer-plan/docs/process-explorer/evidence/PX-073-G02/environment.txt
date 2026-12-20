@@ -1,0 +1,40 @@
+date_utc: 2026-12-19T02:06:26Z
+revision_under_test: 65a278406ef64a4ced8ffa2b0c292fa9b1a9d6e1
+srtop_args: --live-source --dashboard --process-history 900 --actions dry-run --refresh-interval-ms 1000|2000 (per run)
+--- box g02a
+region: eu-central-1 az: eu-central-1a
+spot_price_usd_per_hour_now: 0.096700
+revision: 65a278406ef64a4ced8ffa2b0c292fa9b1a9d6e1
+kernel: Linux ip-172-31-29-171 6.1.0-59-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.195-1 (2026-12-16) x86_64 GNU/Linux
+os: Debian GNU/Linux 12 (bookworm) debian_version 12.15
+cpus: 4 model: Intel(R) Xeon(R) Platinum 8488C
+mem_kib: 7982400
+packages: htop=3.2.2-2 openssh-server=1:9.2p1-2+deb12u10 procps=2:4.0.2-3
+binaries: /usr/local/bin/srtop=7d7dcc040ca84e20f6605bc324e9b3b39473437c311cecdf6daae6eb9fbf8f91 /usr/local/bin/srui-ssh-bridge=cb8bb83a85a185a18ca7ae724b3a1badcc75660b6b889b2ebafc299dfd692ffa
+srtop_args: --live-source --dashboard --process-history 900 --actions dry-run --refresh-interval-ms 1000
+processes: 132
+market: on-demand type: c7i.xlarge az: eu-central-1a
+--- box g02b
+region: eu-central-1 az: eu-central-1a
+spot_price_usd_per_hour_now: 0.096700
+revision: 65a278406ef64a4ced8ffa2b0c292fa9b1a9d6e1
+kernel: Linux ip-172-31-27-120 6.1.0-59-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.195-1 (2026-12-16) x86_64 GNU/Linux
+os: Debian GNU/Linux 12 (bookworm) debian_version 12.15
+cpus: 4 model: Intel(R) Xeon(R) Platinum 8488C
+mem_kib: 7982400
+packages: htop=3.2.2-2 openssh-server=1:9.2p1-2+deb12u10 procps=2:4.0.2-3
+binaries: /usr/local/bin/srtop=7d7dcc040ca84e20f6605bc324e9b3b39473437c311cecdf6daae6eb9fbf8f91 /usr/local/bin/srui-ssh-bridge=cb8bb83a85a185a18ca7ae724b3a1badcc75660b6b889b2ebafc299dfd692ffa
+srtop_args: --live-source --dashboard --process-history 900 --actions dry-run --refresh-interval-ms 1000
+processes: 134
+market: on-demand type: c7i.xlarge az: eu-central-1a
+--- btop on g02a
+13ef2031016ba7600021797c391e1bd6c114874f2443e19064544b48767e515d
+btop version: [1m1.4.8+87bb161[0m
+--- client
+mac_model: Mac14,6 cpu: Apple M2 Max ncpu: 12 mem_bytes: 34359738368
+macos: 26.4.1 (25E253) arm64
+display: Resolution: 3456 x 2234 Retina Resolution: 1920 x 1080 (1080p FHD - Full High Definition) UI Looks like: 1920 x 1080 @ 60.00Hz
+swift: Apple Swift version 6.2.3 (swiftlang-6.2.3.3.21 clang-1700.6.3.2)
+client_ssh: OpenSSH_10.2p1, LibreSSL 3.3.6
+relay: srtop-demo (release build of this branch) sha256 d73791f65ec078b12b86dec9a536f5c28146ba47149d1d2f951c93a47fa6bf61
+baseline_rtt_tcp_connect_ms: 30.2 / 34.7 / 99.8

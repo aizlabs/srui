@@ -49,6 +49,15 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// The largest RTT the TCP relay injects: the same ceiling as PX-025's relay.
 pub const MAX_TCP_RTT: Duration = crate::relay::MAX_RTT;
+/// The narrowest bandwidth the TCP relay can impose on one direction (PX-073-G02): 1 KiB/s.
+pub const MIN_TCP_RATE: u64 = 1024;
+/// The widest bandwidth cap the TCP relay accepts: 1 GiB/s, which no test link reaches.
+pub const MAX_TCP_RATE: u64 = 1024 * 1024 * 1024;
+/// A capped direction reads at most a twentieth of a second's worth at a time, so a cap is
+/// a steady pace rather than one burst a second.
+const TCP_RATE_SLICES: u64 = 20;
+/// The smallest read a capped direction makes.
+const TCP_MIN_RATE_CHUNK: u64 = 512;
 /// The largest single read the TCP relay makes.
 const TCP_CHUNK: usize = 64 * 1024;
 /// Chunks one delayed direction may hold before its reader stops reading:
@@ -66,6 +75,8 @@ pub const MAX_PROBE_EVENTS: usize = 200_000;
 struct TcpInner {
     upstream: SocketAddr,
     one_way: (Duration, Duration),
+    /// Bytes per second each direction may carry, if capped (PX-073-G02).
+    rate: Option<u64>,
     up: AtomicU64,
     down: AtomicU64,
     accepted: AtomicU64,
@@ -78,7 +89,7 @@ struct TcpInner {
 
 /// A userspace TCP relay on `127.0.0.1` that joins every client it accepts to
 /// `upstream`, counts every byte it carries in each direction, and optionally
-/// delays each direction by RTT/2.
+/// delays each direction by RTT/2 and caps each direction's bandwidth.
 pub struct TcpCountRelay {
     local: SocketAddr,
     inner: Arc<TcpInner>,
@@ -89,11 +100,32 @@ impl TcpCountRelay {
     /// Listens on an ephemeral loopback port. `rtt` is split RTT/2 up and the
     /// rest down, as [`crate::relay::DelayRelay`] splits it.
     pub fn start(upstream: SocketAddr, rtt: Duration) -> io::Result<Self> {
+        Self::start_with_rate(upstream, rtt, None)
+    }
+
+    /// [`TcpCountRelay::start`], with each direction of each connection paced to at most
+    /// `rate` bytes per second (PX-073-G02's constrained-bandwidth runs). A chunk is released
+    /// once a link of that bandwidth would have finished carrying it, then delayed by RTT/2,
+    /// so a capped link adds its serialization time to the RTT, as a real one does. A rate
+    /// outside [`MIN_TCP_RATE`]..=[`MAX_TCP_RATE`] is refused, never clamped.
+    pub fn start_with_rate(
+        upstream: SocketAddr,
+        rtt: Duration,
+        rate: Option<u64>,
+    ) -> io::Result<Self> {
         if rtt > MAX_TCP_RTT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("an RTT of {rtt:?} exceeds {MAX_TCP_RTT:?}"),
             ));
+        }
+        if let Some(rate) = rate {
+            if !(MIN_TCP_RATE..=MAX_TCP_RATE).contains(&rate) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("a rate of {rate} B/s is outside {MIN_TCP_RATE}..={MAX_TCP_RATE} B/s"),
+                ));
+            }
         }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -102,6 +134,7 @@ impl TcpCountRelay {
         let inner = Arc::new(TcpInner {
             upstream,
             one_way: (up, rtt - up),
+            rate,
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
@@ -121,6 +154,21 @@ impl TcpCountRelay {
         })
     }
 
+    /// The per-direction bandwidth cap, if any.
+    pub fn rate(&self) -> Option<u64> {
+        self.inner.rate
+    }
+
+    /// Cuts every live connection (both sides shut, so the client and the upstream each read
+    /// end of file) and keeps accepting new ones: the transport drop of PX-073-G02's E4.
+    /// Returns how many connections were cut.
+    pub fn cut(&self) -> usize {
+        let sockets: Vec<TcpStream> = lock(&self.inner.sockets).drain(..).collect();
+        for socket in &sockets {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        sockets.len() / 2
+    }
     pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
@@ -243,9 +291,34 @@ fn tcp_join(client: TcpStream, inner: &Arc<TcpInner>) -> io::Result<()> {
 /// One direction: reads, and writes on at once or, with a delay, from a bounded
 /// delay line. A byte is counted when it is written on to the far side, not
 /// when it is read: at an injected RTT the count then moves with what the far
+/// When each chunk of a capped direction has been carried by a link of `rate` bytes per
+/// second: one chunk after another, never earlier than it was read.
+struct Pacer {
+    rate: Option<u64>,
+    free_at: Option<Instant>,
+}
+
+impl Pacer {
+    fn release(&mut self, bytes: usize, now: Instant) -> Instant {
+        let Some(rate) = self.rate else {
+            return now;
+        };
+        let start = self.free_at.map_or(now, |free| free.max(now));
+        let done = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        self.free_at = Some(done);
+        done
+    }
+}
+
+/// One direction: reads, and writes on at once or, with a delay, from a bounded
+/// delay line. A byte is counted when it is written on to the far side, not
+/// when it is read: at an injected RTT the count then moves with what the far
 /// side has received, in step with the probe's payload window, instead of
 /// leading it by RTT/2 (PX-027 round 2, F5). An end of file is passed on as a
-/// half close, so `ssh` and sshd see each other's FIN.
+/// half close, so `ssh` and sshd see each other's FIN. A capped direction
+/// (PX-073-G02) reads in small chunks and releases each when the capped link
+/// would have carried it; while it waits it reads nothing more, so the sender
+/// is held back as a slow link holds it back.
 fn tcp_pump(
     mut from: TcpStream,
     to: TcpStream,
@@ -281,17 +354,29 @@ fn tcp_pump(
         });
         (Some(send), Some(writer))
     };
+    let mut pacer = Pacer {
+        rate: inner.rate,
+        free_at: None,
+    };
+    let chunk_size = inner.rate.map_or(TCP_CHUNK, |rate| {
+        (rate / TCP_RATE_SLICES).clamp(TCP_MIN_RATE_CHUNK, TCP_CHUNK as u64) as usize
+    });
     let mut direct = to;
-    let mut chunk = vec![0_u8; TCP_CHUNK];
+    let mut chunk = vec![0_u8; chunk_size];
     loop {
         match from.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
+                let released = pacer.release(read, Instant::now());
                 let sent = match &line {
                     Some(line) => line
-                        .send((Instant::now() + delay, chunk[..read].to_vec()))
+                        .send((released + delay, chunk[..read].to_vec()))
                         .is_ok(),
                     None => {
+                        let now = Instant::now();
+                        if released > now {
+                            thread::sleep(released - now);
+                        }
                         let written = direct.write_all(&chunk[..read]).is_ok();
                         if written {
                             count(&inner, read);

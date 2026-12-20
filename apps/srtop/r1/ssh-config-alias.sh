@@ -2,8 +2,12 @@
 # PX-026-G01: adds, and removes again byte for byte, the marked `srtop-devbox` Host block that
 # checklist-session.sh puts in ~/.ssh/config so the Connect form can reach the devbox. Bash 3.2.
 #
-#   ssh-config-alias.sh add STATE_DIR PORT DEVBOX_STATE   back up ~/.ssh/config into STATE_DIR
-#                                                          (cp -p), then append the block in place
+#   ssh-config-alias.sh add STATE_DIR PORT DEVBOX_STATE [HOST_KEY_ALIAS]
+#                                                          back up ~/.ssh/config into STATE_DIR
+#                                                          (cp -p), then append the block in place;
+#                                                          HOST_KEY_ALIAS (PX-073-G02: a cloudbox
+#                                                          behind a local relay) is the name the
+#                                                          box's known_hosts entry carries
 #   ssh-config-alias.sh remove STATE_DIR                  put ~/.ssh/config back as it was
 #
 # add refuses a symbolic-link config or ~/.ssh (a dotfile manager's), a config that already holds
@@ -58,14 +62,19 @@ names_srtop_devbox() {
     END { exit found ? 0 : 1 }' "$1"
 }
 
-block() { # port devbox-state
+block() { # port devbox-state [host-key-alias]
   printf '%s\n' "$BEGIN_MARK" "Host srtop-devbox" "  HostName 127.0.0.1" "  Port $1" \
-    "  IdentityFile $2/id_ed25519" "  IdentitiesOnly yes" "  UserKnownHostsFile $2/known_hosts" "$END_MARK"
+    "  IdentityFile $2/id_ed25519" "  IdentitiesOnly yes" "  UserKnownHostsFile $2/known_hosts"
+  [ -z "${3:-}" ] || printf '  HostKeyAlias %s\n' "$3"
+  printf '%s\n' "$END_MARK"
 }
 
 cmd_add() {
-  local state=$1 port=$2 devbox=$3
+  local state=$1 port=$2 devbox=$3 alias=${4:-}
   [ -d "$state" ] || die "no state directory $state"
+  case "$port" in ''|*[!0-9]*) die "the port must be a number: $port" ;; esac
+  # A host name or address only: no blank, no option syntax, nothing ssh_config would split.
+  case "$alias" in *[!A-Za-z0-9.:_-]*|-*) die "the host key alias must be a host name or address: $alias" ;; esac
   [ ! -L "$CONFIG" ] || die "~/.ssh/config is a symbolic link; refusing to edit it (add the srtop-devbox host yourself)"
   [ ! -L "$HOME/.ssh" ] || die "~/.ssh is a symbolic link; refusing to edit it"
   if [ -e "$CONFIG" ]; then
@@ -86,7 +95,7 @@ cmd_add() {
   {
     # Separate the block from a last line that has no newline, so neither is changed.
     if [ -s "$CONFIG" ] && [ "$(tail -c 1 "$CONFIG" | od -An -c | tr -d ' ')" != '\n' ]; then echo; fi
-    block "$port" "$devbox"
+    block "$port" "$devbox" "$alias"
   } >> "$CONFIG"
   sha "$CONFIG" > "$state/config.expected-sha256"
 }
@@ -120,7 +129,7 @@ cmd_remove() {
 }
 
 case "${1:-}" in
-  add) shift; [ "$#" -eq 3 ] || die "usage: ssh-config-alias.sh add STATE_DIR PORT DEVBOX_STATE"; cmd_add "$@" ;;
+  add) shift; [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || die "usage: ssh-config-alias.sh add STATE_DIR PORT DEVBOX_STATE [HOST_KEY_ALIAS]"; cmd_add "$@" ;;
   remove) shift; [ "$#" -eq 1 ] || die "usage: ssh-config-alias.sh remove STATE_DIR"; cmd_remove "$1" ;;
-  *) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

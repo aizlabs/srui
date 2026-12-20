@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-022-G03",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic macOS renderer fix found by PX-073-G02 (dashboard.md section 11.3 E4(b)): while a session window carries the PX-022-G01 client-owned status, every action control (Button, Toggle) shows as not enabled, natively and to accessibility, and each control's server-published enabled state is shown again when the window is live (§18, §22.8); text inputs stay editable (§18.3); no semantic replica, ConnectionManager, SessionController, protocol, registry, server or srtop change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX022G03-001",
+      "feature": "While LayoutRenderer.sessionWindowStatus is set, every Button and Toggle shows isEnabled false (and isAccessibilityEnabled false), so a click or shortcut sends nothing; ControlFactory.allowsEventSendingControls holds the gate, LayoutRenderer.setSessionWindowStatus(_:) sets it and reapplies every mounted action control, and makeHandle applies it to every control a remount builds; RenderHandle.publishedEnabled keeps the server's last published enabled (set, cleared, or absent) so clearing the status restores each control's own state, including a value committed while stale, never all enabled; TextInput and TextArea keep their published state because an edit made while detached is kept and replayed on resume (§18.3; amendment, user decision 2026-12-19: text inputs stay editable while stale, guarded by StaleWindowControlsTests.textInputsStayEditableWhileStale); the semantic replica is not changed",
+      "scope": "PX-022-G03/client-macos RendererAppKit/ControlFactory.swift, RendererAppKit/LayoutRenderer.swift, RendererAppKit/RenderHandle.swift; RendererAppKitTests StaleWindowControlsTests",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-022-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-022-G03.md"
+      ]
+    }
+  ]
+}

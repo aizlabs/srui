@@ -14,6 +14,13 @@
 # whose label differs from the revision under test (SRTOP_DEVBOX_REV, default HEAD) in anything
 # that goes into the image, and names the `devbox.sh build` that fixes it. A missing image is
 # built from that revision.
+#
+#   SRTOP_BOX=cloudbox SRTOP_CLOUDBOX_NAME=N apps/srtop/devbox/r0-scenario.sh
+#                                                     the same scenario against the EC2 cloudbox N
+#                                                     (apps/srtop/cloudbox), which must already be
+#                                                     up and deployed; the box is left running
+#                                                     (`cloudbox.sh down` ends it). Its deployed
+#                                                     revision must match the one under test.
 set -euo pipefail
 
 DEVBOX_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -53,6 +60,51 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 [ "$(uname -s)" = Darwin ] || die "the client is the macOS AppKit client; run this on a Mac"
+
+if [ "${SRTOP_BOX:-devbox}" = cloudbox ]; then
+  # The cloudbox is the operator's to start and stop (`cloudbox.sh up`/`down`); this run only
+  # points the suite at it, after checking it runs the srtop under test.
+  cloudbox=$REPO_ROOT/apps/srtop/cloudbox/cloudbox.sh
+  box=${SRTOP_CLOUDBOX_NAME:-default}
+  revision=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$REV^{commit}") || die "no such revision: $REV"
+  redeploy="SRTOP_CLOUDBOX_REV=$REV apps/srtop/cloudbox/cloudbox.sh deploy --name $box"
+  # What deploy builds on the box: srtop's, the demo's and the runtime's sources.
+  inputs=(apps/srtop/Cargo.toml apps/srtop/Cargo.lock apps/srtop/src apps/srtop/demo/Cargo.toml
+          apps/srtop/demo/Cargo.lock apps/srtop/demo/src server-rust protocol)
+  git -C "$REPO_ROOT" diff --quiet "$revision" -- "${inputs[@]}" \
+    || die "the working tree changes what is deployed since $REV; commit it, then: $redeploy"
+  deployed=$("$cloudbox" exec "$box" cat /etc/srui-cloudbox/revision) || die "cloudbox $box is not reachable or not deployed"
+  git -C "$REPO_ROOT" cat-file -e "$deployed^{commit}" 2>/dev/null \
+    || die "cloudbox $box runs $deployed, which this clone does not have; redeploy: $redeploy"
+  git -C "$REPO_ROOT" diff --quiet "$deployed" "$revision" -- "${inputs[@]}" \
+    || die "cloudbox $box runs $deployed, which differs from $revision in srtop's sources; redeploy: $redeploy"
+  echo "r0-scenario: cloudbox $box ($("$cloudbox" get market --name "$box") $("$cloudbox" get type --name "$box")), srtop revision $deployed (under test: $revision)"
+  echo "r0-scenario: $("$cloudbox" exec "$box" uname -srm)"
+  SRTOP_R0_DEVBOX_HOST=$("$cloudbox" get host --name "$box")
+  export SRTOP_R0_DEVBOX_HOST
+  export SRTOP_R0_DEVBOX_PORT=22
+  SRTOP_R0_DEVBOX_KEY=$("$cloudbox" get key --name "$box")
+  SRTOP_R0_DEVBOX_KNOWN_HOSTS=$("$cloudbox" get known_hosts --name "$box")
+  export SRTOP_R0_DEVBOX_KEY SRTOP_R0_DEVBOX_KNOWN_HOSTS
+  export SRTOP_R0_DOCKER=$cloudbox
+  export SRTOP_R0_DEVBOX_CONTAINER=$box
+  log=$(mktemp "${TMPDIR:-/tmp}/srtop-r0-scenario.XXXXXX")
+  set +e
+  swift test --package-path "$REPO_ROOT/client-macos" --filter ProcessExplorerDevboxScenarioTests 2>&1 | tee "$log"
+  status=${PIPESTATUS[0]}
+  set -e
+  if ! grep -q 'PX-008 devbox evidence' "$log" || ! grep -Eq 'Test run with 1 test .*passed' "$log"; then
+    echo "r0-scenario: the scenario did not run to its evidence line" >&2
+    [ "$status" -eq 0 ] && status=1
+  fi
+  # A spot interruption during the run makes it incomplete, whatever the test said.
+  if ! "$cloudbox" status --name "$box" >/dev/null; then
+    echo "r0-scenario: cloudbox $box was interrupted or is not running; the run is incomplete and must be retried" >&2
+    status=1
+  fi
+  exit "$status"
+fi
+
 docker=$(command -v docker) || die "docker is required (Docker Desktop must be running)"
 docker info >/dev/null 2>&1 || die "docker is not running"
 

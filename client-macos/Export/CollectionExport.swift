@@ -583,7 +583,9 @@ public struct CollectionExportGatherer: Sendable {
             index: index,
             itemID: item.itemID,
             value: item.value,
-            depth: collection.nodeType == .tree ? item.getProperty(.treeDepth)?.asUnsignedInt : nil
+            // The model's own reading of `tree_depth`, exactly as the outline renderer shows it: a
+            // non-negative signed or unsigned integer, 0 when absent (Codex review, PR #149).
+            depth: collection.nodeType == .tree ? item.treeDepth : nil
         )
         itemAtIndex[index] = item.itemID
     }

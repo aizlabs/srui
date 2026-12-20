@@ -99,7 +99,8 @@ public enum CollectionExportCommand {
                 selection: selection,
                 // The session is the capture's pinned one, never read again here (verification F2).
                 source: CollectionExportSource(endpoint: endpoint),
-                capturedAt: now()
+                capturedAt: now(),
+                maxBytes: limits.maxBytes
             )
             let data = try CollectionExportEncoding.encode(document, as: selection.format, maxBytes: limits.maxBytes)
             // Once more, immediately before the write: the replica is still the pinned session's.

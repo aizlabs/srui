@@ -45,4 +45,6 @@ Keep process enumeration, metric interpretation, filtering, identity, authorizat
 6. Review the diff for unrelated files, generated-file freshness, secrets, unsafe shell construction, and scope expansion.
 7. Commit a bounded change with a message beginning with the ticket ID.
 
+Linux/live behavior is also verified on an EC2 cloudbox ([Cloud VM evidence](../process-explorer-orchestrator/SKILL.md#cloud-vm-evidence)). Keep live checks targetable through the devbox coordinates (`SRTOP_R0_*`, `SRTOP_BOX=cloudbox`) rather than hard-coding `127.0.0.1` or Docker. A cloudbox you start yourself is yours to `down` and `sweep`.
+
 Report the commit SHA, changed files, commands and exit statuses, evidence paths, limitations, and any blocked acceptance item. Do not start the next ticket and do not declare independent verification.

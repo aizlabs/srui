@@ -129,7 +129,8 @@ private func export(
         expectedColumns: selection.columnsSeen, sessionID: "s-123"
     )
     let document = try CollectionExportDocument.make(
-        capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate
+        capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
+        maxBytes: limits.maxBytes
     )
     return (document, try CollectionExportEncoding.encode(document, as: format, maxBytes: limits.maxBytes))
 }
@@ -431,8 +432,147 @@ struct CollectionExportTests {
                                                  limits: .standard, expectedColumns: nil)
         #expect(throws: CollectionExportError.columnsChanged(declaredID)) {
             _ = try CollectionExportDocument.make(capture: moved.finish(), selection: selection, source: source,
-                                                  capturedAt: fixedDate)
+                                                  capturedAt: fixedDate, maxBytes: .max)
         }
+    }
+
+    /// A table of `columns` public columns whose `rows` rows are all empty: compact in the replica,
+    /// and every cell is a padded null in the file.
+    private func wideStore(columns: Int, rows: Int) throws -> SemanticStore {
+        var store = SemanticStore()
+        try store.createNode(id: surfaceID, nodeType: .surface)
+        try store.createModel(id: declaredModel, modelType: .table, itemCount: UInt64(rows))
+        try store.createNode(id: declaredID, nodeType: .table, parentID: surfaceID, properties: [
+            (.modelRef, .unsignedInt(declaredModel.value)),
+            headings((0..<columns).map { "c\($0)" }),
+            sensitivities(Array(repeating: .public, count: columns)),
+        ])
+        var start = 0
+        while start < rows {
+            let end = min(rows, start + 10_000)
+            try store.modelResetRange(id: declaredModel, startIndex: UInt64(start), items: (start..<end).map {
+                ModelItem(itemID: ItemId(UInt64($0) + 1), value: .list([]))
+            }, totalCount: nil)
+            start = end
+        }
+        return store
+    }
+
+    private func wideDocument(_ store: SemanticStore, maxBytes: Int) throws -> CollectionExportDocument {
+        let collection = try ExportableCollection.describe(declaredID, in: store)
+        let selection = CollectionExportSelection(collection: collection, scope: .loadedRows, format: .json)
+        let gatherer = try CollectionExportGatherer(
+            store: store, revision: 1, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+            expectedColumns: selection.columnsSeen, expectedModelID: selection.modelID
+        )
+        return try CollectionExportDocument.make(
+            capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate, maxBytes: maxBytes
+        )
+    }
+
+    /// Codex review (PR #149, third thread): the byte budget is enforced before any row's cells are
+    /// built. 1,000 empty columns × 20 rows need at least 20 × (8 + 3 × 1,000) = 60,160 bytes.
+    @Test("The byte budget holds before any row's cells are built, at and past its bound")
+    func budgetHoldsBeforeCellsAreBuilt() throws {
+        #expect(CollectionExportDocument.minimumEncodedBytes(rows: 20, tableColumns: 1_000) == 60_160)
+        #expect(CollectionExportDocument.minimumEncodedBytes(rows: Int.max, tableColumns: Int.max) == .max)
+        let store = try wideStore(columns: 1_000, rows: 20)
+        let at = try wideDocument(store, maxBytes: 60_160)
+        #expect(at.rows.count == 20 && at.rows.allSatisfy { $0.cells.count == 1_000 && $0.cells.allSatisfy { $0 == .null } })
+        #expect(throws: CollectionExportError.tooLarge(limit: 60_159)) {
+            _ = try wideDocument(store, maxBytes: 60_159)
+        }
+        // The bound is a true lower bound: the encodings of the admitted document are larger.
+        for format in CollectionExportFormat.allCases {
+            let data = try CollectionExportEncoding.encode(at, as: format, maxBytes: .max)
+            #expect(data.count >= 60_160, "\(format): \(data.count)")
+        }
+    }
+
+    /// The same at scale: 1,000 columns × 10,000 empty rows (10 million padded cells, at least
+    /// 30,080,000 bytes) against a 1 MiB budget is refused before any cell is built.
+    @Test("A wide, tall, compact table is refused before it expands", .timeLimit(.minutes(1)))
+    func wideTallTableIsRefusedEarly() throws {
+        let store = try wideStore(columns: 1_000, rows: 10_000)
+        #expect(throws: CollectionExportError.tooLarge(limit: 1 << 20)) {
+            _ = try wideDocument(store, maxBytes: 1 << 20)
+        }
+    }
+
+    /// An in-budget export is unchanged by the budget check.
+    @Test("An in-budget export is the same with and without the budget")
+    func inBudgetExportUnchanged() throws {
+        let store = try fixtureStore()
+        let collection = try ExportableCollection.describe(declaredID, in: store)
+        let selection = CollectionExportSelection(collection: collection, scope: .loadedRows, format: .csv)
+        let gatherer = try CollectionExportGatherer(
+            store: store, revision: 1, nodeID: declaredID, scope: .loadedRows, limits: .standard,
+            expectedColumns: selection.columnsSeen, expectedModelID: selection.modelID
+        )
+        let unbounded = try CollectionExportDocument.make(
+            capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
+            maxBytes: .max
+        )
+        let bounded = try CollectionExportDocument.make(
+            capture: gatherer.finish(), selection: selection, source: source, capturedAt: fixedDate,
+            maxBytes: CollectionExportLimits.standard.maxBytes
+        )
+        #expect(bounded == unbounded)
+        for format in CollectionExportFormat.allCases {
+            #expect(try CollectionExportEncoding.encode(bounded, as: format, maxBytes: .max)
+                == CollectionExportEncoding.encode(unbounded, as: format, maxBytes: .max))
+        }
+    }
+
+    /// A Tree whose three rows carry `tree_depth` and `descendant_count` made by `integer`.
+    private func treeStore(_ integer: (UInt64) -> Value) throws -> SemanticStore {
+        var store = SemanticStore()
+        try store.createNode(id: surfaceID, nodeType: .surface)
+        try store.createModel(id: treeModel, modelType: .tree, itemCount: 3)
+        try store.createNode(id: treeID, nodeType: .tree, parentID: surfaceID, properties: [
+            (.modelRef, .unsignedInt(treeModel.value)), headings(["Name"]), sensitivities([.public]),
+        ])
+        let shape: [(String, UInt64, UInt64)] = [("root", 0, 2), ("child", 1, 1), ("grandchild", 2, 0)]
+        try store.modelResetRange(id: treeModel, startIndex: 0, items: shape.enumerated().map { index, row in
+            ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list([.string(row.0)]), properties: [
+                .treeDepth: integer(row.1), .descendantCount: integer(row.2),
+            ])
+        }, totalCount: nil)
+        return store
+    }
+
+    /// Codex review (PR #149, fourth thread): depths published as non-negative signed integers
+    /// export exactly like unsigned ones, as the model and the outline renderer read them.
+    @Test("A tree's depths export the same whether published signed or unsigned")
+    func signedTreeDepthsAreKept() throws {
+        let unsigned = try treeStore { .unsignedInt($0) }
+        let signed = try treeStore { .signedInt(Int64($0)) }
+        for format in CollectionExportFormat.allCases {
+            let (unsignedDocument, unsignedData) = try export(unsigned, treeID, format: format)
+            let (signedDocument, signedData) = try export(signed, treeID, format: format)
+            #expect(unsignedDocument.rows.map(\.depth) == [0, 1, 2])
+            #expect(signedDocument.rows.map(\.depth) == [0, 1, 2], "\(format)")
+            #expect(signedData == unsignedData, "\(format)")
+        }
+        let (_, csv) = try export(signed, treeID, format: .csv)
+        #expect(text(csv).contains("\"2\",\"3\",\"2\",\"grandchild\"\r\n"))
+        let (_, json) = try export(signed, treeID, format: .json)
+        #expect(try CollectionExportEncoding.decodeJSON(json).rows.map(\.depth) == [0, 1, 2])
+    }
+
+    /// A negative or absent depth reads as the model reads it (`ModelItem.treeDepth`: 0, never an
+    /// invented value); the store refuses a negative depth in a committed transaction.
+    @Test("An invalid or absent tree depth exports as the model reads it")
+    func invalidTreeDepthFollowsTheModel() throws {
+        var store = try treeStore { .unsignedInt($0) }
+        let negative = ModelItem(itemID: ItemId(9), value: .list([.string("odd")]), properties: [
+            .treeDepth: .signedInt(-1), .descendantCount: .unsignedInt(0),
+        ])
+        let absent = ModelItem(itemID: ItemId(10), value: .list([.string("bare")]))
+        try store.modelResetRange(id: treeModel, startIndex: 1, items: [negative, absent], totalCount: nil)
+        let (document, _) = try export(store, treeID)
+        #expect(document.rows.map(\.depth) == [0, negative.treeDepth, absent.treeDepth])
+        #expect(negative.treeDepth == 0 && absent.treeDepth == 0)
     }
 
     /// Codex review (PR #149): a collection rebound to another model with the same columns is
@@ -464,7 +604,8 @@ struct CollectionExportTests {
         )
         #expect(throws: CollectionExportError.collectionRebound(declaredID)) {
             _ = try CollectionExportDocument.make(
-                capture: unchecked.finish(), selection: selection, source: source, capturedAt: fixedDate
+                capture: unchecked.finish(), selection: selection, source: source, capturedAt: fixedDate,
+                maxBytes: .max
             )
         }
         #expect(CollectionExportError.collectionRebound(declaredID).description

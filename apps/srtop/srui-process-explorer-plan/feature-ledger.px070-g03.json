@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-070-G03",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic renderer prerequisite found by PX-073-G02 (§7.3, §10, §22.4, §22.5): a Split pane's content follows the pane's width in the macOS client. A Scroll pane's document takes the visible width as a constant instead of being held to the scroll view's width, so its Text wraps at the pane's width and content that cannot narrow scrolls sideways; a Text that is itself a pane wraps; no divider moves and nothing is sent. No protocol, registry, SDK or srtop change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DASH": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX070G03-001",
+      "feature": "A Split pane that is a Scroll lets its content follow the pane's width: its document takes the clip view's width at priority 500 as a constant the pane keeps current (never a relation that could pull the scroll view, the pane or a divider), Text under it resists horizontal compression at 400 and wraps at the pane's width, content that cannot narrow (a required minimum, a control's 750 compression resistance) widens the document and the pane scrolls sideways (horizontal scroller, autohidden); a Text that is itself a pane resists at 249 and wraps; an explicit shrink keeps its own priority; dividers stay local and send nothing",
+      "scope": "PX-070-G03/client-macos/RendererAppKit SplitRendering.swift SplitPaneView.letScrollContentScrollSideways, followClipWidth, layout; ControlFactory.swift Scroll document width identifiers, attachSplitPane; LayoutRenderer.swift attach, splitPane(containing:); client-macos/Tests/RendererAppKitTests/SplitRenderingTests.swift aTextWiderThanItsPaneWrapsAtThePanesWidth, aScrollPaneWrapsItsTextAtThePanesWidth, aScrollPaneScrollsWhatCannotNarrowSidewaysWithoutMovingADivider",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-070-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-070-G03.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX070G03-002",
+      "feature": "Native evidence on srtop --dashboard over the real localhost SSH subsystem: every node PX-073-G02's clippingCheck reads is reachable inside its pane (inside it, wrapped to it, or in a document that scrolls sideways) in a compact (760 x 560) and a wide (1500 x 1100, clamped to the screen) window with the panels compact and expanded; the shared measurement SplitPaneReach replaces the gate's right-edge-only check and no longer counts a wrapped line or a sideways-scrolling document as clipped",
+      "scope": "PX-070-G03/client-macos/Tests/SRUITests SplitPaneReach.swift; ProcessExplorerAutomationTests.swift dashboardPaneContentFollowsThePaneWidth; ProcessExplorerDashboardGateTests.swift clippingCheck",
+      "source_refs": [
+        "D1",
+        "DASH"
+      ],
+      "owner": "PX-070-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-070-G03.md"
+      ]
+    }
+  ]
+}

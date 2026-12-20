@@ -3,15 +3,18 @@
 # cloudboxes (apps/srtop/cloudbox): box A is the section 11.1 "named VM" both tools run on, box B
 # the second host (two-host isolation) and the peer the `net` workload comes from.
 #
-#   gate.sh up                      launch A and B (cloudbox.sh up; spot unless SRTOP_CLOUDBOX_MARKET)
-#   gate.sh deploy                  deploy $SRTOP_RDASH_REV to both with the gate's srtop arguments,
-#                                   install box_helper.py, fetch the pinned btop into A (its digest
-#                                   checked against dashboard.md section 2), and let B reach A on
-#                                   the transfer ports (A's tagged security group, B's /32 only)
-#   gate.sh install                 copy box_helper.py to both boxes again (after a change)
-#   gate.sh configure               check boxes that are already up for the gate: the revision
+#   gate.sh up [BOX...]             launch A and B, or the BOXes named (each A or B; cloudbox.sh up,
+#                                   spot unless SRTOP_CLOUDBOX_MARKET); a box already up is left as is
+#   gate.sh deploy [BOX...]         deploy $SRTOP_RDASH_REV to them with the gate's srtop arguments,
+#                                   install box_helper.py, fetch the pinned btop into A if A is
+#                                   among them (its digest checked against dashboard.md section 2),
+#                                   and let B reach A on the transfer ports (A's tagged security
+#                                   group, B's /32 only; both must be up)
+#   gate.sh install [BOX...]        copy box_helper.py to them again (after a change)
+#   gate.sh configure [BOX...]      check boxes that are already up for the gate: the revision
 #                                   deployed is $SRTOP_RDASH_REV's, srtop runs with the gate's
 #                                   arguments (restarted with them if not), the pinned btop is on A
+#   gate.sh unlock BOX...           remove a box's lock whose holder no longer runs (never another)
 #   gate.sh env                     the environment record (versions, hardware, RTT) on stdout
 #   gate.sh native LABEL [K=V...]   one native run of ProcessExplorerDashboardGateTests; K=V set
 #                                   PX073G02_* (RTT_MS, RATE, PROFILE, INTERVAL_MS, TASKS, WINDOW)
@@ -23,7 +26,8 @@
 #   gate.sh isolation               two windows, two hosts: nothing crosses (native)
 #   gate.sh session                 the person's keyboard and VoiceOver session (CHECKLIST.md)
 #   gate.sh audit                   privacy-audit every evidence file
-#   gate.sh down                    `cloudbox.sh down` both, `sweep`, and the describe-* proof
+#   gate.sh down [BOX...]           `cloudbox.sh down` both (or the BOXes named), `sweep`, and the
+#                                   describe-* proof
 #
 # Every command that changes or uses a box holds that box's lock (lock.sh, in cloudbox.sh's state
 # directory) for its duration, so two gates, or a gate and a checklist session, never share a box.
@@ -152,11 +156,11 @@ set_args() {
 # the helper installed, btop present on A.
 cmd_configure() {
   local box want="$GATE_ARGS --refresh-interval-ms 1000" got
-  # Both revisions first: a refusal changes nothing on either box.
-  for box in "$A" "$B"; do
+  # Every revision first: a refusal changes nothing on any box.
+  for box in "${BOXES[@]}"; do
     check_revision "$box" || die "box $box is not ready for the gate"
   done
-  for box in "$A" "$B"; do
+  for box in "${BOXES[@]}"; do
     got=$(running_args "$box" || true)
     if [ "$got" != "$want" ]; then
       note "srtop on $box runs with '${got:-nothing}'; restarting it with '$want'"
@@ -164,24 +168,48 @@ cmd_configure() {
     fi
   done
   cmd_install
-  "$CLOUDBOX" ssh --name "$A" 'test -x rdash/btop' || die "no btop on $A: run gate.sh deploy"
-  note "boxes $A and $B are ready: revision $(wanted_revision), srtop $want"
+  if picked "$A"; then
+    "$CLOUDBOX" ssh --name "$A" 'test -x rdash/btop' || die "no btop on $A: run gate.sh deploy $A"
+  fi
+  note "ready: ${BOXES[*]} at revision $(wanted_revision), srtop $want"
 }
+
+# The boxes a box command acts on: those named (each A or B), or both.
+BOXES=()
+pick_boxes() {
+  local box
+  BOXES=()
+  [ $# -gt 0 ] || set -- "$A" "$B"
+  for box in "$@"; do
+    [ "$box" = "$A" ] || [ "$box" = "$B" ] || die "$box is neither box A ($A) nor box B ($B)"
+    picked "$box" || BOXES+=("$box")
+  done
+}
+picked() { local box; for box in ${BOXES[@]+"${BOXES[@]}"}; do [ "$box" != "$1" ] || return 0; done; return 1; }
+# Whether cloudbox.sh has a box by that name (what its `up` refuses to launch again).
+is_up() { [ -f "$STATE_ROOT/$1/instance" ]; }
 
 cmd_up() {
   local box
-  for box in "$A" "$B"; do
+  for box in "${BOXES[@]}"; do
+    if is_up "$box"; then
+      note "box $box is up already; not launched again"
+      continue
+    fi
     SRTOP_CLOUDBOX_TTL_MIN=${SRTOP_CLOUDBOX_TTL_MIN:-480} "$CLOUDBOX" up --name "$box"
   done
 }
 
 cmd_deploy() {
   local box sg ip
-  for box in "$A" "$B"; do
+  if ! is_up "$A" || ! is_up "$B"; then die "deploy needs both boxes up (B reaches A's transfer ports): run gate.sh up"; fi
+  for box in "${BOXES[@]}"; do
     SRTOP_CLOUDBOX_REV=$REV SRTOP_ARGS="$GATE_ARGS --refresh-interval-ms 1000" "$CLOUDBOX" deploy --name "$box"
   done
   cmd_install
-  "$CLOUDBOX" ssh --name "$A" python3 -I /home/srui/rdash/box_helper.py fetch-btop
+  if picked "$A"; then
+    "$CLOUDBOX" ssh --name "$A" python3 -I /home/srui/rdash/box_helper.py fetch-btop
+  fi
   # B may reach A's transfer ports, from B's own address only, on A's tagged group.
   sg=$(get sg_id "$A")
   ip=$(private_ip "$B")
@@ -197,7 +225,7 @@ cmd_deploy() {
 # The helper, as srui, into a directory only srui can enter.
 cmd_install() {
   local box
-  for box in "$A" "$B"; do
+  for box in "${BOXES[@]}"; do
     "$CLOUDBOX" ssh --name "$box" 'umask 077 && mkdir -p rdash/log && cat >rdash/box_helper.py' <"$RDASH_DIR/box_helper.py"
     "$CLOUDBOX" ssh --name "$box" python3 -I /home/srui/rdash/box_helper.py now >/dev/null
   done
@@ -504,10 +532,11 @@ cmd_audit() {
   "$REPO_ROOT/apps/srtop/r1/privacy-audit.sh" "${files[@]}"
 }
 
-# Ends both boxes and proves it: every describe-* filtered on the project tag, in the region.
+# Ends both boxes (or the ones named) and proves it: every describe-* filtered on the project
+# tag, in the region.
 cmd_down() {
   local box status=0 region=$SRTOP_CLOUDBOX_REGION
-  for box in "$A" "$B"; do
+  for box in "${BOXES[@]}"; do
     if [ -d "${SRTOP_CLOUDBOX_STATE:-$HOME/.codex/srtop-cloudbox}/$box" ]; then
       region=$(get region "$box" 2>/dev/null || echo "$region")
       "$CLOUDBOX" down --name "$box" || status=1
@@ -550,7 +579,11 @@ case "$command" in
   matrix) case " $* " in *" --list "*) ;; *) init_evidence ;; esac ;;
 esac
 case "$command" in
-  up|deploy|install|configure|native|isolation) lock_boxes "$A" "$B" ;;
+  up|deploy|install|configure|down) pick_boxes "$@" ;;
+esac
+case "$command" in
+  up|deploy|install|configure) lock_boxes "${BOXES[@]}" ;;
+  native|isolation) lock_boxes "$A" "$B" ;;
   btop|rtt) lock_boxes "$A" ;;
   matrix) case " $* " in *" --list "*) ;; *) lock_boxes "$A" "$B" ;; esac ;;
 esac
@@ -559,6 +592,7 @@ case "$command" in
   deploy) cmd_deploy ;;
   install) cmd_install ;;
   configure) cmd_configure ;;
+  unlock) [ $# -ge 1 ] || die "unlock needs the boxes whose locks to remove"; mkdir -p "$STATE_ROOT"; rdash_unlock_stale "$@" ;;
   env) cmd_env ;;
   build) build ;;
   native) [ $# -ge 1 ] || die "native needs a LABEL"; cmd_native "$@" ;;
@@ -569,5 +603,5 @@ case "$command" in
   session) cmd_session ;;
   audit) cmd_audit ;;
   down) cmd_down ;;
-  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,43p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

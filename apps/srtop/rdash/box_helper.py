@@ -18,11 +18,17 @@ values itself (`sampler`), at its own times, and never through srtop.
   box_helper.py sampler OUT SECONDS INTERVAL_MS      /proc/stat, diskstats, net/dev to OUT
   box_helper.py usage OUT SECONDS COMM...            CPU and RSS of processes named COMM
   box_helper.py fetch-btop                           the pinned btop, digest-checked
-  box_helper.py stop [PREFIX]                        ends every worker this helper started (or
-                                                     only those whose name starts with PREFIX)
+  box_helper.py stop [PREFIX]                        ends every worker this helper started, with
+                                                     every process it started (each workload leads
+                                                     its own process group), or only the workers
+                                                     whose name starts with PREFIX
   box_helper.py reset                                stop, then empty the log directory
 
-Logs (start and end times on the box clock) go to /home/srui/rdash/log/.
+  box_helper.py --run TOKEN COMMAND ...               every line COMMAND logs carries run=TOKEN
+
+Logs (start and end times on the box clock) go to /home/srui/rdash/log/. A transfer (disk,
+net-recv, net-send) that fails logs `error reason=<ExceptionType> <time>` instead of `end`, so
+the harness stops waiting for it at once.
 """
 
 import hashlib
@@ -68,10 +74,32 @@ def bounded(text, low, high, what):
     return value
 
 
+# `--run TOKEN` before the command: every line this invocation logs (the workers' own shell lines
+# too) carries `run=TOKEN`, so the harness reads this invocation's lines and none of an earlier
+# one's in the same log (PR #151 review: the peer box's logs are never reset between runs).
+RUN = None
+RUN_TOKEN = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def tag():
+    return f" run={RUN}" if RUN else ""
+
+
 def log(name, line):
     os.makedirs(LOG, exist_ok=True)
     with open(f"{LOG}/{name}", "a", encoding="ascii") as out:
-        out.write(f"{line} {time.time():.6f}\n")
+        out.write(f"{line}{tag()} {time.time():.6f}\n")
+
+
+def logged_failure(name, action):
+    """Runs ACTION; an exception logs `error reason=TYPE` to NAME's log (the harness's signal to
+    stop waiting for `end`) and exits 1."""
+    try:
+        action()
+    except Exception as error:  # every failure, reported by its type only
+        log(name, f"error reason={type(error).__name__}")
+        print(f"box_helper: {name}: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(1)
 
 
 def named_bash(name):
@@ -93,7 +121,7 @@ def busy(name, seconds):
     script = (
         "export LC_ALL=C; end=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "while (( ${EPOCHREALTIME/./} < end )); do :; done; "
-        "echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)
+        "echo \"end%s $EPOCHREALTIME\" >> %s/%s" % (seconds, tag(), LOG, name)
     )
     os.execv(path, [name, "-c", script])
 
@@ -102,7 +130,7 @@ def idle(name, seconds):
     """NAME waits for SECONDS (its child `sleep` does the waiting), using no CPU."""
     path = named_bash(name)
     log(name, f"start pid={os.getpid()}")
-    os.execv(path, [name, "-c", "sleep %d; echo \"end $EPOCHREALTIME\" >> %s/%s" % (seconds, LOG, name)])
+    os.execv(path, [name, "-c", "sleep %d; echo \"end%s $EPOCHREALTIME\" >> %s/%s" % (seconds, tag(), LOG, name)])
 
 
 def trend(name, seconds, period):
@@ -111,12 +139,12 @@ def trend(name, seconds, period):
     script = (
         "export LC_ALL=C; log=%s/%s; stop=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "while (( ${EPOCHREALTIME/./} < stop )); do "
-        "  echo \"busy $EPOCHREALTIME\" >> $log; "
+        "  echo \"busy%s $EPOCHREALTIME\" >> $log; "
         "  t=$(( ${EPOCHREALTIME/./} + %d000000 )); "
         "  while (( ${EPOCHREALTIME/./} < t )); do :; done; "
-        "  echo \"idle $EPOCHREALTIME\" >> $log; "
+        "  echo \"idle%s $EPOCHREALTIME\" >> $log; "
         "  sleep %d; "
-        "done; echo \"end $EPOCHREALTIME\" >> $log" % (LOG, name, seconds, period, period)
+        "done; echo \"end%s $EPOCHREALTIME\" >> $log" % (LOG, name, seconds, tag(), period, tag(), period, tag())
     )
     os.execv(path, [name, "-c", script])
 
@@ -154,7 +182,10 @@ def disk(mib, chunk_mib, seconds):
                     time.sleep(pause)
         log("disk", "end")
     finally:
-        os.unlink(path)
+        # A file that could not be created leaves nothing to remove (and the error stays the
+        # open's, not this unlink's).
+        if os.path.exists(path):
+            os.unlink(path)
 
 
 def net_recv(port, seconds):
@@ -308,41 +339,101 @@ def fetch_btop():
     print(f"btop sha256:{digest} {version.stdout.splitlines()[0]}")
 
 
-def stop(prefix=None):
-    """Ends every process this helper started (its named workers, sleepers, transfers), or only
-    the named workers whose name starts with PREFIX."""
-    me = os.getpid()
-    ended = 0
+HELPER = HOME + "/box_helper.py"
+
+
+def own_group():
+    """Makes this workload the leader of its own session and process group, so that `stop` ends
+    it together with every process it starts (idle's and trend's `sleep`, background's sleepers;
+    PR #151 review: a worker's `sleep` outlived it). `cloudbox.sh exec -d` starts the helper with
+    `setsid -f`, which already does this; started any other way, it is done here."""
+    if os.getpgrp() != os.getpid():
+        os.setsid()
+
+
+def processes():
+    """(pid, ppid, pgid, uid, argv) of every process, from /proc."""
+    table = []
     for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == me:
+        if not entry.isdigit():
             continue
         try:
+            with open(f"/proc/{entry}/stat", "rb") as stat:
+                data = stat.read()
             with open(f"/proc/{entry}/cmdline", "rb") as cmdline:
-                argv = cmdline.read().split(b"\0")
-            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
-                continue
+                argv = [word for word in cmdline.read().split(b"\0") if word]
+            uid = os.stat(f"/proc/{entry}").st_uid
         except OSError:
             continue
-        command = b" ".join(argv)
-        if prefix is not None:
-            chosen = argv[0].startswith(prefix.encode())
-        else:
-            chosen = argv[0].startswith(b"rdash-") or b"/home/srui/rdash/box_helper.py" in command
-        if chosen:
-            try:
-                os.kill(int(entry), signal.SIGTERM)
-                ended += 1
-            except OSError:
-                pass
+        # After the command name in parentheses: state, ppid, pgrp.
+        fields = data[data.rindex(b")") + 2:].split()
+        table.append((int(entry), int(fields[1]), int(fields[2]), uid, argv))
+    return table
+
+
+def plan_stop(table, me, uid, prefix=None):
+    """What `stop` signals, from a process table: ("group", PGID) for a harness process that leads
+    its own group (the group holds that worker and what it started, nothing else), ("pid", PID)
+    for one that does not, and then its children too. Harness processes are those of this uid whose
+    argv[0] starts with `rdash-` (or PREFIX), and, without a prefix, the helper itself run by a
+    Python interpreter (the helper's path as an argument, not inside a shell's `-c` string). Never
+    this process, its ancestors (the shell or ssh session that ran it) or its own group."""
+    by_pid = {pid: (ppid, pgid, owner, argv) for pid, ppid, pgid, owner, argv in table}
+    my_group = by_pid[me][1] if me in by_pid else os.getpgrp()
+    ancestors, walk = set(), me
+    while walk in by_pid and walk not in ancestors and walk > 1:
+        ancestors.add(walk)
+        walk = by_pid[walk][0]
+    marker = (prefix or "rdash-").encode()
+    helper = HELPER.encode()
+
+    def harness(argv):
+        if not argv:
+            return False
+        if argv[0].startswith(marker):
+            return True
+        return prefix is None and os.path.basename(argv[0]).startswith(b"python") and helper in argv[1:]
+
+    actions = set()
+    for pid, (ppid, pgid, owner, argv) in by_pid.items():
+        if owner != uid or pid in ancestors or not harness(argv):
+            continue
+        if pgid == pid and pgid != my_group:
+            actions.add(("group", pgid))
+            continue
+        actions.add(("pid", pid))
+        for child, (parent, _, child_owner, _) in by_pid.items():
+            if parent == pid and child_owner == uid and child not in ancestors:
+                actions.add(("pid", child))
+    return sorted(actions)
+
+
+def stop(prefix=None):
+    """Ends every process this helper started (its named workers, sleepers, transfers) with what
+    they started, or only the named workers whose name starts with PREFIX."""
+    ended = 0
+    for kind, number in plan_stop(processes(), os.getpid(), os.getuid(), prefix):
+        try:
+            (os.killpg if kind == "group" else os.kill)(number, signal.SIGTERM)
+            ended += 1
+        except OSError:
+            pass
     print(f"stopped {ended}")
 
 
 def main(argv):
+    global RUN
+    if argv[:1] == ["--run"]:
+        if len(argv) < 2 or not RUN_TOKEN.match(argv[1]):
+            die("--run takes a token of 1 to 40 of [a-z0-9-]")
+        RUN, argv = argv[1], argv[2:]
     if not argv:
         die("usage: see the module docstring")
     if os.getuid() == 0:
         die("run as the box's unprivileged account, never as root")
     command, rest = argv[0], argv[1:]
+    if command in ("background", "busy", "idle", "trend", "disk", "net-recv", "net-send", "sampler", "usage"):
+        own_group()
     if command == "now":
         print(f"{time.time():.6f}")
     elif command == "clock":
@@ -357,12 +448,15 @@ def main(argv):
     elif command == "trend" and len(rest) == 3:
         trend(rest[0], bounded(rest[1], 1, 180, "SECONDS"), bounded(rest[2], 1, 30, "PERIOD"))
     elif command == "disk" and len(rest) == 3:
-        disk(bounded(rest[0], 8, 1024, "MIB"), bounded(rest[1], 1, 64, "CHUNK_MIB"), bounded(rest[2], 1, 120, "SECONDS"))
+        args = (bounded(rest[0], 8, 1024, "MIB"), bounded(rest[1], 1, 64, "CHUNK_MIB"), bounded(rest[2], 1, 120, "SECONDS"))
+        logged_failure("disk", lambda: disk(*args))
     elif command == "net-recv" and len(rest) == 2:
-        net_recv(bounded(rest[0], 1024, 65535, "PORT"), bounded(rest[1], 1, 300, "SECONDS"))
+        args = (bounded(rest[0], 1024, 65535, "PORT"), bounded(rest[1], 1, 300, "SECONDS"))
+        logged_failure("net-recv", lambda: net_recv(*args))
     elif command == "net-send" and len(rest) == 4:
         socket.inet_aton(rest[0])
-        net_send(rest[0], bounded(rest[1], 1024, 65535, "PORT"), bounded(rest[2], 1, 1024, "MIB"), bounded(rest[3], 64, 1024 * 1024, "RATE_KIB"))
+        args = (rest[0], bounded(rest[1], 1024, 65535, "PORT"), bounded(rest[2], 1, 1024, "MIB"), bounded(rest[3], 64, 1024 * 1024, "RATE_KIB"))
+        logged_failure("net-send", lambda: net_send(*args))
     elif command == "sampler" and len(rest) == 3:
         sampler(rest[0], bounded(rest[1], 1, MAX_SECONDS, "SECONDS"), bounded(rest[2], 20, 5000, "INTERVAL_MS"))
     elif command == "usage" and len(rest) >= 3:

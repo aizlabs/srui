@@ -18,7 +18,8 @@
 use crate::summary::{Line, MAX_SUMMARY_TEXT_BYTES};
 use crate::{bounded, COLUMN};
 use srui_sdk::{
-    EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, SpacingRole, Table, TypeRef, Value,
+    ColumnSensitivity, EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, SpacingRole,
+    Table, TypeRef, Value,
 };
 use srui_semantic_tree::ModelItem;
 use srui_sessiond::{Session, SessionError};
@@ -59,6 +60,10 @@ pub struct Section {
     pub table_description: &'static str,
     /// The table's headings.
     pub headings: fn() -> Vec<Value>,
+    /// The table's `column_sensitivities`, parallel to the headings (PX-094).
+    /// A section declares no `column_units`: its operation and packet rates
+    /// have no exact token in the closed unit set.
+    pub sensitivities: fn() -> Vec<ColumnSensitivity>,
 }
 
 /// What one row stands for, and the section it is a row of.
@@ -266,6 +271,7 @@ impl<K: RowKey> SectionView<K> {
                 .parent(section.column)
                 .model_ref(section.model)
                 .columns((section.headings)())
+                .column_sensitivities((section.sensitivities)())
                 .label(section.table_label)
                 .accessible_description(section.table_description)
                 .property(PropertyRef::READ_ONLY, true)

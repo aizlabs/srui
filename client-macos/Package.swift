@@ -19,6 +19,7 @@ let package = Package(
         .library(name: "Resources", targets: ["Resources"]),
         .library(name: "Accessibility", targets: ["Accessibility"]),
         .library(name: "Metrics", targets: ["Metrics"]),
+        .library(name: "Export", targets: ["Export"]),
         .executable(name: "RendererDemoApp", targets: ["RendererDemoApp"]),
     ],
     dependencies: [
@@ -61,6 +62,16 @@ let package = Package(
             ],
             path: "Metrics"
         ),
+        // Local, user-initiated collection export (PX-094): the document, its CSV and JSON
+        // encodings, the suggested file name and the write to the chosen destination. AppKit-free;
+        // the Save panel and the command live in ConnectionManager.
+        .target(
+            name: "Export",
+            dependencies: [
+                "SemanticModel",
+            ],
+            path: "Export"
+        ),
         .target(
             name: "RendererAppKit",
             dependencies: [
@@ -86,6 +97,7 @@ let package = Package(
                 "Text",
                 "Terminal",
                 "Metrics",
+                "Export",
             ],
             path: "Session"
         ),
@@ -97,6 +109,7 @@ let package = Package(
                 "TransportSSH",
                 "SemanticModel",
                 "Resources",
+                "Export",
             ],
             path: "ConnectionManager"
         ),
@@ -214,6 +227,14 @@ let package = Package(
             path: "Tests/AccessibilityTests"
         ),
         .testTarget(
+            name: "ExportTests",
+            dependencies: [
+                "Export",
+                "SemanticModel",
+            ],
+            path: "Tests/ExportTests"
+        ),
+        .testTarget(
             name: "SRUITests",
             dependencies: [
                 "TransportSSH",
@@ -229,6 +250,7 @@ let package = Package(
                 "Accessibility",
                 "Metrics",
                 "MetricsFixtureSupport",
+                "Export",
             ],
             path: "Tests/SRUITests"
         ),

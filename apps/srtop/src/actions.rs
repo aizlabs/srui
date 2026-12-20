@@ -65,6 +65,18 @@
 //! holds the intent, its Confirm disabled, rather than withdrawing it; expiry
 //! and navigation still withdraw it.
 //!
+//! **A target no action applies to (PX-031-G01).** While the inspector's
+//! target is not the latest scan's own listed instance — a historical
+//! record, an instance whose PID another process now holds, a row the
+//! latest scan did not confirm, one the server no longer knows, or a listed
+//! row a detail read found exited — Prepare and any shown Confirm are
+//! published disabled, and Prepare's accessible description says why
+//! ([`target_of`]). The view plans that with the inspector's lines
+//! ([`ActionGate::ineligible_target_controls`]), so no revision shows such a
+//! target with an action enabled; only the gate's own publication enables
+//! them again, for a live target. Prepare and Confirm still refuse such a
+//! target themselves ([`Refusal::Historical`] and the rest, unchanged).
+//!
 //! **Protected targets.** PID 1, the namespace's init; any PID configured
 //! with `--protect-pid`; and, for this host's live processes, the support
 //! chain the server derives from its own process tree ([`SupportChain`],
@@ -148,7 +160,9 @@ use crate::source::{Observed, ProcessKey};
 use crate::{
     bounded, ACTIONS_OBSERVED, ACTIONS_ROW, ACTIONS_STATUS, ACTION_CANCEL, ACTION_PREPARE,
 };
-use srui_sdk::{Button, NodeId, Row, SpacingRole, Text, TextRole, ENABLED, LABEL, TEXT};
+use srui_sdk::{
+    Button, NodeId, Row, SpacingRole, Text, TextRole, ACCESSIBLE_DESCRIPTION, ENABLED, LABEL, TEXT,
+};
 use srui_sessiond::{Session, SessionError};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -163,6 +177,9 @@ pub const MAX_ACTIONS_STATUS_BYTES: usize = 1024;
 pub const MAX_CONFIRM_LABEL_BYTES: usize = 512;
 /// The longest confirmation question, before the cut mark (PX-030).
 pub const MAX_PANEL_TEXT_BYTES: usize = 512;
+/// The longest accessible description of Prepare, which names why no action
+/// applies to the selected target (PX-031-G01), before the cut mark.
+pub const MAX_PREPARE_DESCRIPTION_BYTES: usize = 512;
 /// The longest process description an intent carries.
 const MAX_WHO_BYTES: usize = 256;
 /// The PIDs no intent may target, whatever the source: PID 1, the
@@ -525,6 +542,11 @@ pub trait ActionTargets {
     /// exited. A row that is merely absent, unreadable, capped or evicted is
     /// not an exit.
     fn exited(&self, key: &ProcessKey) -> bool;
+    /// Whether the view established that `key`, though its row is still
+    /// listed, exited (PX-021, PX-031-G01): a detail read found it gone, and
+    /// the inspector calls it a historical record until the next sample
+    /// takes its row out. Only what the controls are published as asks this.
+    fn departed(&self, key: &ProcessKey) -> bool;
 }
 
 /// Which part of the chain that serves this session a process is (PX-030).
@@ -716,6 +738,34 @@ pub fn gate_of(targets: &dyn ActionTargets) -> Option<Refusal> {
     } else {
         hold_of(targets)
     }
+}
+
+/// Why no action applies to a target in `state` (PX-031-G01): it is not the
+/// latest scan's own listed instance, or (`departed`) a detail read found
+/// the listed instance exited. `None` for a listed, confirmed instance,
+/// whatever its owner or protection: those are Prepare's to refuse. The
+/// reason is the one Prepare refuses the target with, and an exit a detail
+/// read found is the historical record the next sample leaves.
+pub fn ineligible(state: &TargetState, departed: bool) -> Option<Refusal> {
+    match state {
+        TargetState::Current { .. } if departed => Some(Refusal::Historical),
+        TargetState::Current { .. } => None,
+        TargetState::Unconfirmed => Some(Refusal::Unconfirmed),
+        TargetState::Historical => Some(Refusal::Historical),
+        TargetState::Replaced => Some(Refusal::Replaced),
+        TargetState::Unknown => Some(Refusal::Unknown),
+    }
+}
+
+/// Why no action applies to the process the server resolved as selected
+/// (PX-031-G01), by its full [`ProcessKey`]: another instance under its PID
+/// is never it. `None` when nothing is selected or it is the latest scan's
+/// own listed instance. What Prepare and Confirm are published disabled by,
+/// beside [`gate_of`]; never what they check, which [`ActionGate::prepare`]
+/// and [`ActionGate::confirm`] do in full.
+pub fn target_of(targets: &dyn ActionTargets) -> Option<Refusal> {
+    let key = targets.selected()?;
+    ineligible(&targets.state_of(&key), targets.departed(&key))
 }
 
 /// What an executor did with an authorized intent. It has no way to say that
@@ -1028,10 +1078,28 @@ pub struct PanelView {
     pub confirm_enabled: bool,
 }
 
+/// What the view publishes with the inspector's lines when no action applies
+/// to its target (PX-031-G01): the buttons to disable, and Prepare's
+/// description when it changes ([`ActionGate::ineligible_target_controls`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetControls {
+    pub disable: Vec<NodeId>,
+    pub prepare_description: Option<String>,
+}
+
+impl TargetControls {
+    pub fn is_empty(&self) -> bool {
+        self.disable.is_empty() && self.prepare_description.is_none()
+    }
+}
+
 /// The action controls as the client holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionsView {
     pub prepare_enabled: bool,
+    /// Prepare's accessible description: what it does, and why no action
+    /// applies to the selected target when none does (PX-031-G01).
+    pub prepare_description: String,
     pub cancel_enabled: bool,
     pub status: String,
     /// What was observed of the process after the latest sent request
@@ -1093,6 +1161,10 @@ pub struct ActionGate {
     /// ([`Self::hold_for`]): Prepare and Confirm are published disabled while
     /// this is `Some`. The checks themselves always ask the view again.
     hold: Option<Refusal>,
+    /// Why no action applies to the inspector's target, as the view last
+    /// said ([`target_of`], PX-031-G01): Prepare and Confirm are published
+    /// disabled while this is `Some`.
+    target: Option<Refusal>,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
     published: Option<ActionsView>,
@@ -1147,6 +1219,7 @@ impl ActionGate {
             pending: None,
             report: Report::Idle,
             hold: None,
+            target: None,
             parent: None,
             published: None,
             shown: None,
@@ -1319,16 +1392,24 @@ impl ActionGate {
         self.record(line);
     }
 
-    /// Records whether `targets`' rows are the latest scan, so the controls
+    /// Records whether `targets`' rows are the latest scan, and whether any
+    /// action applies to its selected target (PX-031-G01), so the controls
     /// are published for it. Changes no intent: Prepare and Confirm check
     /// `targets` again themselves.
     pub fn hold_for(&mut self, targets: &dyn ActionTargets) {
         self.hold = gate_of(targets);
+        self.target = target_of(targets);
     }
 
     /// Why the controls are on hold, as last recorded.
     pub fn hold(&self) -> Option<&Refusal> {
         self.hold.as_ref()
+    }
+
+    /// Why no action applies to the selected target, as last recorded
+    /// (PX-031-G01).
+    pub fn target(&self) -> Option<&Refusal> {
+        self.target.as_ref()
     }
 
     /// This gate on `clock`, which intents are created and expire by.
@@ -1813,8 +1894,69 @@ impl ActionGate {
         }
     }
 
+    /// Prepare's accessible description when `target` says why no action
+    /// applies to the selected target (PX-031-G01), and its own otherwise.
+    fn prepare_description_for(&self, target: Option<&Refusal>) -> String {
+        match target {
+            None => self.prepare_description().to_string(),
+            Some(reason) => bounded(
+                &format!(
+                    "{} Unavailable for the selected process: {}.",
+                    self.prepare_description(),
+                    reason.describe()
+                ),
+                MAX_PREPARE_DESCRIPTION_BYTES,
+            ),
+        }
+    }
+
     /// The controls this gate's state calls for.
     pub fn view(&self) -> ActionsView {
+        self.view_for(self.target.as_ref())
+    }
+
+    /// Records that no action applies to the inspector's target, for
+    /// `reason`, and returns what the view must publish with the inspector's
+    /// lines for it (PX-031-G01): the Prepare button and the shown panel's
+    /// Confirm to disable, and Prepare's description, each only where it
+    /// differs from what this gate last published. Recorded here, ahead of
+    /// the view's commit, so no later publication of this gate enables them
+    /// again; none lands in between, since every publisher of this gate, a
+    /// Cancel too, holds the view's lock, which the view keeps until it has
+    /// committed what this returns. Nothing is enabled here: only
+    /// [`Self::publish`] enables a control, once [`Self::hold_for`] has
+    /// recorded a live target. Nothing is returned before the controls are
+    /// created.
+    pub fn ineligible_target_controls(&mut self, reason: &Refusal) -> TargetControls {
+        self.target = Some(reason.clone());
+        let mut controls = TargetControls::default();
+        let Some(published) = &self.published else {
+            return controls;
+        };
+        let target = self.view_for(Some(reason));
+        if published.prepare_enabled && !target.prepare_enabled {
+            controls.disable.push(ACTION_PREPARE);
+        }
+        if published.prepare_description != target.prepare_description {
+            controls.prepare_description = Some(target.prepare_description);
+        }
+        if let (Some(was), Some(now)) = (&published.panel, &target.panel) {
+            if was.slot == now.slot
+                && self.shown == Some(was.slot)
+                && was.confirm_enabled
+                && !now.confirm_enabled
+            {
+                controls
+                    .disable
+                    .push(PanelIds::at(self.panel_base, was.slot).confirm);
+            }
+        }
+        controls
+    }
+
+    /// The controls this gate's state calls for, with `target` as why no
+    /// action applies to the selected target.
+    fn view_for(&self, target: Option<&Refusal>) -> ActionsView {
         let writable = self.writable().is_ok();
         let unavailable = self.executor.unavailable();
         let pending = self.pending.as_ref();
@@ -1852,26 +1994,36 @@ impl ActionGate {
                 reason.describe()
             ),
             (Report::Outcome { outcome, subject }, _) => outcome.describe(subject.as_deref()),
-            _ if writable => match (&unavailable, &self.hold) {
-                (Some(why), _) => format!(
+            _ if writable => match (&unavailable, &self.hold, target) {
+                (Some(why), _, _) => format!(
                     "{} unavailable: {why}; nothing can be sent to any process",
                     ActionOperation::Terminate.title()
                 ),
-                (None, Some(hold)) => format!("Actions on hold: {}", hold.describe()),
-                (None, None) if self.mode == ActionMode::Terminate => TERMINATE_STATUS.to_string(),
-                (None, None) => DRY_RUN_STATUS.to_string(),
+                (None, Some(hold), _) => format!("Actions on hold: {}", hold.describe()),
+                (None, None, Some(target)) => format!(
+                    "No action applies to the selected process: {}",
+                    target.describe()
+                ),
+                (None, None, None) if self.mode == ActionMode::Terminate => {
+                    TERMINATE_STATUS.to_string()
+                }
+                (None, None, None) => DRY_RUN_STATUS.to_string(),
             },
             _ => READ_ONLY_STATUS.to_string(),
         };
         // Paused or resuming, nothing can be prepared or confirmed: the rows
-        // are not the latest scan. Cancel only discards, so it stays.
-        let actionable = writable && self.hold.is_none() && unavailable.is_none();
+        // are not the latest scan. Nor for a target that is not the latest
+        // scan's listed instance (PX-031-G01). Cancel only discards, so it
+        // stays.
+        let actionable =
+            writable && self.hold.is_none() && unavailable.is_none() && target.is_none();
         let observed = match &self.watch {
             Some(watch) => watch.describe(self.observation_window),
             None => OBSERVED_IDLE.to_string(),
         };
         ActionsView {
             prepare_enabled: actionable,
+            prepare_description: self.prepare_description_for(target),
             cancel_enabled: writable && pending.is_some(),
             status: bounded(&status, MAX_ACTIONS_STATUS_BYTES),
             observed: bounded(&observed, MAX_OBSERVED_BYTES),
@@ -1897,8 +2049,7 @@ impl ActionGate {
     ) -> Result<(), SessionError> {
         let view = self.view();
         let base = self.panel_base;
-        let (prepare_label, prepare_description) =
-            (self.prepare_label(), self.prepare_description());
+        let prepare_label = self.prepare_label();
         session.transaction(|ui| {
             Row::builder(ACTIONS_ROW)
                 .parent(parent)
@@ -1908,7 +2059,7 @@ impl ActionGate {
                 (
                     ACTION_PREPARE,
                     prepare_label,
-                    prepare_description,
+                    view.prepare_description.as_str(),
                     view.prepare_enabled,
                 ),
                 (
@@ -1992,6 +2143,7 @@ impl ActionGate {
             };
             ActionsView {
                 prepare_enabled: enabled(ACTION_PREPARE),
+                prepare_description: text(ACTION_PREPARE, ACCESSIBLE_DESCRIPTION),
                 cancel_enabled: enabled(ACTION_CANCEL),
                 status: text(ACTIONS_STATUS, TEXT),
                 observed: text(ACTIONS_OBSERVED, TEXT),
@@ -2033,6 +2185,13 @@ impl ActionGate {
                 if was != now {
                     ui.set(button, ENABLED, now)?;
                 }
+            }
+            if published.prepare_description != target.prepare_description {
+                ui.set(
+                    ACTION_PREPARE,
+                    ACCESSIBLE_DESCRIPTION,
+                    target.prepare_description.as_str(),
+                )?;
             }
             if published.status != target.status {
                 ui.set(ACTIONS_STATUS, TEXT, target.status.as_str())?;
@@ -2173,8 +2332,13 @@ pub fn confirm_requested(
 }
 
 /// Dispatches one `ACTIVATE` on Cancel (PX-028). Nothing the event carries
-/// is read.
-pub fn cancel_requested(gate: &Mutex<ActionGate>, session: &Session) {
+/// is read. Holds `view`'s lock while it deletes the panel, so a Cancel never
+/// lands between a view's planning of the panel's Confirm (PX-031-G01) and
+/// the commit that publishes it, which would then name a deleted node and
+/// roll back with everything committed alongside it.
+pub fn cancel_requested(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, session: &Session) {
+    // The view, then the gate: the order every holder of both takes them.
+    let _view = lock_view(view);
     let mut gate = lock_actions(gate);
     gate.cancel();
     if let Err(error) = gate.publish(session) {
@@ -2249,6 +2413,7 @@ mod tests {
         states: HashMap<ProcessKey, TargetState>,
         scans: u64,
         exited: Vec<ProcessKey>,
+        departed: Vec<ProcessKey>,
     }
 
     impl Fake {
@@ -2296,6 +2461,9 @@ mod tests {
         }
         fn exited(&self, key: &ProcessKey) -> bool {
             self.exited.contains(key)
+        }
+        fn departed(&self, key: &ProcessKey) -> bool {
+            self.departed.contains(key)
         }
     }
 
@@ -2733,6 +2901,13 @@ mod tests {
                 ui.set(ACTIONS_OBSERVED, TEXT, wide(MAX_OBSERVED_BYTES))?;
                 ui.set(panel.question, TEXT, wide(MAX_PANEL_TEXT_BYTES))?;
                 ui.set(panel.confirm, LABEL, wide(MAX_CONFIRM_LABEL_BYTES))?;
+                // PX-031-G01: Prepare's description naming why no action
+                // applies to the selected target.
+                ui.set(
+                    ACTION_PREPARE,
+                    ACCESSIBLE_DESCRIPTION,
+                    wide(MAX_PREPARE_DESCRIPTION_BYTES),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -2903,6 +3078,225 @@ mod tests {
             Some(&Refusal::Navigated)
         );
         assert!(recording.reached.lock().unwrap().is_empty());
+    }
+
+    /// PX-031-G01: while the selected target is a historical record, an
+    /// instance whose PID another process holds, a row the latest scan did
+    /// not confirm, one the server does not know, or a listed one a detail
+    /// read found exited, Prepare and Confirm are published disabled, with
+    /// the reason in Prepare's description and the status line; a live
+    /// target enables them again. The target is the full key: the process
+    /// now holding the old PID enables nothing for the old instance. What
+    /// Prepare refuses, and with what, is unchanged.
+    #[test]
+    fn a_target_no_action_applies_to_publishes_prepare_and_confirm_disabled_with_why() {
+        let recording = Arc::new(Recording::default());
+        let clock = Arc::new(ManualClock::default());
+        type Change = Box<dyn Fn(&mut Fake, &ProcessKey)>;
+        let cases: Vec<(&str, Change, Refusal)> = vec![
+            (
+                "historical",
+                Box::new(|fake, key| {
+                    fake.states.insert(key.clone(), TargetState::Historical);
+                }),
+                Refusal::Historical,
+            ),
+            (
+                "replaced",
+                Box::new(|fake, key| {
+                    fake.states.insert(key.clone(), TargetState::Replaced);
+                    // Another instance under the same PID: live, and mine.
+                    fake.current(&super::tests::key(4101, "b"), Observed::Known(ME));
+                }),
+                Refusal::Replaced,
+            ),
+            (
+                "unconfirmed",
+                Box::new(|fake, key| {
+                    fake.states.insert(key.clone(), TargetState::Unconfirmed);
+                }),
+                Refusal::Unconfirmed,
+            ),
+            (
+                "unknown",
+                Box::new(|fake, key| {
+                    fake.states.remove(key);
+                }),
+                Refusal::Unknown,
+            ),
+            (
+                "exited by a detail read",
+                Box::new(|fake, key| fake.departed.push(key.clone())),
+                Refusal::Historical,
+            ),
+        ];
+        for (name, change, reason) in cases {
+            let mut gate = gate(&recording, &clock);
+            let (mut fake, target) = mine(4101);
+            gate.hold_for(&fake);
+            let live = gate.view();
+            assert!(live.prepare_enabled, "{name}");
+            assert_eq!(live.prepare_description, PREPARE_DESCRIPTION, "{name}");
+            assert_eq!(live.status, DRY_RUN_STATUS, "{name}");
+            prepared(&mut gate, &fake);
+            assert!(gate.view().panel.unwrap().confirm_enabled, "{name}");
+
+            change(&mut fake, &target);
+            assert_eq!(target_of(&fake), Some(reason.clone()), "{name}");
+            gate.hold_for(&fake);
+            assert_eq!(gate.target(), Some(&reason), "{name}");
+            let view = gate.view();
+            assert!(!view.prepare_enabled, "{name}: Prepare");
+            assert!(!view.panel.unwrap().confirm_enabled, "{name}: Confirm");
+            assert!(view.cancel_enabled, "{name}: Cancel only discards");
+            assert_eq!(
+                view.prepare_description,
+                format!(
+                    "{PREPARE_DESCRIPTION} Unavailable for the selected process: {}.",
+                    reason.describe()
+                ),
+                "{name}"
+            );
+            // Withdrawn by the view's revalidation; the status says why.
+            gate.revalidate(&fake);
+            if name != "exited by a detail read" {
+                assert_eq!(
+                    gate.withdrawn().map(|(_, why)| why),
+                    Some(&reason),
+                    "{name}"
+                );
+            }
+            gate.cancel();
+            gate.report = Report::Idle;
+            assert_eq!(
+                gate.view().status,
+                format!(
+                    "No action applies to the selected process: {}",
+                    reason.describe()
+                ),
+                "{name}"
+            );
+            // The policy is unchanged: Prepare refuses exactly as before,
+            // and a target only a detail read found exited is still the
+            // scan's to refuse.
+            let outcome = gate.prepare(&fake, CLIENT, ActionOperation::Terminate);
+            if name == "exited by a detail read" {
+                assert!(outcome.is_ok(), "{name}: the policy is unchanged");
+            } else {
+                assert_eq!(
+                    outcome,
+                    Err(ActionOutcome::Refused {
+                        intent: None,
+                        reason: reason.clone()
+                    }),
+                    "{name}"
+                );
+            }
+
+            // A live target enables them again; for "replaced" that is the
+            // process now holding PID 4101, never the old instance.
+            let other = if name == "replaced" {
+                key(4101, "b")
+            } else {
+                let spare = key(4103, "spare");
+                fake.current(&spare, Observed::Known(ME));
+                spare
+            };
+            fake.selected = Some(other.clone());
+            gate.hold_for(&fake);
+            assert_eq!(gate.target(), None, "{name}");
+            let view = gate.view();
+            assert!(view.prepare_enabled, "{name}: live again");
+            assert_eq!(view.prepare_description, PREPARE_DESCRIPTION, "{name}");
+            fake.selected = Some(target.clone());
+            gate.hold_for(&fake);
+            assert!(!gate.view().prepare_enabled, "{name}: the old instance");
+        }
+        assert!(recording.reached.lock().unwrap().is_empty());
+
+        // Nothing selected, a thread, another owner: Prepare's to refuse,
+        // published as before.
+        let (mut fake, target) = mine(4101);
+        fake.current(&target, Observed::Known(ME + 1));
+        assert_eq!(target_of(&fake), None);
+        fake.selected = None;
+        assert_eq!(target_of(&fake), None);
+        let mut gate = gate(&recording, &clock);
+        gate.hold_for(&fake);
+        assert!(gate.view().prepare_enabled);
+    }
+
+    /// PX-031-G01: what the view plans with the inspector's lines for a
+    /// target no action applies to: Prepare and the shown Confirm disabled
+    /// and Prepare's description, only where the gate last published
+    /// otherwise, so a target that stays historical plans nothing more.
+    /// Nothing before the controls exist, and nothing is ever enabled.
+    #[test]
+    fn the_controls_planned_for_an_ineligible_target_only_disable_what_is_published() {
+        let session = Session::mint();
+        crate::initialize(&session).unwrap();
+        let recording = Arc::new(Recording::default());
+        let clock = Arc::new(ManualClock::default());
+        let mut gate = gate(&recording, &clock);
+        assert!(gate
+            .ineligible_target_controls(&Refusal::Historical)
+            .is_empty());
+        gate.create_controls(&session, crate::COLUMN).unwrap();
+        let (mut fake, target) = mine(4101);
+        gate.hold_for(&fake);
+        gate.prepare(&fake, CLIENT, ActionOperation::Terminate)
+            .unwrap();
+        gate.publish(&session).unwrap();
+        let panel = gate.pending_panel().unwrap();
+        let why = format!(
+            "{PREPARE_DESCRIPTION} Unavailable for the selected process: {}.",
+            Refusal::Historical.describe()
+        );
+        assert_eq!(
+            gate.ineligible_target_controls(&Refusal::Historical),
+            TargetControls {
+                disable: vec![ACTION_PREPARE, panel.confirm],
+                prepare_description: Some(why.clone()),
+            }
+        );
+        // Once the gate itself published them so, nothing is planned.
+        fake.states.insert(target.clone(), TargetState::Historical);
+        gate.hold_for(&fake);
+        gate.revalidate(&fake);
+        gate.publish_if_changed(&session).unwrap();
+        let description = session.with_store(|store| {
+            store
+                .get_node(ACTION_PREPARE)
+                .and_then(|node| node.get_property(ACCESSIBLE_DESCRIPTION))
+                .cloned()
+        });
+        assert_eq!(description, Some(srui_sdk::Value::String(why)));
+        assert!(gate
+            .ineligible_target_controls(&Refusal::Historical)
+            .is_empty());
+        // Another reason changes only the description.
+        assert_eq!(
+            gate.ineligible_target_controls(&Refusal::Replaced),
+            TargetControls {
+                disable: Vec::new(),
+                prepare_description: Some(format!(
+                    "{PREPARE_DESCRIPTION} Unavailable for the selected process: {}.",
+                    Refusal::Replaced.describe()
+                )),
+            }
+        );
+        // Read-only: Prepare is already disabled; only the reason is added.
+        let mut gate = ActionGate::new(
+            ActionMode::ReadOnly,
+            Arc::clone(&recording) as Arc<dyn ProcessActions>,
+        );
+        let session = Session::mint();
+        crate::initialize(&session).unwrap();
+        gate.create_controls(&session, crate::COLUMN).unwrap();
+        assert!(gate
+            .ineligible_target_controls(&Refusal::Historical)
+            .disable
+            .is_empty());
     }
 
     /// PX-091: History is not a hold. A pending intent is withdrawn (so

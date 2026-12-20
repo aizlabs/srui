@@ -21,7 +21,7 @@ use crate::devtable::{self, RowKey, Section};
 use crate::metric::{self, MetricDefinition};
 use crate::netio;
 use crate::source::{NetFigure, MAX_NET_INTERFACES};
-use srui_sdk::{ModelId, NodeId, Value};
+use srui_sdk::{ColumnSensitivity, ModelId, NodeId, Value};
 use std::hash::{Hash, Hasher};
 
 /// The section's own column, right under the disk activity section.
@@ -115,6 +115,12 @@ pub fn headings() -> Vec<Value> {
         .collect()
 }
 
+/// The table's `column_sensitivities`: each column's catalogued sensitivity
+/// (PX-094).
+pub fn sensitivities() -> Vec<ColumnSensitivity> {
+    crate::catalogue::declared_sensitivities(&INTERFACE_COLUMNS)
+}
+
 /// Who a row stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Identity {
@@ -157,6 +163,7 @@ impl RowKey for InterfaceKey {
         table_label: TABLE_LABEL,
         table_description: TABLE_DESCRIPTION,
         headings,
+        sensitivities,
     };
 
     fn name(&self) -> &str {

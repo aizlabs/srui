@@ -110,6 +110,8 @@ struct GateCheck: Sendable {
     let id: String
     let pass: Bool
     let detail: String
+    /// False when the run could not set the criterion up: never counted as a pass.
+    var exercised = true
 }
 
 @MainActor
@@ -120,6 +122,12 @@ final class GateLedger {
     func check(_ id: String, _ pass: Bool, _ detail: String) {
         checks.append(GateCheck(id: id, pass: pass, detail: detail))
         print("PX-073-G02 gate evidence: \(pass ? "PASS" : "FAIL") \(id): \(detail)")
+    }
+
+    /// A criterion this run could not set up: recorded as not exercised and as not passed.
+    func notExercised(_ id: String, _ detail: String) {
+        checks.append(GateCheck(id: id, pass: false, detail: detail, exercised: false))
+        print("PX-073-G02 gate evidence: NOT EXERCISED \(id): \(detail)")
     }
 
     func measure(_ key: String, _ value: String) {
@@ -134,7 +142,7 @@ final class GateLedger {
             return String(array.dropFirst().dropLast())
         }
         let checks = self.checks.map {
-            "{\"id\": \(quote($0.id)), \"pass\": \($0.pass), \"detail\": \(quote($0.detail))}"
+            "{\"id\": \(quote($0.id)), \"pass\": \($0.pass), \"exercised\": \($0.exercised), \"detail\": \(quote($0.detail))}"
         }
         let measures = measurements.keys.sorted().map { "\(quote($0)): \(quote(measurements[$0] ?? ""))" }
         return """
@@ -152,7 +160,9 @@ final class GateLedger {
 // MARK: - Processes on this Mac
 
 /// Runs a process to completion off the main actor; its output (stdout and stderr) is returned.
-fileprivate func gateRun(_ executable: String, _ arguments: [String]) async throws -> (status: Int32, output: String) {
+/// Bounded (PR #151 review): past `timeout` seconds the process is terminated (killed 5 s later)
+/// and the call throws, without waiting for a grandchild that may still hold the pipe open.
+fileprivate func gateRun(_ executable: String, _ arguments: [String], timeout: Double = 180) async throws -> (status: Int32, output: String) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -160,18 +170,43 @@ fileprivate func gateRun(_ executable: String, _ arguments: [String]) async thro
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
     process.standardError = pipe
+    let once = GateOnce()
     return try await withCheckedThrowingContinuation { continuation in
+        @Sendable func finish(_ result: Result<(status: Int32, output: String), any Error>) {
+            if once.first() { continuation.resume(with: result) }
+        }
         let reader = Thread {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            continuation.resume(returning: (process.terminationStatus, text))
+            finish(.success((process.terminationStatus, text)))
         }
         do {
             try process.run()
             reader.start()
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                guard process.isRunning else { return }
+                process.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+                finish(.failure(AsyncTestTimeout(description: "\(executable) \(arguments.joined(separator: " ")) still running after \(Int(timeout)) s; terminated")))
+            }
         } catch {
-            continuation.resume(throwing: error)
+            finish(.failure(error))
+        }
+    }
+}
+
+/// True exactly once, from any thread.
+final class GateOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func first() -> Bool {
+        lock.withLock {
+            defer { done = true }
+            return !done
         }
     }
 }
@@ -299,49 +334,74 @@ final class GateRelay: @unchecked Sendable {
 
 // MARK: - The box
 
+struct GateBoxError: Error, CustomStringConvertible {
+    let description: String
+}
+
 struct GateBox: Sendable {
     let config: DashboardGateConfig
     static let helper = "/home/srui/rdash/box_helper.py"
 
-    /// `cloudbox.sh exec [-d] -u srui NAME CMD...`, as the box's unprivileged account.
+    /// `cloudbox.sh exec [-d] -u srui NAME CMD...`, as the box's unprivileged account. A failure
+    /// throws and records nothing itself (PR #151 review: a `#require` here recorded an issue even
+    /// for a caller that expects the failure, such as a log not written yet, under `try?`); a
+    /// caller that does not expect it lets the error end the run, which fails the test.
     func exec(_ arguments: [String], on name: String? = nil, detached: Bool = false) async throws -> String {
         var words = ["exec"]
         if detached { words.append("-d") }
         words += ["-u", "srui", name ?? config.box] + arguments
         let result = try await gateRun(config.cloudbox, words)
-        try #require(result.status == 0, "box: \(arguments.joined(separator: " ")): \(result.output)")
+        guard result.status == 0 else {
+            throw GateBoxError(description: "box: \(arguments.joined(separator: " ")): exit \(result.status): \(result.output)")
+        }
         return result.output
     }
 
-    func helper(_ arguments: [String], on name: String? = nil, detached: Bool = false) async throws -> String {
-        try await exec(["python3", "-I", Self.helper] + arguments, on: name, detached: detached)
+    /// The helper; `run` tags every line it logs (`run=TOKEN`), so a reader can keep this
+    /// invocation's lines and none of an earlier one's (PR #151 review).
+    func helper(_ arguments: [String], on name: String? = nil, detached: Bool = false, run: String? = nil) async throws -> String {
+        try await exec(["python3", "-I", Self.helper] + (run.map { ["--run", $0] } ?? []) + arguments, on: name, detached: detached)
     }
 
-    /// The helper's log for `name`: one `word time [k=v]` per line.
-    func log(_ name: String) async throws -> [(word: String, at: Double, rest: [String])] {
-        let text = (try? await exec(["cat", "/home/srui/rdash/log/\(name)"])) ?? ""
-        return text.split(whereSeparator: \.isNewline).compactMap { line in
+    /// A token for one helper invocation.
+    static func runToken() -> String {
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
+    }
+
+    /// The helper's log for `name`: one `word [k=v ...] time` per line, only invocation `run`'s
+    /// when given; empty while the log does not exist yet, or when it cannot be read (every caller
+    /// polls it under its own deadline). Never records an issue.
+    func log(_ name: String, on box: String? = nil, run: String? = nil) async -> [(word: String, at: Double, rest: [String])] {
+        let text = (try? await exec(["cat", "/home/srui/rdash/log/\(name)"], on: box)) ?? ""
+        let lines: [(word: String, at: Double, rest: [String])] = text.split(whereSeparator: \.isNewline).compactMap { line in
             let words = line.split(separator: " ").map(String.init)
             guard words.count >= 2 else { return nil }
             // `word [k=v ...] time` (the helper) or `word time` (the workers' own shell lines).
             guard let at = Double(words.last!) else { return nil }
             return (words[0], at, Array(words.dropFirst().dropLast()))
         }
+        return GatePoll.scoped(lines, run: run)
     }
 
-    /// Waits for a log line `word` in `name`'s log.
-    func waitForLog(_ name: String, _ word: String, timeout: Double) async throws -> Double {
+    /// Waits for a log line `word` in `name`'s log (invocation `run`'s only, when given); an
+    /// `error` line the helper logged ends the wait at once (PR #151 review).
+    func waitForLog(_ name: String, _ word: String, timeout: Double, run: String? = nil) async throws -> Double {
         let deadline = Date().addingTimeInterval(timeout)
+        var lines: [(word: String, at: Double, rest: [String])] = []
         while Date() < deadline {
-            if let line = try await log(name).first(where: { $0.word == word }) { return line.at }
+            lines = await log(name, run: run)
+            if let line = lines.first(where: { $0.word == word }) { return line.at }
+            if let error = lines.first(where: { $0.word == "error" }) {
+                throw AsyncTestTimeout(description: "\(name) failed before \(word): error \(error.rest.joined(separator: " "))")
+            }
             try await Task.sleep(for: .seconds(1))
         }
-        throw AsyncTestTimeout(description: "no \(word) in the box log \(name) after \(timeout) s")
+        throw AsyncTestTimeout(description: "no \(word) in the box log \(name) after \(timeout) s; it ends \(lines.suffix(3).map(\.word))")
     }
 
     func restartSrtop() async throws {
         let result = try await gateRun(config.cloudbox, ["restart-srtop", "--name", config.box])
-        try #require(result.status == 0, "restart-srtop: \(result.output)")
+        guard result.status == 0 else { throw GateBoxError(description: "restart-srtop: exit \(result.status): \(result.output)") }
     }
 
     /// The sampler's records: box time, /proc/stat's first line, whole disks' sectors read and
@@ -681,8 +741,11 @@ final class GateSession {
 
     // Reading the replica.
 
+    /// A node of the replica, or nil (before a session exists, too): a read that polls, so it
+    /// never records an issue (PR #151 review: `try?` around `inspector()`'s `#require` still
+    /// recorded one).
     func node(_ id: UInt64) -> SemanticNodeSnapshot? {
-        (try? inspector())?.snapshot().node(NodeId(id))
+        controller?.makeSemanticInspector().snapshot().node(NodeId(id))
     }
 
     func text(_ id: UInt64) -> String { node(id)?.text ?? "" }
@@ -739,6 +802,9 @@ struct GatePoint: Sendable, Hashable {
     let value: Double?
     let gap: String?
     let text: String
+    /// A fallback row's item id, issued by the SDK from one counter per graph (nil for the native
+    /// graph's samples).
+    var row: UInt64? = nil
 }
 
 @MainActor
@@ -778,9 +844,11 @@ enum GateSeries {
             if at > Date().timeIntervalSince1970 + 43_200 { at -= 86_400 }
             let valueText = cells[cells.count - 1]
             out[cells[0], default: []].append(GatePoint(
-                at: at, value: number(valueText), gap: number(valueText) == nil ? valueText : nil, text: valueText))
+                at: at, value: number(valueText), gap: number(valueText) == nil ? valueText : nil, text: valueText,
+                row: row.itemID.value))
         }
-        return out.mapValues { $0.sorted { $0.at < $1.at } }
+        // Two rows can share a second (sampling jitter across the truncation): their ids order them.
+        return out.mapValues(GateAccumulator.ordered)
     }
 
     static func isClock(_ text: String) -> Bool {
@@ -809,22 +877,6 @@ enum GateSeries {
     /// otherwise the fallback table's.
     static func read(_ session: GateSession, _ graph: UInt64) -> [String: [GatePoint]] {
         session.config.profile == .metrics ? native(session, graph) : fallbackRows(session, graph, day: utcDay())
-    }
-}
-
-/// Points kept across polls (a fallback table holds only the last 60 rows of each series).
-@MainActor
-final class GateAccumulator {
-    private(set) var series: [String: [Double: GatePoint]] = [:]
-
-    func add(_ read: [String: [GatePoint]]) {
-        for (label, points) in read {
-            for point in points { series[label, default: [:]][point.at] = point }
-        }
-    }
-
-    func points(_ label: String) -> [GatePoint] {
-        (series[label] ?? [:]).values.sorted { $0.at < $1.at }
     }
 }
 
@@ -894,7 +946,7 @@ struct ProcessExplorerDashboardGateTests {
         let json = ledger.json(config: config)
         try json.write(to: config.evidence.appendingPathComponent("\(config.label).json"), atomically: true, encoding: .utf8)
         let failed = ledger.checks.filter { !$0.pass }
-        print("PX-073-G02 gate summary (\(config.label)): \(ledger.checks.count - failed.count) of \(ledger.checks.count) criteria passed; failed: \(failed.map(\.id))")
+        print("PX-073-G02 gate summary (\(config.label)): \(ledger.checks.count - failed.count) of \(ledger.checks.count) criteria passed; failed: \(failed.filter(\.exercised).map(\.id)); not exercised: \(failed.filter { !$0.exercised }.map(\.id))")
         if let failure { throw failure }
         for check in ledger.checks {
             #expect(check.pass, "\(check.id): \(check.detail)")
@@ -931,11 +983,15 @@ struct ProcessExplorerDashboardGateTests {
             _ = try await boxB.helper(["busy", name, "90"], detached: true)
             try await b.waitFor("\(name) in B", timeout: 30) { b.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == name } }
             var seenInA = false
+            let revisionA = a.revision
             for _ in 0..<10 {
                 seenInA = seenInA || a.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == name }
                 try await Task.sleep(for: .seconds(1))
             }
-            ledger.check("isolation-listing", !seenInA, "a worker started on B (\(name)) is listed in B's window and never in A's over 10 s: \(seenInA ? "LISTED IN A" : "not in A")")
+            // A must have been live meanwhile, or an empty listing in A proves nothing (PR #151 review).
+            ledger.check("isolation-listing", DashboardGatePredicates.isolatedListing(
+                             seenInA: seenInA, aConnected: a.status == .connected, revisionBefore: revisionA, revisionAfter: a.revision),
+                         "a worker started on B (\(name)) is listed in B's window and never in A's over 10 s: \(seenInA ? "LISTED IN A" : "not in A"); A meanwhile \(a.status), revision \(revisionA) -> \(a.revision)")
             // B's selection, history and intent.
             let rows = b.tableRows()
             let index = try #require(rows.firstIndex { $0.cells.count > 1 && $0.cells[1] == name })
@@ -955,6 +1011,14 @@ struct ProcessExplorerDashboardGateTests {
             ledger.check("isolation-state", leaked.isEmpty && a.text(Self.inspectorProcess) == inspectorA && a.text(Self.historyLine) == historyA
                             && (a.node(GateSeries.drillGraph)?.valueDescription ?? "") == drillA,
                          "B: \"\(b.text(Self.inspectorProcess))\", \"\(b.text(Self.actionsStatus))\"; A unchanged: inspector \"\(a.text(Self.inspectorProcess))\", history \"\(a.text(Self.historyLine))\", actions \"\(a.text(Self.actionsStatus))\"; A lines naming B's worker or intent: \(leaked)")
+            // B's intent kept apart: only meaningful when B has one (PR #151 review).
+            let intentB = b.text(Self.actionsStatus)
+            if intentB.contains("Prepared #") {
+                ledger.check("isolation-intent", !a.text(Self.actionsStatus).contains("Prepared #") && !a.text(Self.actionsStatus).contains(name),
+                             "B \"\(intentB)\"; A \"\(a.text(Self.actionsStatus))\"")
+            } else {
+                ledger.notExercised("isolation-intent", "B could not prepare an intent: \"\(intentB)\"")
+            }
             let identityA = a.window?.sessionIdentityText ?? "", identityB = b.window?.sessionIdentityText ?? ""
             ledger.check("isolation-identity", identityA != identityB && identityA.contains(config.host) && identityB.contains(peerConfig.host)
                             && a.window?.tabbingIdentifier != b.window?.tabbingIdentifier,
@@ -998,6 +1062,10 @@ struct ProcessExplorerDashboardGateTests {
                     address.sin_port = in_port_t(22).bigEndian
                     inet_pton(AF_INET, host, &address.sin_addr)
                     let fd = socket(AF_INET, SOCK_STREAM, 0)
+                    // Each attempt bounded at 5 s (PR #151 review): an unreachable box fails the
+                    // run in under a minute, not after nine kernel connect timeouts.
+                    var connectTimeout: Int32 = 5
+                    setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &connectTimeout, socklen_t(MemoryLayout<Int32>.size))
                     let start = Date()
                     let result = withUnsafePointer(to: &address) {
                         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
@@ -1062,13 +1130,14 @@ struct ProcessExplorerDashboardGateTests {
         let payloadFrom = session.tap?.inbound.count ?? 0
         let encryptedFrom = try await session.relay.traffic()
         let windowFrom = Date().timeIntervalSince1970
-        _ = try await box.helper(["busy", name, "100"], detached: true)
+        let busyRun = GateBox.runToken()
+        _ = try await box.helper(["busy", name, "100"], detached: true, run: busyRun)
         try await session.waitFor("\(name) first in the CPU sort", timeout: 30) {
             let rows = session.tableRows()
             return rows.first.map { $0.cells.count > 1 && $0.cells[1] == name } ?? false
         }
         let firstAt = Date().timeIntervalSince1970
-        let started = clock.toMac(try await box.waitForLog(name, "start", timeout: 20))
+        let started = clock.toMac(try await box.waitForLog(name, "start", timeout: 20, run: busyRun))
         let firstAfter = firstAt - started
         ledger.check("E1a", firstAfter <= 2 * interval + 1,
                      String(format: "the worker was the first row of the CPU sort %.2f s after it started (limit %.1f s = 2 intervals + 1 s)", firstAfter, 2 * interval + 1))
@@ -1116,7 +1185,7 @@ struct ProcessExplorerDashboardGateTests {
         ledger.measure("E1_local_typing_ms", Self.list(typing.local))
         ledger.measure("E1_remote_filter_result_ms", Self.list(typing.remote))
         ledger.measure("E1_local_median_ms", String(format: "%.2f", localMedian))
-        ledger.check("E1d", (local.max() ?? 0) <= localBudgetMs,
+        ledger.check("E1d", DashboardGatePredicates.localFeedback(local, budget: localBudgetMs),
                      String(format: "local selection and typing feedback max %.2f ms, median %.2f ms (limit 50 ms at every RTT; the drift against 0 ms added RTT, limit 20 ms, is compared across runs)", local.max() ?? 0, localMedian))
 
         // (c) the CPU panel against the harness's own /proc/stat reads.
@@ -1195,7 +1264,8 @@ struct ProcessExplorerDashboardGateTests {
         let period = 10
         // Names stay within the kernel's 15-byte comm, which is what srtop lists.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e2-sampler.jsonl", "150", "100"], detached: true)
-        _ = try await box.helper(["trend", name, "80", String(period)], detached: true)
+        let trendRun = GateBox.runToken()
+        _ = try await box.helper(["trend", name, "80", String(period)], detached: true, run: trendRun)
         // The table holds a window of a few hundred rows: the filter brings the worker into it.
         if !session.text(filterStatus).contains("\"rdash\"") {
             _ = try await Self.typeFilter(session, "rdash", ledger: ledger)
@@ -1233,9 +1303,22 @@ struct ProcessExplorerDashboardGateTests {
         process.add(GateSeries.read(session, GateSeries.drillGraph))
 
         // (a) transitions at the worker's own logged times, within one interval.
-        let log = try await box.log(name)
+        let log = await box.log(name, run: trendRun)
         let transitions = log.filter { $0.word == "busy" || $0.word == "idle" }.map { ($0.word, $0.at) }
         let uncertainty = config.profile == .fallback ? 0.5 : 0
+        // The per-sample series and the worker's own times, kept so E2(a) can be re-evaluated.
+        func series(_ points: [GatePoint]) -> String {
+            // `time:value`, or `time:gap=reason` with the reason's spaces as underscores, so the
+            // tokens split on spaces whatever the gap's words (verification round 4, W4).
+            points.map { point in
+                let value = point.value.map { String(format: "%.2f", $0) }
+                    ?? "gap=" + (point.gap ?? "gap").replacingOccurrences(of: " ", with: "_")
+                return String(format: "%.3f:%@", point.at, value)
+            }.joined(separator: " ")
+        }
+        ledger.measure("E2a_logged_transitions", transitions.map { String(format: "%@:%.3f", $0.0, $0.1) }.joined(separator: " "))
+        ledger.measure("E2a_host_series", series(host.points("CPU busy")))
+        ledger.measure("E2a_process_series", series(process.points("CPU")))
         let hostSeen = Self.transitions(host.points("CPU busy"), transitions, interval: interval, uncertainty: uncertainty)
         let processSeen = Self.transitions(process.points("CPU"), transitions, interval: interval, uncertainty: uncertainty)
         ledger.check("E2a", hostSeen.seen >= 3 && processSeen.seen >= 3,
@@ -1244,43 +1327,44 @@ struct ProcessExplorerDashboardGateTests {
         // (b) the fallback's values against the published samples and the reference.
         let reference = try await box.samples("/home/srui/rdash/log/e2-sampler.jsonl")
         let fallback = GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: GateSeries.utcDay())["CPU busy"] ?? []
-        var exact = true, compared = 0, worst = 0.0
+        var exact = true, compared = 0, worst = 0.0, unmatched = 0
         var mismatches: [String] = []
         if config.profile == .metrics, let snapshot = session.graph(GateSeries.cpuGraph),
            let series = snapshot.series.first(where: { $0.label == "CPU busy" }) {
-            for row in fallback {
-                let clock = MetricsFormat.clock(unixMilliseconds: UInt64((row.at - 0.5) * 1000))
-                let published = series.samples.filter {
-                    MetricsFormat.sampleClock(epochUnixMs: snapshot.epochUnixMs, offset: Int64($0.offset)) == clock
-                }
-                guard !published.isEmpty else { continue }
-                compared += 1
-                // Two items can share a second (the last value before a pause and the pause's gap):
-                // the row is one of them.
-                let texts = published.map { sample -> String in
-                    switch sample {
-                    case .value(_, let value): return MetricsFormat.value(value, unit: series.unit)
-                    case .gap(let offset, let reason):
-                        let index = series.samples.firstIndex(of: sample) ?? 0
-                        let next = index + 1 < series.samples.count ? series.samples[index + 1].offset : nil
-                        return MetricsFormat.gap(reason, durationMilliseconds: next.map { $0 - offset })
-                    }
-                }
-                let text = texts.joined(separator: " | ")
-                if !texts.contains(row.text) {
-                    exact = false
-                    if mismatches.count < 4 { mismatches.append("\(clock) fallback \"\(row.text)\" published \"\(text)\"") }
+            // The published samples' texts by second. Two items can share a second (the last value
+            // before a pause and the pause's gap, or two samples when sampling jitter crosses the
+            // truncation): each fallback row claims a distinct one (PR #151 review).
+            var bySecond: [String: [String]] = [:]
+            for (index, sample) in series.samples.enumerated() {
+                guard let second = MetricsFormat.sampleClock(epochUnixMs: snapshot.epochUnixMs, offset: Int64(sample.offset)) else { continue }
+                switch sample {
+                case .value(_, let value): bySecond[second, default: []].append(MetricsFormat.value(value, unit: series.unit))
+                case .gap(let offset, let reason):
+                    let next = index + 1 < series.samples.count ? series.samples[index + 1].offset : nil
+                    bySecond[second, default: []].append(MetricsFormat.gap(reason, durationMilliseconds: next.map { $0 - offset }))
                 }
             }
+            let rows = fallback.map { (clock: MetricsFormat.clock(unixMilliseconds: UInt64(($0.at - 0.5) * 1000)), text: $0.text) }
+            // A fallback row with no published sample of its second is a mismatch, never skipped
+            // (PR #151 review): the native series holds every sample its last 60 rows show.
+            let matched = DashboardGatePredicates.matchByClock(rows) { bySecond[$0] ?? [] }
+            compared = matched.compared
+            unmatched = matched.unmatched
+            exact = matched.mismatched.isEmpty
+            for index in matched.mismatched.prefix(4) {
+                mismatches.append("\(rows[index].clock) fallback \"\(rows[index].text)\" published \"\((bySecond[rows[index].clock] ?? []).joined(separator: " | "))\"")
+            }
+            if unmatched > 0 { mismatches.append("\(unmatched) fallback rows whose second published nothing") }
         }
         // Second-resolution fallback times: the reference interval is searched within that second.
         let tolerance = 2.0
         let referencePass = Self.fractionWithin(fallback, reference, interval: interval, tolerance: tolerance)
         let referenced = referencePass.count
         worst = referencePass.worst
-        ledger.check("E2b", (config.profile == .fallback || (exact && compared > 0)) && referencePass.count > 0 && referencePass.fraction == 1,
+        ledger.check("E2b", (config.profile == .fallback || DashboardGatePredicates.fallbackMatchesPublished(compared: compared, unmatched: unmatched, exact: exact))
+                        && referencePass.count > 0 && referencePass.fraction == 1,
                      String(format: "%@; %d fallback rows against the /proc/stat reference: %.0f%% within ±2 pp (median deviation %.2f pp, worst %.2f pp; rows are timed to the second)",
-                            config.profile == .metrics ? "\(compared) fallback rows matched the published samples \(exact ? "exactly" : "NOT exactly: \(mismatches)")" : "no published samples on this client (numeric fallback only)",
+                            config.profile == .metrics ? "\(compared) fallback rows matched the published samples \(exact ? "exactly" : "NOT exactly: \(mismatches)"), \(unmatched) without a published sample" : "no published samples on this client (numeric fallback only)",
                             referenced, referencePass.fraction * 100, referencePass.median, worst))
 
         // (c) the pause is a labelled gap with its duration, never a zero.
@@ -1288,17 +1372,17 @@ struct ProcessExplorerDashboardGateTests {
         let gaps = points.filter { $0.gap?.contains("paused") == true }
         let fallbackGaps = (GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: GateSeries.utcDay())["CPU busy"] ?? [])
             .filter { $0.text.hasPrefix("paused") }
-        let durations = fallbackGaps.compactMap { Double($0.text.split(separator: " ").last.map { String($0.dropLast()) } ?? "") }
         let zeros = points.filter { $0.value == 0 && $0.at >= pauseFrom - interval && $0.at <= pauseTo + interval }.count
         let interpolated = points.filter { $0.value != nil && $0.at > pauseFrom + interval && $0.at < pauseTo - interval }.count
-        ledger.check("E2c", !fallbackGaps.isEmpty && !durations.isEmpty && durations.allSatisfy { abs($0 - 3 * interval) <= interval + 1 }
-                        && zeros == 0 && interpolated == 0,
+        ledger.check("E2c", DashboardGatePredicates.pauseShown(
+                            fallbackGaps: fallbackGaps.map(\.text), nativeGaps: config.profile == .metrics ? gaps.count : nil,
+                            pause: 3 * interval, interval: interval, zeros: zeros, interpolated: interpolated),
                      "pause of \(3 * interval) s: \(gaps.count) paused gap item(s) in the series, fallback rows \(fallbackGaps.map(\.text)); \(zeros) zero values and \(interpolated) values inside the pause; panel summary while paused: \"\(pausedLine)\"; sampling line: \"\(samplingLine)\"")
 
         // (d) the recording start, and after the worker's exit the history stays, read-only.
         let historyLine = session.text(Self.historyLine)
         let drillSummary = session.node(GateSeries.drillGraph)?.valueDescription ?? ""
-        _ = try await box.waitForLog(name, "end", timeout: 60)
+        _ = try await box.waitForLog(name, "end", timeout: 60, run: trendRun)
         try await session.waitFor("the exited process's history", timeout: 20) {
             (session.node(GateSeries.drillGraph)?.valueDescription ?? "").contains("exited")
         }
@@ -1324,49 +1408,34 @@ struct ProcessExplorerDashboardGateTests {
 
         // (e) retained samples within section 7's caps.
         var counts: [String] = []
-        var within = true
+        var retained: [(graph: UInt64, count: Int, cap: Int)] = []
         for graph in [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph, GateSeries.drillGraph] {
             let fallbackRows = GateSeries.fallbackRows(session, graph, day: GateSeries.utcDay())
             for (label, rows) in fallbackRows {
                 counts.append("#\(graph) \(label) fallback \(rows.count)")
-                within = within && rows.count <= 60
+                retained.append((graph, rows.count, 60))
             }
             if config.profile == .metrics, let snapshot = session.graph(graph) {
                 for series in snapshot.series {
                     counts.append("#\(graph) \(series.label) \(series.samples.count)")
-                    within = within && series.samples.count <= 900
+                    retained.append((graph, series.samples.count, 900))
                 }
             }
         }
-        ledger.check("E2e", within, "retained: \(counts.joined(separator: ", ")) (caps: 900 samples per series, 60 fallback rows per series)")
+        ledger.check("E2e", DashboardGatePredicates.retainedWithinCaps(retained, required: GateSeries.cpuGraph),
+                     "retained: \(counts.joined(separator: ", ")) (caps: 900 samples per series, 60 fallback rows per series; the CPU panel's required)")
     }
 
-    /// How many of the logged transitions the series shows within one interval: the first
-    /// sample at or after the transition is at most one interval (plus the time cells'
-    /// resolution) after it, the sample before that is on the old side of the midpoint between
-    /// the two levels, and the sample after it on the new side.
+    /// E2(a)'s judgement, `DashboardGateTransitions.judge` (unit tested by
+    /// DashboardGateTransitionTests): the sample whose window holds the worker's logged time shows the
+    /// overlap it should, the sample before it the old level and the one after it the new level.
     @MainActor
     static func transitions(_ points: [GatePoint], _ logged: [(String, Double)], interval: Double, uncertainty: Double)
         -> (seen: Int, tried: Int, detail: String) {
-        let values = points.filter { $0.value != nil }
-        guard values.count > 4, let low = values.compactMap(\.value).min(), let high = values.compactMap(\.value).max() else {
-            return (0, logged.count, "no samples")
-        }
-        let middle = (low + high) / 2
-        var seen = 0, tried = 0
-        var notes: [String] = []
-        for (word, at) in logged where at > (values.first?.at ?? 0) + interval && at < (values.last?.at ?? 0) - 2 * interval {
-            tried += 1
-            guard let index = values.firstIndex(where: { $0.at >= at - uncertainty }), index > 0, index + 1 < values.count else { continue }
-            let before = values[index - 1].value!, after = values[index + 1].value!
-            let lag = values[index].at - at
-            let onTime = lag <= interval + uncertainty + 0.05
-            let moved = word == "busy" ? (before < middle && after > middle) : (before > middle && after < middle)
-            if onTime && moved { seen += 1 } else {
-                notes.append(String(format: "%@ at %.1f: lag %.2f s, before %.1f after %.1f", word, at.truncatingRemainder(dividingBy: 1000), lag, before, after))
-            }
-        }
-        return (seen, tried, String(format: "levels %.1f..%.1f", low, high) + (notes.isEmpty ? "" : "; missed: " + notes.joined(separator: "; ")))
+        let outcome = DashboardGateTransitions.judge(
+            points.map { (at: $0.at, value: $0.value) }, logged: logged.map { (word: $0.0, at: $0.1) },
+            interval: interval, uncertainty: uncertainty)
+        return (outcome.seen, outcome.tried, outcome.detail)
     }
 
     @MainActor
@@ -1393,14 +1462,14 @@ struct ProcessExplorerDashboardGateTests {
         let config = session.config
         let interval = config.interval
         var structureChanges: [String] = []
-        var once = true
+        var changeCounts: [Int] = []
         func structural(_ what: String, _ act: () async throws -> Void) async throws {
             let from = session.tap?.inbound.count ?? 0
             try await act()
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
             let count = (session.tap?.inbound ?? []).dropFirst(from).filter(\.structural).count
             structureChanges.append("\(what): \(count)")
-            once = once && count == 1
+            changeCounts.append(count)
         }
         // Expand the two device panels, with the harness reading /proc meanwhile.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-first.jsonl", "60", "100"], detached: true)
@@ -1445,7 +1514,7 @@ struct ProcessExplorerDashboardGateTests {
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
         let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
-        var falseZeros: [String] = []
+        var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {
                 guard let first = points.first, first.value == 0 else { continue }
@@ -1458,39 +1527,74 @@ struct ProcessExplorerDashboardGateTests {
                     if let device { return table[device].map { Double($0[index]) * scale } }
                     return table.values.map { Double($0[index]) * scale }.reduce(0, +)
                 }
-                let moved = GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter) ?? 0
-                if moved >= 1024 { falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved)) }
+                // No read covering the first item's interval settles nothing (PR #151 review: it was
+                // read as no bytes moved).
+                switch DashboardGatePredicates.firstZero(moved: GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter)) {
+                case .settled: break
+                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved))
+                case .unsettled: unsettled.append("\(label) first 0 B/s with no harness read of its interval")
+                }
             }
         }
-        ledger.check("E3c", falseZeros.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
+        ledger.check("E3c", falseZeros.isEmpty && unsettled.isEmpty,
+                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)
         let trafficFrom = session.tap?.inbound.count ?? 0
         let trafficStart = Date().timeIntervalSince1970
         let diskAccumulator = GateAccumulator(), netAccumulator = GateAccumulator()
-        _ = try await box.helper(["disk", "512", "8", "24"], detached: true)
-        let diskStart = try await box.waitForLog("disk", "start", timeout: 30)
-        while (try? await box.log("disk"))?.contains(where: { $0.word == "end" }) != true {
-            diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
-            try await Task.sleep(for: .seconds(1))
+        // Each transfer is waited for until its `end`, its helper's `error`, or a deadline from
+        // its own size and pace plus a margin for fsync, SSH reads and the last interval (PR #151
+        // review: a transfer that failed after `start` was polled until the test's time limit).
+        // A failed or late transfer is recorded under E3(a) with its log, and E3 goes on.
+        var transferFailures: [String] = []
+        func waitForTransfer(_ name: String, run: String, seconds: Double, accumulate: () -> Void,
+                             alsoFailed: () async -> GatePoll.Step = { .pending }) async throws -> Double? {
+            let outcome = try await GatePoll.until(
+                deadline: Date().timeIntervalSince1970 + seconds, every: 1, now: { Date().timeIntervalSince1970 },
+                sleep: { try await Task.sleep(for: .milliseconds(Int($0 * 1000))) }) {
+                accumulate()
+                let step = GatePoll.step(await box.log(name, run: run))
+                if case .pending = step { return await alsoFailed() }
+                return step
+            }
+            switch outcome {
+            case .done(let at): return at
+            case .failed(let reason): transferFailures.append("\(name) failed (\(reason))")
+            case .expired: transferFailures.append(String(format: "%@ not ended within %.0f s", name, seconds))
+            }
+            let tail = (await box.log(name, run: run)).suffix(3).map { "\($0.word) \($0.rest.joined(separator: " "))" }
+            transferFailures[transferFailures.count - 1] += "; its log ends \(tail)"
+            return nil
         }
-        let diskEnd = try await box.waitForLog("disk", "end", timeout: 5)
+        let diskMiB = 512.0, diskChunkMiB = 8.0, diskSeconds = 24.0
+        let diskRun = GateBox.runToken()
+        _ = try await box.helper(["disk", String(Int(diskMiB)), String(Int(diskChunkMiB)), String(Int(diskSeconds))], detached: true, run: diskRun)
+        let diskStart = try await box.waitForLog("disk", "start", timeout: 30, run: diskRun)
+        let diskEnd = try await waitForTransfer("disk", run: diskRun, seconds: diskSeconds + 30) {
+            diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
+        }
         try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
         diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
 
-        var netStart = 0.0, netEnd = 0.0
+        var netStart = 0.0, netEnd: Double?
         if let peer = config.peer, let target = config.privateIP {
-            _ = try await box.helper(["net-recv", "47300", "120"], detached: true)
-            _ = try await box.waitForLog("net-recv", "listening", timeout: 30)
-            _ = try await box.helper(["net-send", target, "47300", "256", "10240"], on: peer, detached: true)
-            netStart = try await box.waitForLog("net-recv", "start", timeout: 30)
-            while (try? await box.log("net-recv"))?.contains(where: { $0.word == "end" }) != true {
+            // 256 MiB at 10,240 KiB/s: 25.6 s; the receiver gives up after 120 s.
+            let sendMiB = 256.0, sendKiB = 10240.0, receiveSeconds = 120.0
+            let receiveRun = GateBox.runToken(), sendRun = GateBox.runToken()
+            _ = try await box.helper(["net-recv", "47300", String(Int(receiveSeconds))], detached: true, run: receiveRun)
+            _ = try await box.waitForLog("net-recv", "listening", timeout: 30, run: receiveRun)
+            _ = try await box.helper(["net-send", target, "47300", String(Int(sendMiB)), String(Int(sendKiB))], on: peer, detached: true, run: sendRun)
+            netStart = try await box.waitForLog("net-recv", "start", timeout: 30, run: receiveRun)
+            netEnd = try await waitForTransfer("net-recv", run: receiveRun, seconds: min(receiveSeconds, sendMiB * 1024 / sendKiB + 30), accumulate: {
                 netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
-                try await Task.sleep(for: .seconds(1))
-            }
-            netEnd = try await box.waitForLog("net-recv", "end", timeout: 5)
+            }, alsoFailed: {
+                // This sender's own failure, on the peer box, ends the wait as well; an earlier
+                // sender's lines there carry another token.
+                if case .failed(let reason) = GatePoll.step(await box.log("net-send", on: peer, run: sendRun)) { return .failed("the sender: \(reason)") }
+                return .pending
+            })
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
             netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
         }
@@ -1513,14 +1617,22 @@ struct ProcessExplorerDashboardGateTests {
             rateNotes.append(String(format: "%@ mean %.0f B/s over %d samples, reference %.0f B/s (%.1f%%)", what, mean, inside.count, expected, deviation * 100))
             ratesPass = ratesPass && deviation <= 0.10
         }
-        compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
-        compare(diskAccumulator.points("Disk write"), from: diskStart, to: diskEnd, what: "Disk write (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+        if let diskEnd {
+            compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+            compare(diskAccumulator.points("Disk write"), from: diskStart, to: diskEnd, what: "Disk write (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+        }
         if config.peer != nil {
-            compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
-            compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
-            compare(netAccumulator.points("Receive"), from: netStart, to: netEnd, what: "Receive (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
+            if let netEnd {
+                compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
+                compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
+                compare(netAccumulator.points("Receive"), from: netStart, to: netEnd, what: "Receive (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
+            }
         } else {
             rateNotes.append("network transfer not run: no peer box")
+            ratesPass = false
+        }
+        if !transferFailures.isEmpty {
+            rateNotes.append("transfers that did not complete: " + transferFailures.joined(separator: "; "))
             ratesPass = false
         }
         ledger.check("E3a", ratesPass, rateNotes.joined(separator: "; "))
@@ -1540,14 +1652,16 @@ struct ProcessExplorerDashboardGateTests {
         // bytes, rdash-* are the workers). “srtop's network namespace” names a scope, not a cause.
         let processWords = ["python3", "rdash", "PID "]
         let named = (summaries + deviceLines).filter { line in processWords.contains { line.contains($0) } }
-        ledger.check("E3d", named.isEmpty, named.isEmpty ? "no panel or section line names a process" : "lines naming a process: \(named)")
+        ledger.check("E3d", DashboardGatePredicates.namesNoProcess(summaries: summaries, lines: deviceLines, words: processWords),
+                     (named.isEmpty ? "no panel or section line names a process" : "lines naming a process: \(named)")
+                        + " (\(summaries.filter { !$0.isEmpty }.count) of \(summaries.count) panel summaries and \(deviceLines.count) section lines read)")
 
         // (e) structure changed exactly once per change; per-sample traffic under the bound.
         let window = (session.tap?.inbound ?? []).dropFirst(trafficFrom)
         let dashboardRate = Double(window.filter(\.dashboard).reduce(0) { $0 + $1.bytes }) / trafficSeconds
         let sectionsRate = Double(window.filter(\.sections).reduce(0) { $0 + $1.bytes }) / trafficSeconds
         let allRate = Double(window.reduce(0) { $0 + $1.bytes }) / trafficSeconds
-        ledger.check("E3e", once && dashboardRate <= 8192,
+        ledger.check("E3e", DashboardGatePredicates.structureAndTraffic(changes: changeCounts, dashboardRate: dashboardRate, bound: 8192),
                      String(format: "structural transactions per change: %@; during the transfers (%.0f s, Disk and Network expanded, one device series each) the dashboard's own transactions %.0f B/s (bound 8,192 B/s); the disk and network sections %.0f B/s and all transactions %.0f B/s, reported beside it (A12)",
                             structureChanges.joined(separator: ", "), trafficSeconds, dashboardRate, sectionsRate, allRate))
     }
@@ -1572,9 +1686,9 @@ struct ProcessExplorerDashboardGateTests {
         let other = "rdash-i-\(Int.random(in: 1000...9999))"
         _ = try await box.helper(["idle", other, "600"], detached: true)
         if let peer = config.peer, let target = config.privateIP {
-            _ = try await box.helper(["net-recv", "47301", "200"], detached: true)
+            _ = try await box.helper(["net-recv", "47301", "200"], detached: true, run: GateBox.runToken())
             try await Task.sleep(for: .seconds(2))
-            _ = try await box.helper(["net-send", target, "47301", "256", "2048"], on: peer, detached: true)
+            _ = try await box.helper(["net-send", target, "47301", "256", "2048"], on: peer, detached: true, run: GateBox.runToken())
         }
         // A filter set and the worker selected.
         if !(session.text(filterStatus).contains("\"rdash\"")) {
@@ -1606,23 +1720,33 @@ struct ProcessExplorerDashboardGateTests {
         let short = try await Self.cutAndResume(session, clock: clock, rtt: rtt, detached: 10, label: "E4 short cut", ledger: ledger)
         ledger.check("E4c-short", short.events == ["connecting", "ready"] && short.completed <= 12 * rtt + 3,
                      String(format: "after a 10 s cut: attempt %@ (RESUME_OK needs no resynchronization), complete %.2f s after the reconnect (limit 12 × RTT %.0f ms + 3 s = %.2f s)",
-                            "\(short.events)", short.completed, rtt * 1000, 12 * rtt + 3))
+                            "\(short.events)", short.completed, rtt * 1000, 12 * rtt + 3) + "; " + short.currency)
         let viewportAfter = table.rows(in: table.visibleRect)
         // The committed filter text (the status line's row counts move with the host).
         func committed(_ line: String) -> String { line.split(separator: "\"").dropFirst().first.map(String.init) ?? line }
         ledger.check("E4d", session.text(inspectorProcess).hasPrefix(inspected) && committed(session.text(filterStatus)) == committed(filterBefore)
                         && table.selectedRow == selectedBefore && selectedBefore == index && abs(viewportAfter.location - viewportBefore.location) <= 1,
                      "after RESUME_OK: inspector \"\(session.text(inspectorProcess))\" (expected \"\(inspected)\"), filter \"\(session.text(filterStatus))\", selected row \(table.selectedRow) (before \(selectedBefore)), viewport \(viewportAfter) (before \(viewportBefore))")
-        // (e) the samples the server took while detached, and none it did not take.
-        let host = GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []
-        let during = host.filter { $0.at > short.cutBox && $0.at < short.reconnectBox }
-        let gapsDuring = during.filter { $0.gap != nil }.count
-        let expected = (short.reconnectBox - short.cutBox) / interval
-        let spacing = zip(during.dropFirst(), during).map { $0.at - $1.at }
+        // (e) the samples the server took while detached, and none it did not take, in the host
+        // series and in the selected worker's history (PR #151 review: both, by the same rules),
+        // with the graphs' fallback rows and their ids in either profile.
         let tolerance = config.profile == .fallback ? 1.0 : 0.25
-        ledger.check("E4e", abs(Double(during.count) - expected) <= 2 && gapsDuring == 0 && spacing.allSatisfy { abs($0 - interval) <= tolerance },
-                     String(format: "while detached %.1f s the host CPU series gained %d samples (about %.1f expected at the interval), %d gaps, spacing %.2f..%.2f s",
-                            short.reconnectBox - short.cutBox, during.count, expected, gapsDuring, spacing.min() ?? 0, spacing.max() ?? 0))
+        let uncertainty = config.profile == .fallback ? 0.5 : 0
+        let day = GateSeries.utcDay()
+        let hostSeries = GateSeries.read(session, GateSeries.cpuGraph)
+        let hostRows = GateSeries.fallbackRows(session, GateSeries.cpuGraph, day: day)
+        let historySeries = GateSeries.read(session, GateSeries.drillGraph)
+        let historyRows = GateSeries.fallbackRows(session, GateSeries.drillGraph, day: day)
+        for (key, graph) in [("E4e_host_series", hostSeries), ("E4e_host_rows", hostRows),
+                             ("E4e_history_series", historySeries), ("E4e_history_rows", historyRows)] {
+            ledger.measure(key, DashboardGateDetached.record(graph, cut: short.cutBox, reconnect: short.reconnectBox, interval: interval))
+        }
+        ledger.measure("E4e_cut_reconnect", String(format: "%.3f %.3f", short.cutBox, short.reconnectBox))
+        for check in DashboardGateDetached.criterion(
+            host: hostSeries, hostRows: hostRows, history: historySeries, historyRows: historyRows,
+            cut: short.cutBox, reconnect: short.reconnectBox, interval: interval, tolerance: tolerance, uncertainty: uncertainty) {
+            ledger.check(check.id, check.passed, check.detail)
+        }
 
         if long {
             // Twice the journal's 1,024 entries at the measured commit rate: the rate falls while no
@@ -1631,15 +1755,30 @@ struct ProcessExplorerDashboardGateTests {
             let longCut = try await Self.cutAndResume(session, clock: clock, rtt: rtt, detached: Double(needed), label: "E4 long cut", ledger: ledger)
             ledger.check("E4c-long", longCut.events.contains("resynchronizing") && longCut.events.last == "ready" && longCut.completed <= 12 * rtt + 3,
                          String(format: "after a %d s cut (2 × the 1,024-entry journal at %.2f commits/s): attempt %@, complete %.2f s after the reconnect (limit %.2f s)",
-                                needed, commitRate, "\(longCut.events)", longCut.completed, 12 * rtt + 3))
+                                needed, commitRate, "\(longCut.events)", longCut.completed, 12 * rtt + 3) + "; " + longCut.currency)
         }
 
-        // Replacement: an intent prepared, srtop restarted while attached.
-        if session.node(prepare)?.state.enabled == true {
-            try await session.activate(prepare)
-            try await Task.sleep(for: .seconds(2))
+        // Replacement: an intent prepared for a live owned worker (PR #151 review: the busy worker
+        // may have ended during the long cut), srtop restarted while attached.
+        let target = "rdash-r-\(Int.random(in: 1000...9999))"
+        _ = try await box.helper(["idle", target, "120"], detached: true)
+        try? await session.waitFor("\(target) listed", timeout: 30) {
+            session.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == target }
+        }
+        if let index = session.tableRows().firstIndex(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
+            session.nativeTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            try? await session.waitFor("\(target) inspected", timeout: 20) {
+                session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true
+            }
+            if session.node(prepare)?.state.enabled == true {
+                try await session.activate(prepare)
+                try? await session.waitFor("an intent for \(target)", timeout: 20) {
+                    session.text(actionsStatus).contains("Prepared #") && session.text(actionsStatus).contains(target)
+                }
+            }
         }
         let intentBefore = session.text(actionsStatus)
+        let prepared = intentBefore.contains("Prepared #") && intentBefore.contains(target)
         let identityBefore = session.window?.sessionIdentityText ?? ""
         let historyBefore = session.text(historyLine)
         let generations = session.taps.count
@@ -1662,9 +1801,16 @@ struct ProcessExplorerDashboardGateTests {
         let intentAfter = session.text(actionsStatus)
         let confirmEnabled = intentAfter.contains("Prepared #")
         ledger.check("E4f", events.contains("replaced") && identityAfter != identityBefore && !identityAfter.isEmpty
-                        && session.text(historyLine) != historyBefore && !confirmEnabled,
-                     String(format: "attempt %@ rebuilt in %.2f s; identity \"%@\" -> \"%@\"; history \"%@\" -> \"%@\"; intent before \"%@\", after \"%@\"",
-                            "\(events)", rebuilt, identityBefore, identityAfter, historyBefore, session.text(historyLine), intentBefore, intentAfter))
+                        && session.text(historyLine) != historyBefore,
+                     String(format: "attempt %@ rebuilt in %.2f s; identity \"%@\" -> \"%@\"; history \"%@\" -> \"%@\"",
+                            "\(events)", rebuilt, identityBefore, identityAfter, historyBefore, session.text(historyLine)))
+        // No old intent survives: only meaningful when one existed before the restart.
+        let intentDetail = "intent before \"\(intentBefore)\", after \"\(intentAfter)\""
+        if prepared {
+            ledger.check("E4f-intent", !confirmEnabled, intentDetail)
+        } else {
+            ledger.notExercised("E4f-intent", "no intent could be prepared for \(target) before the restart; " + intentDetail)
+        }
         // E3(c) at a fresh start: the CPU series of the new incarnation begins warming up.
         try await session.waitFor("the new CPU series", timeout: 20) { !(GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []).isEmpty }
         let first = (GateSeries.read(session, GateSeries.cpuGraph)["CPU busy"] ?? []).first?.text ?? "none"
@@ -1676,6 +1822,8 @@ struct ProcessExplorerDashboardGateTests {
         let completed: Double
         let cutBox: Double
         let reconnectBox: Double
+        /// The panels (c) waited for, and what was missing if they never all became current.
+        let currency: String
     }
 
     /// Cuts the transport at the relay, checks the stale window, waits `detached` seconds and
@@ -1687,6 +1835,16 @@ struct ProcessExplorerDashboardGateTests {
         let window = session.window
         let generations = session.taps.count
         let summariesBefore = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
+        // (c)'s panels: every one that showed series before the cut, with each of its series
+        // (PR #151 review), recorded so the run can be re-judged.
+        let panelGraphs: [(String, UInt64)] = [("CPU", GateSeries.cpuGraph), ("Memory", GateSeries.memoryGraph),
+                                               ("Disk", GateSeries.diskGraph), ("Network", GateSeries.networkGraph)]
+        func observePanels() -> [String: [String: [GatePoint]]] {
+            Dictionary(uniqueKeysWithValues: panelGraphs.map { ($0.0, GateSeries.read(session, $0.1)) })
+        }
+        let expected = DashboardGateCurrency.expanded(observePanels())
+        ledger.measure("\(label) panels before the cut",
+                       expected.keys.sorted().map { "\($0): \(expected[$0]!.sorted().joined(separator: " | "))" }.joined(separator: "; "))
         let cutAt = try await session.relay.cut()
         try await session.waitFor("stale", timeout: 15) { (session.window?.subtitle ?? "").contains("(stale)") }
         let staleAfter = Date().timeIntervalSince1970 - cutAt
@@ -1734,30 +1892,41 @@ struct ProcessExplorerDashboardGateTests {
         let listed = table.numberOfRows
         // With fewer than two rows neither selection check can show anything: not exercised.
         let exercised = listed >= 2 && automationRefused != nil
-        let staleCheck = (exercised && selectionHeld && automationRefused == true && !zeroed && sentWhileStale == 0,
+        let kept = DashboardGatePredicates.valuesKept(before: summariesBefore, stale: summariesStale)
+        let staleCheck = (exercised && selectionHeld && automationRefused == true && kept && !zeroed && sentWhileStale == 0,
                           "while stale (\(listed) rows listed): the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not exercised"); Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
         // Reconnect.
         let reconnectAt = Date().timeIntervalSince1970
         var connectedAt: Double?, clearedAt: Double?
         session.reconnect()
-        try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
-            let now = Date().timeIntervalSince1970
-            if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
-            if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
-            guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
-            let graphs = [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph]
-            return graphs.allSatisfy { graph in
-                let series = GateSeries.read(session, graph)
-                return series.isEmpty || series.values.contains { ($0.last?.at ?? 0) > clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0) }
+        // Current: subtitle cleared and every panel expanded before the cut still showing each of
+        // its series, each with a sample newer than the reconnect (a fallback row's second + 0.5 s
+        // only when its whole second is after it); complete at the later of those times.
+        let tracker = DashboardGateCurrency.Tracker(
+            expected: expected, after: clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0))
+        do {
+            try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
+                let now = Date().timeIntervalSince1970
+                if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
+                if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
+                guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
+                return tracker.observe(observePanels(), at: now)
             }
+        } catch {
+            // Never current: (c) fails with what was missing, and the run goes on.
+            ledger.measure("\(label) not current", "\(error)")
         }
-        let completed = Date().timeIntervalSince1970 - reconnectAt
+        let completed = tracker.completedAt.map { max($0, clearedAt ?? $0) - reconnectAt } ?? .infinity
         // The click on Prepare while stale must not have been kept and sent after the resume.
         try await Task.sleep(for: .milliseconds(Int(2 * session.config.interval * 1000)))
         let replayed = session.text(actionsStatus).contains("Prepared #")
         // The selection part of E4(b) on its own, so its result is visible whatever Prepare shows.
-        ledger.check("E4b-selection \(label)", exercised && selectionHeld && automationRefused == true,
-                     "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")")
+        let selectionDetail = "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")"
+        if exercised {
+            ledger.check("E4b-selection \(label)", selectionHeld && automationRefused == true, selectionDetail)
+        } else {
+            ledger.notExercised("E4b-selection \(label)", selectionDetail)
+        }
         ledger.check("E4b \(label)", staleCheck.0 && !replayed && !prepareEnabled,
                      staleCheck.1 + "; after the resume the stale click had prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
         // Phases (verification round 2): the attempt's transport made, its first server frame (SSH
@@ -1772,7 +1941,7 @@ struct ProcessExplorerDashboardGateTests {
                                                       (session.tap?.inbound ?? []).filter { $0.at >= reconnectAt }.reduce(0) { $0 + $1.bytes }))
         if session.window !== window { try session.present() }
         return CutResult(events: session.recorder.events(of: session.taps.count), completed: completed,
-                         cutBox: clock.toBox(cutAt), reconnectBox: clock.toBox(reconnectAt))
+                         cutBox: clock.toBox(cutAt), reconnectBox: clock.toBox(reconnectAt), currency: tracker.detail)
     }
 
     // MARK: Numbers

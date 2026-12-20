@@ -117,6 +117,7 @@ Layering is enforced by CI, not just convention:
 - `LogicalChannelScheduling` — nested Swift package with the platform-neutral weighted scheduler (`LogicalChannelClass`, 24-slot cycle). Linux CI builds and tests this package alone; `TransportSSH` depends on it.
 - `RendererAppKit` — the only AppKit-touching layer. `DirtyClassifier` splits each operation into content / appearance / layout / a11y / resource / structure-affecting classes (§23) so scalar property sets mutate views in place and only structural ops rebuild; `RenderRegistry` maps NodeId → view handles; `ControlFactory`/`LayoutRenderer` build the native tree.
 - `TransportSSH`, `Session`, `Collections`, `Text`, `Terminal`, `Resources`, `Accessibility` — declared targets. `TransportSSH` owns sockets/SSH; it imports `LogicalChannelScheduling` rather than duplicating the scheduler.
+- `Export` (AppKit-free, CI-grepped) builds, encodes and writes a local, user-initiated collection export (PX-094); its Save panel and File-menu command live in `ConnectionManager`.
 - Tests mix XCTest (`SemanticModelTests`, `SRUITests`) and swift-testing (`RendererAppKitTests`, `TransactionApplierConcurrencyTests`). Follow whichever framework the file you're editing already uses.
 
 ### Invariants worth internalizing

@@ -31,7 +31,7 @@ use crate::devtable::{self, RowKey, Section};
 use crate::diskio;
 use crate::metric::{self, MetricDefinition};
 use crate::source::{DiskFigure, MAX_DISK_DEVICES};
-use srui_sdk::{ModelId, NodeId, Value};
+use srui_sdk::{ColumnSensitivity, ModelId, NodeId, Value};
 
 /// The section's own column, right under the memory detail.
 pub const DISKS: NodeId = NodeId::new(139);
@@ -131,6 +131,12 @@ pub fn headings() -> Vec<Value> {
         .collect()
 }
 
+/// The table's `column_sensitivities`: each column's catalogued sensitivity
+/// (PX-094).
+pub fn sensitivities() -> Vec<ColumnSensitivity> {
+    crate::catalogue::declared_sensitivities(&DEVICE_COLUMNS)
+}
+
 /// What one row stands for: a device instance. The same name under another
 /// `major:minor` or disk sequence number is another row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -151,6 +157,7 @@ impl RowKey for DeviceKey {
         table_label: TABLE_LABEL,
         table_description: TABLE_DESCRIPTION,
         headings,
+        sensitivities,
     };
 
     fn name(&self) -> &str {

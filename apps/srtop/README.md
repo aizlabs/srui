@@ -457,6 +457,15 @@ srtop --socket PATH --live-source \
 - **Observations only.** Nothing is stopped, signalled, launched, sent over a network or notified, and the tables have no control and no handler: an alert never prepares, confirms or changes a process action.
 - **Bounded.** At most 16 subjects are tracked at once (pending, open or cooling down); a breach past that is counted on its rule's row, never silently dropped, and nothing tracked is evicted for it. At most 20 alerts are kept, the oldest closed one going first. Each scan costs one comparison per rule and record. No cell names the current time, so an unchanging host publishes nothing. Nothing is kept across restarts.
 
+## Exporting a collection (PX-094)
+
+The generic client's **File › Export Collection…** saves one list, table or tree of the session window in front as CSV or JSON. It is a local command: only the user starts it, and only the user picks the file in the Save panel. srtop cannot start an export, choose a path or see one.
+
+- **What srtop declares.** The process table and tree declare each column's unit and sensitivity (`column_units`, `column_sensitivities`) from the metric catalogue: PID and Name `none`, Resident `bytes`, CPU `percent`, and the tag and parent columns `none`, all public, since nothing srtop shows in them is process content. A column reorder, hide, show or restore restates both lists in the same commit as the headings, so a unit never lands on another column. The disk and network tables declare only their sensitivities (their operation and packet rates have no exact unit). The alert, rule, history and comparison tables declare nothing, so the client leaves all their columns out unless the user ticks each one.
+- **What the user chooses.** A collection, the rows already loaded or all rows (requested from srtop by the normal range path, at most 100,000), CSV or JSON, and any sensitive or undeclared column to include for this export only. Text, such as the inspector's command line, is never exported.
+- **What the file says.** Its schema and version, the scope, the endpoint the client connected to, the session, node and model, the capture time and revisions, whether it is complete and which index ranges it misses and why, each column's unit, sensitivity and what was done with it, and that item IDs identify rows only within that session's model, never a process. CSV fields that a spreadsheet could read as a formula start with `'`.
+- **Bounded.** At most 100,000 rows and 64 MiB per file; a larger file is refused and nothing is written. All-row retrieval asks for one 512-row window at a time, waits at most 3 s for each and 60 s in all, and lists what did not arrive as missing. Cancelling writes nothing and requests nothing.
+
 ## Process actions: authorization, dry run and Terminate…
 
 The package is read-only unless srtop is started with `--actions`. Without it no action control or handler exists, nothing can be sent to any process, and the shell is unchanged except that the row ceiling is 4 KiB lower in every mode (`ACTIONS_RESERVE_BYTES`), so enabling the controls never changes which rows fit. With a process source, `--actions` takes one of:

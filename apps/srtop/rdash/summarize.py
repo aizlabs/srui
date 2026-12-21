@@ -261,13 +261,17 @@ SERIES_COUNTERS = {"Disk read": ("disk", 0, 512), "Disk write": ("disk", 1, 512)
                    "Transmit": ("net", 1, 1)}
 
 def counter_of(label):
-    words = label.split("_")
-    if " ".join(words) in SERIES_COUNTERS:
-        return SERIES_COUNTERS[" ".join(words)], None
-    if len(words) == 2 and words[0] in ("read", "write", "rx", "tx"):
-        kind = {"read": "Disk read", "write": "Disk write", "rx": "Receive", "tx": "Transmit"}[words[0]]
-        return SERIES_COUNTERS[kind], words[1]
-    return None, None
+    """The reads' counter for a recorded series label (spaces recorded as underscores): an
+    aggregate (`Disk_read`, `Receive`, ...) or a device's (`rx_eth_prod` is direction `rx` of
+    device `eth_prod`: split at the first underscore only, since a device name may hold one).
+    None for a label that is neither (PR #156 review)."""
+    if label.replace("_", " ") in SERIES_COUNTERS:
+        return SERIES_COUNTERS[label.replace("_", " ")], None
+    direction, separator, device = label.partition("_")
+    kind = {"read": "Disk read", "write": "Disk write", "rx": "Receive", "tx": "Transmit"}.get(direction)
+    if separator and device and kind:
+        return SERIES_COUNTERS[kind], device
+    return None
 
 def aligned(r, directory):
     path = os.path.join(directory, r["label"] + ".e3-first.jsonl")
@@ -284,6 +288,12 @@ def aligned(r, directory):
         label, at, value, _ = token.split("|")
         if not value.startswith("gap"):
             items.setdefault(label, []).append((float(at), float(value)))
+    # A label the reads have no counter for is left out of the fit; a first zero in one is not
+    # re-checkable, said in the table and on stderr, and never aborts the summary.
+    counters = {label: counter_of(label) for label in items}
+    unknown = sorted(label for label, found in counters.items() if found is None)
+    if unknown:
+        print(f"summarize: {r['label']}: no counter for series {', '.join(unknown)}; left out of the E3(c) fit", file=sys.stderr)
     def count(table, index, scale, device, at):
         last = None
         for read in reads:
@@ -321,9 +331,9 @@ def aligned(r, directory):
     # srtop's read, which moves its bytes between two consecutive items (equal and opposite).
     largest = 0
     for label in items:
-        (table, index, scale), device = counter_of(label)
-        if table is None:
+        if counters[label] is None:
             continue
+        (table, index, scale), device = counters[label]
         for a, b in zip(reads, reads[1:]):
             va = a[table].values() if device is None else [a[table].get(device)]
             vb = b[table].values() if device is None else [b[table].get(device)]
@@ -334,9 +344,9 @@ def aligned(r, directory):
         delta = step / 100
         error = moved = compared = 0
         for label, points in items.items():
-            (table, index, scale), device = counter_of(label)
-            if table is None:
+            if counters[label] is None:
                 continue
+            (table, index, scale), device = counters[label]
             for at, value in points:
                 a = count(table, index, scale, device, at - interval - delta)
                 b = count(table, index, scale, device, at - delta)
@@ -358,9 +368,13 @@ def aligned(r, directory):
     holds = error <= 0.02 * moved + 512 * compared + 2 * largest
     zeros, verdicts = [], []
     for label, points in items.items():
-        (table, index, scale), device = counter_of(label)
-        if table is None or not points or points[0][1] != 0:
+        if not points or points[0][1] != 0:
             continue
+        if counters[label] is None:
+            zeros.append(f"{label} not re-checkable (no counter for this series)")
+            verdicts.append("not re-checkable")
+            continue
+        (table, index, scale), device = counters[label]
         at = points[0][0]
         found = [bounds(table, index, scale, device, at - interval - delta, at - delta) for delta in best]
         if None in found:

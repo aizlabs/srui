@@ -123,5 +123,73 @@ run y "$HEAD_REV"
 expect "no client, answer yes: install runs once, exit 0" \
   sh -c '[ "$1" = 0 ] && [ "$2" = install ]' _ "$STATUS" "$(calls)"
 
+# PX-073-G06: the package launcher's arguments (the dashboard by default, --no-dashboard the R1
+# window), with /bin/echo standing in for srtop so the exact command line is read back.
+echo "== srtop-dashboard-launch.sh"
+LAUNCH=$RDASH_DIR/srtop-dashboard-launch.sh
+launch() { OUT=$(SRTOP_BIN=/bin/echo bash "$LAUNCH" "$@" 2>&1); STATUS=$?; }
+launched() { # description expected-output args...
+  local description=$1 expected=$2
+  shift 2
+  launch "$@"
+  if [ "$STATUS" = 0 ] && [ "$OUT" = "$expected" ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+refused() { # description args...
+  local description=$1
+  shift
+  launch "$@"
+  if [ "$STATUS" = 2 ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+launched "the default is the dashboard" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900" /s/srtop.sock
+launched "the dashboard at an interval" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000
+launched "--no-dashboard is the R1 window" "--socket /s/srtop.sock --live-source" /s/srtop.sock --no-dashboard
+launched "--no-dashboard at an interval, either order" "--socket /s/srtop.sock --live-source --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000 --no-dashboard
+refused "no socket is refused"
+refused "another option is refused" /s/srtop.sock --actions dry-run
+refused "--no-dashboard twice is refused" /s/srtop.sock --no-dashboard --no-dashboard
+refused "an interval twice is refused" /s/srtop.sock --refresh-interval-ms 1000 --refresh-interval-ms 2000
+refused "an interval without its value is refused" /s/srtop.sock --refresh-interval-ms
+
+# PR #156 review: summarize.py's E3(c) alignment with a device name holding an underscore, and a
+# series label it has no counter for. The fixture is a published run (e2e3-metrics-0-r2) with its
+# interface renamed from enp39s0 to eth_prod in its record and in its box-side reads.
+echo "== summarize.py E3(c) alignment"
+SUMMARIZE=$RDASH_DIR/summarize.py
+RUN=$RDASH_DIR/../srui-process-explorer-plan/docs/process-explorer/evidence/PX-073-G06/native/e2e3-metrics-0-r2
+alignment_row() { grep -E "^\| e2e3-metrics-0-r2 \| [0-9]+ \| " "$1" | tail -1; }
+fixture() { # DIR [extra series token]
+  mkdir -p "$1"
+  python3 -I - "$RUN" "$1" "${2:-}" <<'PY'
+import json, sys
+run, out, extra = sys.argv[1], sys.argv[2], sys.argv[3]
+record = json.load(open(run + ".json", encoding="utf-8"))
+m = record["measurements"]
+m["E3_first_network_series"] = m["E3_first_network_series"].replace("enp39s0", "eth_prod") + ((" " + extra) if extra else "")
+json.dump(record, open(out + "/e2e3-metrics-0-r2.json", "w", encoding="utf-8"))
+with open(run + ".e3-first.jsonl", encoding="ascii") as source, open(out + "/e2e3-metrics-0-r2.e3-first.jsonl", "w", encoding="ascii") as sink:
+    sink.write(source.read().replace('"enp39s0"', '"eth_prod"'))
+PY
+}
+expected=$(python3 -I "$SUMMARIZE" "$(dirname "$RUN")" 2>/dev/null | alignment_row /dev/stdin)
+fixture "$ROOT/underscore"
+if python3 -I "$SUMMARIZE" "$ROOT/underscore" >"$ROOT/underscore.md" 2>"$ROOT/underscore.err" \
+  && [ -n "$expected" ] && [ "$(alignment_row "$ROOT/underscore.md")" = "$expected" ]; then
+  pass "an interface named eth_prod aligns exactly as enp39s0 did"
+else
+  fail "an interface named eth_prod: expected '$expected', got '$(alignment_row "$ROOT/underscore.md")' ($(cat "$ROOT/underscore.err"))"
+fi
+fixture "$ROOT/unknown" "odd_series_label|1797825494.054|0.00|-"
+if python3 -I "$SUMMARIZE" "$ROOT/unknown" >"$ROOT/unknown.md" 2>"$ROOT/unknown.err" \
+  && grep -q "odd_series_label not re-checkable (no counter for this series).*| not re-checkable |" <<<"$(alignment_row "$ROOT/unknown.md")" \
+  && grep -q "no counter for series odd_series_label" "$ROOT/unknown.err"; then
+  pass "a series label with no counter is not re-checkable, said, and the summary completes"
+else
+  fail "an unknown series label: $(alignment_row "$ROOT/unknown.md") ($(cat "$ROOT/unknown.err"))"
+fi
+
 echo "rdash selftest: $CASES case(s), $FAILURES failure(s)"
 [ "$FAILURES" -eq 0 ]

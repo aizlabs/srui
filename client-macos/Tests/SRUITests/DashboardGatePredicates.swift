@@ -123,9 +123,31 @@ enum DashboardGateCurrency {
         let behind: [String]
     }
 
+    /// The states a read states successfully and srtop records once, while they last, rather than
+    /// once per read (dashboard.md A10: `none configured` and `not provided` are current, never
+    /// stale; `dashboard.rs` `Tracked::wrote` appends an ongoing gap only once). On the EC2 boxes
+    /// Swap used is `unconfigured` (no swap), so it never gains an item after a reconnect
+    /// (PX-073-G06, found on the first live run of this rule).
+    static func isDefinitiveOngoing(_ point: GatePoint?) -> Bool {
+        guard let gap = point?.gap, point?.value == nil else { return false }
+        return gap.hasPrefix("unconfigured") || gap.hasPrefix("not provided")
+    }
+
+    /// One series is current after `after` when it has an item newer than `after`, or when its
+    /// newest item is a definitive state that continues and another series of the same panel, from
+    /// the same read, has a sample newer than `after` (srtop reads every series of a panel at once).
+    static func seriesCurrent(panel: [String: [GatePoint]], label: String, after: Double) -> Bool {
+        guard let points = panel[label], !points.isEmpty else { return false }
+        if points.contains(where: { $0.at > after }) { return true }
+        let newest = points.max { ($0.at, $0.row ?? 0) < ($1.at, $1.row ?? 0) }
+        return isDefinitiveOngoing(newest)
+            && panel.contains { $0.key != label && $0.value.contains { $0.at > after && $0.value != nil } }
+    }
+
     /// Current only when every expected panel and every one of its series is still shown and has a
-    /// sample after `after` (box clock); an empty expectation (nothing captured before the cut) is
-    /// never current.
+    /// sample after `after` (box clock), or holds a definitive state that continues beside a series
+    /// of its panel that does (`seriesCurrent`); an empty expectation (nothing captured before the
+    /// cut) is never current.
     static func judge(expected: Panels, observed: [String: [String: [GatePoint]]], after: Double) -> Verdict {
         var missing: [String] = [], behind: [String] = []
         for panel in expected.keys.sorted() {
@@ -138,7 +160,7 @@ enum DashboardGateCurrency {
                     missing.append("\(panel)/\(label)")
                     continue
                 }
-                if !points.contains(where: { $0.at > after }) { behind.append("\(panel)/\(label)") }
+                if !seriesCurrent(panel: shown, label: label, after: after) { behind.append("\(panel)/\(label)") }
             }
         }
         return Verdict(current: !expected.isEmpty && missing.isEmpty && behind.isEmpty, missing: missing, behind: behind)
@@ -166,7 +188,7 @@ enum DashboardGateCurrency {
             for (panel, labels) in expected {
                 for label in labels {
                     let key = "\(panel)/\(label)"
-                    if (observed[panel]?[label] ?? []).contains(where: { $0.at > after }) {
+                    if DashboardGateCurrency.seriesCurrent(panel: observed[panel] ?? [:], label: label, after: after) {
                         if firstCurrent[key] == nil { firstCurrent[key] = time }
                     } else {
                         firstCurrent[key] = nil
@@ -247,11 +269,68 @@ enum DashboardGatePredicates {
 
     /// E3(c): a series whose first item is 0 B/s is a false zero when the harness's reads moved at
     /// least 1 KiB/s then, and unsettled when no read covers its interval (never a pass).
-    enum FirstZero: Equatable { case settled, falseZero(Double), unsettled }
+    /// `ambiguous`: the item's time is known only to the second (a fallback row), and some
+    /// placements of its interval within that second moved at least 1 KiB/s while others did not
+    /// (PX-073-G06, `full-fallback-0-r2`); neither a pass nor a proven false zero.
+    enum FirstZero: Equatable { case settled, falseZero(Double), unsettled, ambiguous(low: Double, high: Double) }
 
     static func firstZero(moved: Double?) -> FirstZero {
         guard let moved else { return .unsettled }
         return moved >= 1024 ? .falseZero(moved) : .settled
+    }
+
+    /// srtop stamps a series item when it publishes the sample (`refresh.rs`
+    /// `publish_dashboard_sample`: the clock after the scan and its commits), so its counters were
+    /// read up to this long before the item's time (PX-073-G06: `full-metrics-0-long`'s first
+    /// `write nvme0n1` item sat 0.0-0.1 s after 48 KiB the harness saw written, which the
+    /// interpolated reference called a false zero). The same 0.25 s E4(e) allows for a scan's time.
+    static let readBeforeStamp = 0.25
+
+    /// Bytes the harness's reads (`count` cumulative, at box time `at`, in time order) certainly and
+    /// possibly moved in the interval an item at `time` (known within `uncertainty`) states:
+    /// certainly, the read steps wholly inside `[time - interval + slack, time - slack]`; possibly,
+    /// those overlapping `[time - interval - slack, time + slack]`, with slack the item time's
+    /// uncertainty plus `readBeforeStamp`. Nil when the reads do not cover the wider span or a count
+    /// is missing there (never read as no bytes moved).
+    static func movedBounds(_ reads: [(at: Double, count: Double?)], time: Double, interval: Double,
+                            uncertainty: Double) -> (certain: Double, possible: Double)? {
+        let slack = uncertainty + readBeforeStamp
+        let low = time - interval - slack, high = time + slack
+        let certainLow = time - interval + slack, certainHigh = time - slack
+        guard let first = reads.first, let last = reads.last, first.at <= low, last.at >= high else { return nil }
+        var certain = 0.0, possible = 0.0
+        for (a, b) in zip(reads, reads.dropFirst()) where b.at > low && a.at < high {
+            guard let from = a.count, let to = b.count, to >= from else { return nil }
+            possible += to - from
+            if a.at >= certainLow && b.at <= certainHigh { certain += to - from }
+        }
+        return (certain, possible)
+    }
+
+    /// A first 0 B/s item judged on those bounds: a false zero only if at least 1 KiB/s certainly
+    /// moved in its interval, settled only if not even 1 KiB/s possibly did, otherwise ambiguous
+    /// (the reads cannot place the bytes on either side of srtop's read); unsettled without reads.
+    static func firstZero(bounds: (certain: Double, possible: Double)?, interval: Double) -> FirstZero {
+        guard let bounds else { return .unsettled }
+        let low = bounds.certain / interval, high = bounds.possible / interval
+        if low >= 1024 { return .falseZero(low) }
+        return high < 1024 ? .settled : .ambiguous(low: low, high: high)
+    }
+
+    /// E3(c) observed live (PX-073-G06): the item right after a series' last `paused` gap, the first
+    /// sample of the new baseline srtop starts after a Resume (`dashboard.rs` `record`, `rebaseline`);
+    /// nil while the series has no paused gap or nothing after it yet.
+    static func firstAfterPause(_ points: [GatePoint]) -> GatePoint? {
+        guard let paused = points.lastIndex(where: { $0.gap?.hasPrefix("paused") == true }),
+              paused + 1 < points.count else { return nil }
+        return points[paused + 1]
+    }
+
+    /// E3(c) observed live: every rate series read begins its new baseline with a `warming up` gap
+    /// (in a fallback row with its duration once the next sample exists), never a value or a zero.
+    /// No series read is not a pass.
+    static func warmingUpAfterPause(_ firsts: [String: GatePoint?]) -> Bool {
+        !firsts.isEmpty && firsts.values.allSatisfy { $0?.gap?.hasPrefix("warming up") == true && $0?.value == nil }
     }
 
     /// E3(d): no panel summary or section line names a process, and there are lines to read.

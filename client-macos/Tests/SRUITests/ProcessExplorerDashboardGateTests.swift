@@ -772,6 +772,15 @@ final class GateSession {
         (renderer?.registry.handle(for: NodeId(5))?.view as? NSScrollView)?.documentView as? NSTableView
     }
 
+    /// The same graph as the committed replica holds it (the view's snapshot is refreshed when the
+    /// renderer applies the commit): E4(c) records both, so a renderer's lag and the resume's can
+    /// be told apart (PX-073-G06).
+    func replicaGraph(_ id: UInt64) -> MetricsGraphSnapshot? {
+        guard let store = applier?.currentSnapshot.store, let node = store.getNode(NodeId(id)),
+              let ns = MetricsNamespace(node.nodeType.namespaceID) else { return nil }
+        return MetricsGraphSnapshot(node: node, store: store, namespace: ns)
+    }
+
     func graph(_ id: UInt64) -> MetricsGraphSnapshot? {
         (renderer?.registry.view(for: NodeId(id)) as? MetricsGraphView)?.snapshot
     }
@@ -814,8 +823,8 @@ enum GateSeries {
     static func fallback(of graph: UInt64) -> UInt64 { graph + 1 }
 
     /// Every series of a graph node from the native graph's snapshot.
-    static func native(_ session: GateSession, _ graph: UInt64) -> [String: [GatePoint]] {
-        guard let snapshot = session.graph(graph) else { return [:] }
+    static func native(_ session: GateSession, _ graph: UInt64, replica: Bool = false) -> [String: [GatePoint]] {
+        guard let snapshot = replica ? session.replicaGraph(graph) : session.graph(graph) else { return [:] }
         var out: [String: [GatePoint]] = [:]
         for series in snapshot.series {
             out[series.label] = series.samples.map { sample in
@@ -891,6 +900,8 @@ struct ProcessExplorerDashboardGateTests {
     static let diskToggle: UInt64 = 170, networkToggle: UInt64 = 176
     static let diskTable: UInt64 = 143, networkTable: UInt64 = 148, diskSeries: UInt64 = 202, networkSeries: UInt64 = 203
     static let splitID: UInt64 = 150
+    /// E3(c)'s reference reads, on the box's tmpfs.
+    static let e3FirstReads = "/dev/shm/rdash-e3-first.jsonl"
     /// D1 section 31.4 / dashboard.md E1(d).
     static let localBudgetMs = 50.0, localDriftMs = 20.0
 
@@ -1483,8 +1494,10 @@ struct ProcessExplorerDashboardGateTests {
             structureChanges.append("\(what): \(count)")
             changeCounts.append(count)
         }
-        // Expand the two device panels, with the harness reading /proc meanwhile.
-        _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-first.jsonl", "60", "100"], detached: true)
+        // Expand the two device panels, with the harness reading /proc meanwhile. Its reads go to
+        // tmpfs (PX-073-G06): written under the home directory, they were themselves disk writes
+        // on the device whose first items they judge.
+        _ = try await box.helper(["sampler", Self.e3FirstReads, "60", "100"], detached: true)
         try await Task.sleep(for: .seconds(2))
         var firstItems: [String] = []
         for (toggle, graph, panel) in [(diskToggle, GateSeries.diskGraph, "Disk"), (networkToggle, GateSeries.networkGraph, "Network")] {
@@ -1525,7 +1538,21 @@ struct ProcessExplorerDashboardGateTests {
         // A series shown after collection started begins with the collector's current rate, so a
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
-        let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
+        let firstReference = try await box.samples(Self.e3FirstReads)
+        // The box-side reads kept beside the run's record (PX-073-G06: the possible false zero of
+        // `full-fallback-0-r2` is judged from them).
+        if let raw = try? await box.exec(["cat", Self.e3FirstReads]) {
+            try? raw.write(to: config.evidence.appendingPathComponent("\(config.label).e3-first.jsonl"), atomically: true, encoding: .utf8)
+        }
+        // A fallback row is timed to the second (its time is the second + 0.5), and every item is
+        // stamped after srtop read its counters: the bytes in its interval are bounded, certain and
+        // possible (PX-073-G06, `DashboardGatePredicates.movedBounds`).
+        let firstUncertainty = config.profile == .fallback ? 0.5 : 0
+        // Every Disk and Network item read so far, so an ambiguous first zero can be re-judged from
+        // the record (an aggregate series' earlier item may hold the bytes).
+        for (graph, key) in [(GateSeries.diskGraph, "E3_first_disk_series"), (GateSeries.networkGraph, "E3_first_network_series")] {
+            ledger.measure(key, DashboardGateDetached.record(GateSeries.read(session, graph), cut: 0, reconnect: .greatestFiniteMagnitude, interval: 0))
+        }
         var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {
@@ -1541,15 +1568,52 @@ struct ProcessExplorerDashboardGateTests {
                 }
                 // No read covering the first item's interval settles nothing (PR #151 review: it was
                 // read as no bytes moved).
-                switch DashboardGatePredicates.firstZero(moved: GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter)) {
+                let reads = firstReference.sorted { $0.at < $1.at }.map { (at: $0.at, count: counter($0)) }
+                let bounds = DashboardGatePredicates.movedBounds(reads, time: first.at, interval: interval, uncertainty: firstUncertainty)
+                switch DashboardGatePredicates.firstZero(bounds: bounds, interval: interval) {
                 case .settled: break
-                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved))
-                case .unsettled: unsettled.append("\(label) first 0 B/s with no harness read of its interval")
+                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s at %.3f while the box certainly moved %.0f B/s in its interval", label, first.at, moved))
+                case .unsettled: unsettled.append(String(format: "%@ first 0 B/s at %.3f with no harness read of its interval", label, first.at))
+                case .ambiguous(let low, let high):
+                    unsettled.append(String(format: "%@ first 0 B/s at %.3f (time ± %.1f s, read up to %.2f s before it): the box moved %.0f B/s certainly and %.0f B/s possibly in its interval",
+                                            label, first.at, firstUncertainty, DashboardGatePredicates.readBeforeStamp, low, high))
                 }
             }
         }
         ledger.check("E3c", falseZeros.isEmpty && unsettled.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
+                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (the warming-up item is E3c-warming's)")
+
+        // E3(c)'s `warming up`, observed live (PX-073-G06). srtop's very first read is never in a
+        // series: every panel is compact at its first scan (the default layout; nothing restores a
+        // layout at start), and a series shown later begins with the collector's current rate.
+        // What srtop does start live is a new baseline: after a Resume every rate series of an
+        // expanded panel begins again with `warming up` (`dashboard.rs` `record`, `rebaseline`),
+        // never with a rate spanning the pause or a zero. Pause for one interval with the Disk and
+        // Network panels and their device series shown, Resume, and read each of their series' first
+        // item after its paused gap. Before the transfers, so E3(a) and E3(e) are unchanged.
+        try await session.waitFor("Pause view (E3c)", timeout: 10) { session.node(pause)?.label == "Pause view" }
+        try await session.activate(pause)
+        try await session.waitFor("paused (E3c)", timeout: 20) { session.node(pause)?.label == "Resume view" }
+        try await Task.sleep(for: .milliseconds(Int(interval * 1000)))
+        try await session.activate(pause)
+        try await session.waitFor("resumed (E3c)", timeout: 20) { session.node(pause)?.label == "Pause view" }
+        func firstsAfterPause() -> [String: GatePoint?] {
+            var out: [String: GatePoint?] = [:]
+            for (graph, panel) in [(GateSeries.diskGraph, "Disk"), (GateSeries.networkGraph, "Network")] {
+                for (label, points) in GateSeries.read(session, graph) {
+                    out["\(panel) \(label)"] = DashboardGatePredicates.firstAfterPause(points)
+                }
+            }
+            return out
+        }
+        try? await session.waitFor("every disk and network series past its pause", timeout: Double(4 * interval + 10)) {
+            let firsts = firstsAfterPause()
+            return !firsts.isEmpty && firsts.values.allSatisfy { $0 != nil }
+        }
+        let firsts = firstsAfterPause()
+        ledger.check("E3c-warming", DashboardGatePredicates.warmingUpAfterPause(firsts),
+                     "first item after a pause of \(interval) s (a new baseline; srtop's first read is never in a series): "
+                        + firsts.keys.sorted().map { "\($0): \(firsts[$0]!.map(\.text) ?? "none")" }.joined(separator: "; "))
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)
@@ -1777,12 +1841,14 @@ struct ProcessExplorerDashboardGateTests {
         try? await session.waitFor("\(target) listed", timeout: 30) {
             session.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == target }
         }
-        if let index = session.tableRows().firstIndex(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
-            session.nativeTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        // Selected through T35 by its item (PX-073-G06: the native table's row index could still be
+        // the previous layout's, so another row was selected and Prepare went to that process).
+        if let row = session.tableRows().first(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
+            try? await session.select(table: 5, item: row.itemID)
             try? await session.waitFor("\(target) inspected", timeout: 20) {
                 session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true
             }
-            if session.node(prepare)?.state.enabled == true {
+            if session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true {
                 try await session.activate(prepare)
                 try? await session.waitFor("an intent for \(target)", timeout: 20) {
                     session.text(actionsStatus).contains("Prepared #") && session.text(actionsStatus).contains(target)
@@ -1846,7 +1912,6 @@ struct ProcessExplorerDashboardGateTests {
     static func cutAndResume(_ session: GateSession, clock: GateClock, rtt: Double, detached: Double, label: String, ledger: GateLedger) async throws -> CutResult {
         let window = session.window
         let generations = session.taps.count
-        let summariesBefore = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
         // (c)'s panels: every one that showed series before the cut, with each of its series
         // (PR #151 review), recorded so the run can be re-judged.
         let panelGraphs: [(String, UInt64)] = [("CPU", GateSeries.cpuGraph), ("Memory", GateSeries.memoryGraph),
@@ -1860,6 +1925,12 @@ struct ProcessExplorerDashboardGateTests {
         let cutAt = try await session.relay.cut()
         try await session.waitFor("stale", timeout: 15) { (session.window?.subtitle ?? "").contains("(stale)") }
         let staleAfter = Date().timeIntervalSince1970 - cutAt
+        // (b)'s values are compared from the moment the window says it is stale (PX-073-G06: read
+        // before the cut, a sample the server sent just before it, still in flight at the EOF and
+        // applied before the subtitle, read as a change while stale): then after the stale input,
+        // and at the end of the detached time.
+        func summaries() -> [String] { [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" } }
+        let summariesBefore = summaries()
         let subtitle = session.window?.subtitle ?? ""
         ledger.check("E4a \(label)", staleAfter <= 1, String(format: "stale subtitle \"%@\" %.0f ms after the relay's EOF (limit 1,000 ms)", subtitle, staleAfter * 1000))
         // (b) while stale.
@@ -1897,9 +1968,14 @@ struct ProcessExplorerDashboardGateTests {
         let prepareButton = session.renderer?.registry.view(for: NodeId(prepare)) as? NSButton
         let prepareEnabled = prepareButton?.isEnabled ?? false
         if let prepareButton { NativeActivation.click(prepareButton) }
-        let summariesStale = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
-        let zeroed = zip(summariesBefore, summariesStale).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
+        let summariesAfterInput = summaries()
         try await Task.sleep(for: .seconds(max(0, detached - (Date().timeIntervalSince1970 - cutAt))))
+        let summariesLate = summaries()
+        // Any change from the stale onset is reported; one to a zero is named.
+        let summariesStale = summariesAfterInput == summariesBefore ? summariesLate : summariesAfterInput
+        let zeroed = [summariesAfterInput, summariesLate].contains { now in
+            zip(summariesBefore, now).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
+        }
         let sentWhileStale = (session.tap?.events ?? 0) - eventsBefore
         let listed = table.numberOfRows
         // With fewer than two rows neither selection check can show anything: not exercised.
@@ -1916,12 +1992,22 @@ struct ProcessExplorerDashboardGateTests {
         // only when its whole second is after it); complete at the later of those times.
         let tracker = DashboardGateCurrency.Tracker(
             expected: expected, after: clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0))
+        // The same judgement on the committed replica (with the metrics profile the graphs' own
+        // models; the fallback tables are the replica's already), timed beside the view's.
+        let replicaTracker = DashboardGateCurrency.Tracker(expected: expected, after: tracker.after)
+        func observeReplica() -> [String: [String: [GatePoint]]] {
+            session.config.profile == .metrics
+                ? Dictionary(uniqueKeysWithValues: panelGraphs.map { ($0.0, GateSeries.native(session, $0.1, replica: true)) })
+                : observePanels()
+        }
         do {
             try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
                 let now = Date().timeIntervalSince1970
                 if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
                 if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
-                guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
+                guard session.status == .connected, session.taps.count > generations else { return false }
+                replicaTracker.observe(observeReplica(), at: now)
+                guard (session.window?.subtitle ?? "x") == "" else { return false }
                 return tracker.observe(observePanels(), at: now)
             }
         } catch {
@@ -1947,6 +2033,14 @@ struct ProcessExplorerDashboardGateTests {
         ledger.measure("\(label) phases", String(format: "transport made %.2f s, first server frame %.2f s, connected (ready) %.2f s, every panel current %.2f s after the reconnect",
                                                   (attempt?.createdAt ?? .nan) - reconnectAt, (attempt?.firstFrameAt ?? .nan) - reconnectAt,
                                                   (connectedAt ?? .nan) - reconnectAt, completed))
+        // Each series' first current time after the reconnect, on the view and in the replica.
+        let replicaCompleted = replicaTracker.completedAt.map { $0 - reconnectAt } ?? .infinity
+        ledger.measure("\(label) series current", String(format: "replica all current %.2f s; ", replicaCompleted)
+            + tracker.expected.keys.sorted().flatMap { panel in tracker.expected[panel]!.sorted().map { "\(panel)/\($0)" } }.map { key in
+                let view = tracker.firstCurrent[key].map { String(format: "%.2f", $0 - reconnectAt) } ?? "-"
+                let replica = replicaTracker.firstCurrent[key].map { String(format: "%.2f", $0 - reconnectAt) } ?? "-"
+                return "\(key) view \(view) s replica \(replica) s"
+            }.joined(separator: "; "))
         ledger.measure("\(label) milestones", String(format: "connected %.2f s, subtitle cleared %.2f s, every panel current %.2f s after the reconnect; %d transactions (%d B) arrived in that time",
                                                       (connectedAt ?? .nan) - reconnectAt, (clearedAt ?? .nan) - reconnectAt, completed,
                                                       (session.tap?.inbound ?? []).filter { $0.at >= reconnectAt }.count,

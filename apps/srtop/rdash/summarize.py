@@ -248,4 +248,174 @@ if recorded:
         logged = m.get("E2a_logged_transitions", "").split()
         gaps = lambda points: sum(1 for _, v in points if v is None)
         out.append(f"| {r['label']} | {len(host)} ({gaps(host)}) | {len(process)} ({gaps(process)}) | {len(logged)} |")
+# E3(c)'s first items against the box's own reads (PX-073-G06): every Disk and Network item the run
+# recorded is compared with the bytes the harness's reads (`LABEL.e3-first.jsonl`, beside the
+# record) counted in the interval it states, its counters read DELTA before its stamp, over DELTA
+# from 0 to 0.25 s (-0.5 to 0.75 s for a fallback row, timed to its second + 0.5 s); the DELTA range with the least total error is srtop's read-to-stamp lag, and a
+# first 0 B/s item is re-judged at every lag in that range on the bytes the reads certainly and
+# possibly counted in its interval (settled when not even 1 KiB/s possibly moved, a false zero when
+# at least 1 KiB/s certainly did, otherwise ambiguous). A re-judgement, beside the run's
+# own E3c. Since the user's decision of 2026-12-21 (dashboard.md A14) it decides E3(c)'s "no zero";
+# the run's E3c check stays as recorded information. Shown only for runs that kept both.
+SERIES_COUNTERS = {"Disk read": ("disk", 0, 512), "Disk write": ("disk", 1, 512), "Receive": ("net", 0, 1),
+                   "Transmit": ("net", 1, 1)}
+
+def counter_of(label):
+    """The reads' counter for a recorded series label (spaces recorded as underscores): an
+    aggregate (`Disk_read`, `Receive`, ...) or a device's (`rx_eth_prod` is direction `rx` of
+    device `eth_prod`: split at the first underscore only, since a device name may hold one).
+    None for a label that is neither (PR #156 review)."""
+    if label.replace("_", " ") in SERIES_COUNTERS:
+        return SERIES_COUNTERS[label.replace("_", " ")], None
+    direction, separator, device = label.partition("_")
+    kind = {"read": "Disk read", "write": "Disk write", "rx": "Receive", "tx": "Transmit"}.get(direction)
+    if separator and device and kind:
+        return SERIES_COUNTERS[kind], device
+    return None
+
+def aligned(r, directory):
+    path = os.path.join(directory, r["label"] + ".e3-first.jsonl")
+    m = r["measurements"]
+    if not os.path.exists(path) or "E3_first_disk_series" not in m:
+        return None
+    with open(path, encoding="ascii") as source:
+        reads = sorted((json.loads(line) for line in source if line.strip()), key=lambda read: read["t"])
+    if not reads:
+        return None
+    interval = r["interval_ms"] / 1000
+    items = {}
+    for token in (m["E3_first_disk_series"] + " " + m.get("E3_first_network_series", "")).split():
+        label, at, value, _ = token.split("|")
+        if not value.startswith("gap"):
+            items.setdefault(label, []).append((float(at), float(value)))
+    # A label the reads have no counter for is left out of the fit; a first zero in one is not
+    # re-checkable, said in the table and on stderr, and never aborts the summary.
+    counters = {label: counter_of(label) for label in items}
+    unknown = sorted(label for label, found in counters.items() if found is None)
+    if unknown:
+        print(f"summarize: {r['label']}: no counter for series {', '.join(unknown)}; left out of the E3(c) fit", file=sys.stderr)
+    def count(table, index, scale, device, at):
+        last = None
+        for read in reads:
+            if read["t"] > at:
+                break
+            last = read
+        if last is None or read["t"] <= at:
+            return None
+        values = last[table].values() if device is None else [last[table].get(device)]
+        if any(v is None for v in values):
+            return None
+        return sum(v[index] for v in values) * scale
+    # A fallback row's time is its second + 0.5 s: its stamp lies up to 0.5 s either side, but every
+    # sample of one srtop has the same phase in its second, so one DELTA still fits the run.
+    steps = range(26) if r["profile"] != "fallback" else range(-50, 76)
+    def bounds(table, index, scale, device, low, high):
+        """Bytes the reads certainly and possibly counted in [low, high]: the read steps wholly
+        inside it, and those overlapping it (the reads are 0.1 s apart)."""
+        if reads[0]["t"] > low or reads[-1]["t"] < high:
+            return None
+        certain = possible = 0
+        for a, b in zip(reads, reads[1:]):
+            if b["t"] <= low or a["t"] >= high:
+                continue
+            va = a[table].values() if device is None else [a[table].get(device)]
+            vb = b[table].values() if device is None else [b[table].get(device)]
+            if any(v is None for v in list(va) + list(vb)):
+                return None
+            moved = (sum(v[index] for v in vb) - sum(v[index] for v in va)) * scale
+            possible += moved
+            if a["t"] >= low and b["t"] <= high:
+                certain += moved
+        return certain, possible
+    # The largest single read step: a write completing within one step can fall on either side of
+    # srtop's read, which moves its bytes between two consecutive items (equal and opposite).
+    largest = 0
+    for label in items:
+        if counters[label] is None:
+            continue
+        (table, index, scale), device = counters[label]
+        for a, b in zip(reads, reads[1:]):
+            va = a[table].values() if device is None else [a[table].get(device)]
+            vb = b[table].values() if device is None else [b[table].get(device)]
+            if all(v is not None for v in list(va) + list(vb)):
+                largest = max(largest, (sum(v[index] for v in vb) - sum(v[index] for v in va)) * scale)
+    errors = {}
+    for step in steps:
+        delta = step / 100
+        error = moved = compared = 0
+        for label, points in items.items():
+            if counters[label] is None:
+                continue
+            (table, index, scale), device = counters[label]
+            for at, value in points:
+                a = count(table, index, scale, device, at - interval - delta)
+                b = count(table, index, scale, device, at - delta)
+                if a is None or b is None:
+                    continue
+                compared += 1
+                moved += b - a
+                error += abs((b - a) - value * interval)
+        errors[delta] = (error, moved, compared)
+    if not any(c for _, _, c in errors.values()):
+        return None
+    least = min(e for e, _, c in errors.values() if c)
+    best = [d for d, (e, _, c) in errors.items() if c and e <= least + 1024]
+    error, moved, compared = errors[best[0]]
+    # The fit holds when srtop's items equal the reads' bytes within 2% plus 512 B an item, plus
+    # twice the largest read step (one write on a boundary, counted in the neighbouring item): its
+    # read time is then known, and each first 0 B/s item is judged at every lag in that range on
+    # the bytes the reads certainly and possibly counted in its interval.
+    holds = error <= 0.02 * moved + 512 * compared + 2 * largest
+    zeros, verdicts = [], []
+    for label, points in items.items():
+        if not points or points[0][1] != 0:
+            continue
+        if counters[label] is None:
+            zeros.append(f"{label} not re-checkable (no counter for this series)")
+            verdicts.append("not re-checkable")
+            continue
+        (table, index, scale), device = counters[label]
+        at = points[0][0]
+        found = [bounds(table, index, scale, device, at - interval - delta, at - delta) for delta in best]
+        if None in found:
+            zeros.append(f"{label} -")
+            verdicts.append("unsettled")
+            continue
+        certain, possible = min(f[0] for f in found), max(f[1] for f in found)
+        zeros.append(f"{label} {int(certain)}/{int(possible)}")
+        if possible < 1024 * interval:
+            verdicts.append("settled")
+        elif certain >= 1024 * interval:
+            verdicts.append("false zero")
+        else:
+            verdicts.append("ambiguous")
+    if not holds:
+        verdict = "no fit: not settled"
+    elif not verdicts:
+        verdict = "no first zero"
+    elif all(v == "settled" for v in verdicts):
+        verdict = "every first zero settled"
+    else:
+        verdict = ", ".join(sorted(set(v for v in verdicts if v != "settled")))
+    return f"| {r['label']} | {compared} | {best[0]:.2f}-{best[-1]:.2f} | {int(error)} / {int(moved)} ({'holds' if holds else 'does not hold'}) | {', '.join(zeros) or 'none'} | {verdict} |"
+
+alignment = [row for row in (aligned(r, sys.argv[1]) for r in runs) if row]
+if alignment:
+    out.append("")
+    out.append('E3(c) "no zero" is decided by this table (dashboard.md A14); the E3c row above is the run\'s in-run check, recorded information.')
+    out.append("")
+    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag (decides, A14) |")
+    out.append("| --- | --- | --- | --- | --- | --- |")
+    out.extend(alignment)
+
+# The resume's phases (since verification round 2) and the panels each cut waited for (PX-073-G06).
+phased = [r for r in runs if "E4 short cut phases" in r["measurements"]]
+if phased:
+    out.append("")
+    out.append("| Run | Short cut phases | Long cut phases | Panels and series waited for |")
+    out.append("| --- | --- | --- | --- |")
+    for r in phased:
+        m = r["measurements"]
+        panels = m.get("E4 short cut panels before the cut", "-").replace("|", "\\|")
+        out.append(f"| {r['label']} | {m['E4 short cut phases']} | {m.get('E4 long cut phases', '-')} | {panels} |")
 print("\n".join(out))

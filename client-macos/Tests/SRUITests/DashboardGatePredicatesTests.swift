@@ -10,6 +10,11 @@
 import Foundation
 import Testing
 
+extension GatePoint {
+    /// The same point with a value: no longer a gap.
+    func withValue(_ value: Double) -> GatePoint { GatePoint(at: at, value: value, gap: nil, text: text, row: row) }
+}
+
 struct DashboardGatePredicatesTests {
     static let reconnect = 1000.0
 
@@ -70,6 +75,37 @@ struct DashboardGatePredicatesTests {
         #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: noMemory, after: Self.reconnect).current)
         let series = DashboardGateCurrency.judge(expected: Self.expected, observed: Self.current(swap: nil), after: Self.reconnect)
         #expect(!series.current && series.missing == ["Memory/Swap used"])
+    }
+
+    @Test("a definitive state that continues (no swap: unconfigured) is current beside a newer sample of its panel")
+    func definitiveOngoingStateIsCurrent() {
+        func gap(_ at: Double, _ word: String) -> GatePoint { GatePoint(at: at, value: nil, gap: word, text: word) }
+        func memory(_ swap: [GatePoint], used: [Double] = [999, 1001]) -> [String: [String: [GatePoint]]] {
+            var observed = Self.current(memory: used, swap: nil)
+            observed["Memory"]?["Swap used"] = swap
+            return observed
+        }
+        // The EC2 boxes: Swap used holds one `unconfigured` gap from before the cut (and a pause).
+        let noSwap = [gap(900, "unconfigured"), gap(950, "paused"), gap(951, "unconfigured")]
+        #expect(DashboardGateCurrency.judge(expected: Self.expected, observed: memory(noSwap), after: Self.reconnect).current)
+        #expect(DashboardGateCurrency.judge(expected: Self.expected, observed: memory([gap(900, "not provided")]), after: Self.reconnect).current)
+        // Not while its panel's other series is behind, nor when it is the panel's only series.
+        let behind = DashboardGateCurrency.judge(expected: Self.expected, observed: memory(noSwap, used: [999]), after: Self.reconnect)
+        #expect(!behind.current && behind.behind.sorted() == ["Memory/Memory used", "Memory/Swap used"])
+        var alone = memory(noSwap)
+        alone["Memory"]?.removeValue(forKey: "Memory used")
+        #expect(!DashboardGateCurrency.judge(expected: ["Memory": ["Swap used"]], observed: alone, after: Self.reconnect).current)
+        // A failed or paused state, or a definitive state that has since ended, is not current.
+        for newest in [gap(990, "stale"), gap(990, "paused"), gap(990, "unavailable"), gap(990, "unconfigured 5s").withValue(0)] {
+            let verdict = DashboardGateCurrency.judge(expected: Self.expected, observed: memory([gap(900, "unconfigured"), newest]), after: Self.reconnect)
+            #expect(!verdict.current && verdict.behind == ["Memory/Swap used"], "\(newest)")
+        }
+        #expect(!DashboardGateCurrency.judge(expected: Self.expected, observed: memory([gap(900, "unconfigured"), GatePoint(at: 990, value: 0, gap: nil, text: "0 B")]), after: Self.reconnect).current)
+        // The tracker completes when the panel's sample arrives.
+        let tracker = DashboardGateCurrency.Tracker(expected: Self.expected, after: Self.reconnect)
+        #expect(!tracker.observe(memory(noSwap, used: [999]), at: 1.0))
+        #expect(tracker.observe(memory(noSwap, used: [999, 1002]), at: 2.0))
+        #expect(tracker.completedAt == 2.0 && tracker.firstCurrent["Memory/Swap used"] == 2.0)
     }
 
     @Test("a sample at the reconnect itself is not newer than it")
@@ -261,6 +297,62 @@ struct DashboardGatePredicatesTests {
         #expect(DashboardGatePredicates.firstZero(moved: nil) == .unsettled)
         #expect(DashboardGatePredicates.firstZero(moved: 100) == .settled)
         #expect(DashboardGatePredicates.firstZero(moved: 4096) == .falseZero(4096))
+    }
+
+    @Test("E3(c): a first zero is judged on the bytes certainly and possibly in its interval (PX-073-G06)")
+    func firstZeroBounds() {
+        // Reads every 0.1 s from 110 to 125; `writes` are (time, bytes) completed in the step ending then.
+        func reads(_ writes: [(Double, Double)]) -> [(at: Double, count: Double?)] {
+            var total = 0.0
+            return (1100...1250).map { tenth in
+                let at = Double(tenth) / 10
+                for (when, bytes) in writes where abs(when - at) < 0.001 { total += bytes }
+                return (at: at, count: total)
+            }
+        }
+        func judge(_ writes: [(Double, Double)], time: Double = 121.1, uncertainty: Double = 0) -> DashboardGatePredicates.FirstZero {
+            DashboardGatePredicates.firstZero(bounds: DashboardGatePredicates.movedBounds(reads(writes), time: time, interval: 1, uncertainty: uncertainty), interval: 1)
+        }
+        // The live case: 48 KiB written 0.0-0.1 s after the previous item's interval began.
+        #expect(judge([(120.1, 24576), (120.2, 24576)]) == .ambiguous(low: 0, high: 49152))
+        // Bytes well inside the interval are a false zero; none near it is settled.
+        #expect(judge([(120.6, 4096)]) == .falseZero(4096))
+        #expect(judge([(118.0, 4096), (123.0, 4096)]) == .settled)
+        #expect(judge([(120.6, 512)]) == .settled)
+        // Bytes just after the item's time could have been read before it (the stamp follows the read).
+        #expect(judge([(121.2, 4096)]) == .ambiguous(low: 0, high: 4096))
+        // A fallback row's second: nothing is certain at 1 s.
+        #expect(judge([(120.6, 4096)], uncertainty: 0.5) == .ambiguous(low: 0, high: 4096))
+        // Reads that do not cover the span, or a missing count, settle nothing.
+        #expect(judge([], time: 110.5) == .unsettled)
+        #expect(judge([], time: 125.2) == .unsettled)
+        var gapped = reads([])
+        gapped[105] = (at: gapped[105].at, count: nil)
+        #expect(DashboardGatePredicates.firstZero(bounds: DashboardGatePredicates.movedBounds(gapped, time: 111.1, interval: 1, uncertainty: 0), interval: 1) == .unsettled)
+    }
+
+    @Test("E3(c) live: the first item after a pause is warming up in every series, or it is not a pass")
+    func warmingUpAfterPause() {
+        func point(_ at: Double, _ value: Double?, _ gap: String?) -> GatePoint {
+            GatePoint(at: at, value: value, gap: gap, text: gap ?? "\(value ?? 0)")
+        }
+        let warming = [point(1, 10, nil), point(2, nil, "paused 1s"), point(3, nil, "warming up 1s"), point(4, 20, nil)]
+        let native = [point(1, 10, nil), point(2, nil, "paused"), point(3, nil, "warming up"), point(4, 20, nil)]
+        #expect(DashboardGatePredicates.firstAfterPause(warming)?.at == 3)
+        #expect(DashboardGatePredicates.firstAfterPause([point(1, 10, nil)]) == nil)
+        #expect(DashboardGatePredicates.firstAfterPause(Array(warming.prefix(2))) == nil)
+        // The last pause counts: an earlier pause's baseline is not this one's.
+        let twice = warming + [point(5, nil, "paused 1s"), point(6, 0, nil)]
+        #expect(DashboardGatePredicates.firstAfterPause(twice)?.at == 6)
+        let ok = ["Disk read": DashboardGatePredicates.firstAfterPause(warming),
+                  "Receive": DashboardGatePredicates.firstAfterPause(native)]
+        #expect(DashboardGatePredicates.warmingUpAfterPause(ok))
+        // A value (a zero, or a rate spanning the pause), a missing item, or nothing read fails.
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": DashboardGatePredicates.firstAfterPause(twice)]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": point(3, 512, nil)]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": nil]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": point(3, nil, "stale")]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause([:]))
     }
 
     @Test("E3(d): no lines read is not a pass")

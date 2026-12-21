@@ -1,0 +1,33 @@
+full-metrics-0-long RTT_MS=0 TASKS=E1,E2,E3,E4,E4long
+e1e4-metrics-0-r1 RTT_MS=0 TASKS=E1,E4
+e1e4-metrics-0-r2 RTT_MS=0 TASKS=E1,E4
+e1e4-metrics-0-r3 RTT_MS=0 TASKS=E1,E4
+e1e4-metrics-100-r1 RTT_MS=100 TASKS=E1,E4
+e1e4-metrics-100-r2 RTT_MS=100 TASKS=E1,E4
+e1e4-metrics-100-r3 RTT_MS=100 TASKS=E1,E4
+e1e4-metrics-300-r1 RTT_MS=300 TASKS=E1,E4
+e1e4-metrics-300-r2 RTT_MS=300 TASKS=E1,E4
+e1e4-metrics-300-r3 RTT_MS=300 TASKS=E1,E4
+e1e4-metrics-600-r1 RTT_MS=600 TASKS=E1,E4
+e1e4-metrics-600-r2 RTT_MS=600 TASKS=E1,E4
+e1e4-metrics-600-r3 RTT_MS=600 TASKS=E1,E4
+e4sel-metrics-0-r1 RTT_MS=0 TASKS=E1,E4
+e4sel-metrics-0-r2 RTT_MS=0 TASKS=E1,E4
+e4sel-metrics-0-r3 RTT_MS=0 TASKS=E1,E4
+e2e3-metrics-0-r2 RTT_MS=0 TASKS=E2,E3
+e2e3-metrics-0-r3 RTT_MS=0 TASKS=E2,E3
+full-fallback-0 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-fallback-300 RTT_MS=300 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-metrics-0-2s RTT_MS=0 INTERVAL_MS=2000 TASKS=E1,E2,E3,E4
+full-metrics-100-compact RTT_MS=100 WINDOW=compact TASKS=E1,E2,E3,E4
+e1e4-metrics-100-128k RTT_MS=100 RATE=131072 TASKS=E1,E4
+full-fallback-0-r2 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-fallback-300-r2 RTT_MS=300 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-metrics-0-2s-r2 RTT_MS=0 INTERVAL_MS=2000 TASKS=E1,E2,E3,E4
+full-metrics-100-compact-r2 RTT_MS=100 WINDOW=compact TASKS=E1,E2,E3,E4
+e1e4-metrics-100-128k-r2 RTT_MS=100 RATE=131072 TASKS=E1,E4
+full-fallback-0-r3 RTT_MS=0 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-fallback-300-r3 RTT_MS=300 PROFILE=fallback TASKS=E1,E2,E3,E4
+full-metrics-0-2s-r3 RTT_MS=0 INTERVAL_MS=2000 TASKS=E1,E2,E3,E4
+full-metrics-100-compact-r3 RTT_MS=100 WINDOW=compact TASKS=E1,E2,E3,E4
+e1e4-metrics-100-128k-r3 RTT_MS=100 RATE=131072 TASKS=E1,E4

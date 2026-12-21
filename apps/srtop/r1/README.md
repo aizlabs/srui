@@ -83,8 +83,18 @@ environment:
 
 1. As your own user, run `cargo build --locked --release --manifest-path apps/srtop/Cargo.toml`
    and `cargo build --locked --release --manifest-path server-rust/Cargo.toml -p srui-ssh-bridge`.
-2. Start `srtop --socket <dir>/srtop.sock --live-source`, where `<dir>` is a directory only you
-   can enter.
+2. Start `apps/srtop/rdash/srtop-dashboard-launch.sh <dir>/srtop.sock`, where `<dir>` is a
+   directory only you can enter (set `SRTOP_BIN` to srtop's path if it is not on `PATH`). It runs
+   `srtop --socket <dir>/srtop.sock --live-source --dashboard --process-history 900`: the host
+   dashboard is the package's default presentation since PX-073-G06 (the user's decision of
+   2026-12-21, [R-Dashboard.md](../srui-process-explorer-plan/docs/process-explorer/releases/R-Dashboard.md)).
+   For the R1 window without the dashboard, add `--no-dashboard` (the same as
+   `srtop --socket <dir>/srtop.sock --live-source`, R1's own launch). What the dashboard costs: an
+   unchanged host is no longer an idle wire (every read appends to the expanded panels' series:
+   9 transactions and 337 B/s at 1 s on an unchanged fake source, where R1's window sends
+   nothing; 0.7 KB/s of dashboard transactions on a 335-process EC2 host), and the process table
+   holds at most about 22,659 of the widest rows instead of about 25,000 (both re-measured by
+   PX-073-G06). The devbox below still runs R1's launch unless `SRTOP_ARGS` says otherwise.
 3. Have the host's administrator add one line, `Subsystem srui <path>/srui-ssh-bridge --socket <dir>/srtop.sock`,
    to `sshd_config`. [../devbox/sshd_config](../devbox/sshd_config) is a complete example. This
    `sshd_config` line is the only step that needs an administrator. Neither srtop nor the bridge

@@ -247,11 +247,42 @@ enum DashboardGatePredicates {
 
     /// E3(c): a series whose first item is 0 B/s is a false zero when the harness's reads moved at
     /// least 1 KiB/s then, and unsettled when no read covers its interval (never a pass).
-    enum FirstZero: Equatable { case settled, falseZero(Double), unsettled }
+    /// `ambiguous`: the item's time is known only to the second (a fallback row), and some
+    /// placements of its interval within that second moved at least 1 KiB/s while others did not
+    /// (PX-073-G06, `full-fallback-0-r2`); neither a pass nor a proven false zero.
+    enum FirstZero: Equatable { case settled, falseZero(Double), unsettled, ambiguous(low: Double, high: Double) }
 
     static func firstZero(moved: Double?) -> FirstZero {
         guard let moved else { return .unsettled }
         return moved >= 1024 ? .falseZero(moved) : .settled
+    }
+
+    /// The same over every placement of the item's interval its time allows (one for an exact
+    /// time; a fallback row's second, stepped): a false zero only if every placement moved at least
+    /// 1 KiB/s, settled only if none did, unsettled if any placement has no harness read.
+    static func firstZero(movedOver placements: [Double?]) -> FirstZero {
+        let moved = placements.compactMap { $0 }
+        guard !placements.isEmpty, moved.count == placements.count, let low = moved.min(), let high = moved.max() else {
+            return .unsettled
+        }
+        if low >= 1024 { return .falseZero(low) }
+        return high < 1024 ? .settled : .ambiguous(low: low, high: high)
+    }
+
+    /// E3(c) observed live (PX-073-G06): the item right after a series' last `paused` gap, the first
+    /// sample of the new baseline srtop starts after a Resume (`dashboard.rs` `record`, `rebaseline`);
+    /// nil while the series has no paused gap or nothing after it yet.
+    static func firstAfterPause(_ points: [GatePoint]) -> GatePoint? {
+        guard let paused = points.lastIndex(where: { $0.gap?.hasPrefix("paused") == true }),
+              paused + 1 < points.count else { return nil }
+        return points[paused + 1]
+    }
+
+    /// E3(c) observed live: every rate series read begins its new baseline with a `warming up` gap
+    /// (in a fallback row with its duration once the next sample exists), never a value or a zero.
+    /// No series read is not a pass.
+    static func warmingUpAfterPause(_ firsts: [String: GatePoint?]) -> Bool {
+        !firsts.isEmpty && firsts.values.allSatisfy { $0?.gap?.hasPrefix("warming up") == true && $0?.value == nil }
     }
 
     /// E3(d): no panel summary or section line names a process, and there are lines to read.

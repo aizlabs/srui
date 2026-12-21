@@ -1526,6 +1526,14 @@ struct ProcessExplorerDashboardGateTests {
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
         let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
+        // The box-side reads kept beside the run's record (PX-073-G06: the possible false zero of
+        // `full-fallback-0-r2` is judged from them).
+        if let raw = try? await box.exec(["cat", "/home/srui/rdash/log/e3-first.jsonl"]) {
+            try? raw.write(to: config.evidence.appendingPathComponent("\(config.label).e3-first.jsonl"), atomically: true, encoding: .utf8)
+        }
+        // A fallback row is timed to the second (its time is the second + 0.5): its interval is
+        // judged at every placement that second allows, 0.1 s apart (PX-073-G06).
+        let firstUncertainty = config.profile == .fallback ? 0.5 : 0
         var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {
@@ -1541,15 +1549,53 @@ struct ProcessExplorerDashboardGateTests {
                 }
                 // No read covering the first item's interval settles nothing (PR #151 review: it was
                 // read as no bytes moved).
-                switch DashboardGatePredicates.firstZero(moved: GateReference.rate(firstReference, from: first.at - interval, to: first.at, counter)) {
+                let placements = stride(from: -firstUncertainty, through: firstUncertainty + 1e-9, by: 0.1).map {
+                    GateReference.rate(firstReference, from: first.at + $0 - interval, to: first.at + $0, counter)
+                }
+                switch DashboardGatePredicates.firstZero(movedOver: placements) {
                 case .settled: break
-                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s while the box moved %.0f B/s", label, moved))
+                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s at %.1f while the box moved at least %.0f B/s", label, first.at, moved))
                 case .unsettled: unsettled.append("\(label) first 0 B/s with no harness read of its interval")
+                case .ambiguous(let low, let high):
+                    unsettled.append(String(format: "%@ first 0 B/s at %.1f ± %.1f s: the box moved %.0f to %.0f B/s over the placements its time allows",
+                                            label, first.at, firstUncertainty, low, high))
                 }
             }
         }
         ledger.check("E3c", falseZeros.isEmpty && unsettled.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
+                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (the warming-up item is E3c-warming's)")
+
+        // E3(c)'s `warming up`, observed live (PX-073-G06). srtop's very first read is never in a
+        // series: every panel is compact at its first scan (the default layout; nothing restores a
+        // layout at start), and a series shown later begins with the collector's current rate.
+        // What srtop does start live is a new baseline: after a Resume every rate series of an
+        // expanded panel begins again with `warming up` (`dashboard.rs` `record`, `rebaseline`),
+        // never with a rate spanning the pause or a zero. Pause for one interval with the Disk and
+        // Network panels and their device series shown, Resume, and read each of their series' first
+        // item after its paused gap. Before the transfers, so E3(a) and E3(e) are unchanged.
+        try await session.waitFor("Pause view (E3c)", timeout: 10) { session.node(pause)?.label == "Pause view" }
+        try await session.activate(pause)
+        try await session.waitFor("paused (E3c)", timeout: 20) { session.node(pause)?.label == "Resume view" }
+        try await Task.sleep(for: .milliseconds(Int(interval * 1000)))
+        try await session.activate(pause)
+        try await session.waitFor("resumed (E3c)", timeout: 20) { session.node(pause)?.label == "Pause view" }
+        func firstsAfterPause() -> [String: GatePoint?] {
+            var out: [String: GatePoint?] = [:]
+            for (graph, panel) in [(GateSeries.diskGraph, "Disk"), (GateSeries.networkGraph, "Network")] {
+                for (label, points) in GateSeries.read(session, graph) {
+                    out["\(panel) \(label)"] = DashboardGatePredicates.firstAfterPause(points)
+                }
+            }
+            return out
+        }
+        try? await session.waitFor("every disk and network series past its pause", timeout: Double(4 * interval + 10)) {
+            let firsts = firstsAfterPause()
+            return !firsts.isEmpty && firsts.values.allSatisfy { $0 != nil }
+        }
+        let firsts = firstsAfterPause()
+        ledger.check("E3c-warming", DashboardGatePredicates.warmingUpAfterPause(firsts),
+                     "first item after a pause of \(interval) s (a new baseline; srtop's first read is never in a series): "
+                        + firsts.keys.sorted().map { "\($0): \(firsts[$0]!.map(\.text) ?? "none")" }.joined(separator: "; "))
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)

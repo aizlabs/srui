@@ -261,6 +261,38 @@ struct DashboardGatePredicatesTests {
         #expect(DashboardGatePredicates.firstZero(moved: nil) == .unsettled)
         #expect(DashboardGatePredicates.firstZero(moved: 100) == .settled)
         #expect(DashboardGatePredicates.firstZero(moved: 4096) == .falseZero(4096))
+        // Over the placements a fallback row's second allows (PX-073-G06).
+        #expect(DashboardGatePredicates.firstZero(movedOver: [100]) == .settled)
+        #expect(DashboardGatePredicates.firstZero(movedOver: [4096]) == .falseZero(4096))
+        #expect(DashboardGatePredicates.firstZero(movedOver: [0, 100, 1000]) == .settled)
+        #expect(DashboardGatePredicates.firstZero(movedOver: [2048, 4096, 1024]) == .falseZero(1024))
+        #expect(DashboardGatePredicates.firstZero(movedOver: [0, 4096]) == .ambiguous(low: 0, high: 4096))
+        #expect(DashboardGatePredicates.firstZero(movedOver: [0, nil]) == .unsettled)
+        #expect(DashboardGatePredicates.firstZero(movedOver: []) == .unsettled)
+    }
+
+    @Test("E3(c) live: the first item after a pause is warming up in every series, or it is not a pass")
+    func warmingUpAfterPause() {
+        func point(_ at: Double, _ value: Double?, _ gap: String?) -> GatePoint {
+            GatePoint(at: at, value: value, gap: gap, text: gap ?? "\(value ?? 0)")
+        }
+        let warming = [point(1, 10, nil), point(2, nil, "paused 1s"), point(3, nil, "warming up 1s"), point(4, 20, nil)]
+        let native = [point(1, 10, nil), point(2, nil, "paused"), point(3, nil, "warming up"), point(4, 20, nil)]
+        #expect(DashboardGatePredicates.firstAfterPause(warming)?.at == 3)
+        #expect(DashboardGatePredicates.firstAfterPause([point(1, 10, nil)]) == nil)
+        #expect(DashboardGatePredicates.firstAfterPause(Array(warming.prefix(2))) == nil)
+        // The last pause counts: an earlier pause's baseline is not this one's.
+        let twice = warming + [point(5, nil, "paused 1s"), point(6, 0, nil)]
+        #expect(DashboardGatePredicates.firstAfterPause(twice)?.at == 6)
+        let ok = ["Disk read": DashboardGatePredicates.firstAfterPause(warming),
+                  "Receive": DashboardGatePredicates.firstAfterPause(native)]
+        #expect(DashboardGatePredicates.warmingUpAfterPause(ok))
+        // A value (a zero, or a rate spanning the pause), a missing item, or nothing read fails.
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": DashboardGatePredicates.firstAfterPause(twice)]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": point(3, 512, nil)]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": nil]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause(ok.merging(["Transmit": point(3, nil, "stale")]) { $1 }))
+        #expect(!DashboardGatePredicates.warmingUpAfterPause([:]))
     }
 
     @Test("E3(d): no lines read is not a pass")

@@ -20,18 +20,25 @@
 //!   exits the process, so a worker whose owner died still ends on time. Its
 //!   standard input is a lifeline: end of file (the owner exited, however it
 //!   was stopped, including SIGKILL) ends it at once. A short-lived child's
-//!   lifeline is its worker, so the chain unwinds the same way.
+//!   lifeline is its worker, so the chain unwinds the same way. Once its
+//!   workload runs, it writes [`STARTED_LINE`] to standard output: its
+//!   deadline counts from there, so an owner measures it from that line, not
+//!   from the spawn, which a loaded host can delay by seconds.
 
 use std::{
-    io::BufRead,
+    io::{BufRead, Write},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// The line a worker writes to standard output when its workload is running
+/// and its deadline has started counting.
+pub const STARTED_LINE: &str = "started";
 
 /// The flag that carries the owner token in a worker's argument vector.
 pub const OWNER_FLAG: &str = "--srtop-test-owner";
@@ -636,7 +643,51 @@ pub fn run(spec: &WorkerSpec) -> i32 {
     };
     // The hard deadline: whatever the lifeline and the workload do, this
     // thread returns by then and the process exits.
-    let code = why.recv_timeout(spec.duration).unwrap_or(exit::COMPLETED);
+    let deadline = Instant::now() + spec.duration;
+    // Tell the owner the deadline has started. An owner that does not listen
+    // (standard output discarded or closed) changes nothing.
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{STARTED_LINE}").and_then(|()| stdout.flush());
+    }
+    let received = why.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let code = outcome(received, Instant::now(), deadline);
     workload.finish();
     code
+}
+
+/// A worker's exit status, from what its main thread `received` while it
+/// waited for its `deadline`, and the instant it saw that (`seen`).
+fn outcome(received: Result<i32, mpsc::RecvTimeoutError>, seen: Instant, deadline: Instant) -> i32 {
+    match received {
+        // A stop this thread sees only once the deadline has passed (it was
+        // descheduled across it) asked for nothing the deadline had not
+        // already done: the worker ran its whole duration.
+        Ok(exit::STOPPED) if seen >= deadline => exit::COMPLETED,
+        Ok(code) => code,
+        Err(_) => exit::COMPLETED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_seen_at_or_past_the_deadline_is_a_completion_and_before_it_a_stop() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let before = deadline - Duration::from_millis(1);
+        let after = deadline + Duration::from_secs(3);
+        assert_eq!(outcome(Ok(exit::STOPPED), before, deadline), exit::STOPPED);
+        assert_eq!(
+            outcome(Ok(exit::STOPPED), deadline, deadline),
+            exit::COMPLETED
+        );
+        assert_eq!(outcome(Ok(exit::STOPPED), after, deadline), exit::COMPLETED);
+        // Only the owner's stop: an orphaned or failed worker says so.
+        assert_eq!(outcome(Ok(exit::ORPHANED), after, deadline), exit::ORPHANED);
+        assert_eq!(outcome(Ok(exit::FAILED), after, deadline), exit::FAILED);
+        let timeout = Err(mpsc::RecvTimeoutError::Timeout);
+        assert_eq!(outcome(timeout, deadline, deadline), exit::COMPLETED);
+    }
 }

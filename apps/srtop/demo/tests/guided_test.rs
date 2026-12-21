@@ -9,7 +9,7 @@
 //! ([`processes_with_owner`]), never by a process name.
 
 use srtop_demo::{
-    guided::{self, RAMP_MIB, RAMP_STEP},
+    guided::{self, RAMP_MIB, RAMP_STEP, START_TIMEOUT, STOP_GRACE},
     harness::{fresh_owner, processes_with_owner, wait_until_none_live, DemoWorker},
     worker::{
         exit, Mode, WorkerSpec, MAX_DURATION, MAX_MEMORY_MIB, MAX_RAMP_STEP, MIN_RAMP_STEP,
@@ -21,8 +21,9 @@ use srui_process_explorer::{
     filter::FilterQuery,
 };
 use std::{
+    fs::Permissions,
     io::{BufRead, BufReader},
-    os::unix::process::ExitStatusExt,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -256,6 +257,92 @@ fn the_guided_demo_runs_to_its_deadline_and_leaves_nothing() {
         Some(format!("cleanup owner={} live=0", report.owner).as_str())
     );
     println!("PX-096 guided run evidence ({elapsed:?}):\n{text}");
+}
+
+/// Signals `pid`, this test's own unreaped child, with `/bin/kill -<signal>`.
+fn signal_own_child(pid: u32, signal: &str) {
+    let status = Command::new("/bin/kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "SIG{signal} {pid}");
+}
+
+/// A worker's deadline counts from its own start, not from its spawn. Each
+/// worker here starts through a wrapper that waits `STOP_GRACE + 2 s` before
+/// exec'ing the worker (a loaded host's slow exec, made certain), so a
+/// runner timing the deadline from the spawn stops both 2 s before they
+/// reach it (exit `STOPPED`, the pre-push failure). Both run to their own
+/// deadline, and the run still ends promptly after it.
+#[test]
+fn a_guided_worker_slow_to_start_still_runs_to_its_own_deadline() {
+    let delay = STOP_GRACE + Duration::from_secs(2);
+    assert!(delay < START_TIMEOUT);
+    let dir = std::env::temp_dir().join(format!("{}-slow-start", fresh_owner()));
+    std::fs::create_dir(&dir).unwrap();
+    let wrapper = dir.join("slow-worker");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nsleep {}\nexec '{}' \"$@\"\n",
+            delay.as_secs(),
+            worker_exe().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755)).unwrap();
+    let duration = Duration::from_millis(1500);
+    let started = Instant::now();
+    let result = guided::run(&wrapper, duration, &mut Vec::new());
+    let elapsed = started.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = result.unwrap();
+    assert!(report.left.is_empty(), "{report:?}");
+    assert!(processes_with_owner(&report.owner).unwrap().is_empty());
+    for (mode, _, status) in &report.workers {
+        assert_eq!(
+            status.code(),
+            Some(exit::COMPLETED),
+            "{mode} ran to its own deadline"
+        );
+    }
+    assert!(elapsed >= delay + duration, "{elapsed:?}");
+    assert!(
+        elapsed < delay + duration + Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+    println!("PX-096 slow-start evidence: {delay:?} late start, both completed in {elapsed:?}");
+}
+
+/// A stop the worker sees only after its deadline (it was descheduled across
+/// it, as on a loaded host: here SIGSTOP holds it) asked for nothing the
+/// deadline had not already done, so the worker reports that it completed.
+#[test]
+fn a_stop_a_worker_sees_only_after_its_deadline_reports_completion() {
+    let owner = fresh_owner();
+    let spec = WorkerSpec {
+        owner: owner.clone(),
+        mode: Mode::Threads { count: 1 },
+        duration: Duration::from_millis(300),
+        fail_after: None,
+    };
+    let mut worker = DemoWorker::spawn(worker_exe(), &spec).unwrap();
+    let pid = worker.pid();
+    assert!(worker.wait_started(START_TIMEOUT).is_some(), "started");
+    signal_own_child(pid, "STOP");
+    std::thread::sleep(Duration::from_millis(600));
+    // The stop is in its lifeline before it runs again, past its deadline.
+    let resume = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        signal_own_child(pid, "CONT");
+    });
+    let status = worker.stop(Duration::from_secs(5)).unwrap();
+    resume.join().unwrap();
+    assert_eq!(status.code(), Some(exit::COMPLETED), "{status:?}");
+    none_live(&owner, Duration::from_secs(3));
 }
 
 /// Interrupted by SIGINT, SIGTERM or SIGKILL — none of which runs its

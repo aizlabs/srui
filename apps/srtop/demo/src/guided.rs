@@ -12,9 +12,14 @@
 //! The demo acts on no process but its own children. It never signals or
 //! stops anything srtop shows, and srtop acts on nothing for it: an action
 //! a user takes on a worker goes through srtop's ordinary controls and
-//! their confirmation. When the workers end, [`run`] stops any still
-//! running through its own handles, reaps them, and sweeps the owner token
-//! to report how many of the run's processes are left (none, or it fails).
+//! their confirmation. Each worker's deadline counts from the moment it
+//! reports its workload running ([`crate::worker::STARTED_LINE`]), not from
+//! its spawn, which a loaded host can delay by seconds; [`run`] lets every
+//! worker reach that deadline by itself and stops, through its own handle,
+//! only one that has not ended [`STOP_GRACE`] past it, or that has not
+//! reported starting within [`START_TIMEOUT`]. It reaps every worker and
+//! sweeps the owner token to report how many of the run's processes are
+//! left (none, or it fails).
 
 use crate::harness::{fresh_owner, wait_until_none_live, DemoWorker, OwnedProcess};
 use crate::worker::{Mode, WorkerSpec, MAX_DURATION};
@@ -31,7 +36,18 @@ pub const RAMP_MIB: u32 = 64;
 pub const RAMP_STEP: Duration = Duration::from_millis(500);
 /// The workers' duration unless one is given: the worker's longest.
 pub const DEFAULT_DURATION: Duration = MAX_DURATION;
-/// How long a stopped worker has to end before it is killed.
+/// How long a worker may take, from its spawn, to report its workload
+/// running before it is stopped: an exec, the loader and (on macOS) the first
+/// launch's code check of a freshly built binary take milliseconds idle but
+/// seconds on a loaded host.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long past its own deadline a worker may take to end before it is
+/// stopped, and then how long a stopped worker has to end before it is
+/// killed. Past its deadline a worker only joins its threads (each checks
+/// for the end at least every 5 ms) and exits: milliseconds idle, so this is
+/// headroom for a loaded host, not work. A worker that sees the stop only
+/// after its deadline still reports that it completed. A run therefore ends
+/// within `START_TIMEOUT + duration + 2 * STOP_GRACE + SWEEP_TIMEOUT`.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How long the final sweep waits for the run's processes to be gone.
 pub const SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,9 +83,10 @@ pub struct Report {
 }
 
 /// Starts the guided demo's workers with the worker binary `exe`, writes
-/// what it started to `out`, waits until they end at `duration` (at most
-/// [`MAX_DURATION`]), then stops and reaps any still running and sweeps the
-/// owner token. Refuses an out-of-bounds duration before starting anything.
+/// what it started to `out`, waits until each ends by itself at `duration`
+/// (at most [`MAX_DURATION`]) from its own start, stops one that overruns
+/// (see [`STOP_GRACE`]), reaps them all and sweeps the owner token. Refuses
+/// an out-of-bounds duration before starting anything.
 pub fn run(exe: &Path, duration: Duration, out: &mut dyn Write) -> Result<Report, String> {
     if duration.is_zero() || duration > MAX_DURATION {
         return Err(format!(
@@ -103,11 +120,21 @@ pub fn run(exe: &Path, duration: Duration, out: &mut dyn Write) -> Result<Report
             duration.as_millis()
         ),
     );
-    let deadline = Instant::now() + duration + STOP_GRACE;
+    let start_by = Instant::now() + START_TIMEOUT;
     let mut workers = Vec::new();
     for (mode, mut worker) in running {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let status = match worker.wait_timeout(left).map_err(|e| e.to_string())? {
+        // A worker that never reported starting (it ended, or is stuck) is
+        // stopped at once; one that did gets its whole deadline from there.
+        let ended = match worker.wait_started(start_by.saturating_duration_since(Instant::now())) {
+            Some(started) => {
+                let end_by = started + duration + STOP_GRACE;
+                worker
+                    .wait_timeout(end_by.saturating_duration_since(Instant::now()))
+                    .map_err(|e| e.to_string())?
+            }
+            None => None,
+        };
+        let status = match ended {
             Some(status) => status,
             None => worker.stop(STOP_GRACE).map_err(|e| e.to_string())?,
         };

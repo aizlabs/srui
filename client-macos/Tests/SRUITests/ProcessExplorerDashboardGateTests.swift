@@ -891,6 +891,8 @@ struct ProcessExplorerDashboardGateTests {
     static let diskToggle: UInt64 = 170, networkToggle: UInt64 = 176
     static let diskTable: UInt64 = 143, networkTable: UInt64 = 148, diskSeries: UInt64 = 202, networkSeries: UInt64 = 203
     static let splitID: UInt64 = 150
+    /// E3(c)'s reference reads, on the box's tmpfs.
+    static let e3FirstReads = "/dev/shm/rdash-e3-first.jsonl"
     /// D1 section 31.4 / dashboard.md E1(d).
     static let localBudgetMs = 50.0, localDriftMs = 20.0
 
@@ -1483,8 +1485,10 @@ struct ProcessExplorerDashboardGateTests {
             structureChanges.append("\(what): \(count)")
             changeCounts.append(count)
         }
-        // Expand the two device panels, with the harness reading /proc meanwhile.
-        _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-first.jsonl", "60", "100"], detached: true)
+        // Expand the two device panels, with the harness reading /proc meanwhile. Its reads go to
+        // tmpfs (PX-073-G06): written under the home directory, they were themselves disk writes
+        // on the device whose first items they judge.
+        _ = try await box.helper(["sampler", Self.e3FirstReads, "60", "100"], detached: true)
         try await Task.sleep(for: .seconds(2))
         var firstItems: [String] = []
         for (toggle, graph, panel) in [(diskToggle, GateSeries.diskGraph, "Disk"), (networkToggle, GateSeries.networkGraph, "Network")] {
@@ -1525,14 +1529,15 @@ struct ProcessExplorerDashboardGateTests {
         // A series shown after collection started begins with the collector's current rate, so a
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
-        let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
+        let firstReference = try await box.samples(Self.e3FirstReads)
         // The box-side reads kept beside the run's record (PX-073-G06: the possible false zero of
         // `full-fallback-0-r2` is judged from them).
-        if let raw = try? await box.exec(["cat", "/home/srui/rdash/log/e3-first.jsonl"]) {
+        if let raw = try? await box.exec(["cat", Self.e3FirstReads]) {
             try? raw.write(to: config.evidence.appendingPathComponent("\(config.label).e3-first.jsonl"), atomically: true, encoding: .utf8)
         }
-        // A fallback row is timed to the second (its time is the second + 0.5): its interval is
-        // judged at every placement that second allows, 0.1 s apart (PX-073-G06).
+        // A fallback row is timed to the second (its time is the second + 0.5), and every item is
+        // stamped after srtop read its counters: the bytes in its interval are bounded, certain and
+        // possible (PX-073-G06, `DashboardGatePredicates.movedBounds`).
         let firstUncertainty = config.profile == .fallback ? 0.5 : 0
         var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
@@ -1549,16 +1554,15 @@ struct ProcessExplorerDashboardGateTests {
                 }
                 // No read covering the first item's interval settles nothing (PR #151 review: it was
                 // read as no bytes moved).
-                let placements = stride(from: -firstUncertainty, through: firstUncertainty + 1e-9, by: 0.1).map {
-                    GateReference.rate(firstReference, from: first.at + $0 - interval, to: first.at + $0, counter)
-                }
-                switch DashboardGatePredicates.firstZero(movedOver: placements) {
+                let reads = firstReference.sorted { $0.at < $1.at }.map { (at: $0.at, count: counter($0)) }
+                let bounds = DashboardGatePredicates.movedBounds(reads, time: first.at, interval: interval, uncertainty: firstUncertainty)
+                switch DashboardGatePredicates.firstZero(bounds: bounds, interval: interval) {
                 case .settled: break
-                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s at %.1f while the box moved at least %.0f B/s", label, first.at, moved))
-                case .unsettled: unsettled.append("\(label) first 0 B/s with no harness read of its interval")
+                case .falseZero(let moved): falseZeros.append(String(format: "%@ first 0 B/s at %.3f while the box certainly moved %.0f B/s in its interval", label, first.at, moved))
+                case .unsettled: unsettled.append(String(format: "%@ first 0 B/s at %.3f with no harness read of its interval", label, first.at))
                 case .ambiguous(let low, let high):
-                    unsettled.append(String(format: "%@ first 0 B/s at %.1f ± %.1f s: the box moved %.0f to %.0f B/s over the placements its time allows",
-                                            label, first.at, firstUncertainty, low, high))
+                    unsettled.append(String(format: "%@ first 0 B/s at %.3f (time ± %.1f s, read up to %.2f s before it): the box moved %.0f B/s certainly and %.0f B/s possibly in its interval",
+                                            label, first.at, firstUncertainty, DashboardGatePredicates.readBeforeStamp, low, high))
                 }
             }
         }

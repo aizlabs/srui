@@ -899,6 +899,41 @@ fn the_alerts_reserve_lowers_the_ceiling_only_once_installed() {
 }
 
 #[test]
+fn the_explanations_reserve_lowers_the_ceiling_only_once_installed() {
+    let rows = 30_000;
+    let ceiling = |explanations: bool| {
+        let session = Session::mint();
+        let mut source = Widest { rows, first_pid: 1 };
+        let (mut view, _) = start_from_source(&session, &mut source).unwrap();
+        view.enable_history(
+            &session,
+            srui_process_explorer::history::HistoryConfig::default(),
+        )
+        .unwrap();
+        if explanations {
+            view.install_explanations(&session, true).unwrap();
+        }
+        let outcome = view.refresh(&session, &mut source).unwrap();
+        let kept = published(&session).len();
+        assert_eq!(outcome.truncated, rows as usize - kept);
+        let frame = snapshot_frame_bytes(&session);
+        assert!(frame <= DEFAULT_MAX_FRAME_SIZE, "{frame}");
+        kept
+    };
+    let (without, with) = (ceiling(false), ceiling(true));
+    println!(
+        "PX-096 widest-row ceiling: {without} rows without the explanations view, {with} with it"
+    );
+    assert!(with < without, "the reserve is charged");
+    let reserve = srui_process_explorer::refresh::EXPLAIN_VIEW_RESERVE_BYTES;
+    let row = DEFAULT_MAX_FRAME_SIZE / without;
+    assert!(
+        without - with <= reserve / row + 2,
+        "about the reserve's worth: {without} - {with}"
+    );
+}
+
+#[test]
 fn a_collection_just_inside_the_snapshot_frame_is_published_whole() {
     let session = Session::mint();
     let rows = 25_000;

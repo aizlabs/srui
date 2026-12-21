@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-096",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Evidence-based explanations and an opt-in guided demo (D1 §§4 inv. 10 and 18, 22.9, 29; D2 T35): fixed metric definitions and deterministic server-side observation summaries over PX-090's process history, each stating its window, formula and unknown conditions and linked to the recorded items it was computed from, uncertain or gone when the data is insufficient, with no LLM, no network service, no client code and no claim of cause; srtop-demo's bounded, owned guided workers swept by owner token; guide steps that name controls by label and leave every action to the ordinary controls and their confirmation. No protocol, registry, SDK, renderer, Swift client product code or dependency change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "D2": "../../../SRUI_Implementation_Plan.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX096-001",
+      "feature": "Deterministic observation summaries on the server (`--explanations`, needs `--process-history`): sustained high sampled CPU (each of the newest 5 recorded CPU items a sample of at least 80.0% of one CPU) and increasing sampled resident memory (each a sample at least the one before, the newest above the oldest), per recorded process instance (whole ProcessKey) and for the host summary; Observed only with 5 samples and no gap, Uncertain with fewer items or a gap (the count and the reasons stated), gone when a sample breaks the rule, the samples a rule needs are missing, or the process is no longer recorded; a gap is never a value; at most 10 summaries of 5 items",
+      "scope": "PX-096/apps/srtop/src/explain.rs summaries, Kind, Finding, Summary, WINDOW_ITEMS, HIGH_CPU_TENTHS; apps/srtop/tests/explain_test.rs an_explanation_becomes_uncertain_or_disappears_when_data_is_insufficient",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-096",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-096.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX096-002",
+      "feature": "Explanations view: a labelled read-only Column with a status and standard read-only Tables Metric definitions (fixed, each condensing a catalogue entry), Observation summaries (subject, instance, finding with its numbers, window with times, span and recording, formula, unknown conditions, link) and Recorded observations (every item each summary was computed from under its number S1.., with its time and reading; a gap with its reason); no handler; commits only its own nodes 224-229 and models 9-12, only on change; 52 KiB reserve charged once installed (widest 48,274 bytes)",
+      "scope": "PX-096/apps/srtop/src/explain_view.rs ExplainView, shown; apps/srtop/src/refresh.rs install_explanations, publish_explain_view, EXPLAIN_VIEW_RESERVE_BYTES; apps/srtop/src/main.rs --explanations; apps/srtop/tests/explain_test.rs each_explanation_links_to_the_recorded_observations_it_was_computed_from",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-096",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-096.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX096-003",
+      "feature": "Opt-in guided demo: `--guided-demo` adds the fixed Guided demo steps table, which names controls and tables by label for local semantic inspection; its action step points at the ordinary Prepare/Confirm, which still need server authorization and their own confirmation; the guide has no handler and acts on nothing; natively over SSH in the unchanged generic client, the demo is followed through the in-process T35 inspection API (locate by role and label, select, Pause view, Prepare, Cancel)",
+      "scope": "PX-096/apps/srtop/src/explain_view.rs GUIDE_STEPS; apps/srtop/tests/explain_test.rs the_guide_and_explanations_act_on_nothing_and_actions_still_need_confirmation; client-macos/Tests/SRUITests/ProcessExplorerAutomationTests.swift guidedDemoIsFollowedThroughLocalSemanticInspection",
+      "source_refs": [
+        "D1",
+        "D2"
+      ],
+      "owner": "PX-096",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-096.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX096-004",
+      "feature": "srtop-demo guided: a one-thread CPU worker and a new bounded memory-ramp worker (1 MiB every 10 ms to 10 s, at most 256 MiB, refused past either bound; the guided demo uses 64 MiB every 500 ms) under one fresh owner token, ending by themselves within 60 s; the run stops and reaps any still running, sweeps the owner token and reports live=0, and an interrupted run (SIGINT, SIGTERM, SIGKILL) leaves no worker",
+      "scope": "PX-096/apps/srtop/demo/src/guided.rs run, specs; apps/srtop/demo/src/worker.rs Mode::MemoryRamp; apps/srtop/demo/tests/guided_test.rs",
+      "source_refs": [
+        "D1",
+        "D2"
+      ],
+      "owner": "PX-096",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-096.md"
+      ]
+    }
+  ]
+}

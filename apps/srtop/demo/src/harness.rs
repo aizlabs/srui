@@ -13,12 +13,15 @@
 //! while that PID carries the run's owner token; [`processes_with_owner`]
 //! finds a run's processes by that unique token in their argument vectors.
 
-use crate::worker::{WorkerSpec, OWNER_ENV, OWNER_FLAG, OWNER_PREFIX};
+use crate::worker::{WorkerSpec, OWNER_ENV, OWNER_FLAG, OWNER_PREFIX, STARTED_LINE};
 use std::{
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -43,6 +46,10 @@ pub struct DemoWorker {
     lifeline: Option<ChildStdin>,
     owner: String,
     status: Option<ExitStatus>,
+    /// When the worker's [`STARTED_LINE`] was read, sent once by the thread
+    /// reading its standard output.
+    started: mpsc::Receiver<Instant>,
+    started_at: Option<Instant>,
 }
 
 impl DemoWorker {
@@ -55,16 +62,39 @@ impl DemoWorker {
             .args(spec.to_args())
             .env(OWNER_ENV, &spec.owner)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
         let lifeline = child.stdin.take();
-        Ok(Self {
+        let stdout = child.stdout.take();
+        let (report, started) = mpsc::channel();
+        let worker = Self {
             child,
             lifeline,
             owner: spec.owner.clone(),
             status: None,
-        })
+            started,
+            started_at: None,
+        };
+        // Times the started line as it arrives, whichever worker the owner
+        // is waiting on; ends at that line or at the worker's end of file.
+        // Failing to start it drops `worker`, which ends the worker.
+        thread::Builder::new()
+            .name("demo-started".into())
+            .spawn(move || {
+                let Some(stdout) = stdout else { return };
+                for line in BufReader::new(stdout).lines() {
+                    match line {
+                        Ok(line) if line == STARTED_LINE => {
+                            let _ = report.send(Instant::now());
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                }
+            })?;
+        Ok(worker)
     }
 
     pub fn pid(&self) -> u32 {
@@ -81,6 +111,16 @@ impl DemoWorker {
             self.status = self.child.try_wait()?;
         }
         Ok(self.status)
+    }
+
+    /// Waits up to `timeout` for the worker to report that its workload runs
+    /// and its deadline has started ([`STARTED_LINE`]); returns when that
+    /// line was read. `None`: it ended, or had not reported, by `timeout`.
+    pub fn wait_started(&mut self, timeout: Duration) -> Option<Instant> {
+        if self.started_at.is_none() {
+            self.started_at = self.started.recv_timeout(timeout).ok();
+        }
+        self.started_at
     }
 
     /// Waits up to `timeout` for the worker to end by itself.

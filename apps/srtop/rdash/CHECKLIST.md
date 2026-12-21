@@ -1,4 +1,4 @@
-# R-Dashboard keyboard and VoiceOver checklist (PX-073-G02)
+# R-Dashboard keyboard and VoiceOver checklist (PX-073-G02, PX-073-G06)
 
 About 30 minutes, by a person, on this Mac. It is the keyboard-only and VoiceOver runs of
 dashboard.md section 11.3's tasks E1-E4 that no automated test can hear or see. The automated
@@ -8,12 +8,15 @@ T35 runs of the same tasks are `ProcessExplorerDashboardGateTests`
 package's.
 
 The gate stays open until this file comes back filled in. Do not mark an item PASS unless you
-saw or heard it yourself.
+saw or heard it yourself. Items 8, 13 and 16 expect what the PX-073-G06 prerequisites changed:
+Prepare is not enabled for an exited process (PX-031-G01) or while the window is stale
+(PX-022-G03), and pane content wraps or scrolls instead of being cut off (PX-070-G03).
 
 ## Set up
 
 1. AWS credentials for the account (`aws sts get-caller-identity` works) and about 45 minutes
-   of two `c7i.xlarge` boxes (well under $1).
+   of two `c7i.xlarge` boxes (well under $1). Keep this Mac's internet path (VPN on or off) as it
+   is for the whole session: the boxes accept SSH only from the public address they saw at launch.
 2. From the checkout, run:
 
    ```sh
@@ -47,15 +50,15 @@ Record each line as `PASS`, `FAIL` or `N/A`, with a short note for anything that
 | 5 | Terminal: `trend`. Keyboard: Command-L, select the `rdash-t-…` row with the arrow keys. Wait one minute. | The inspector's history line says "recorded since …". The drill-down under it alternates between about 100% and about 0% every 10 s. | | |
 | 6 | VO: read the drill-down graph and the CPU graph. Then interact with (VO-Shift-Down) the drill-down's fallback table, if VoiceOver offers it, and read a few rows. | VoiceOver reads the drill-down's sentence (CPU and resident memory, "sampled", "recorded since"). Rows, if offered, read a series, a time and a value, never "0%" during a busy phase. | | |
 | 7 | Keyboard: Option-Command-P (Pause view), wait 3 s, Option-Command-P again. | While paused the CPU panel says "paused". After Resume the graph shows a break, and its fallback has a row "paused 3s". No dip to zero. | | |
-| 8 | Wait for the trend worker to end (80 s after `trend`). | The drill-down still shows its history and says "exited: read-only, no action applies to it". Note whether the Prepare button looks enabled (the automated run found it enabled; the server refuses it). | | |
+| 8 | Wait for the trend worker to end (80 s after `trend`). VO: move to the Prepare button. | The drill-down still shows its history and says "exited: read-only, no action applies to it". Prepare is not enabled (dimmed; VoiceOver says "dimmed" or "unavailable"), and its description ends "Unavailable for the selected process: …". | | |
 | 9 | Keyboard: Tab (Full Keyboard Access) to "Expand Disk panel" and press Space; the same for "Expand Network panel". Option-Command-I, Down Arrow to `nvme0n1`; Tab to "Show series of disk nvme0n1", Space. Option-Command-N, Down Arrow to the box's interface (`enp39s0` or `ens5`); Tab to "Show series of interface …", Space. | Both panels expand. Each button's label changes to "Hide series of …". The graphs gain the device's two series. | | |
 | 10 | Terminal: `disk`, then when it says done, `net`. VO: read the Disk and Network panels during each. | The Disk panel's write figure rises to about 20 MiB/s, the Network panel's receive to about 10 MiB/s. Each sentence names its unit, "host", "every 1 s" and a time, and no process. | | |
 | 11 | VO: with one panel left in the Disk and network row (hide Memory and swap with its Hide button, then Restore default panels), listen to the row's name. | Judge the wording PX-073-G04 left open: a row named "Network panel" holding the panel "Network panel". Note what VoiceOver said and whether it is acceptable. | | |
 | 12 | Select a worker row (Terminal: `busy` first if none is listed). Terminal: `cut`. | Within about 1 s the subtitle reads "disconnected — showing data from revision N (stale)", and VoiceOver announces it. Values stay. | | |
-| 13 | While it is disconnected, press Down Arrow in the table; Tab to Prepare and press Space. | The highlight does not move. Note whether Prepare looks enabled (the automated run found it enabled; pressing it sends nothing). | | |
+| 13 | While it is disconnected, press Down Arrow in the table; Tab toward Prepare and press Space if it takes focus. | The highlight does not move. Prepare and the other buttons are not enabled while the subtitle says stale (Tab may skip them); nothing is prepared after the reconnect. | | |
 | 14 | After 10 s press Connect on the entry in the Connections window. | "connecting — …", then the subtitle clears within about 3 s. The selection, the filter text and the scroll position are as before. | | |
 | 15 | Terminal: `replace`. Then press Connect on the entry. | A "Session Replaced" alert names the new session; VoiceOver reads it. The titlebar line shows the new session. The history line names a new recording. No earlier "Prepared" intent is shown. | | |
-| 16 | Resize the window to about 760 by 560 points. Drag the divider between the panels and the list up and down. | The process list never collapses below a few rows. Note anything you need for E1-E4 that is cut off at a pane's right edge and cannot be scrolled to (the generic split-pane clipping). | | |
+| 16 | Resize the window to about 760 by 560 points. Drag the divider between the panels and the list up and down. Read the inspector's history line, the filter status and the sampling line. | The process list never collapses below a few rows. Nothing you need for E1-E4 is cut off at a pane's right edge: long lines wrap at the pane's width, and a table or graph wider than the pane scrolls sideways. Note anything that is cut off. | | |
 | 17 | Numeric fallback with VoiceOver (PX-073-G05). In the session Terminal type `fallback`: the client quits and opens again as `srui-client --decline-profile io.github.aizlabs.srui.metrics/1`. Open the `srtop-devbox` entry. Terminal: `busy`. VO: move to the CPU panel, interact with (VO-Shift-Down) its table and read a few rows; then select the `rdash-b-…` row and read the drill-down's table under the history line. | Every panel shows a table (Series, Time, Value) instead of a graph, and no graph is drawn anywhere. VoiceOver reads each table's name ("CPU history samples" and so on) and its rows as a series, a time and a value with its unit, never "0%" while the worker is busy. The drill-down's table lists the selected process's CPU and resident memory. | | |
 | 18 | Quit the client with Command-Q. In the session Terminal press Enter. | The client quits. The script removes the alias and reports both boxes down and nothing left tagged. | | |
 

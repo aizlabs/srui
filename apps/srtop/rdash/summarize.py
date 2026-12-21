@@ -252,7 +252,10 @@ if recorded:
 # recorded is compared with the bytes the harness's reads (`LABEL.e3-first.jsonl`, beside the
 # record) counted in the interval it states, its counters read DELTA before its stamp, over DELTA
 # from 0 to 0.25 s (-0.5 to 0.75 s for a fallback row, timed to its second + 0.5 s); the DELTA range with the least total error is srtop's read-to-stamp lag, and a
-# first 0 B/s item is re-judged there. Shown only for runs that kept both.
+# first 0 B/s item is re-judged at every lag in that range on the bytes the reads certainly and
+# possibly counted in its interval (settled when not even 1 KiB/s possibly moved, a false zero when
+# at least 1 KiB/s certainly did, otherwise ambiguous). A re-judgement, beside the run's
+# own E3c, never replacing it. Shown only for runs that kept both.
 SERIES_COUNTERS = {"Disk read": ("disk", 0, 512), "Disk write": ("disk", 1, 512), "Receive": ("net", 0, 1),
                    "Transmit": ("net", 1, 1)}
 
@@ -295,6 +298,36 @@ def aligned(r, directory):
     # A fallback row's time is its second + 0.5 s: its stamp lies up to 0.5 s either side, but every
     # sample of one srtop has the same phase in its second, so one DELTA still fits the run.
     steps = range(26) if r["profile"] != "fallback" else range(-50, 76)
+    def bounds(table, index, scale, device, low, high):
+        """Bytes the reads certainly and possibly counted in [low, high]: the read steps wholly
+        inside it, and those overlapping it (the reads are 0.1 s apart)."""
+        if reads[0]["t"] > low or reads[-1]["t"] < high:
+            return None
+        certain = possible = 0
+        for a, b in zip(reads, reads[1:]):
+            if b["t"] <= low or a["t"] >= high:
+                continue
+            va = a[table].values() if device is None else [a[table].get(device)]
+            vb = b[table].values() if device is None else [b[table].get(device)]
+            if any(v is None for v in list(va) + list(vb)):
+                return None
+            moved = (sum(v[index] for v in vb) - sum(v[index] for v in va)) * scale
+            possible += moved
+            if a["t"] >= low and b["t"] <= high:
+                certain += moved
+        return certain, possible
+    # The largest single read step: a write completing within one step can fall on either side of
+    # srtop's read, which moves its bytes between two consecutive items (equal and opposite).
+    largest = 0
+    for label in items:
+        (table, index, scale), device = counter_of(label)
+        if table is None:
+            continue
+        for a, b in zip(reads, reads[1:]):
+            va = a[table].values() if device is None else [a[table].get(device)]
+            vb = b[table].values() if device is None else [b[table].get(device)]
+            if all(v is not None for v in list(va) + list(vb)):
+                largest = max(largest, (sum(v[index] for v in vb) - sum(v[index] for v in va)) * scale)
     errors = {}
     for step in steps:
         delta = step / 100
@@ -316,24 +349,46 @@ def aligned(r, directory):
         return None
     least = min(e for e, _, c in errors.values() if c)
     best = [d for d, (e, _, c) in errors.items() if c and e <= least + 1024]
-    delta = best[0]
-    zeros = []
+    error, moved, compared = errors[best[0]]
+    # The fit holds when srtop's items equal the reads' bytes within 2% plus 512 B an item, plus
+    # twice the largest read step (one write on a boundary, counted in the neighbouring item): its
+    # read time is then known, and each first 0 B/s item is judged at every lag in that range on
+    # the bytes the reads certainly and possibly counted in its interval.
+    holds = error <= 0.02 * moved + 512 * compared + 2 * largest
+    zeros, verdicts = [], []
     for label, points in items.items():
         (table, index, scale), device = counter_of(label)
-        if table is None or device is None or not points or points[0][1] != 0:
+        if table is None or not points or points[0][1] != 0:
             continue
         at = points[0][0]
-        a = count(table, index, scale, device, at - interval - delta)
-        b = count(table, index, scale, device, at - delta)
-        zeros.append(f"{label} {'-' if a is None or b is None else int(b - a)} B")
-    error, moved, compared = errors[delta]
-    return f"| {r['label']} | {compared} | {best[0]:.2f}-{best[-1]:.2f} | {int(error)} / {int(moved)} | {', '.join(zeros) or 'none'} |"
+        found = [bounds(table, index, scale, device, at - interval - delta, at - delta) for delta in best]
+        if None in found:
+            zeros.append(f"{label} -")
+            verdicts.append("unsettled")
+            continue
+        certain, possible = min(f[0] for f in found), max(f[1] for f in found)
+        zeros.append(f"{label} {int(certain)}/{int(possible)}")
+        if possible < 1024 * interval:
+            verdicts.append("settled")
+        elif certain >= 1024 * interval:
+            verdicts.append("false zero")
+        else:
+            verdicts.append("ambiguous")
+    if not holds:
+        verdict = "no fit: not settled"
+    elif not verdicts:
+        verdict = "no first zero"
+    elif all(v == "settled" for v in verdicts):
+        verdict = "every first zero settled"
+    else:
+        verdict = ", ".join(sorted(set(v for v in verdicts if v != "settled")))
+    return f"| {r['label']} | {compared} | {best[0]:.2f}-{best[-1]:.2f} | {int(error)} / {int(moved)} ({'holds' if holds else 'does not hold'}) | {', '.join(zeros) or 'none'} | {verdict} |"
 
 alignment = [row for row in (aligned(r, sys.argv[1]) for r in runs) if row]
 if alignment:
     out.append("")
-    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B | Device series' first 0 B/s items: bytes in their interval there |")
-    out.append("| --- | --- | --- | --- | --- |")
+    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag |")
+    out.append("| --- | --- | --- | --- | --- | --- |")
     out.extend(alignment)
 
 # The resume's phases (since verification round 2) and the panels each cut waited for (PX-073-G06).

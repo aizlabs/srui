@@ -1,4 +1,4 @@
-# R-Dashboard release gate harness (PX-073-G02)
+# R-Dashboard release gate harness (PX-073-G02, PX-073-G06)
 
 Runs dashboard.md section 11's evaluation protocol
 ([design](../srui-process-explorer-plan/docs/process-explorer/design/dashboard.md)) for srtop's
@@ -14,7 +14,7 @@ raw logs stay outside the repository.
 | `box_helper.py` | The box side, run as `srui`: the section 11.2 workloads (bounded, owned, ended by `stop`), the harness's own `/proc` reads (`sampler`), CPU and memory of named processes (`usage`), the digest-checked btop download (`fetch-btop`), a clock for the offset |
 | `../../../client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift` | E1-E4 through the in-process T35 driver in the unchanged generic client behind the real ConnectionManager, and two-host isolation; one configuration per run, every criterion recorded with its numbers |
 | `summarize.py` | The native runs' JSON files as the Markdown tables of the published summary |
-| `srtop-dashboard-launch.sh` | The dashboard package's Linux launcher (`--live-source --dashboard --process-history 900`) |
+| `srtop-dashboard-launch.sh` | The package's Linux launcher: the dashboard (`--live-source --dashboard --process-history 900`), its default presentation since PX-073-G06; `--no-dashboard` starts R1's window |
 | `CHECKLIST.md`, `checklist-session.sh` | The person's keyboard-only and VoiceOver runs of E1-E4, and the script that sets the boxes, relay, alias and client up for them and takes everything down afterwards |
 
 ## Run it
@@ -65,6 +65,25 @@ srtop stamps samples with box A's clock and the helper logs workload transitions
 clock, so those are compared directly. Mac-side instants (a cut, a reconnect, a worker's first
 row) are put on the box clock by an offset measured over one persistent SSH session; its error is
 at most half that session's best round trip (recorded per run, about 15 ms).
+
+## Judgements added by the rerun (PX-073-G06)
+
+- **E3(c)'s `warming up`, live (`E3c-warming`).** srtop's very first read is never in a series
+  (every panel is compact at its first scan), so E3 pauses for one interval with the Disk and
+  Network panels and one device each shown, resumes, and requires every one of their rate series
+  to begin the new baseline with a `warming up` gap.
+- **E3(c)'s first zero.** A first 0 B/s item is a false zero only if the harness's reads (on the
+  box's tmpfs, kept as `LABEL.e3-first.jsonl`) certainly moved at least 1 KiB/s in its interval,
+  allowing for srtop stamping an item after it read its counters (up to 0.25 s) and a fallback
+  row's whole second; bytes that only possibly fall in it leave the zero ambiguous (a fail).
+  `summarize.py` then fits srtop's read-to-stamp lag to the recorded Disk and Network series.
+- **E4(c)'s currency.** A series whose newest item is a continuing definitive state
+  (`unconfigured`, `not provided`: Swap used on a box with no swap) is current once another series
+  of its panel has a sample newer than the reconnect; each series' first current time is recorded
+  on the view and on the replica (`... series current`).
+- **E4(b)'s values** are compared from the moment the stale subtitle appears, after the stale
+  input and at the end of the detached time; **E4(f)'s intent** is prepared for a worker selected
+  by its item through T35.
 
 ## Limits
 

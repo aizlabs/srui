@@ -1,0 +1,15 @@
+--- eu-central-1 2026-12-21T05:49:36Z
+instances (not terminated):
+instances (any state): i-037b2fa6487436e82	terminated	srui-cloudbox-rdash-a i-0e670fa6311127076	terminated	srui-cloudbox-rdash-b
+security groups:
+key pairs:
+volumes:
+spot requests (open/active):
+--- us-east-1 2026-12-21T05:49:40Z
+instances (not terminated):
+instances (any state):
+security groups:
+key pairs:
+volumes:
+spot requests (open/active):
+--- local state:

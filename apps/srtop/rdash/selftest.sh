@@ -123,5 +123,36 @@ run y "$HEAD_REV"
 expect "no client, answer yes: install runs once, exit 0" \
   sh -c '[ "$1" = 0 ] && [ "$2" = install ]' _ "$STATUS" "$(calls)"
 
+# PX-073-G06: the package launcher's arguments (the dashboard by default, --no-dashboard the R1
+# window), with /bin/echo standing in for srtop so the exact command line is read back.
+echo "== srtop-dashboard-launch.sh"
+LAUNCH=$RDASH_DIR/srtop-dashboard-launch.sh
+launch() { OUT=$(SRTOP_BIN=/bin/echo bash "$LAUNCH" "$@" 2>&1); STATUS=$?; }
+launched() { # description expected-output args...
+  local description=$1 expected=$2
+  shift 2
+  launch "$@"
+  if [ "$STATUS" = 0 ] && [ "$OUT" = "$expected" ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+refused() { # description args...
+  local description=$1
+  shift
+  launch "$@"
+  if [ "$STATUS" = 2 ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+launched "the default is the dashboard" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900" /s/srtop.sock
+launched "the dashboard at an interval" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000
+launched "--no-dashboard is the R1 window" "--socket /s/srtop.sock --live-source" /s/srtop.sock --no-dashboard
+launched "--no-dashboard at an interval, either order" "--socket /s/srtop.sock --live-source --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000 --no-dashboard
+refused "no socket is refused"
+refused "another option is refused" /s/srtop.sock --actions dry-run
+refused "--no-dashboard twice is refused" /s/srtop.sock --no-dashboard --no-dashboard
+refused "an interval twice is refused" /s/srtop.sock --refresh-interval-ms 1000 --refresh-interval-ms 2000
+refused "an interval without its value is refused" /s/srtop.sock --refresh-interval-ms
+
 echo "rdash selftest: $CASES case(s), $FAILURES failure(s)"
 [ "$FAILURES" -eq 0 ]

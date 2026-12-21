@@ -22,6 +22,21 @@ struct RendererDemoApp {
         SRUIApplicationMenu.install(on: application)
 
         let args = CommandLine.arguments
+        // PX-073-G05: `--decline-profile NAME/VERSION` (repeatable) leaves an optional profile out
+        // of every CLIENT_HELLO and CLIENT_RESUME (§15). One that cannot be honoured is refused
+        // before anything starts.
+        let clientCapabilities: CapabilitySet
+        do {
+            clientCapabilities = try ClientProfileOffer.fromLaunchArguments(args)
+        } catch {
+            FileHandle.standardError.write(Data("srui-client: \(error)\n".utf8))
+            exit(64)
+        }
+        let declined = ClientProfileOffer.implemented.subtracting(clientCapabilities)
+        if !declined.isEmpty {
+            FileHandle.standardError.write(Data(
+                "srui-client: not offering \(declined.toStringArray().joined(separator: ", ")) (\(ClientProfileOffer.declineOption))\n".utf8))
+        }
 
         if let sshIndex = args.firstIndex(of: "--ssh"), sshIndex + 1 < args.count {
             let host = args[sshIndex + 1]
@@ -66,26 +81,26 @@ struct RendererDemoApp {
                 batchMode: batchMode,
                 connectTimeout: connectTimeout
             )
-            runLiveSession(transport: SSHTransport(configuration: config))
+            runLiveSession(transport: SSHTransport(configuration: config), clientCapabilities: clientCapabilities)
         } else if let socketIndex = args.firstIndex(of: "--socket"), socketIndex + 1 < args.count {
             let socketPath = args[socketIndex + 1]
-            runLiveSession(transport: UnixSocketTransport(socketPath: socketPath))
+            runLiveSession(transport: UnixSocketTransport(socketPath: socketPath), clientCapabilities: clientCapabilities)
         } else if let tcpIndex = args.firstIndex(of: "--tcp"), tcpIndex + 2 < args.count {
             let host = args[tcpIndex + 1]
             let port = UInt16(args[tcpIndex + 2]) ?? 8080
-            runLiveSession(transport: TCPSocketTransport(host: host, port: port))
+            runLiveSession(transport: TCPSocketTransport(host: host, port: port), clientCapabilities: clientCapabilities)
         } else if args.contains("--demo") {
             RendererDemo.run()
         } else {
-            runConnectionManager()
+            runConnectionManager(clientCapabilities: clientCapabilities)
         }
     }
 
     @MainActor
-    private static func runConnectionManager() -> Never {
+    private static func runConnectionManager(clientCapabilities: CapabilitySet) -> Never {
         let application = NSApplication.shared
 
-        let manager = ConnectionManager()
+        let manager = ConnectionManager(clientCapabilities: clientCapabilities)
         let delegate = ConnectionManagerApplicationDelegate(manager: manager)
         ConnectionManagerApplicationDelegate.retained = delegate
         application.delegate = delegate
@@ -96,7 +111,7 @@ struct RendererDemoApp {
     }
 
     @MainActor
-    private static func runLiveSession(transport: any Transport) -> Never {
+    private static func runLiveSession(transport: any Transport, clientCapabilities: CapabilitySet) -> Never {
         RendererDiagnostics.log("Launching SRUI Client with live transport...")
         let application = NSApplication.shared
 
@@ -107,7 +122,8 @@ struct RendererDemoApp {
             transport: transport,
             applier: applier,
             outbox: outbox,
-            renderer: renderer
+            renderer: renderer,
+            clientCapabilities: clientCapabilities
         )
         controller.attachRenderer(renderer)
 

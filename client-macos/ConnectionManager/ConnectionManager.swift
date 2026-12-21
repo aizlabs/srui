@@ -44,6 +44,10 @@
 // title and the status subtitle. An alert about one connection is never cleared by an attempt of
 // another, and one merged into another connection's alert names its own endpoint.
 //
+// PX-073-G05: every attempt offers the manager's `clientCapabilities` in CLIENT_HELLO and
+// CLIENT_RESUME (§15). A launch with `--decline-profile NAME/VERSION` leaves that optional profile
+// out of the offer, so the server serves the session as one without it (§11.1 fallback).
+//
 
 import AppKit
 import Foundation
@@ -539,6 +543,9 @@ struct ConnectionAttemptRequest {
     let configuration: SSHConfiguration
     let context: ConnectionSessionContext
     let isWarmReconnect: Bool
+    /// The profiles the attempt's `CLIENT_HELLO` and `CLIENT_RESUME` offer (§15): the manager's,
+    /// so a profile declined at launch (PX-073-G05) is declined by every attempt.
+    var clientCapabilities: CapabilitySet = ClientProfileOffer.implemented
 
     /// The saved session this attempt reattaches to, if any.
     var requestedSessionID: String? {
@@ -703,6 +710,9 @@ public final class ConnectionManager {
 
     @ObservationIgnored private let store: SavedConnectionStore
     @ObservationIgnored private let attemptFactory: ConnectionAttemptFactory
+    /// What every attempt offers (§15); `ClientProfileOffer.implemented` unless the launch declined
+    /// an optional profile (PX-073-G05).
+    @ObservationIgnored let clientCapabilities: CapabilitySet
     @ObservationIgnored private var contexts: [SavedConnection.ID: ConnectionSessionContext] = [:]
     @ObservationIgnored private var activeTokens: [SavedConnection.ID: UInt64] = [:]
     @ObservationIgnored private var attemptsByToken: [UInt64: any ConnectionAttempt] = [:]
@@ -713,8 +723,15 @@ public final class ConnectionManager {
     @ObservationIgnored private var isShuttingDown = false
     @ObservationIgnored private var exportInProgress = false
 
-    public init(store: SavedConnectionStore = SavedConnectionStore()) {
+    /// `clientCapabilities` is the offer of every attempt; build it with
+    /// `ClientProfileOffer.fromLaunchArguments` so a declined profile is refused when it cannot be
+    /// honoured (PX-073-G05). The default offers every profile this client implements.
+    public init(
+        store: SavedConnectionStore = SavedConnectionStore(),
+        clientCapabilities: CapabilitySet = ClientProfileOffer.implemented
+    ) {
         self.store = store
+        self.clientCapabilities = clientCapabilities
         self.attemptFactory = { request in
             Self.makeSessionControllerAttempt(
                 request: request,
@@ -725,9 +742,11 @@ public final class ConnectionManager {
 
     init(
         store: SavedConnectionStore,
+        clientCapabilities: CapabilitySet = ClientProfileOffer.implemented,
         attemptFactory: @escaping ConnectionAttemptFactory
     ) {
         self.store = store
+        self.clientCapabilities = clientCapabilities
         self.attemptFactory = attemptFactory
     }
 
@@ -949,6 +968,7 @@ public final class ConnectionManager {
             renderer: request.context.renderer,
             resourceCache: request.context.resourceCache,
             sessionId: request.resumeSessionID,
+            clientCapabilities: request.clientCapabilities,
             continuityContext: request.context.continuityContext,
             transactionIngressGate: request.context.transactionIngressGate
         )
@@ -1011,7 +1031,8 @@ public final class ConnectionManager {
             connection: connection,
             configuration: configuration,
             context: context,
-            isWarmReconnect: context.hasStartedAttempt
+            isWarmReconnect: context.hasStartedAttempt,
+            clientCapabilities: clientCapabilities
         )
         context.hasStartedAttempt = true
 

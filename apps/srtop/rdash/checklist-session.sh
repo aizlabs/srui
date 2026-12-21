@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # PX-073-G02: sets up, and afterwards takes down, what CHECKLIST.md needs: two cloudboxes running
 # the dashboard srtop (each box launched and deployed if it is not up, `gate.sh configure`d if it
-# is), the installed client
-# (apps/srtop/r1/srui-r1-install.sh), the transport relay on this Mac in front of box A's SSH port
+# is), this checkout's installed client (client-check.sh: asks [y/N] before it installs or updates
+# it with apps/srtop/r1/srui-r1-install.sh, and stops without changing it on no), the transport
+# relay on this Mac in front of box A's SSH port
 # (srtop-demo tcp-relay, $SRTOP_RDASH_SESSION_RTT_MS added, default 0), and a marked
 # `srtop-devbox` ssh_config alias pointing at the relay with box A's own key and known_hosts
 # (apps/srtop/r1/ssh-config-alias.sh, asked first, restored byte for byte at the end). Then it
@@ -25,6 +26,8 @@
 #   net       256 MiB from box B to box A at 10 MiB/s
 #   cut       cut the transport at the relay (the window goes stale)
 #   replace   restart srtop on box A while attached (a new incarnation)
+#   fallback  quit the client and open it again with --decline-profile io.github.aizlabs.srui.metrics/1
+#             (PX-073-G05): every graph is then the server's numeric fallback table
 #   done      end the session
 set -euo pipefail
 
@@ -87,6 +90,11 @@ trap 'exit 143' TERM
 # Locked before anything touches a box; refused, the session ends without taking any box down
 # (none is launched yet), since another run is using them.
 rdash_lock "$A" "$B" || die "not started: a box it uses is locked (see above)"
+# Then the client, before any box is launched or configured, so declining an install or update
+# costs no box (PX-073-G05). It asks [y/N] before running the installer and never replaces a
+# client without a yes.
+"$RDASH_DIR/client-check.sh" "$PREFIX" "$(git -C "$REPO_ROOT" rev-parse HEAD)" \
+  || die "no client change was approved; nothing was started"
 # Each box on its own (PR #151 review: with one box up, `gate.sh up` for both refused the one up
 # and the teardown then took it down). A box cloudbox.sh has state for is reused, the other is
 # launched; it is recorded as launched before `up` starts, so a launch that fails half-way is
@@ -108,9 +116,6 @@ if [ -n "$reused" ]; then
   "$GATE" configure $reused
 fi
 "$GATE" build >/dev/null
-if [ ! -x "$PREFIX/bin/srui-client" ]; then
-  "$REPO_ROOT/apps/srtop/r1/srui-r1-install.sh" install
-fi
 
 host=$("$CLOUDBOX" get host --name "$A")
 mkfifo "$WORK/relay.in"
@@ -136,7 +141,7 @@ printf '%s\n' "" \
   "checklist-session: the client is open (its Connections window). In the Connect form use" \
   "  Host: srtop-devbox    Remote User: srui    (Port and Name empty)" \
   "Box A is $host ($SRTOP_CLOUDBOX_REGION), $RTT ms added by the relay. Commands:" \
-  "  busy  trend  disk  net  cut  replace  done (or an empty line)"
+  "  busy  trend  disk  net  cut  replace  fallback  done (or an empty line)"
 
 helper() { "$CLOUDBOX" exec -d -u srui "$1" python3 -I /home/srui/rdash/box_helper.py "${@:2}"; }
 net() {
@@ -157,12 +162,27 @@ workload() {
     net) net && echo "started: about 26 s" ;;
     cut) echo cut >&7 && sleep 0.3 && tail -1 "$WORK/relay.out" ;;
     replace) "$CLOUDBOX" restart-srtop --name "$A" ;;
+    fallback)
+      # PX-073-G05: the same shipped client, launched without the metrics profile (D1 section 15).
+      if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then
+        kill -TERM "$client_pid"
+        wait "$client_pid" 2>/dev/null || true
+      fi
+      "$PREFIX/bin/srui-client" --decline-profile io.github.aizlabs.srui.metrics/1 >/dev/null 2>"$WORK/client.err" &
+      client_pid=$!
+      sleep 1
+      if kill -0 "$client_pid" 2>/dev/null; then
+        echo "reopened without the metrics profile: open the srtop-devbox entry in the Connections window"
+      else
+        echo "the client did not start: $(cat "$WORK/client.err")" >&2
+        return 1
+      fi ;;
   esac
 }
 while printf 'session> ' && read -r command; do
   case "$command" in
-    busy|trend|disk|net|cut|replace) workload "$command" || echo "checklist-session: '$command' failed (see above); the session goes on" ;;
+    busy|trend|disk|net|cut|replace|fallback) workload "$command" || echo "checklist-session: '$command' failed (see above); the session goes on" ;;
     ''|done) break ;;
-    *) echo "commands: busy trend disk net cut replace done" ;;
+    *) echo "commands: busy trend disk net cut replace fallback done" ;;
   esac
 done

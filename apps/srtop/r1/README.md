@@ -100,6 +100,12 @@ environment:
   `srui-client --ssh HOST --port PORT --user USER --subsystem srui [--identity KEY] [--known-hosts FILE]`.
   `apps/srtop/devbox/devbox.sh client` does this against the devbox with the box's own key and
   known_hosts.
+- **Without an optional profile** (PX-073-G05). Add `--decline-profile NAME/VERSION` to either
+  form, for example `srui-client --decline-profile io.github.aizlabs.srui.metrics/1`, and the
+  client leaves that profile out of every CLIENT_HELLO and CLIENT_RESUME, so srtop's `--dashboard`
+  graphs arrive as their numeric fallback tables. It lasts for that launch only. The client refuses
+  to start (exit 64) for `org.srui.standard-widgets/…`, a malformed name or a profile it does not
+  offer.
 
 ## Checks
 

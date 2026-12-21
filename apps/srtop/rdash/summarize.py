@@ -248,4 +248,102 @@ if recorded:
         logged = m.get("E2a_logged_transitions", "").split()
         gaps = lambda points: sum(1 for _, v in points if v is None)
         out.append(f"| {r['label']} | {len(host)} ({gaps(host)}) | {len(process)} ({gaps(process)}) | {len(logged)} |")
+# E3(c)'s first items against the box's own reads (PX-073-G06): every Disk and Network item the run
+# recorded is compared with the bytes the harness's reads (`LABEL.e3-first.jsonl`, beside the
+# record) counted in the interval it states, its counters read DELTA before its stamp, over DELTA
+# from 0 to 0.25 s (-0.5 to 0.75 s for a fallback row, timed to its second + 0.5 s); the DELTA range with the least total error is srtop's read-to-stamp lag, and a
+# first 0 B/s item is re-judged there. Shown only for runs that kept both.
+SERIES_COUNTERS = {"Disk read": ("disk", 0, 512), "Disk write": ("disk", 1, 512), "Receive": ("net", 0, 1),
+                   "Transmit": ("net", 1, 1)}
+
+def counter_of(label):
+    words = label.split("_")
+    if " ".join(words) in SERIES_COUNTERS:
+        return SERIES_COUNTERS[" ".join(words)], None
+    if len(words) == 2 and words[0] in ("read", "write", "rx", "tx"):
+        kind = {"read": "Disk read", "write": "Disk write", "rx": "Receive", "tx": "Transmit"}[words[0]]
+        return SERIES_COUNTERS[kind], words[1]
+    return None, None
+
+def aligned(r, directory):
+    path = os.path.join(directory, r["label"] + ".e3-first.jsonl")
+    m = r["measurements"]
+    if not os.path.exists(path) or "E3_first_disk_series" not in m:
+        return None
+    with open(path, encoding="ascii") as source:
+        reads = sorted((json.loads(line) for line in source if line.strip()), key=lambda read: read["t"])
+    if not reads:
+        return None
+    interval = r["interval_ms"] / 1000
+    items = {}
+    for token in (m["E3_first_disk_series"] + " " + m.get("E3_first_network_series", "")).split():
+        label, at, value, _ = token.split("|")
+        if not value.startswith("gap"):
+            items.setdefault(label, []).append((float(at), float(value)))
+    def count(table, index, scale, device, at):
+        last = None
+        for read in reads:
+            if read["t"] > at:
+                break
+            last = read
+        if last is None or read["t"] <= at:
+            return None
+        values = last[table].values() if device is None else [last[table].get(device)]
+        if any(v is None for v in values):
+            return None
+        return sum(v[index] for v in values) * scale
+    # A fallback row's time is its second + 0.5 s: its stamp lies up to 0.5 s either side, but every
+    # sample of one srtop has the same phase in its second, so one DELTA still fits the run.
+    steps = range(26) if r["profile"] != "fallback" else range(-50, 76)
+    errors = {}
+    for step in steps:
+        delta = step / 100
+        error = moved = compared = 0
+        for label, points in items.items():
+            (table, index, scale), device = counter_of(label)
+            if table is None:
+                continue
+            for at, value in points:
+                a = count(table, index, scale, device, at - interval - delta)
+                b = count(table, index, scale, device, at - delta)
+                if a is None or b is None:
+                    continue
+                compared += 1
+                moved += b - a
+                error += abs((b - a) - value * interval)
+        errors[delta] = (error, moved, compared)
+    if not any(c for _, _, c in errors.values()):
+        return None
+    least = min(e for e, _, c in errors.values() if c)
+    best = [d for d, (e, _, c) in errors.items() if c and e <= least + 1024]
+    delta = best[0]
+    zeros = []
+    for label, points in items.items():
+        (table, index, scale), device = counter_of(label)
+        if table is None or device is None or not points or points[0][1] != 0:
+            continue
+        at = points[0][0]
+        a = count(table, index, scale, device, at - interval - delta)
+        b = count(table, index, scale, device, at - delta)
+        zeros.append(f"{label} {'-' if a is None or b is None else int(b - a)} B")
+    error, moved, compared = errors[delta]
+    return f"| {r['label']} | {compared} | {best[0]:.2f}-{best[-1]:.2f} | {int(error)} / {int(moved)} | {', '.join(zeros) or 'none'} |"
+
+alignment = [row for row in (aligned(r, sys.argv[1]) for r in runs) if row]
+if alignment:
+    out.append("")
+    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B | Device series' first 0 B/s items: bytes in their interval there |")
+    out.append("| --- | --- | --- | --- | --- |")
+    out.extend(alignment)
+
+# The resume's phases (since verification round 2) and the panels each cut waited for (PX-073-G06).
+phased = [r for r in runs if "E4 short cut phases" in r["measurements"]]
+if phased:
+    out.append("")
+    out.append("| Run | Short cut phases | Long cut phases | Panels and series waited for |")
+    out.append("| --- | --- | --- | --- |")
+    for r in phased:
+        m = r["measurements"]
+        panels = m.get("E4 short cut panels before the cut", "-").replace("|", "\\|")
+        out.append(f"| {r['label']} | {m['E4 short cut phases']} | {m.get('E4 long cut phases', '-')} | {panels} |")
 print("\n".join(out))

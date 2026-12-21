@@ -772,6 +772,15 @@ final class GateSession {
         (renderer?.registry.handle(for: NodeId(5))?.view as? NSScrollView)?.documentView as? NSTableView
     }
 
+    /// The same graph as the committed replica holds it (the view's snapshot is refreshed when the
+    /// renderer applies the commit): E4(c) records both, so a renderer's lag and the resume's can
+    /// be told apart (PX-073-G06).
+    func replicaGraph(_ id: UInt64) -> MetricsGraphSnapshot? {
+        guard let store = applier?.currentSnapshot.store, let node = store.getNode(NodeId(id)),
+              let ns = MetricsNamespace(node.nodeType.namespaceID) else { return nil }
+        return MetricsGraphSnapshot(node: node, store: store, namespace: ns)
+    }
+
     func graph(_ id: UInt64) -> MetricsGraphSnapshot? {
         (renderer?.registry.view(for: NodeId(id)) as? MetricsGraphView)?.snapshot
     }
@@ -814,8 +823,8 @@ enum GateSeries {
     static func fallback(of graph: UInt64) -> UInt64 { graph + 1 }
 
     /// Every series of a graph node from the native graph's snapshot.
-    static func native(_ session: GateSession, _ graph: UInt64) -> [String: [GatePoint]] {
-        guard let snapshot = session.graph(graph) else { return [:] }
+    static func native(_ session: GateSession, _ graph: UInt64, replica: Bool = false) -> [String: [GatePoint]] {
+        guard let snapshot = replica ? session.replicaGraph(graph) : session.graph(graph) else { return [:] }
         var out: [String: [GatePoint]] = [:]
         for series in snapshot.series {
             out[series.label] = series.samples.map { sample in
@@ -1983,12 +1992,22 @@ struct ProcessExplorerDashboardGateTests {
         // only when its whole second is after it); complete at the later of those times.
         let tracker = DashboardGateCurrency.Tracker(
             expected: expected, after: clock.toBox(reconnectAt) + (session.config.profile == .fallback ? 0.5 : 0))
+        // The same judgement on the committed replica (with the metrics profile the graphs' own
+        // models; the fallback tables are the replica's already), timed beside the view's.
+        let replicaTracker = DashboardGateCurrency.Tracker(expected: expected, after: tracker.after)
+        func observeReplica() -> [String: [String: [GatePoint]]] {
+            session.config.profile == .metrics
+                ? Dictionary(uniqueKeysWithValues: panelGraphs.map { ($0.0, GateSeries.native(session, $0.1, replica: true)) })
+                : observePanels()
+        }
         do {
             try await session.waitFor("\(label): current again", timeout: max(60, 12 * rtt + 30)) {
                 let now = Date().timeIntervalSince1970
                 if connectedAt == nil, session.status == .connected, session.taps.count > generations { connectedAt = now }
                 if clearedAt == nil, connectedAt != nil, (session.window?.subtitle ?? "x") == "" { clearedAt = now }
-                guard session.status == .connected, session.taps.count > generations, (session.window?.subtitle ?? "x") == "" else { return false }
+                guard session.status == .connected, session.taps.count > generations else { return false }
+                replicaTracker.observe(observeReplica(), at: now)
+                guard (session.window?.subtitle ?? "x") == "" else { return false }
                 return tracker.observe(observePanels(), at: now)
             }
         } catch {
@@ -2014,6 +2033,14 @@ struct ProcessExplorerDashboardGateTests {
         ledger.measure("\(label) phases", String(format: "transport made %.2f s, first server frame %.2f s, connected (ready) %.2f s, every panel current %.2f s after the reconnect",
                                                   (attempt?.createdAt ?? .nan) - reconnectAt, (attempt?.firstFrameAt ?? .nan) - reconnectAt,
                                                   (connectedAt ?? .nan) - reconnectAt, completed))
+        // Each series' first current time after the reconnect, on the view and in the replica.
+        let replicaCompleted = replicaTracker.completedAt.map { $0 - reconnectAt } ?? .infinity
+        ledger.measure("\(label) series current", String(format: "replica all current %.2f s; ", replicaCompleted)
+            + tracker.expected.keys.sorted().flatMap { panel in tracker.expected[panel]!.sorted().map { "\(panel)/\($0)" } }.map { key in
+                let view = tracker.firstCurrent[key].map { String(format: "%.2f", $0 - reconnectAt) } ?? "-"
+                let replica = replicaTracker.firstCurrent[key].map { String(format: "%.2f", $0 - reconnectAt) } ?? "-"
+                return "\(key) view \(view) s replica \(replica) s"
+            }.joined(separator: "; "))
         ledger.measure("\(label) milestones", String(format: "connected %.2f s, subtitle cleared %.2f s, every panel current %.2f s after the reconnect; %d transactions (%d B) arrived in that time",
                                                       (connectedAt ?? .nan) - reconnectAt, (clearedAt ?? .nan) - reconnectAt, completed,
                                                       (session.tap?.inbound ?? []).filter { $0.at >= reconnectAt }.count,

@@ -1832,12 +1832,14 @@ struct ProcessExplorerDashboardGateTests {
         try? await session.waitFor("\(target) listed", timeout: 30) {
             session.tableRows().contains { $0.cells.count > 1 && $0.cells[1] == target }
         }
-        if let index = session.tableRows().firstIndex(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
-            session.nativeTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        // Selected through T35 by its item (PX-073-G06: the native table's row index could still be
+        // the previous layout's, so another row was selected and Prepare went to that process).
+        if let row = session.tableRows().first(where: { $0.cells.count > 1 && $0.cells[1] == target }) {
+            try? await session.select(table: 5, item: row.itemID)
             try? await session.waitFor("\(target) inspected", timeout: 20) {
                 session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true
             }
-            if session.node(prepare)?.state.enabled == true {
+            if session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true {
                 try await session.activate(prepare)
                 try? await session.waitFor("an intent for \(target)", timeout: 20) {
                     session.text(actionsStatus).contains("Prepared #") && session.text(actionsStatus).contains(target)
@@ -1901,7 +1903,6 @@ struct ProcessExplorerDashboardGateTests {
     static func cutAndResume(_ session: GateSession, clock: GateClock, rtt: Double, detached: Double, label: String, ledger: GateLedger) async throws -> CutResult {
         let window = session.window
         let generations = session.taps.count
-        let summariesBefore = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
         // (c)'s panels: every one that showed series before the cut, with each of its series
         // (PR #151 review), recorded so the run can be re-judged.
         let panelGraphs: [(String, UInt64)] = [("CPU", GateSeries.cpuGraph), ("Memory", GateSeries.memoryGraph),
@@ -1915,6 +1916,12 @@ struct ProcessExplorerDashboardGateTests {
         let cutAt = try await session.relay.cut()
         try await session.waitFor("stale", timeout: 15) { (session.window?.subtitle ?? "").contains("(stale)") }
         let staleAfter = Date().timeIntervalSince1970 - cutAt
+        // (b)'s values are compared from the moment the window says it is stale (PX-073-G06: read
+        // before the cut, a sample the server sent just before it, still in flight at the EOF and
+        // applied before the subtitle, read as a change while stale): then after the stale input,
+        // and at the end of the detached time.
+        func summaries() -> [String] { [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" } }
+        let summariesBefore = summaries()
         let subtitle = session.window?.subtitle ?? ""
         ledger.check("E4a \(label)", staleAfter <= 1, String(format: "stale subtitle \"%@\" %.0f ms after the relay's EOF (limit 1,000 ms)", subtitle, staleAfter * 1000))
         // (b) while stale.
@@ -1952,9 +1959,14 @@ struct ProcessExplorerDashboardGateTests {
         let prepareButton = session.renderer?.registry.view(for: NodeId(prepare)) as? NSButton
         let prepareEnabled = prepareButton?.isEnabled ?? false
         if let prepareButton { NativeActivation.click(prepareButton) }
-        let summariesStale = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
-        let zeroed = zip(summariesBefore, summariesStale).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
+        let summariesAfterInput = summaries()
         try await Task.sleep(for: .seconds(max(0, detached - (Date().timeIntervalSince1970 - cutAt))))
+        let summariesLate = summaries()
+        // Any change from the stale onset is reported; one to a zero is named.
+        let summariesStale = summariesAfterInput == summariesBefore ? summariesLate : summariesAfterInput
+        let zeroed = [summariesAfterInput, summariesLate].contains { now in
+            zip(summariesBefore, now).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
+        }
         let sentWhileStale = (session.tap?.events ?? 0) - eventsBefore
         let listed = table.numberOfRows
         // With fewer than two rows neither selection check can show anything: not exercised.

@@ -1,24 +1,19 @@
 # R-Dashboard candidate: the measured native dashboard (PX-073-G02, PX-073-G06)
 
-**Status: gate open, on two items only.** PX-073-G06 reran the automated evaluation on fresh EC2
-cloudboxes after its prerequisites (PX-022-G03, PX-031-G01, PX-070-G03, PX-073-G05): the full
-`gate.sh matrix` run set (33 runs) and two-host isolation. Every section 11.3 criterion the harness
-judges passed in every run where it applies, except E3(c)'s in-run "no false zero" check, which
-could not place a few kilobytes of background disk writes on either side of srtop's read in 9 of
-15 runs (no false zero was found in any run, and a re-judgement on srtop's own read times, below,
-settles all 15). What keeps the gate open:
+**Status: gate open, only on the person's keyboard-only and VoiceOver runs.** PX-073-G06 reran the
+automated evaluation on fresh EC2 cloudboxes after its prerequisites (PX-022-G03, PX-031-G01,
+PX-070-G03, PX-073-G05): the full `gate.sh matrix` run set (33 runs) and two-host isolation. Every
+section 11.3 criterion passed in every run where it applies, judged as the user decided on
+2026-12-21 (dashboard.md A13, A14): E3(c)'s `warming up` at the first sample of a new baseline,
+after a Resume; its "no zero" by `summarize.py`'s re-judgement at srtop's fitted read times (no false
+zero in 15 of 15; the harness's in-run check, kept as recorded information, could not decide in 9);
+E4(c) against the effective RTT. What keeps the gate open:
 
 - **The person's keyboard-only and VoiceOver runs** of E1-E4 ([CHECKLIST.md](../../../../rdash/CHECKLIST.md),
-  item 17 on the numeric fallback): prepared, not yet done.
-- **Two decisions for the user on E3(c)** (section 11.3 is not amended here): whether `warming up`
-  observed at the first sample of a new baseline (after a Resume) settles "`warming up` on the first
-  sample" (srtop's very first read is never in a series), and whether the fitted-read-time
-  re-judgement settles its "no zero" half. A third note for the user: three short-cut resumes pass
-  section 11.3 E4(c) against the effective RTT (A13) but would miss it against the added RTT alone.
+  item 17 on the numeric fallback): prepared, pending; the user runs them next.
 
-The user decided on 2026-12-21 that the dashboard becomes the package's default presentation once
-the gate passes; PX-073-G06 makes that change on its branch, and it must not ship before the gate
-closes ([Default presentation](#default-presentation-the-users-decision-and-its-evidence)). Passing
+The user decided on 2026-12-21 that the package launches the dashboard by default (dashboard.md
+A15); PX-073-G06 makes that change, and it ships only when the gate closes ([Default presentation](#default-presentation-the-users-decision-and-its-evidence)). Passing
 these criteria would not certify htop or btop parity. This record does not claim the dashboard is
 better than btop: each comparison below is a measured number under named, matched conditions.
 
@@ -59,7 +54,7 @@ better than btop: each comparison below is a measured number under named, matche
   client behind the real ConnectionManager, driven by T35 (`ProcessExplorerDashboardGateTests`),
   windows of 1500 x 1024 points ("wide") or 760 x 560 ("compact").
 - **Transport.** Both over SSH (chacha20-poly1305, no compression) through the counting TCP relay
-  on the Mac (`srtop-demo tcp-relay`) in front of box A's port 22. **RTT** (dashboard.md A13): the
+  on the Mac (`srtop-demo tcp-relay`) in front of box A's port 22. **RTT** (dashboard.md A13, adopted by the user on 2026-12-21): the
   relay adds 0, 100, 300 or 600 ms on top of the real path. The Mac reached the internet through a
   VPN exit during these runs, so the path's baseline (median TCP connect from the Mac, per run) was
   49.9 / 57.4 / 212.2 ms (min / median / max), higher and more variable than PX-073-G02's
@@ -104,13 +99,13 @@ PX-073-G02's published runs are superseded by these for every criterion.
 | E2 | (e) retained samples within section 7's caps | **pass** 15/15 | at most 900 per series, 60 fallback rows per series |
 | E3 | (a) mean rates within ±10% of `/proc/diskstats`, `/proc/net/dev` | **pass** 15/15 | write `nvme0n1`, receive and transmit `enp39s0` and their aggregates within 0.0-1.9% |
 | E3 | (b) unit, scope, interval and sample time stated | **pass** 15/15 | |
-| E3 | (c) `warming up` on the first sample | **observed live** 15/15 (`E3c-warming`), on a new baseline | after a one-interval Pause and Resume every Disk and Network rate series (aggregates and the shown device's) began with `warming up`, never a value or a zero. srtop's very first read is never in a series: every panel is compact at its first scan, and a series shown later begins with the collector's current rate. **User decision** whether this settles the criterion |
-| E3 | (c) no zero | in-run check **fail** 9/15 (ambiguous), pass 6/15; **no false zero** in 15/15 by the re-judgement | the in-run check bounds the bytes in a first 0 B/s item's interval allowing srtop's read up to 0.25 s before its stamp (and a fallback row's whole second): in 9 runs 0 bytes certainly and 12-45 KiB/s possibly fell in it (background writes near the boundary), so it could not decide. `summarize.py` fits srtop's read-to-stamp lag to every Disk and Network item each run recorded: 0.00-0.09 s with the metrics profile, srtop's items equal to the box's own reads within 0.04-16% of the bytes moved (the larger errors are single writes on a read boundary); at that lag every first zero of all 15 runs held 0 bytes certainly and possibly. The possible false zero of PX-073-G02's `full-fallback-0-r2` is thereby ruled out as the harness's timing; the box-side reads are kept (`native/*.e3-first.jsonl`). **User decision** whether the re-judgement settles it |
+| E3 | (c) `warming up` on the first sample of a new baseline (A14) | **pass** 15/15 (`E3c-warming`) | after a one-interval Pause and Resume every Disk and Network rate series (aggregates and the shown device's) began with `warming up`, never a value or a zero. srtop's very first read is never in a series: every panel is compact at its first scan, and a series shown later begins with the collector's current rate; section 11.3 E3(c) was amended accordingly (the user's decision of 2026-12-21) |
+| E3 | (c) no zero (A14: judged at the fitted read lag) | **pass** 15/15 by the re-judgement; the in-run check, recorded information: pass 6/15, ambiguous 9/15 | the in-run check bounds the bytes in a first 0 B/s item's interval allowing srtop's read up to 0.25 s before its stamp (and a fallback row's whole second): in 9 runs 0 bytes certainly and 12-45 KiB/s possibly fell in it (background writes near the boundary), so it could not decide. `summarize.py` fits srtop's read-to-stamp lag to every Disk and Network item each run recorded: 0.00-0.09 s with the metrics profile, srtop's items equal to the box's own reads within 0.04-16% of the bytes moved (the larger errors are single writes on a read boundary); at that lag every first zero of all 15 runs held 0 bytes certainly and possibly. The possible false zero of PX-073-G02's `full-fallback-0-r2` is thereby ruled out as the harness's timing; the box-side reads are kept (`native/*.e3-first.jsonl`). The user decided on 2026-12-21 that this re-judgement decides the criterion |
 | E3 | (d) no panel text names a process | **pass** 15/15 | |
 | E3 | (e) structure changes once; per-sample traffic under 8 KiB/s | **pass** 15/15 | one structural transaction per Expand and Show series; dashboard transactions 1,280-1,329 B/s during the transfers (646-653 at 2 s) |
 | E4 | (a) stale subtitle within 1 s of the EOF | **pass** 32/32 | 78-190 ms |
 | E4 | (b) while stale: no zero, no selection change, no action enabled | **pass** 32/32 | values unchanged from the stale onset to the end of the cut; the user's Down Arrow and a T35 selection refused (two rows listed in every run); **Prepare shown not enabled** (PX-022-G03); a stale click sent nothing |
-| E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **pass** 32/32 (31 resumes, 1 resynchronization) | resume 1.69-2.67 s at +0 and 1 s, 2.61-3.31 at +100, 4.55-4.80 at +300, 7.36-7.55 at +600, 2.40-3.53 for the fallback at +0, 5.16-6.18 at +300 (limits 3.60-11.23 s); resync after 504 s detached 1.79 s (limit 3.65 s). Every series each panel showed before the cut is current again, phases recorded: SSH and the subsystem up (first server frame) 0.92-6.76 s after the reconnect, then 0.33-0.83 s to ready (handshake and resume), then 0.00-1.22 s to every panel current (the next sample, and a fallback row's second); the view followed the replica within 0.03 s. PX-073-G02's 10.74 s miss (`full-fallback-300-r3`) did not recur (5.16-6.18 s for that condition). **Note:** three resumes pass against the effective RTT (A13) but exceed 12 x the added RTT + 3 s: `full-fallback-0-r2` 3.53 s (3.00), `full-metrics-100-compact` 4.21 s and `-r3` 4.24 s (4.20) |
+| E4 | (c) `RESUME_OK` after 10 s, resync after the long cut, within 12 x RTT + 3 s | **pass** 32/32 (31 resumes, 1 resynchronization) | resume 1.69-2.67 s at +0 and 1 s, 2.61-3.31 at +100, 4.55-4.80 at +300, 7.36-7.55 at +600, 2.40-3.53 for the fallback at +0, 5.16-6.18 at +300 (limits 3.60-11.23 s); resync after 504 s detached 1.79 s (limit 3.65 s). Every series each panel showed before the cut is current again, phases recorded: SSH and the subsystem up (first server frame) 0.92-6.76 s after the reconnect, then 0.33-0.83 s to ready (handshake and resume), then 0.00-1.22 s to every panel current (the next sample, and a fallback row's second); the view followed the replica within 0.03 s. PX-073-G02's 10.74 s miss (`full-fallback-300-r3`) did not recur (5.16-6.18 s for that condition). The bound uses the effective RTT (A13, adopted by the user on 2026-12-21); under it three resumes that would exceed 12 x the added RTT alone + 3 s pass: `full-fallback-0-r2` 3.53 s (limit 3.66; 3.00 on the added RTT alone), `full-metrics-100-compact` 4.21 s (4.81; 4.20) and `-r3` 4.24 s (4.94; 4.20) |
 | E4 | (d) selection, filter and viewport kept after `RESUME_OK` | **pass** 31/31 | |
 | E4 | (e) detached samples kept, none invented, host series and history | **pass** 31/31 both halves (`E4e`, `E4e-history`) | 10-11 samples for 10.0-10.5 s detached, bracketed by the samples before the cut and after the reconnect, spacing one interval, fallback row ids rising with no hole; bracketed series and rows recorded per run |
 | E4 | (f) new incarnation shown, history restarts, no old intent | **pass** 31/31, old intent exercised 31/31 (`E4f-intent`) | rebuilt 1.39-7.21 s after the reconnect; an intent prepared for a fresh owned worker before the restart, none after, including the long-cut run |
@@ -197,10 +192,9 @@ absence does not suppress or delay the four core panels, which were all present 
 
 ## Default presentation: the user's decision and its evidence
 
-**Decided by the user on 2026-12-21: the dashboard becomes the default presentation once the gate
-passes.** PX-073-G06 implements it on its branch; it must not ship (be merged as the default) until
-the person's checklist comes back PASS and the user has settled the E3(c) questions above. If the
-gate does not close, the change is reverted or held, at the user's choice.
+**Decided by the user on 2026-12-21: the package launches the dashboard by default** (dashboard.md
+A15). PX-073-G06 implements it; it ships only when the gate closes, that is when the person's
+checklist comes back PASS.
 
 - **What changes.** The R1 package's Linux launch (`apps/srtop/r1/README.md`, "The Linux side")
   is `apps/srtop/rdash/srtop-dashboard-launch.sh SOCKET`, which starts
@@ -224,18 +218,14 @@ gate does not close, the change is reverted or held, at the user's choice.
   not rerun): catch-up snapshot 45,820 B without the dashboard against 66,974 B with it; steady
   payload 4,106 against 4,258 B/s; idle srtop 0.48% against 0.58% of a CPU and 9.8 against
   13.2 MiB.
-- **dashboard.md section 1** says the dashboard makes no change to the R1 package; the ticket
-  provides for this change once the user decides the default, which is how it is made here, and
-  R1's own window stays one option away. Whether section 1 should say so is the user's.
+- **dashboard.md section 1** now says so: the package's launcher starts the dashboard by default,
+  srtop's own `--dashboard` option and R1's window are unchanged, and the change ships only when
+  R-Dashboard closes (amended for the user's decision of 2026-12-21).
 
 ## Open items
 
 - The person's keyboard-only and VoiceOver runs ([CHECKLIST.md](../../../../rdash/CHECKLIST.md),
   `apps/srtop/rdash/checklist-session.sh`; commands in the PX-073-G06 completion note).
-- The user's decisions on E3(c): `warming up` on a new baseline as "the first sample", or an
-  amendment of section 11.3 E3(c); the fitted-read-time re-judgement of its "no zero" half.
-- A13 (the effective RTT) now decides three E4(c) outcomes; its provenance is the orchestrator's
-  brief, not a user decision.
 - Not measured: btop's task completion and field values (observed only); a 0 ms effective RTT.
 
 ## Reproduce

@@ -130,7 +130,9 @@
 | full-metrics-100-compact-r3 | 168 (2) | 127 (1) | 8 |
 | full-metrics-100-compact | 166 (2) | 129 (1) | 8 |
 
-| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag |
+E3(c) "no zero" is decided by this table (dashboard.md A14); the E3c row above is the run's in-run check, recorded information.
+
+| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag (decides, A14) |
 | --- | --- | --- | --- | --- | --- |
 | e2e3-metrics-0-r2 | 74 | 0.00-0.04 | 8814 / 4454865 (holds) | Disk_read 0/0, read_nvme0n1 0/0, write_nvme0n1 0/0 | every first zero settled |
 | e2e3-metrics-0-r3 | 74 | 0.00-0.07 | 6656 / 2245771 (holds) | Disk_read 0/0, Disk_write 0/0, read_nvme0n1 0/0, write_nvme0n1 0/0 | every first zero settled |

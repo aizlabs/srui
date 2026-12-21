@@ -255,7 +255,8 @@ if recorded:
 # first 0 B/s item is re-judged at every lag in that range on the bytes the reads certainly and
 # possibly counted in its interval (settled when not even 1 KiB/s possibly moved, a false zero when
 # at least 1 KiB/s certainly did, otherwise ambiguous). A re-judgement, beside the run's
-# own E3c, never replacing it. Shown only for runs that kept both.
+# own E3c. Since the user's decision of 2026-12-21 (dashboard.md A14) it decides E3(c)'s "no zero";
+# the run's E3c check stays as recorded information. Shown only for runs that kept both.
 SERIES_COUNTERS = {"Disk read": ("disk", 0, 512), "Disk write": ("disk", 1, 512), "Receive": ("net", 0, 1),
                    "Transmit": ("net", 1, 1)}
 
@@ -387,7 +388,9 @@ def aligned(r, directory):
 alignment = [row for row in (aligned(r, sys.argv[1]) for r in runs) if row]
 if alignment:
     out.append("")
-    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag |")
+    out.append('E3(c) "no zero" is decided by this table (dashboard.md A14); the E3c row above is the run\'s in-run check, recorded information.')
+    out.append("")
+    out.append("| Run | Disk and network items compared | Read-to-stamp lag with least error, s | Error / bytes moved there, B (fit) | First 0 B/s items: bytes certainly / possibly in their interval there | E3(c) no zero at the fitted lag (decides, A14) |")
     out.append("| --- | --- | --- | --- | --- | --- |")
     out.extend(alignment)
 

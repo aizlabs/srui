@@ -75,8 +75,11 @@ at most half that session's best round trip (recorded per run, about 15 ms).
 - **E3(c)'s first zero.** A first 0 B/s item is a false zero only if the harness's reads (on the
   box's tmpfs, kept as `LABEL.e3-first.jsonl`) certainly moved at least 1 KiB/s in its interval,
   allowing for srtop stamping an item after it read its counters (up to 0.25 s) and a fallback
-  row's whole second; bytes that only possibly fall in it leave the zero ambiguous (a fail).
-  `summarize.py` then fits srtop's read-to-stamp lag to the recorded Disk and Network series.
+  row's whole second; bytes that only possibly fall in it leave the zero ambiguous, which the
+  in-run check records.
+  `summarize.py` then fits srtop's read-to-stamp lag to the recorded Disk and Network series and
+  re-judges each first zero there; that re-judgement decides E3(c)'s "no zero" (dashboard.md A14,
+  the user's decision of 2026-12-21).
 - **E4(c)'s currency.** A series whose newest item is a continuing definitive state
   (`unconfigured`, `not provided`: Swap used on a box with no swap) is current once another series
   of its panel has a sample newer than the reconnect; each series' first current time is recorded

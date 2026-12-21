@@ -1539,6 +1539,11 @@ struct ProcessExplorerDashboardGateTests {
         // stamped after srtop read its counters: the bytes in its interval are bounded, certain and
         // possible (PX-073-G06, `DashboardGatePredicates.movedBounds`).
         let firstUncertainty = config.profile == .fallback ? 0.5 : 0
+        // Every Disk and Network item read so far, so an ambiguous first zero can be re-judged from
+        // the record (an aggregate series' earlier item may hold the bytes).
+        for (graph, key) in [(GateSeries.diskGraph, "E3_first_disk_series"), (GateSeries.networkGraph, "E3_first_network_series")] {
+            ledger.measure(key, DashboardGateDetached.record(GateSeries.read(session, graph), cut: 0, reconnect: .greatestFiniteMagnitude, interval: 0))
+        }
         var falseZeros: [String] = [], unsettled: [String] = []
         for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {

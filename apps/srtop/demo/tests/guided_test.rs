@@ -21,9 +21,8 @@ use srui_process_explorer::{
     filter::FilterQuery,
 };
 use std::{
-    fs::Permissions,
     io::{BufRead, BufReader},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -271,6 +270,25 @@ fn signal_own_child(pid: u32, signal: &str) {
     assert!(status.success(), "SIG{signal} {pid}");
 }
 
+/// Writes `content` to a new executable file `path` from a separate
+/// `/bin/sh`, so no descriptor open for writing on it ever exists in this
+/// test process. Written here, a child that another test of this binary
+/// forks while the file is open inherits that descriptor until its own exec,
+/// and executing the file meanwhile fails on Linux with ETXTBSY ("Text file
+/// busy"). The writer has exited, with its descriptor, when this returns.
+fn write_executable(path: &Path, content: &str) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .arg(content)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "wrote {}", path.display());
+}
+
 /// A worker's deadline counts from its own start, not from its spawn. Each
 /// worker here starts through a wrapper that waits `STOP_GRACE + 2 s` before
 /// exec'ing the worker (a loaded host's slow exec, made certain), so a
@@ -284,16 +302,14 @@ fn a_guided_worker_slow_to_start_still_runs_to_its_own_deadline() {
     let dir = std::env::temp_dir().join(format!("{}-slow-start", fresh_owner()));
     std::fs::create_dir(&dir).unwrap();
     let wrapper = dir.join("slow-worker");
-    std::fs::write(
+    write_executable(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nsleep {}\nexec '{}' \"$@\"\n",
             delay.as_secs(),
             worker_exe().display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, Permissions::from_mode(0o755)).unwrap();
+    );
     let duration = Duration::from_millis(1500);
     let started = Instant::now();
     let result = guided::run(&wrapper, duration, &mut Vec::new());

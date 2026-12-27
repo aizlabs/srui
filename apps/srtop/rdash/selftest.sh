@@ -10,16 +10,41 @@
 # the command; yes runs `update`; the same revision and `<HEAD>-modified` ask nothing and run
 # nothing; an update with local client edits (recorded `<HEAD>-modified`) does not prompt or
 # rebuild again on the next start; no client installed asks before `install`.
+#
+# PX-073-G09, checklist-session.sh end to end with fakes (gate.sh, cloudbox.sh, the relay, the
+# client and aws; the real ssh-config-alias.sh and lock.sh in a throwaway HOME and state root):
+# answers given by flag or variable read nothing from stdin; every workload's box_helper.py
+# arguments pass box_helper.py's own argument checks (and one past a bound is refused); a normal
+# end, SIGHUP and SIGKILL of the session each leave nothing behind (SIGKILL: the watchdog takes the
+# launched boxes down, quits the client, restores ~/.ssh/config and removes only that session's
+# locks); a record whose session and watchdog both died is offered at the next start
+# (--recover-only, --recover yes|no), and a lock another live holder has is never removed.
 # Bash 3.2 compatible. Exit 0 only if every case passes.
+# shellcheck disable=SC2016 # the fakes' scripts are written literally, their expansions are theirs
 set -uo pipefail
 
 RDASH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CHECK=$RDASH_DIR/client-check.sh
+SESSION=$RDASH_DIR/checklist-session.sh
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/srui-rdash-selftest.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
-# Removes only this run's own directory.
-# shellcheck disable=SC2064
-trap "rm -rf '$ROOT'" EXIT
+# Ends whatever a session case left running (its fake client and relay, its watchdog), then
+# removes only this run's own directory.
+cleanup() {
+  local file pid
+  for file in "$ROOT"/state*/.rdash-sessions/session-*; do
+    case "$file" in *.log|*.new) continue ;; esac
+    [ -f "$file" ] || continue
+    while IFS= read -r pid; do
+      kill -KILL "$pid" 2>/dev/null
+    done < <(sed -n -E 's/^(pid|client_pid|relay_pid|watchdog_pid)=//p' "$file" 2>/dev/null)
+  done
+  pkill -KILL -f "$ROOT/" 2>/dev/null
+  rm -rf "$ROOT"
+}
+trap cleanup EXIT
+# A session that ended early must fail its case, not kill this run on the next command written to it.
+trap '' PIPE
 FAILURES=0
 CASES=0
 HEAD_REV=1111111111111111111111111111111111111111
@@ -122,6 +147,278 @@ setup none
 run y "$HEAD_REV"
 expect "no client, answer yes: install runs once, exit 0" \
   sh -c '[ "$1" = 0 ] && [ "$2" = install ]' _ "$STATUS" "$(calls)"
+
+# PX-073-G09: the answer given by SRUI_RDASH_ANSWER_CLIENT (checklist-session.sh --client).
+for given in yes no; do
+  setup "$OLD_REV"
+  OUT=$(PATH="$ROOT/bin:$PATH" SRUI_RDASH_INSTALLER=srui-r1-install.sh FAKE_CALLS=$CALLS FAKE_PREFIX=$PREFIX \
+    FAKE_INSTALL_REVISION=$HEAD_REV SRUI_RDASH_ANSWER_CLIENT=$given bash "$CHECK" "$PREFIX" "$HEAD_REV" < /dev/null 2>&1)
+  STATUS=$?
+  if [ "$given" = yes ]; then
+    expect "SRUI_RDASH_ANSWER_CLIENT=yes, no stdin: update runs once, exit 0, the answer shown" \
+      sh -c '[ "$1" = 0 ] && [ "$2" = update ] && case "$3" in *"[y/N] yes (given)"*) true ;; *) false ;; esac' _ "$STATUS" "$(calls)" "$OUT"
+  else
+    expect "SRUI_RDASH_ANSWER_CLIENT=no: nothing installed, exit 3" sh -c '[ "$1" = 3 ] && [ -z "$2" ]' _ "$STATUS" "$(calls)"
+  fi
+done
+setup "$OLD_REV"
+OUT=$(PATH="$ROOT/bin:$PATH" SRUI_RDASH_INSTALLER=srui-r1-install.sh FAKE_CALLS=$CALLS FAKE_PREFIX=$PREFIX \
+  FAKE_INSTALL_REVISION=$HEAD_REV SRUI_RDASH_ANSWER_CLIENT=maybe bash "$CHECK" "$PREFIX" "$HEAD_REV" < /dev/null 2>&1)
+STATUS=$?
+expect "SRUI_RDASH_ANSWER_CLIENT=maybe is refused, nothing installed" sh -c '[ "$1" = 2 ] && [ -z "$2" ]' _ "$STATUS" "$(calls)"
+
+# ---------------------------------------------------------------------------------------------
+echo "== checklist-session.sh (PX-073-G09)"
+REPO_HEAD=$(git -C "$RDASH_DIR" rev-parse HEAD)
+F=$ROOT/fake
+mkdir -p "$F/bin" "$F/interp" "$F/target/release"
+# Interpreters reached through links named as the real processes, so `ps -o comm=` reads
+# srtop-demo and RendererDemoApp as it does for the real relay and client.
+ln -s /bin/bash "$F/interp/srtop-demo"
+ln -s /bin/bash "$F/interp/RendererDemoApp"
+# gate.sh: records its arguments; `down` fails while FAKE_GATE_DOWN_FAILS is set.
+printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$FAKE_DIR/gate-calls"' \
+  '[ "$1" = down ] && [ -n "${FAKE_GATE_DOWN_FAILS:-}" ] && exit 1' 'exit 0' > "$F/bin/gate.sh"
+# cloudbox.sh: a host, a region, an instance id; `exec` records the box and the helper's arguments.
+printf '%s\n' '#!/bin/bash' 'case "$1 $2" in' \
+  '  "get host") echo 192.0.2.10 ;;' '  "get region") echo eu-central-1 ;;' '  "get instance_id") echo i-0123456789abcdef0 ;;' \
+  '  "exec -d") shift 4; box=$1; shift 4; echo "$box $*" >> "$FAKE_DIR/helper-calls" ;;' \
+  '  *) echo "$*" >> "$FAKE_DIR/cloudbox-calls" ;;' 'esac' > "$F/bin/cloudbox.sh"
+printf '%s\n' '#!/bin/bash' 'echo 10.0.0.5' > "$F/bin/aws"
+# The relay: ready, then one line per command on its input, until the input closes.
+printf '%s\n' "#!$F/interp/srtop-demo" 'echo "ready port=40123 upstream=$3"' \
+  'while read -r line; do echo "relay: $line at $(date +%s)"; done' > "$F/target/release/srtop-demo"
+chmod 755 "$F/bin/gate.sh" "$F/bin/cloudbox.sh" "$F/bin/aws" "$F/target/release/srtop-demo"
+
+sn=0
+# new_session: a fresh HOME (with a ~/.ssh/config to restore), state root and client prefix.
+new_session() {
+  sn=$((sn + 1))
+  SH=$ROOT/home-$sn SST=$ROOT/state-$sn SP=$ROOT/prefix-s$sn FAKE_DIR=$ROOT/fake-$sn
+  mkdir -p "$SH/.ssh" "$SST" "$SP/bin" "$SP/current" "$FAKE_DIR" "$ROOT/tmp-$sn"
+  chmod 700 "$SH/.ssh"
+  printf 'Host a\n  User x\n' > "$SH/.ssh/config"
+  CONFIG_BEFORE=$(shasum -a 256 "$SH/.ssh/config" | awk '{print $1}')
+  printf 'revision=%s\n' "$REPO_HEAD" > "$SP/current/MANIFEST"
+  printf '%s\n' "#!$F/interp/RendererDemoApp" 'echo "$*" >> "$FAKE_DIR/client-calls"' \
+    'while :; do sleep 1; done' > "$SP/bin/srui-client"
+  chmod 755 "$SP/bin/srui-client"
+  : > "$FAKE_DIR/gate-calls"
+  : > "$FAKE_DIR/helper-calls"
+}
+# session_env COMMAND...: COMMAND under this case's fakes.
+session_env() {
+  HOME=$SH SRTOP_CLOUDBOX_STATE=$SST SRUI_R1_PREFIX=$SP FAKE_DIR=$FAKE_DIR TMPDIR=$ROOT/tmp-$sn \
+    CARGO_TARGET_DIR=$F/target SRUI_RDASH_GATE=$F/bin/gate.sh SRUI_RDASH_CLOUDBOX=$F/bin/cloudbox.sh \
+    PATH="$F/bin:$PATH" SRUI_RDASH_ANSWER_CLIENT='' SRUI_RDASH_ANSWER_ALIAS='' SRUI_RDASH_ANSWER_RECOVER='' "$@"
+}
+# start_session ARGS...: the session in the background, reading commands from a FIFO kept open on
+# fd 3 (as a runner would), its output in $SOUT; sets SPID.
+start_session() {
+  SOUT=$ROOT/session-$sn.out
+  rm -f "$ROOT/cmd-$sn"
+  mkfifo "$ROOT/cmd-$sn"
+  # exec: the background job's pid is the session's own.
+  # shellcheck disable=SC2086 # VAR=VALUE words, split on purpose
+  session_env exec env ${SESSION_EXTRA_ENV:-} bash "$SESSION" "$@" < "$ROOT/cmd-$sn" > "$SOUT" 2>&1 &
+  SPID=$!
+  exec 3> "$ROOT/cmd-$sn"
+}
+say_to_session() { printf '%s\n' "$@" >&3; }
+end_input() { exec 3>&-; }
+wait_for() { # SECONDS COMMAND...: 0 once COMMAND succeeds
+  local tries=$(($1 * 10))
+  shift
+  while [ "$tries" -gt 0 ]; do "$@" && return 0; sleep 0.1; tries=$((tries - 1)); done
+  return 1
+}
+prompted_for_commands() { grep -q 'session> ' "$SOUT" 2>/dev/null; }
+is_gone() { ! kill -0 "$1" 2>/dev/null; }
+record_of() { echo "$SST/.rdash-sessions/session-$1"; }
+recorded() { sed -n "s/^$2=//p" "$(record_of "$1")" 2>/dev/null; }
+config_restored() { [ "$(shasum -a 256 "$SH/.ssh/config" | awk '{print $1}')" = "$CONFIG_BEFORE" ]; }
+no_locks() { [ -z "$(ls -d "$SST"/.rdash-*.lock 2>/dev/null)" ]; }
+# What a finished session must leave: the boxes it launched down, the config as it was, no lock,
+# no record, no client.
+left_nothing() { # PID CLIENT_PID
+  grep -qx 'down rdash-a rdash-b' "$FAKE_DIR/gate-calls" && config_restored && no_locks \
+    && [ ! -e "$(record_of "$1")" ] && is_gone "$2"
+}
+
+# 1. A whole session driven without a terminal: answers by flag, commands on a FIFO.
+new_session
+start_session --yes
+wait_for 20 prompted_for_commands
+client=$(recorded "$SPID" client_pid)
+watchdog=$(recorded "$SPID" watchdog_pid)
+ok=1; grep -q 'Add it? \[y/N\] yes (given)' "$SOUT" && grep -q '^# >>> srui-r1 checklist alias' "$SH/.ssh/config" \
+  && [ -n "$client" ] && kill -0 "$client" 2>/dev/null && [ -n "$watchdog" ] && kill -0 "$watchdog" 2>/dev/null && ok=0
+check_status() { if [ "$2" -eq 0 ]; then pass "$1"; else fail "$1"; sed 's/^/  | /' "$SOUT" | tail -30; fi; }
+check_status "session --yes: the alias added with no question read, the client and the watchdog running" "$ok"
+ok=1; [ "$(ps -o pgid= -p "$watchdog" | tr -d ' ')" != "$(ps -o pgid= -p "$SPID" | tr -d ' ')" ] && ok=0
+check_status "session: the watchdog is in its own process group" "$ok"
+say_to_session busy trend disk net cut fallback
+wait_for 20 grep -q 'reopened without the metrics profile' "$SOUT"
+say_to_session 'done'
+end_input
+wait "$SPID"
+status=$?
+fallback_client=$(sed -n 2p "$FAKE_DIR/client-calls")
+ok=1; [ "$status" -eq 0 ] && left_nothing "$SPID" "$client" && grep -q 'relay: cut' "$SOUT" \
+  && [ "$fallback_client" = "--decline-profile io.github.aizlabs.srui.metrics/1" ] && ok=0
+check_status "session --yes, commands then done: exit 0, launched boxes down, config restored, no lock, no record, client quit" "$ok"
+check_status "session: its watchdog ends with it and removes its own log" \
+  "$(wait_for 10 is_gone "$watchdog" && [ ! -e "$(record_of "$SPID").log" ] && echo 0 || echo 1)"
+expect_calls="up rdash-a rdash-b|deploy rdash-a rdash-b|build|down rdash-a rdash-b"
+STATUS=$status OUT=$(cat "$SOUT")
+expect "session: gate.sh was asked for up, deploy, build and down, in that order" \
+  test "$(tr '\n' '|' < "$FAKE_DIR/gate-calls" | sed 's/|$//')" = "$expect_calls"
+
+# 2. The workloads' arguments, through box_helper.py's own checks (its workload functions
+#    replaced by recorders), and one past a bound refused by the same checks.
+helper_check() { # FILE: "BOX ARGS..." lines; prints one verdict per line
+  python3 -I - "$RDASH_DIR" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import box_helper as h
+h.own_group = lambda: None
+h.logged_failure = lambda what, action: action()
+for name in ("busy", "trend", "idle", "disk", "net_recv", "net_send", "background", "sampler", "usage"):
+    setattr(h, name, lambda *args, _name=name: None)
+for line in open(sys.argv[2]):
+    argv = line.split()[1:]
+    try:
+        h.main(argv)
+        print("accepted", " ".join(argv))
+    except SystemExit as refusal:
+        print("refused", " ".join(argv), refusal.code)
+PY
+}
+verdicts=$(helper_check "$FAKE_DIR/helper-calls" 2>&1)
+# shellcheck disable=SC2001 # every line indented, not one substitution
+sed 's/^/  /' <<<"$verdicts"
+ok=1; [ "$(grep -c '^accepted ' <<<"$verdicts")" -eq 5 ] && ! grep -q '^refused' <<<"$verdicts" \
+  && grep -q '^accepted busy rdash-b-[0-9]* 120$' <<<"$verdicts" \
+  && grep -q '^accepted trend rdash-t-[0-9]* 180 10$' <<<"$verdicts" && ok=0
+STATUS=$ok OUT=$verdicts
+expect "workloads: busy 120 s, trend 180 s, disk, net-recv and net-send all within box_helper.py's bounds" test "$ok" -eq 0
+printf '%s\n' 'rdash-a trend rdash-t-1 181 10' 'rdash-a busy rdash-b-1 121' 'rdash-a disk 1025 8 48' > "$ROOT/past-bounds"
+verdicts=$(helper_check "$ROOT/past-bounds" 2>/dev/null)
+OUT=$verdicts
+expect "workloads: the same check refuses trend 181 s, busy 121 s and disk 1025 MiB" test "$(grep -c '^refused ' <<<"$verdicts")" -eq 3
+
+# 3. --alias no ends the session at once and still takes down what it launched.
+new_session
+session_env bash "$SESSION" --client yes --alias no < /dev/null > "$ROOT/alias-no.out" 2>&1
+status=$?
+SOUT=$ROOT/alias-no.out OUT=$(cat "$ROOT/alias-no.out") STATUS=$status
+expect "session --alias no: exit 1, 'not added', boxes down, config unchanged, no lock or record" \
+  sh -c '[ "$1" = 1 ] && grep -q "not added; nothing was changed" "$2" && grep -qx "down rdash-a rdash-b" "$3"' _ "$status" "$SOUT" "$FAKE_DIR/gate-calls"
+no_records() { [ -z "$(ls "$SST/.rdash-sessions" 2>/dev/null)" ]; }
+check_status "  and nothing left: config, locks, records (the watchdog's log gone with it)" \
+  "$(config_restored && no_locks && wait_for 10 no_records && echo 0 || echo 1)"
+new_session
+session_env bash "$SESSION" --alias maybe < /dev/null > "$ROOT/alias-bad.out" 2>&1
+STATUS=$? OUT=$(cat "$ROOT/alias-bad.out")
+expect "session --alias maybe: refused before anything starts" sh -c '[ "$1" = 1 ] && [ ! -s "$2" ]' _ "$STATUS" "$FAKE_DIR/gate-calls"
+
+# 4. SIGHUP (a closed Terminal): the session's own teardown runs.
+new_session
+start_session --yes
+wait_for 20 prompted_for_commands
+client=$(recorded "$SPID" client_pid)
+kill -HUP "$SPID"
+wait "$SPID"
+status=$?
+end_input
+check_status "session SIGHUP: exit 129 and nothing left (boxes down, config, locks, record, client)" \
+  "$([ "$status" -eq 129 ] && left_nothing "$SPID" "$client" && echo 0 || echo 1)"
+
+# 5. SIGKILL (a runner killing it at any point): no trap runs; the watchdog takes everything down.
+new_session
+start_session --yes
+wait_for 20 prompted_for_commands
+client=$(recorded "$SPID" client_pid)
+watchdog=$(recorded "$SPID" watchdog_pid)
+kill -KILL "$SPID"
+wait "$SPID" 2>/dev/null
+end_input
+ok=1; wait_for 30 left_nothing "$SPID" "$client" && wait_for 10 is_gone "$watchdog" && ok=0
+check_status "session SIGKILL: the watchdog takes the launched boxes down, quits the client, restores the config, removes the locks and the record" "$ok"
+[ "$ok" -eq 0 ] || sed 's/^/  log| /' "$(record_of "$SPID").log" 2>/dev/null
+check_status "session SIGKILL: the watchdog's log is kept for the next start" "$([ -s "$(record_of "$SPID").log" ] && echo 0 || echo 1)"
+session_env bash "$SESSION" --recover-only < /dev/null > "$ROOT/after-kill.out" 2>&1
+status=$?
+check_status "the next start reports the watchdog's work once and removes its log" \
+  "$([ "$status" -eq 0 ] && grep -q 'its watchdog took down what it left' "$ROOT/after-kill.out" && [ ! -e "$(record_of "$SPID").log" ] && echo 0 || echo 1)"
+
+# 6. SIGKILL of the session and its watchdog: the record stays; the next start offers it.
+new_session
+start_session --yes
+wait_for 20 prompted_for_commands
+client=$(recorded "$SPID" client_pid)
+kill -KILL "$(recorded "$SPID" watchdog_pid)" "$SPID"
+wait "$SPID" 2>/dev/null
+end_input
+sleep 1
+ok=1; [ -f "$(record_of "$SPID")" ] && ! no_locks && ! config_restored && ok=0
+check_status "session and watchdog SIGKILLed: the record, the locks and the alias are left" "$ok"
+session_env bash "$SESSION" --recover-only < /dev/null > "$ROOT/recover-eof.out" 2>&1
+check_status "--recover-only with no answer (stdin at its end): asked, nothing taken down" \
+  "$(grep -q 'Take them down now? \[y/N\]' "$ROOT/recover-eof.out" && [ -f "$(record_of "$SPID")" ] && ! grep -q '^down' "$FAKE_DIR/gate-calls" && echo 0 || echo 1)"
+# gate.sh down failing: the record and the locks stay, for another try.
+session_env env FAKE_GATE_DOWN_FAILS=1 bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-fail.out" 2>&1
+status=$?
+SOUT=$ROOT/recover-fail.out
+check_status "--recover yes when gate.sh down fails: exit non-zero, the record and the box locks stay for another try" \
+  "$([ "$status" -ne 0 ] && [ -f "$(record_of "$SPID")" ] && [ -d "$SST/.rdash-rdash-a.lock" ] && echo 0 || echo 1)"
+# A lock some other live process holds is not the dead session's: it is never removed.
+rm -rf "$SST/.rdash-rdash-b.lock"
+mkdir "$SST/.rdash-rdash-b.lock" && echo $$ > "$SST/.rdash-rdash-b.lock/pid"
+session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-yes.out" 2>&1
+status=$?
+SOUT=$ROOT/recover-yes.out
+ok=1; [ "$status" -eq 0 ] && grep -qx 'down rdash-a rdash-b' "$FAKE_DIR/gate-calls" && config_restored && is_gone "$client" \
+  && [ ! -e "$(record_of "$SPID")" ] && [ ! -e "$SST/.rdash-rdash-a.lock" ] \
+  && [ "$(cat "$SST/.rdash-rdash-b.lock/pid" 2>/dev/null)" = $$ ] && ok=0
+check_status "--recover-only --recover yes: boxes down, client quit, config restored, record and its lock removed, another holder's lock kept" "$ok"
+rm -rf "$SST/.rdash-rdash-b.lock"
+session_env bash "$SESSION" --recover-only < /dev/null > "$ROOT/recover-none.out" 2>&1
+status=$?
+check_status "--recover-only afterwards: nothing left, nothing asked" \
+  "$([ "$status" -eq 0 ] && grep -q 'no session left anything behind' "$ROOT/recover-none.out" && ! grep -q 'y/N' "$ROOT/recover-none.out" && echo 0 || echo 1)"
+# A box found up is never taken down by a recovery.
+new_session
+mkdir -p "$SST/rdash-b" && echo i-0 > "$SST/rdash-b/instance"
+start_session --yes
+wait_for 20 prompted_for_commands
+kill -KILL "$(recorded "$SPID" watchdog_pid)" "$SPID"
+wait "$SPID" 2>/dev/null
+end_input
+sleep 1
+session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-reused.out" 2>&1
+check_status "recovery takes down only the box the session launched (down rdash-a), never the one found up" \
+  "$([ "$(grep '^down' "$FAKE_DIR/gate-calls")" = 'down rdash-a' ] && grep -q 'left running as found: *rdash-b' "$ROOT/recover-reused.out" && echo 0 || echo 1)"
+
+# 7. A normal end whose gate.sh down fails: the record and locks stay; the watchdog tries again
+#    (and fails the same way here); the next start finishes the job.
+new_session
+SESSION_EXTRA_ENV=FAKE_GATE_DOWN_FAILS=1 start_session --yes
+wait_for 20 prompted_for_commands
+watchdog=$(recorded "$SPID" watchdog_pid)
+say_to_session 'done'
+end_input
+wait "$SPID"
+status=$?
+SOUT=$(record_of "$SPID").log
+ok=1; [ "$status" -eq 0 ] && wait_for 15 is_gone "$watchdog" && [ -f "$(record_of "$SPID")" ] && ! no_locks \
+  && [ "$(grep -c '^down' "$FAKE_DIR/gate-calls")" -eq 2 ] && config_restored && ok=0
+check_status "teardown with gate.sh down failing: record and locks kept, the watchdog tried down again" "$ok"
+session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-after-fail.out" 2>&1
+status=$?
+SOUT=$ROOT/recover-after-fail.out
+check_status "  then --recover-only --recover yes: down again, record, log and locks removed" \
+  "$([ "$status" -eq 0 ] && [ "$(grep -c '^down' "$FAKE_DIR/gate-calls")" -eq 3 ] && no_locks && no_records && echo 0 || echo 1)"
 
 echo "rdash selftest: $CASES case(s), $FAILURES failure(s)"
 [ "$FAILURES" -eq 0 ]

@@ -360,7 +360,18 @@ step_stand_ins() {
   fact "dry run: stand-in executables, not builds"
 }
 
-current_sha() { sha_of "$PREFIX/current/bin/RendererDemoApp"; }
+# PX-073-G09: the release is a signed bundle, and signing rewrites a Mach-O executable, so the
+# built binary's digest is the MANIFEST's sha256 (checked against the copy before signing), and
+# counts only while the bundle's executable is still the signed copy the MANIFEST records.
+current_sha() {
+  local exe=$PREFIX/current/SRUIClient.app/Contents/MacOS/RendererDemoApp manifest=$PREFIX/current/MANIFEST
+  [ -f "$exe" ] || { sha_of "$PREFIX/current/bin/RendererDemoApp"; return; }
+  if [ "$(sha_of "$exe")" = "$(sed -n 's/^executable_sha256=//p' "$manifest")" ]; then
+    sed -n 's/^sha256=//p' "$manifest"
+  else
+    echo "changed-since-install"
+  fi
+}
 
 expect_current() { # binary label
   local want have

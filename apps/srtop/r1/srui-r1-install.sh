@@ -11,17 +11,28 @@
 #
 # Without --from, the client is built from this checkout with its pinned toolchain:
 #   swift build -c release --package-path client-macos --product RendererDemoApp
-# and is not signed beyond the ad-hoc signature the linker applies (no Apple account, no
-# notarization; R1 is distributed as source). Launch it as $PREFIX/bin/srui-client: with no
-# arguments it opens the Connections window; --ssh HOST ... connects directly.
+# PX-073-G09: the binary is installed inside an application bundle, SRUIClient.app, whose
+# Info.plist carries the stable identifier io.github.aizlabs.srui.client, and the bundle is signed
+# ad hoc (codesign -s -; no Apple account, no notarization; R1 is distributed as source), so macOS
+# accessibility and assistive automation can name and be granted the client. Launch it as
+# $PREFIX/bin/srui-client [ARGS...]: with no arguments it opens the Connections window; --ssh HOST
+# ... connects directly; --decline-profile ID leaves a profile out of the handshake. The command
+# execs the bundle's own executable (same pid, arguments unchanged), so the process is the bundle's;
+# `open -n $PREFIX/current/SRUIClient.app --args ARGS...` starts the same client through Launch
+# Services instead.
 #
 # Layout under SRUI_R1_PREFIX (default ~/.local/share/srui-r1):
 #   .srui-r1-prefix                    marker; nothing is installed into or removed from a
 #                                      directory without it (an empty or absent one is adopted)
-#   releases/<id>/bin/RendererDemoApp  one release; <id> is the revision and the binary's digest
-#   releases/<id>/MANIFEST             revision, sha256, toolchain, signature, install time
+#   releases/<id>/SRUIClient.app       one release; <id> is the revision and the built binary's
+#                                      digest; Contents/MacOS/RendererDemoApp, Contents/Info.plist,
+#                                      Contents/_CodeSignature (written by codesign)
+#   releases/<id>/MANIFEST             revision, sha256 (the built binary), executable_sha256 (the
+#                                      signed copy in the bundle), bundle_id, toolchain,
+#                                      signature, install time
 #   current, previous                  symlinks to releases; at most these two are kept
-#   bin/srui-client                    symlink to current/bin/RendererDemoApp
+#   bin/srui-client                    launcher script: execs current's bundle executable (or, for a
+#                                      release installed before PX-073-G09, current/bin/RendererDemoApp)
 # --purge-settings also removes the saved-connections file the client writes,
 # ~/Library/Application Support/SRUI/saved-connections.json (and its .unreadable backup), and
 # nothing else in that directory.
@@ -33,6 +44,11 @@ PREFIX=${SRUI_R1_PREFIX:-$HOME/.local/share/srui-r1}
 MARKER_TEXT="srui-r1 install prefix v1"
 MARKER=$PREFIX/.srui-r1-prefix
 SETTINGS_DIR="$HOME/Library/Application Support/SRUI"
+# PX-073-G09: the bundle every release is installed as.
+APP=SRUIClient.app
+BUNDLE_ID=io.github.aizlabs.srui.client
+EXE=RendererDemoApp
+LAUNCHER_MARK="# srui-r1 client launcher (written by srui-r1-install.sh; replaced on install, removed on uninstall)"
 
 die() { echo "srui-r1-install: $*" >&2; exit 1; }
 say() { echo "srui-r1-install: $*"; }
@@ -89,12 +105,83 @@ set_link() { # name release
   mv -fh "$PREFIX/$1.new" "$PREFIX/$1"
 }
 
-remove_release() { # release: only the two files this script wrote, then the empty directories
-  local dir=$PREFIX/releases/$1
+remove_release() { # release: only the files this script (and codesign) wrote, then the empty directories
+  local dir=$PREFIX/releases/$1 sub
   is_release "$1" || { say "keeping $dir: not a release this script wrote"; return 0; }
-  rm -f "$dir/bin/RendererDemoApp" "$dir/MANIFEST"
-  rmdir "$dir/bin" 2>/dev/null || say "keeping $dir/bin: it holds files this script did not write"
+  # A release from before PX-073-G09 is bin/RendererDemoApp; a bundle release is $APP.
+  rm -f "$dir/bin/$EXE" "$dir/MANIFEST" "$dir/$APP/Contents/MacOS/$EXE" "$dir/$APP/Contents/Info.plist" \
+    "$dir/$APP/Contents/_CodeSignature"/Code*
+  for sub in "$APP/Contents/_CodeSignature" "$APP/Contents/MacOS" "$APP/Contents" "$APP" bin; do
+    [ -d "$dir/$sub" ] || continue
+    rmdir "$dir/$sub" 2>/dev/null || say "keeping $dir/$sub: it holds files this script did not write"
+  done
   rmdir "$dir" 2>/dev/null || say "keeping $dir: it holds files this script did not write"
+}
+
+# The release's executable copy is DIR/$APP/Contents/MacOS/$EXE, made a bundle with a stable
+# identifier and signed ad hoc as one (the signature binds the Info.plist, so the identifier is
+# the bundle's). The copy is checked against the built binary's digest before it is signed.
+make_bundle() { # from dir digest revision
+  local app=$2/$APP
+  mkdir -p "$app/Contents/MacOS"
+  cp "$1" "$app/Contents/MacOS/$EXE.tmp"
+  chmod 755 "$app/Contents/MacOS/$EXE.tmp"
+  mv "$app/Contents/MacOS/$EXE.tmp" "$app/Contents/MacOS/$EXE"
+  [ "$(sha256 "$app/Contents/MacOS/$EXE")" = "$3" ] || die "the copy in $2 does not match $1"
+  # printf, not a here document: bash 3.2 writes one to a temporary file, which a sandboxed
+  # dry run (clean-account-walkthrough.sh) may not create.
+  printf '%s\n' \
+    '<?xml version="1.0" encoding="UTF-8"?>' \
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0">' \
+    '<dict>' \
+    "  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>" \
+    "  <key>CFBundleExecutable</key><string>$EXE</string>" \
+    '  <key>CFBundleName</key><string>SRUI Client</string>' \
+    '  <key>CFBundlePackageType</key><string>APPL</string>' \
+    '  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>' \
+    '  <key>CFBundleShortVersionString</key><string>R1</string>' \
+    "  <key>CFBundleVersion</key><string>$4</string>" \
+    '  <key>LSMinimumSystemVersion</key><string>14.0</string>' \
+    '  <key>NSPrincipalClass</key><string>NSApplication</string>' \
+    '  <key>NSHighResolutionCapable</key><true/>' \
+    '</dict>' \
+    '</plist>' > "$app/Contents/Info.plist"
+  local log
+  log=$(codesign -s - --force "$app" 2>&1) || die "codesign -s - --force $app failed: $log"
+  log=$(codesign --verify --strict "$app" 2>&1) || die "the signed bundle $app does not verify: $log"
+}
+
+# bin/srui-client: a script, so the client runs as the bundle's own executable (Bundle.main is
+# the bundle only when the executable is run from inside it, not through a symbolic link). It
+# finds the prefix from its own path (following links to itself, so it holds no home path), and
+# resolves `current` at each start, so rollback needs no rewrite; exec keeps the pid.
+write_launcher() {
+  local tmp=$PREFIX/bin/srui-client.new
+  {
+    echo '#!/bin/bash'
+    echo "$LAUNCHER_MARK"
+    # shellcheck disable=SC2016 # written literally into the launcher
+    printf '%s\n' 'self=$0' \
+      'while [ -L "$self" ]; do link=$(readlink "$self"); case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac; done' \
+      'release=$(cd "$(dirname "$self")/.." && pwd)/current'
+    echo "[ -x \"\$release/$APP/Contents/MacOS/$EXE\" ] && exec \"\$release/$APP/Contents/MacOS/$EXE\" \"\$@\""
+    echo "exec \"\$release/bin/$EXE\" \"\$@\""
+  } > "$tmp"
+  chmod 755 "$tmp"
+  # -h: a launcher from before PX-073-G09 is a symbolic link; it is replaced, never followed.
+  mv -fh "$tmp" "$PREFIX/bin/srui-client"
+}
+
+is_our_launcher() { # an old symbolic-link launcher, or a script this script wrote
+  [ -L "$PREFIX/bin/srui-client" ] && return 0
+  [ -f "$PREFIX/bin/srui-client" ] && [ "$(sed -n 2p "$PREFIX/bin/srui-client")" = "$LAUNCHER_MARK" ]
+}
+
+# The executable the current (or named) release runs, by its layout.
+release_executable() { # release
+  if [ -d "$PREFIX/releases/$1/$APP" ]; then echo "$PREFIX/releases/$1/$APP/Contents/MacOS/$EXE"
+  else echo "$PREFIX/releases/$1/bin/$EXE"; fi
 }
 
 # Retention: a release that is neither current nor previous is removed.
@@ -139,16 +226,14 @@ cmd_install() {
   dir=$PREFIX/releases/$id
   if ! is_release "$id"; then
     [ ! -e "$dir" ] || die "$dir exists and is not a release this script wrote"
-    mkdir -p "$dir/bin"
-    cp "$from" "$dir/bin/RendererDemoApp.tmp"
-    chmod 755 "$dir/bin/RendererDemoApp.tmp"
-    mv "$dir/bin/RendererDemoApp.tmp" "$dir/bin/RendererDemoApp"
-    [ "$(sha256 "$dir/bin/RendererDemoApp")" = "$digest" ] || die "the copy in $dir does not match $from"
-    signature=$(codesign -dv "$dir/bin/RendererDemoApp" 2>&1 | sed -n 's/^Signature=//p' | head -1 || true)
+    make_bundle "$from" "$dir" "$digest" "$revision"
+    signature=$(codesign -dv "$dir/$APP" 2>&1 | sed -n 's/^Signature=//p' | head -1 || true)
     {
       echo "format=$MARKER_TEXT"
       echo "revision=$revision"
       echo "sha256=$digest"
+      echo "executable_sha256=$(sha256 "$dir/$APP/Contents/MacOS/$EXE")"
+      echo "bundle_id=$BUNDLE_ID"
       echo "signature=${signature:-none}"
       echo "swift=$(swift --version 2>/dev/null | head -1 || echo unknown)"
       echo "macos=$(sw_vers -productVersion 2>/dev/null || echo unknown)"
@@ -161,10 +246,10 @@ cmd_install() {
     [ -n "$old" ] && set_link previous "$old"
     set_link current "$id"
   fi
-  ln -sfn ../current/bin/RendererDemoApp "$PREFIX/bin/srui-client"
+  write_launcher
   prune
   say "current: $id (revision $revision); previous: $(release_of previous)"
-  say "run it: $PREFIX/bin/srui-client"
+  say "run it: $PREFIX/bin/srui-client (the bundle $BUNDLE_ID: $PREFIX/current/$APP)"
 }
 
 cmd_rollback() {
@@ -176,6 +261,8 @@ cmd_rollback() {
   [ -n "$previous" ] && is_release "$previous" || die "there is no previous release to roll back to"
   set_link current "$previous"
   [ -n "$current" ] && set_link previous "$current"
+  # A launcher from before PX-073-G09 (a link to current/bin) cannot run a bundle release.
+  write_launcher
   say "current: $previous (revision $(manifest_value "$previous" revision)); previous: $current"
 }
 
@@ -189,7 +276,7 @@ cmd_status() {
   for name in current previous; do
     release=$(release_of "$name")
     if [ -n "$release" ]; then
-      say "$name: $release revision=$(manifest_value "$release" revision) sha256=$(manifest_value "$release" sha256) signature=$(manifest_value "$release" signature)"
+      say "$name: $release revision=$(manifest_value "$release" revision) sha256=$(manifest_value "$release" sha256) bundle_id=$(manifest_value "$release" bundle_id) signature=$(manifest_value "$release" signature) executable=$(release_executable "$release")"
     else
       say "$name: none"
     fi
@@ -207,7 +294,8 @@ cmd_uninstall() {
   check_prefix
   if is_ours; then
     rm -f "$PREFIX/current" "$PREFIX/previous" "$PREFIX/current.new" "$PREFIX/previous.new"
-    [ -L "$PREFIX/bin/srui-client" ] && rm -f "$PREFIX/bin/srui-client"
+    is_our_launcher && rm -f "$PREFIX/bin/srui-client"
+    rm -f "$PREFIX/bin/srui-client.new"
     for release in $(ls "$PREFIX/releases" 2>/dev/null); do
       remove_release "$release"
     done
@@ -245,5 +333,5 @@ case "${1:-}" in
   rollback) cmd_rollback ;;
   status) cmd_status ;;
   uninstall) shift; cmd_uninstall "$@" ;;
-  *) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

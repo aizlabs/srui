@@ -7,6 +7,8 @@
 #                            is held stops it, and the locks it took before are released first
 #   rdash_unlock             release the locks this process took (never inherited ones)
 #   rdash_unlock_stale BOX...  remove a lock whose holder no longer runs (`gate.sh unlock`)
+#   rdash_unlock_left_by PID BOX...  remove a BOX lock only if PID, which no longer runs, holds
+#                            it (PX-073-G09: a killed checklist session's, by its watchdog)
 #
 # A lock is the directory $STATE_ROOT/.rdash-<box>.lock holding the taker's pid. Taking it is one
 # `mkdir`, which exactly one contender wins. A lock that is there is never taken over, whoever
@@ -127,6 +129,28 @@ rdash_unlock() {
   local box
   for box in $RDASH_LOCKS_TAKEN; do rdash_release_one "$box"; done
   RDASH_LOCKS_TAKEN=""
+}
+
+rdash_remove_if_left_by() { # PID BOX DIR
+  [ -d "$3" ] || return 0
+  [ "$(cat "$3/pid" 2>/dev/null || true)" = "$1" ] || return 0
+  if kill -0 "$1" 2>/dev/null; then
+    echo "rdash unlock: box $2's lock is held by pid $1, which runs (a reused pid?); not removed. If no gate or session uses $2: $RDASH_GATE unlock $2" >&2
+    return 1
+  fi
+  rm -rf "$3"
+  echo "rdash unlock: removed box $2's lock, left by pid $1 (no longer running)"
+}
+
+rdash_unlock_left_by() { # PID BOX...: a lock another holder has is never touched
+  local pid=$1 box status=0
+  shift
+  case "$pid" in ''|*[!0-9]*) echo "rdash unlock: not a pid: '$pid'" >&2; return 1 ;; esac
+  rdash_box_names "$@" || return 1
+  for box in "$@"; do
+    rdash_removing "$box" rdash_remove_if_left_by "$pid" "$box" "$(rdash_lock_dir "$box")" || status=1
+  done
+  return "$status"
 }
 
 rdash_unlock_stale() { # BOX...: each box's lock removed if its holder no longer runs

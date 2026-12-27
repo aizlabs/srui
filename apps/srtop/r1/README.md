@@ -42,11 +42,17 @@ apps/srtop/r1/srui-r1-install.sh install     # swift build -c release, then inst
 `srui-r1-install.sh` keeps everything under `~/.local/share/srui-r1` (or `SRUI_R1_PREFIX`, which
 must be inside your home directory):
 
-- `releases/<revision>-<digest>/`: one release, holding the binary and a `MANIFEST`. The manifest
-  records the revision, the SHA-256 digest, the signature kind, the Swift version and the install
-  time.
+- `releases/<revision>-<digest>/`: one release, holding the application bundle `SRUIClient.app`
+  and a `MANIFEST`. The bundle's `Info.plist` carries the stable identifier
+  `io.github.aizlabs.srui.client`, and the bundle is signed ad hoc as one (PX-073-G09), so
+  macOS accessibility and assistive automation can name the client and be granted to it. The
+  manifest records the revision, the built binary's SHA-256 digest, the signed executable's
+  digest, the bundle identifier, the signature kind, the Swift version and the install time.
 - `current` and `previous`: links to releases. At most these two releases are kept.
-- `bin/srui-client`: a link to the current binary.
+- `bin/srui-client`: a small script that runs the current bundle's executable with your
+  arguments (same process, so `--ssh`, `--decline-profile` and the rest work as before).
+  `open -n ~/.local/share/srui-r1/current/SRUIClient.app --args ...` starts the same client
+  through Launch Services. A release installed before the bundle still rolls back and runs.
 
 It refuses to run as root. It refuses a prefix outside your home directory. It refuses a
 non-empty directory it did not create.

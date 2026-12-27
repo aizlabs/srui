@@ -10,8 +10,9 @@
 #   apps/srtop/rdash/client-check.sh PREFIX HEAD_REVISION
 #
 # SRUI_RDASH_INSTALLER names the installer (default apps/srtop/r1/srui-r1-install.sh; selftest.sh
-# puts a fake one on PATH). Exit 0: the client is ready; 3: the person declined; other: the
-# installer's failure. Bash 3.2 compatible.
+# puts a fake one on PATH). PX-073-G09: SRUI_RDASH_ANSWER_CLIENT=yes|no (checklist-session.sh's
+# --client) answers the question without reading stdin. Exit 0: the client is ready; 3: the person
+# declined; other: the installer's failure. Bash 3.2 compatible.
 set -euo pipefail
 
 RDASH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -26,7 +27,11 @@ ask() { # action reason
   echo "'previous' and the release that was 'previous' is removed)."
   printf '%s the client? [y/N] ' "$1"
   local answer=""
-  read -r answer || true
+  case "${SRUI_RDASH_ANSWER_CLIENT:-}" in
+    yes|no) answer=$SRUI_RDASH_ANSWER_CLIENT; echo "$answer (given)" ;;
+    '') read -r answer || true ;;
+    *) echo "checklist-session: SRUI_RDASH_ANSWER_CLIENT is yes or no, not '$SRUI_RDASH_ANSWER_CLIENT'" >&2; exit 2 ;;
+  esac
   case "$answer" in
     y|Y|yes|YES) "$INSTALLER" "$1" ;;
     *)

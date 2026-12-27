@@ -165,7 +165,13 @@ public final class SplitPaneView: NSView {
         self.nodeID = nodeID
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        // The pane is the boundary nothing inside it draws past (PX-070-G04): its own layer masks
+        // to its bounds, so a nested scroll view's layers (a table's rows and header, the
+        // scroll edge effect of macOS 26) are cut at the pane's edge too, not only views that
+        // draw through `draw(_:)`.
+        wantsLayer = true
         clipsToBounds = true
+        layer?.masksToBounds = true
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         func constraint(_ c: NSLayoutConstraint, _ priority: NSLayoutConstraint.Priority) -> NSLayoutConstraint {

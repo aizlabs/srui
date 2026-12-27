@@ -3131,24 +3131,28 @@ struct ProcessExplorerShellTests {
             #expect(table.selectedRow >= 0 && Self.modelItemIDs(applier)[table.selectedRow] == selected, "\(step)")
         }
 
-        // Verify the chooser row has a horizontal scrolling container so all buttons
-        // remain accessible at ordinary window widths (PX-068):
+        // The chooser row keeps every button reachable at ordinary window widths (PX-068): it
+        // wraps at its column's width (PX-070-G04), so trailing buttons like CPU and Restore
+        // defaults sit inside the row and the window horizontally instead of past the edge.
         let chooserRowHandle = try #require(renderer.registry.handle(for: NodeId(28)))
-        let chooserScroll = try #require(chooserRowHandle.view.enclosingScrollView, "chooser row is inside a scrolling container")
-        #expect(chooserScroll.hasHorizontalScroller)
+        let chooserRow = try #require(chooserRowHandle.view as? WrappingRowView, "the chooser row wraps")
+        window.contentView?.layoutSubtreeIfNeeded()
+        func insideRow(_ button: NSButton) -> Bool {
+            let frame = button.convert(button.alignmentRect(forFrame: button.bounds), to: chooserRow)
+            return frame.minX >= -0.5 && frame.maxX <= chooserRow.bounds.width + 0.5
+                && chooserRow.convert(chooserRow.bounds, to: nil).maxX <= (window.contentView?.bounds.width ?? 0) + 0.5
+        }
 
-        // Trailing buttons like CPU and Restore defaults are inside the scrolling container
-        // and can be scrolled into view:
         let initialHideCPU = try Self.chooserButton(renderer, column: 3, verbs: ["hide"])
-        #expect(initialHideCPU.enclosingScrollView === chooserScroll)
+        #expect(initialHideCPU.superview === chooserRow)
         #expect(initialHideCPU.window === window)
-        initialHideCPU.scrollToVisible(initialHideCPU.bounds)
+        #expect(insideRow(initialHideCPU), "Hide CPU at \(initialHideCPU.frame) in a \(chooserRow.bounds.width) pt row")
 
         let restoreHandle = try #require(renderer.registry.handle(for: NodeId(41)))
         let restoreButton = try #require(restoreHandle.view as? NSButton)
-        #expect(restoreButton.enclosingScrollView === chooserScroll)
+        #expect(restoreButton.superview === chooserRow)
         #expect(restoreButton.window === window)
-        restoreButton.scrollToVisible(restoreButton.bounds)
+        #expect(insideRow(restoreButton), "Restore at \(restoreButton.frame) in a \(chooserRow.bounds.width) pt row")
 
         // Hide the sorted column, Name: its heading and its cells go; the rows keep the name order.
         let hideName = try Self.chooserButton(renderer, column: 1, verbs: ["hide"])
@@ -3212,13 +3216,17 @@ struct ProcessExplorerShellTests {
         try await controller.start()
         func handle(_ id: UInt64) -> RenderHandle? { renderer.registry.handle(for: NodeId(id)) }
         func text(_ id: UInt64) -> String { (handle(id)?.view as? NSTextField)?.stringValue ?? "" }
-        /// What a group's stack holds for a node: a Row inside a Column sits in its scroll wrapper.
+        /// What a group's stack holds for a node: the node's own view (a Row inside a Column is a
+        /// wrapping row since PX-070-G04, no longer in a scroll wrapper; both are handled).
         func placed(_ id: UInt64) -> NSView? {
             guard let view = handle(id)?.view else { return nil }
             if let scroll = view.enclosingScrollView, scroll.documentView === view { return scroll }
             return view
         }
-        func arranged(_ id: UInt64) -> [NSView] { (handle(id)?.view as? NSStackView)?.arrangedSubviews ?? [] }
+        func arranged(_ id: UInt64) -> [NSView] {
+            let view = handle(id)?.view
+            return (view as? NSStackView)?.arrangedSubviews ?? (view as? WrappingRowView)?.arrangedSubviews ?? []
+        }
         func shows(_ group: UInt64, _ ids: [UInt64]) -> Bool {
             let views = ids.compactMap(placed)
             return views.count == ids.count && arranged(group).count == ids.count

@@ -206,12 +206,17 @@ public final class ControlFactory {
             result = (surfaceView, window, nil, nil)
 
         case .row:
-            let stack = NSStackView()
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.distribution = .fill
-            stack.spacing = 8
-            result = (stack, nil, nil, nil)
+            if Self.rowWraps(node, store: store) {
+                // A Row in a vertical container wraps at the container's width (PX-070-G04).
+                result = (WrappingRowView(), nil, nil, nil)
+            } else {
+                let stack = NSStackView()
+                stack.orientation = .horizontal
+                stack.alignment = .centerY
+                stack.distribution = .fill
+                stack.spacing = 8
+                result = (stack, nil, nil, nil)
+            }
 
         case .column:
             let stack = NSStackView()
@@ -684,14 +689,19 @@ public final class ControlFactory {
             let spacing = spacing(for: value?.asEnumToken)
             if let stack = handle.view as? NSStackView {
                 stack.spacing = spacing
+            } else if let row = handle.view as? WrappingRowView {
+                row.spacing = spacing
             } else if let grid = handle.view as? NSGridView {
                 grid.rowSpacing = spacing
                 grid.columnSpacing = spacing
             }
 
         case .paddingRole:
+            let padding = spacing(for: value?.asEnumToken)
+            if let row = handle.view as? WrappingRowView {
+                row.edgeInsets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
+            }
             if let stack = handle.view as? NSStackView {
-                let padding = spacing(for: value?.asEnumToken)
                 stack.edgeInsets = NSEdgeInsets(
                     top: padding,
                     left: padding,
@@ -1117,6 +1127,16 @@ public final class ControlFactory {
     }
 
     private func applyAlignment(to handle: RenderHandle) {
+        if let row = handle.view as? WrappingRowView {
+            switch handle.layoutMetadata.verticalAlignment {
+            case nil, .verticalAlignmentCenter: row.alignment = .center
+            case .verticalAlignmentTop: row.alignment = .top
+            case .verticalAlignmentBottom: row.alignment = .bottom
+            case .verticalAlignmentFill: row.alignment = .fill
+            default: break
+            }
+            return
+        }
         guard let stack = handle.view as? NSStackView else { return }
 
         // A cleared alignment restores the platform default; a *known* token maps to its AppKit
@@ -1182,6 +1202,16 @@ public final class ControlFactory {
         }
         NSLayoutConstraint.activate(constraints)
         handle.propertyConstraints[property] = constraints
+    }
+
+    /// Whether `node`, a Row, is rendered as a `WrappingRowView` (PX-070-G04): its parent lays its
+    /// children out vertically (a Column, a Surface, a Scroll's content, or an extension node
+    /// shown as its fallback column), so the Row takes that container's width and wraps there.
+    /// A Row in a Row, a Grid or a Split pane stays a one-line stack.
+    static func rowWraps(_ node: Node, store: SemanticStore?) -> Bool {
+        guard let parentID = node.parentID, let parent = store?.getNode(parentID) else { return false }
+        let type = parent.nodeType
+        return type == .column || type == .surface || type == .scroll || !type.isStandard
     }
 
     /// Identifies a `Scroll` document's width constraints (PX-070-G03).

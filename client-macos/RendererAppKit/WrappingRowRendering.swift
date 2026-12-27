@@ -1,0 +1,359 @@
+//
+// WrappingRowRendering.swift
+// RendererAppKit
+//
+// A standard Row inside a vertical container (a Column, a Surface, a Scroll's content, an
+// extension's fallback column) as a row that wraps (PX-070-G04; §10, §22.4, §23).
+//
+// §10 lets the client compute geometry from intent; it does not ask a Row to keep one line it
+// cannot fit. Before this, such a Row was an `NSStackView` inside its own horizontally scrolling
+// `NSScrollView` (PX-068): a line wider than its container was cut at the container's edge (a
+// status line, a meter caption, the last buttons of a control row) and reachable only by a
+// sideways scroll whose scroller hides, and the row's width followed its content, not its
+// container. Now:
+//
+// - The row takes its container's width (`LayoutRenderer.reconcileFillConstraints`). Its children
+//   are placed left to right at their natural width; a child that does not fit on the current line
+//   starts a new one. A wrapping Text (a non-editable label without a line limit) that does not
+//   fit stays on the line when a useful width is left there (`minimumWrapWidth`,
+//   `minimumWrapShare`) and wraps at that width; otherwise it starts a new line and wraps at the
+//   row's width. A child wider than the row by itself is given the row's width.
+// - Children with `grow > 0` (horizontal hugging below 250) share what a line leaves over, so a
+//   group of growing panels widens with its container and wraps into fewer columns when narrow.
+//   Other children keep their natural width; a line's content sits at the container's
+//   horizontal alignment (leading, center, trailing).
+// - Lines are stacked by constraints: each line is a layout guide as tall as its tallest child,
+//   the next line starts `spacing` below it, and the row is as tall as its lines. A child's height
+//   (a wrapped Text, a Column whose own Text wraps at the width it was given) is therefore the
+//   engine's, never an estimate, and a line can never be drawn over the next one.
+// - The row's intrinsic width is its single-line width, held at `rowCompressionPriority`: above a
+//   stack's hugging (so an unconstrained container still shows the row on one line) and below a
+//   Split pane's document width (500), so a row never widens a pane's content.
+// - Vertical alignment within a line follows `vertical_alignment` (top, center (default), bottom,
+//   fill), `spacing_role` is the gap between children and between lines, `padding_role` the
+//   inset, as for the stack it replaces. Children that are collapsed (`isHidden`) take no space.
+// - Nothing here sends anything: line breaks are local geometry (§22.5).
+//
+// Line breaks come from each child's own constraints (`fittingSize`), never the row's: every
+// constraint the row puts on a child relates it to the row or a line guide, so it is held by the
+// row. A wrapping Text is measured with its cell. The row re-breaks when its width changes and
+// when a committed property change marks it (`contentDidChange`, from `LayoutRenderer`), because
+// a child's new natural width does not by itself lay out its row.
+//
+
+import AppKit
+
+/// A standard Row whose children wrap onto further lines when its container is narrower than
+/// they are (PX-070-G04).
+@MainActor
+public final class WrappingRowView: NSView {
+    /// Where a line's content sits horizontally when it leaves width over.
+    public enum LineAlignment: Sendable, Equatable {
+        case leading, center, trailing
+    }
+
+    /// Where a child sits vertically within its line (`vertical_alignment`).
+    public enum ChildAlignment: Sendable, Equatable {
+        case top, center, bottom, fill
+    }
+
+    /// The row's children in order, collapsed ones included.
+    public private(set) var arrangedSubviews: [NSView] = []
+    /// A row is horizontal; kept for code that reads a stack's orientation.
+    public let orientation: NSUserInterfaceLayoutOrientation = .horizontal
+    /// Gap between neighbouring children and between lines.
+    public var spacing: CGFloat = 8 {
+        didSet { if spacing != oldValue { setNeedsArrange() } }
+    }
+    /// Inset around the lines.
+    public var edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) {
+        didSet { setNeedsArrange() }
+    }
+    /// Vertical placement of a child within its line.
+    public var alignment: ChildAlignment = .center {
+        didSet { if alignment != oldValue { setNeedsArrange() } }
+    }
+    /// Horizontal placement of a line's content (the container's horizontal alignment).
+    public var lineAlignment: LineAlignment = .leading {
+        didSet { if lineAlignment != oldValue { setNeedsArrange() } }
+    }
+
+    /// The children on each line after the last layout pass, in order (collapsed children omitted).
+    public private(set) var lines: [[NSView]] = []
+
+    /// Horizontal compression resistance of the row's single-line width: above a stack's hugging
+    /// (250), below a Split pane's document width (`SplitPaneView.scrollDocumentFollowPriority`,
+    /// 500) and below the fill constraints (999) that hold it at its container's width.
+    static let rowCompressionPriority = NSLayoutConstraint.Priority(rawValue: 300)
+    /// A Text that does not fit stays on its line when the width left there is at least this
+    /// share of the row's width and `minimumWrapWidth` (or its whole natural width, when smaller).
+    static let minimumWrapShare: CGFloat = 0.4
+    static let minimumWrapWidth: CGFloat = 160
+
+    private struct Placement: Equatable {
+        var view: NSView
+        var x: CGFloat
+        var width: CGFloat
+
+        static func == (lhs: Placement, rhs: Placement) -> Bool {
+            lhs.view === rhs.view && abs(lhs.x - rhs.x) < 0.5 && abs(lhs.width - rhs.width) < 0.5
+        }
+    }
+
+    private var placements: [[Placement]] = []
+    private var arrangedConstraints: [NSLayoutConstraint] = []
+    private var lineGuides: [NSLayoutGuide] = []
+    private var appliedAlignment: ChildAlignment?
+    private var singleLineWidth: CGFloat = 0
+    private var arrangedWidth: CGFloat = -1
+    private var needsArrange = true
+
+    public init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentCompressionResistancePriority(Self.rowCompressionPriority, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    /// Appends `view` as the row's last child.
+    public func addArrangedSubview(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        arrangedSubviews.append(view)
+        addSubview(view)
+        setNeedsArrange()
+    }
+
+    public override func willRemoveSubview(_ subview: NSView) {
+        super.willRemoveSubview(subview)
+        guard let index = arrangedSubviews.firstIndex(where: { $0 === subview }) else { return }
+        arrangedSubviews.remove(at: index)
+        setNeedsArrange()
+    }
+
+    /// Asks the next layout pass to measure the children again and re-break the lines.
+    public func setNeedsArrange() {
+        needsArrange = true
+        needsLayout = true
+        invalidateIntrinsicContentSize()
+    }
+
+    /// Marks every `WrappingRowView` enclosing `view` (and `view` itself): a child's natural size
+    /// may have changed (a new text, a collapsed child), which does not lay out its row by itself.
+    public static func contentDidChange(in view: NSView) {
+        var current: NSView? = view
+        while let candidate = current {
+            (candidate as? WrappingRowView)?.setNeedsArrange()
+            current = candidate.superview
+        }
+    }
+
+    /// The single-line width; the height comes from the lines' constraints.
+    public override var intrinsicContentSize: NSSize {
+        let visible = arrangedSubviews.filter { !$0.isHidden }
+        let width = visible.map { naturalSize(of: $0).width }.reduce(0, +)
+            + spacing * CGFloat(max(0, visible.count - 1)) + edgeInsets.left + edgeInsets.right
+        singleLineWidth = width
+        return NSSize(width: width, height: NSView.noIntrinsicMetric)
+    }
+
+    public override func updateConstraints() {
+        // The first pass, before any width is known: one line, so the row has a height.
+        if lineGuides.isEmpty, !arrangedSubviews.isEmpty {
+            arrange(for: bounds.width > 0 ? bounds.width : intrinsicContentSize.width)
+        }
+        super.updateConstraints()
+    }
+
+    public override func layout() {
+        if needsArrange || abs(bounds.width - arrangedWidth) > 0.5 {
+            arrange(for: bounds.width)
+        }
+        super.layout()
+    }
+
+    // MARK: - Measuring
+
+    /// Whether `view` is a Text that wraps (a non-editable label without a line limit).
+    static func wraps(_ view: NSView) -> Bool {
+        guard let field = view as? NSTextField, !field.isEditable, !field.isBezeled else { return false }
+        return field.maximumNumberOfLines == 0 && field.cell?.wraps == true
+    }
+
+    /// Whether `view` takes what its line leaves over: it grows (`grow > 0`, hugging below 250)
+    /// or it is greedy (`takesAvailableWidth`).
+    static func isFlexible(_ view: NSView) -> Bool {
+        view.contentHuggingPriority(for: .horizontal) < .defaultLow || takesAvailableWidth(view)
+    }
+
+    /// Whether `view` has no width of its own and takes the width it is offered: a graph, a
+    /// scroll view (a Table, List, Tree, Scroll, text area), a Split, a terminal, anything with
+    /// `grow > 0`, and a Row or Column holding such a child (PX-070-G04). In a Column such a child
+    /// takes the Column's width (`LayoutRenderer.reconcileFillConstraints`) instead of an
+    /// ambiguous one, so a panel's graph widens with its panel.
+    static func takesAvailableWidth(_ view: NSView, depth: Int = 0) -> Bool {
+        // Collapsed children count: a later visibility change is not structural and does not
+        // rebuild the fill constraints, and a collapsed view takes no space either way.
+        guard depth < 64 else { return false }
+        if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
+        if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView {
+            return true
+        }
+        let children: [NSView]
+        if let stack = view as? NSStackView {
+            children = stack.arrangedSubviews
+        } else if let row = view as? WrappingRowView {
+            children = row.arrangedSubviews
+        } else {
+            return false
+        }
+        return children.contains { takesAvailableWidth($0, depth: depth + 1) }
+    }
+
+    private func naturalSize(of view: NSView) -> NSSize {
+        if Self.wraps(view), let cell = (view as? NSTextField)?.cell {
+            let size = cell.cellSize(forBounds: NSRect(
+                x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
+            ))
+            return NSSize(width: ceil(size.width), height: ceil(size.height))
+        }
+        let fitting = view.fittingSize
+        return NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+    }
+
+    // MARK: - Arranging
+
+    /// Breaks the visible children into lines for `width` and positions them.
+    // lc-debt: every arrange re-measures every child (fittingSize solves each child's subtree), so
+    // a row of large containers costs one solve per child per width change or committed change;
+    // upgrade path: cache natural sizes per child and invalidate them from `contentDidChange`.
+    private func arrange(for width: CGFloat) {
+        needsArrange = false
+        arrangedWidth = width
+        let available = max(0, width - edgeInsets.left - edgeInsets.right)
+        let visible = arrangedSubviews.filter { !$0.isHidden }
+        let naturals = visible.map { naturalSize(of: $0).width }
+
+        var lineList: [[Placement]] = []
+        var current: [Placement] = []
+        var used: CGFloat = 0
+        for (view, natural) in zip(visible, naturals) {
+            let gap = current.isEmpty ? 0 : spacing
+            if used + gap + natural <= available + 0.5 {
+                current.append(Placement(view: view, x: 0, width: natural))
+                used += gap + natural
+                continue
+            }
+            let left = available - used - gap
+            if !current.isEmpty, Self.wraps(view),
+               left >= min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)) {
+                current.append(Placement(view: view, x: 0, width: left))
+                used = available
+                continue
+            }
+            if !current.isEmpty {
+                lineList.append(current)
+                current = []
+            }
+            let fitted = min(natural, available)
+            current.append(Placement(view: view, x: 0, width: fitted))
+            used = fitted
+        }
+        if !current.isEmpty { lineList.append(current) }
+
+        // Growing children share what their line leaves over; then each child's x.
+        for index in lineList.indices {
+            var line = lineList[index]
+            let content = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)
+            let spare = max(0, available - content)
+            let flexible = line.indices.filter { Self.isFlexible(line[$0].view) }
+            if spare > 0, !flexible.isEmpty {
+                let share = (spare / CGFloat(flexible.count)).rounded(.down)
+                for f in flexible { line[f].width += share }
+            }
+            let filled = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)
+            let leftover = max(0, available - filled)
+            var x = edgeInsets.left + (lineAlignment == .center ? (leftover / 2).rounded(.down)
+                : lineAlignment == .trailing ? leftover : 0)
+            for item in line.indices {
+                line[item].x = x
+                x += line[item].width + spacing
+            }
+            lineList[index] = line
+        }
+        lines = lineList.map { $0.map(\.view) }
+        for line in lineList {
+            for item in line {
+                if let field = item.view as? NSTextField, Self.wraps(field),
+                   abs(field.preferredMaxLayoutWidth - item.width) > 0.5 {
+                    field.preferredMaxLayoutWidth = item.width
+                }
+            }
+        }
+        guard lineList != placements || appliedAlignment != alignment || lineGuides.isEmpty else { return }
+        placements = lineList
+        appliedAlignment = alignment
+        rebuildConstraints()
+    }
+
+    /// One layout guide per line, stacked `spacing` apart between the insets; each child sits
+    /// inside its line's guide at its x and width.
+    private func rebuildConstraints() {
+        NSLayoutConstraint.deactivate(arrangedConstraints)
+        lineGuides.forEach(removeLayoutGuide)
+        lineGuides = []
+        var constraints: [NSLayoutConstraint] = []
+        func make(_ c: NSLayoutConstraint, _ priority: Float = 1000) -> NSLayoutConstraint {
+            c.priority = .init(priority)
+            constraints.append(c)
+            return c
+        }
+        var previous: NSLayoutGuide?
+        for line in placements {
+            let guide = NSLayoutGuide()
+            addLayoutGuide(guide)
+            lineGuides.append(guide)
+            _ = make(guide.leadingAnchor.constraint(equalTo: leadingAnchor))
+            _ = make(guide.trailingAnchor.constraint(equalTo: trailingAnchor))
+            if let previous {
+                _ = make(guide.topAnchor.constraint(equalTo: previous.bottomAnchor, constant: spacing))
+            } else {
+                _ = make(guide.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
+            }
+            // The guide hugs its tallest child; a child without an intrinsic height (a scroll
+            // view) stretches to its line rather than being left ambiguous.
+            _ = make(guide.heightAnchor.constraint(equalToConstant: 0), 1)
+            for item in line {
+                let view = item.view
+                _ = make(view.heightAnchor.constraint(equalTo: guide.heightAnchor), 2)
+                _ = make(view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: item.x))
+                _ = make(view.trailingAnchor.constraint(equalTo: leadingAnchor, constant: item.x + item.width), 999)
+                _ = make(view.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor))
+                _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor))
+                switch alignment {
+                case .top:
+                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor))
+                case .center:
+                    _ = make(view.centerYAnchor.constraint(equalTo: guide.centerYAnchor))
+                case .bottom:
+                    _ = make(view.bottomAnchor.constraint(equalTo: guide.bottomAnchor))
+                case .fill:
+                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor))
+                    _ = make(view.bottomAnchor.constraint(equalTo: guide.bottomAnchor), 999)
+                }
+            }
+            previous = guide
+        }
+        if let previous {
+            _ = make(bottomAnchor.constraint(equalTo: previous.bottomAnchor, constant: edgeInsets.bottom))
+        } else {
+            _ = make(heightAnchor.constraint(equalToConstant: edgeInsets.top + edgeInsets.bottom))
+        }
+        NSLayoutConstraint.activate(constraints)
+        arrangedConstraints = constraints
+    }
+}

@@ -11,7 +11,8 @@
 #    bundle SRUIClient.app, its Info.plist naming io.github.aizlabs.srui.client and its ad-hoc
 #    signature verifying; srui-client execs the bundle's executable with every argument unchanged
 #    (--decline-profile included), from any link to it; a prefix from before the bundle is updated,
-#    rolled back and uninstalled.
+#    rolled back and uninstalled, and an update with the same binary and revision as its release
+#    migrates that release to the bundle.
 # 3. clean-account-walkthrough.sh: refuses root before writing anything; a --dry-run (under
 #    sandbox-exec, allowed to write only inside the throwaway HOME) ends DRY-RUN-OK, verifies its
 #    own checksum, leaves a planted file intact and lists every file it created; a failing
@@ -75,6 +76,7 @@ P=$H/.local/share/srui-r1
 # (codesign keeps a script's bytes and puts its signature beside it).
 APP_EXE=SRUIClient.app/Contents/MacOS/RendererDemoApp
 current() { sha "$P/current/$APP_EXE"; }
+release_of_link() { basename "$(readlink "$1/current")"; }
 
 SRUI_R1_SELFTEST_AS_ROOT=1 inst status >/dev/null 2>&1
 check "install: refuses to run as root (exit 3)" [ "$?" -eq 3 ]
@@ -143,6 +145,30 @@ check "old layout: rollback to the pre-bundle release runs it through the launch
   [ "$("$OLDP/bin/srui-client" --decline-profile x)" = "stand-in a --decline-profile x" ]
 PREFIX_OVERRIDE=$OLDP inst uninstall >/dev/null 2>&1
 check "old layout: uninstall removes both layouts and the prefix" [ ! -e "$OLDP" ]
+
+# PR #158 review: the same binary and revision as an installed pre-bundle release (same release id)
+# is migrated to the bundle, never taken as already installed.
+SAMEP=$H/.local/share/srui-r1-same
+same_id=aaaa111-$(sha "$H/bin/client-a" | cut -c1-12)
+mkdir -p "$SAMEP/releases/$same_id/bin" "$SAMEP/bin"
+printf 'srui-r1 install prefix v1\n' > "$SAMEP/.srui-r1-prefix"
+cp "$H/bin/client-a" "$SAMEP/releases/$same_id/bin/RendererDemoApp"
+printf 'format=srui-r1 install prefix v1\nrevision=aaaa111\nsha256=%s\n' "$(sha "$H/bin/client-a")" > "$SAMEP/releases/$same_id/MANIFEST"
+ln -s "releases/$same_id" "$SAMEP/current"
+ln -s ../current/bin/RendererDemoApp "$SAMEP/bin/srui-client"
+PREFIX_OVERRIDE=$SAMEP inst update --from "$H/bin/client-a" --revision aaaa111 >"$ROOT/same-id.log" 2>&1
+status=$?
+ok=1; [ "$status" -eq 0 ] && [ "$(release_of_link "$SAMEP")" = "$same_id" ] \
+  && [ "$(plutil -extract CFBundleIdentifier raw -o - "$SAMEP/current/SRUIClient.app/Contents/Info.plist" 2>/dev/null)" = io.github.aizlabs.srui.client ] \
+  && codesign --verify --strict "$SAMEP/current/SRUIClient.app" 2>/dev/null \
+  && grep -qx 'bundle_id=io.github.aizlabs.srui.client' "$SAMEP/current/MANIFEST" \
+  && [ ! -e "$SAMEP/releases/$same_id/bin" ] \
+  && [ "$(STAND_IN_SHOW=argv0 "$SAMEP/bin/srui-client")" = "$SAMEP/current/$APP_EXE" ] \
+  && [ "$("$SAMEP/bin/srui-client" --decline-profile x)" = "stand-in a --decline-profile x" ] && ok=0
+check "old layout, same binary and revision: update migrates the release to the bundle (identifier, signature, MANIFEST, no bare executable) and srui-client runs it" [ "$ok" -eq 0 ]
+[ "$ok" -eq 0 ] || sed 's/^/  | /' "$ROOT/same-id.log"
+PREFIX_OVERRIDE=$SAMEP inst uninstall >/dev/null 2>&1
+check "old layout, same id: uninstall afterwards removes the prefix" [ ! -e "$SAMEP" ]
 mkdir -p "$H/foreign" && printf 'mine\n' > "$H/foreign/keep.txt"
 PREFIX_OVERRIDE=$H/foreign inst install --from "$H/bin/client-a" --revision aaaa111 >/dev/null 2>&1
 check "install: refuses a non-empty directory it did not create" [ "$?" -ne 0 ]

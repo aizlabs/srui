@@ -105,16 +105,30 @@ set_link() { # name release
   mv -fh "$PREFIX/$1.new" "$PREFIX/$1"
 }
 
+# A release with the bundle layout: a release whose MANIFEST names the bundle and whose bundle
+# executable is there. One from before PX-073-G09 (bin/$EXE) is a release, but not this.
+is_bundle_release() {
+  is_release "$1" && [ "$(manifest_value "$1" bundle_id)" = "$BUNDLE_ID" ] \
+    && [ -x "$PREFIX/releases/$1/$APP/Contents/MacOS/$EXE" ]
+}
+
+remove_bundle_files() { # DIR: the bundle files this script (and codesign) wrote, then its empty directories
+  local sub
+  rm -f "$1/$APP/Contents/MacOS/$EXE" "$1/$APP/Contents/MacOS/$EXE.tmp" "$1/$APP/Contents/Info.plist" \
+    "$1/$APP/Contents/_CodeSignature"/Code*
+  for sub in "$APP/Contents/_CodeSignature" "$APP/Contents/MacOS" "$APP/Contents" "$APP"; do
+    [ -d "$1/$sub" ] || continue
+    rmdir "$1/$sub" 2>/dev/null || say "keeping $1/$sub: it holds files this script did not write"
+  done
+}
+
 remove_release() { # release: only the files this script (and codesign) wrote, then the empty directories
-  local dir=$PREFIX/releases/$1 sub
+  local dir=$PREFIX/releases/$1
   is_release "$1" || { say "keeping $dir: not a release this script wrote"; return 0; }
   # A release from before PX-073-G09 is bin/RendererDemoApp; a bundle release is $APP.
-  rm -f "$dir/bin/$EXE" "$dir/MANIFEST" "$dir/$APP/Contents/MacOS/$EXE" "$dir/$APP/Contents/Info.plist" \
-    "$dir/$APP/Contents/_CodeSignature"/Code*
-  for sub in "$APP/Contents/_CodeSignature" "$APP/Contents/MacOS" "$APP/Contents" "$APP" bin; do
-    [ -d "$dir/$sub" ] || continue
-    rmdir "$dir/$sub" 2>/dev/null || say "keeping $dir/$sub: it holds files this script did not write"
-  done
+  rm -f "$dir/bin/$EXE" "$dir/MANIFEST" "$dir/MANIFEST.tmp"
+  remove_bundle_files "$dir"
+  if [ -d "$dir/bin" ]; then rmdir "$dir/bin" 2>/dev/null || say "keeping $dir/bin: it holds files this script did not write"; fi
   rmdir "$dir" 2>/dev/null || say "keeping $dir: it holds files this script did not write"
 }
 
@@ -224,8 +238,17 @@ cmd_install() {
   digest=$(sha256 "$from")
   id=$(printf '%s' "$revision" | cut -c1-12)-$(printf '%s' "$digest" | cut -c1-12)
   dir=$PREFIX/releases/$id
-  if ! is_release "$id"; then
-    [ ! -e "$dir" ] || die "$dir exists and is not a release this script wrote"
+  if ! is_bundle_release "$id"; then
+    if is_release "$id"; then
+      # PR #158 review: the same binary and revision installed before the bundle (bin/$EXE, a v1
+      # MANIFEST without bundle_id) is migrated in place, never taken as already installed: the
+      # bundle replaces it, and its bare executable goes once the new MANIFEST is written.
+      say "migrating release $id to the bundle $APP"
+      remove_bundle_files "$dir"
+      [ ! -e "$dir/$APP" ] || die "$dir/$APP holds files this script did not write; refusing"
+    else
+      [ ! -e "$dir" ] || die "$dir exists and is not a release this script wrote"
+    fi
     make_bundle "$from" "$dir" "$digest" "$revision"
     signature=$(codesign -dv "$dir/$APP" 2>&1 | sed -n 's/^Signature=//p' | head -1 || true)
     {
@@ -238,7 +261,12 @@ cmd_install() {
       echo "swift=$(swift --version 2>/dev/null | head -1 || echo unknown)"
       echo "macos=$(sw_vers -productVersion 2>/dev/null || echo unknown)"
       echo "installed_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    } > "$dir/MANIFEST"
+    } > "$dir/MANIFEST.tmp"
+    mv -f "$dir/MANIFEST.tmp" "$dir/MANIFEST"
+    if [ -e "$dir/bin/$EXE" ]; then
+      rm -f "$dir/bin/$EXE"
+      rmdir "$dir/bin" 2>/dev/null || say "keeping $dir/bin: it holds files this script did not write"
+    fi
   fi
   local old
   old=$(release_of current)

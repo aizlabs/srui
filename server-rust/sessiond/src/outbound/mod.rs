@@ -887,7 +887,7 @@ mod tests {
         let waker = Waker::from(Arc::clone(&observer));
         let mut cx = Context::from_waker(&waker);
         let token = rx.disconnect_token().clone();
-        let mut cancelled = Box::pin(token.cancelled());
+        let mut cancelled = std::pin::pin!(token.cancelled());
         assert!(matches!(cancelled.as_mut().poll(&mut cx), Poll::Pending));
 
         hub.close();

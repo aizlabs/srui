@@ -74,32 +74,62 @@ pub const STALE_TEMPORARY: Duration = Duration::from_secs(600);
 /// The most directory entries a save examines for leftover temporary files.
 pub const MAX_SWEPT_ENTRIES: usize = 256;
 
-/// The default settings path for this user, from the environment:
+/// The default settings path for the account this process runs as:
 /// `$XDG_CONFIG_HOME/srtop/settings` when that is set to an absolute path,
-/// otherwise `~/Library/Application Support/srtop/settings` on macOS and
-/// `~/.config/srtop/settings` elsewhere. `None` when neither can be formed.
-pub fn default_path() -> Option<PathBuf> {
+/// otherwise under the home directory the user database gives this process's
+/// effective UID: `<home>/Library/Application Support/srtop/settings` on macOS
+/// and `<home>/.config/srtop/settings` elsewhere (PX-073-G08).
+///
+/// `HOME` is never read: a process started as another account without a
+/// reset environment (`sudo -u root … setpriv --reuid=srui`, as the cloudbox
+/// and devbox launches do) inherits that account's `HOME`, and srtop running as
+/// `srui` must not resolve its settings under `/root`. `Err` says, in words,
+/// why there is no per-user directory.
+pub fn default_path() -> Result<PathBuf, String> {
+    let uid = srui_unix_security::effective_uid();
     default_path_from(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
+        |name| std::env::var_os(name),
+        || srui_unix_security::account_home(uid),
+        uid,
         cfg!(target_os = "macos"),
     )
 }
 
-/// [`default_path`] from the two variables' values and the platform, so the
-/// rule is tested without touching this process's environment.
+/// [`default_path`] from an environment lookup, a user-database lookup and
+/// the platform, so the rule is tested without touching this process's
+/// environment or database. `account_home` is only asked when
+/// `XDG_CONFIG_HOME` is not an absolute path.
 pub fn default_path_from(
-    config_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    account_home: impl FnOnce() -> std::io::Result<Option<PathBuf>>,
+    uid: u32,
     macos: bool,
-) -> Option<PathBuf> {
-    let configured = config_home
+) -> Result<PathBuf, String> {
+    let configured = var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
     let base = match configured {
         Some(base) => base,
         None => {
-            let home = home.map(PathBuf::from).filter(|path| path.is_absolute())?;
+            let home = match account_home() {
+                Ok(Some(home)) if home.is_absolute() => home,
+                Ok(Some(home)) => {
+                    return Err(format!(
+                        "the user database gives uid {uid} the home directory {}, which is not an absolute path, and XDG_CONFIG_HOME is not set to one",
+                        home.display()
+                    ))
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "the user database has no home directory for uid {uid}, and XDG_CONFIG_HOME is not set to an absolute path"
+                    ))
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "the user database could not be read for uid {uid} ({error}), and XDG_CONFIG_HOME is not set to an absolute path"
+                    ))
+                }
+            };
             if macos {
                 home.join("Library").join("Application Support")
             } else {
@@ -107,7 +137,7 @@ pub fn default_path_from(
             }
         }
     };
-    Some(base.join(SETTINGS_DIRECTORY_NAME).join(SETTINGS_FILE_NAME))
+    Ok(base.join(SETTINGS_DIRECTORY_NAME).join(SETTINGS_FILE_NAME))
 }
 
 /// Why the store will not replace the settings file. Every save is refused
@@ -599,26 +629,121 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, Problem> {
 mod tests {
     use super::*;
 
+    /// `default_path_from` with an environment of `(name, value)` pairs and
+    /// a database that gives `database` as the account's home.
+    fn resolve(
+        env: &[(&str, &str)],
+        database: std::io::Result<Option<&str>>,
+        uid: u32,
+        macos: bool,
+    ) -> Result<PathBuf, String> {
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        default_path_from(
+            |name| {
+                env.iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into())
+            },
+            || database.map(|home| home.map(PathBuf::from)),
+            uid,
+            macos,
+        )
+    }
+
     #[test]
     fn the_default_path_follows_xdg_then_the_platform_and_needs_an_absolute_base() {
-        let path = |xdg: Option<&str>, home: Option<&str>, macos| {
-            default_path_from(xdg.map(Into::into), home.map(Into::into), macos)
-        };
         assert_eq!(
-            path(Some("/x/config"), Some("/home/a"), false),
-            Some(PathBuf::from("/x/config/srtop/settings"))
+            resolve(
+                &[("XDG_CONFIG_HOME", "/x/config")],
+                Ok(Some("/home/a")),
+                1000,
+                false
+            ),
+            Ok(PathBuf::from("/x/config/srtop/settings"))
         );
         assert_eq!(
-            path(Some("relative"), Some("/home/a"), false),
-            Some(PathBuf::from("/home/a/.config/srtop/settings"))
+            resolve(
+                &[("XDG_CONFIG_HOME", "relative")],
+                Ok(Some("/home/a")),
+                1000,
+                false
+            ),
+            Ok(PathBuf::from("/home/a/.config/srtop/settings"))
         );
         assert_eq!(
-            path(None, Some("/Users/a"), true),
-            Some(PathBuf::from(
+            resolve(&[], Ok(Some("/Users/a")), 501, true),
+            Ok(PathBuf::from(
                 "/Users/a/Library/Application Support/srtop/settings"
             ))
         );
-        assert_eq!(path(None, Some("relative"), false), None);
-        assert_eq!(path(None, None, true), None);
+        assert!(resolve(&[], Ok(Some("relative")), 1000, false).is_err());
+        assert!(resolve(&[], Ok(Some("")), 1000, false).is_err());
+    }
+
+    /// PX-073-G08 (checklist run 1, item 8): srtop launched as `srui` by
+    /// root without a reset environment inherits `HOME=/root`. The path comes
+    /// from the account's database entry, with and without `XDG_CONFIG_HOME`
+    /// and with `HOME` unset, and never from `HOME`.
+    #[test]
+    fn a_non_root_account_never_resolves_under_an_inherited_home() {
+        let expected = Ok(PathBuf::from("/home/srui/.config/srtop/settings"));
+        // `HOME` inherited from root.
+        assert_eq!(
+            resolve(&[("HOME", "/root")], Ok(Some("/home/srui")), 1001, false),
+            expected
+        );
+        // `HOME` unset.
+        assert_eq!(resolve(&[], Ok(Some("/home/srui")), 1001, false), expected);
+        assert_eq!(
+            resolve(
+                &[("HOME", "/root"), ("XDG_CONFIG_HOME", "/home/srui/cfg")],
+                Ok(Some("/home/srui")),
+                1001,
+                false
+            ),
+            Ok(PathBuf::from("/home/srui/cfg/srtop/settings"))
+        );
+        // No database home: saved views are off with a plain reason, never
+        // a fall back to `HOME`.
+        let none = resolve(&[("HOME", "/root")], Ok(None), 1001, false)
+            .expect_err("no database home and no XDG_CONFIG_HOME");
+        assert!(none.contains("no home directory for uid 1001"), "{none}");
+        let failed = resolve(
+            &[("HOME", "/root")],
+            Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            1001,
+            false,
+        )
+        .expect_err("an unreadable database and no XDG_CONFIG_HOME");
+        assert!(
+            failed.contains("could not be read for uid 1001"),
+            "{failed}"
+        );
+    }
+
+    /// The real lookup for this test process's own account: whatever `HOME`
+    /// says, the database home of the effective UID, which for an
+    /// unprivileged run is never root's.
+    #[test]
+    fn this_process_resolves_under_its_own_database_home() {
+        let uid = srui_unix_security::effective_uid();
+        let own = srui_unix_security::account_home(uid)
+            .unwrap()
+            .expect("this account has a home directory");
+        let path = default_path_from(
+            |name| (name == "HOME").then(|| "/root".into()),
+            || srui_unix_security::account_home(uid),
+            uid,
+            cfg!(target_os = "macos"),
+        )
+        .unwrap();
+        assert!(path.starts_with(&own), "{path:?} not under {own:?}");
+        if uid != 0 {
+            let root = srui_unix_security::account_home(0).unwrap().unwrap();
+            assert!(!path.starts_with(&root), "{path:?} under root's {root:?}");
+        }
     }
 }

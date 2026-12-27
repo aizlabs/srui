@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G08",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Defects from PX-073-G06 checklist run 1 (items 8 and 17): srtop's default settings path comes from the running account (XDG_CONFIG_HOME, then the user database's home for the effective UID, never HOME), and the metrics profile's Standard Widget fallback tables keep eight rows and the newest sample in view and name their time zone, with existing standard properties only (minimum_size, keep_visible, label); no protocol, registry or client source change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "MP": "docs/process-explorer/design/metrics-profile.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G08-001",
+      "feature": "With --live-source srtop's settings file is $XDG_CONFIG_HOME/srtop/settings when that is absolute, otherwise under the home directory the user database gives srtop's effective UID (getpwuid_r pw_dir); HOME is never read, so srtop started as srui from root with HOME=/root never resolves under /root. With neither, saved views are off and srtop logs 'srtop: saved views are off: <reason>'",
+      "scope": "PX-073-G08/server-rust unix-security account_home, account_field; apps/srtop src/settings_file.rs default_path, default_path_from; src/main.rs; README.md",
+      "source_refs": ["D1"],
+      "owner": "PX-073-G08",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G08.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G08-002",
+      "feature": "Each dashboard graph's Standard Widget fallback Table (four panels and the drill-down) carries a minimum_size layout hint of 238 pt (eight rows) and, after every commit that writes fallback rows (sample, interval change, pause, drill-down sync, stale timer), keep_visible naming its first series' newest row, so a client without the metrics profile shows at least eight rows scrolled to the newest sample; the rows stay oldest first, series-major (metrics-profile.md 8.2 F2)",
+      "scope": "PX-073-G08/apps/srtop src/dashboard.rs FALLBACK_TABLE_MIN_ROWS, FALLBACK_TABLE_MIN_HEIGHT, hint_fallback_height, follow_newest_fallback_rows, first_series_newest_row; tests/dashboard_test.rs; client-macos Tests/SRUITests/ProcessExplorerDeclinedProfileTests.swift expectReadableFallbacks",
+      "source_refs": ["D1", "MP", "DB"],
+      "owner": "PX-073-G08",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G08.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G08-003",
+      "feature": "Each fallback table's label names the zone of its UTC Time cells ('CPU history samples, times in UTC'), the zone of srtop's own freshness sentences; a profile-capable client's graph axes remain local presentation (open decision recorded in the completion note)",
+      "scope": "PX-073-G08/apps/srtop src/dashboard.rs FALLBACK_TIME_ZONE_NOTE, graph_spec, create_drill",
+      "source_refs": ["MP"],
+      "owner": "PX-073-G08",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G08.md"]
+    }
+  ]
+}

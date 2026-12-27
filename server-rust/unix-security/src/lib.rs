@@ -4,9 +4,11 @@
 //! runtime directory and socket to be owned by the effective UID with no group/other access, and
 //! require the kernel-reported peer UID to match. Mapping the SSH-authenticated account onto that
 //! effective UID is an OpenSSH/service-manager responsibility (§25); this crate only enforces the
-//! local boundary once that mapping has happened. It also answers one read-only account question,
-//! the name the user database gives a UID (`account_name`, `getpwuid_r(3)`), for apps that
-//! display process owners (srtop, PX-012).
+//! local boundary once that mapping has happened. It also answers two read-only account questions
+//! from the user database (`getpwuid_r(3)`): the name it gives a UID (`account_name`), for apps
+//! that display process owners (srtop, PX-012), and that account's home directory
+//! (`account_home`), for per-user files resolved from the running account rather than from an
+//! inherited `HOME` (srtop settings, PX-073-G08).
 
 use std::ffi::{CString, OsString};
 use std::io;
@@ -566,6 +568,29 @@ pub const MAX_ACCOUNT_RECORD_BYTES: usize = 64 * 1024;
 /// PX-012). The bytes are the database's, unsanitized: a caller that displays them sanitizes
 /// them first.
 pub fn account_name(uid: u32) -> io::Result<Option<Vec<u8>>> {
+    account_field(uid, |entry| entry.pw_name)
+}
+
+/// The home directory the system user database gives `uid` (`pw_dir`), or `None` when the
+/// database has no entry for it or the entry has no home directory (`getpwuid_r(3)`).
+///
+/// The path is the database's, unvalidated: it may be relative, empty or not exist, and a caller
+/// checks what it needs. Unlike `HOME`, it cannot be inherited from another account (a process
+/// that changed its UID without resetting its environment keeps the old `HOME`). Blocks as
+/// [`account_name`] does.
+pub fn account_home(uid: u32) -> io::Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(account_field(uid, |entry| entry.pw_dir)?
+        .filter(|bytes| !bytes.is_empty())
+        .map(|bytes| PathBuf::from(OsString::from_vec(bytes))))
+}
+
+/// One string field of `uid`'s user-database entry, as raw bytes; `None` when there is no entry or
+/// `field` gives a null pointer. `field` only reads a pointer out of the filled entry.
+fn account_field(
+    uid: u32,
+    field: impl Fn(&libc::passwd) -> *mut libc::c_char,
+) -> io::Result<Option<Vec<u8>>> {
     let mut size = ACCOUNT_RECORD_INITIAL_BYTES;
     loop {
         let mut buffer = vec![0 as libc::c_char; size];
@@ -599,16 +624,16 @@ pub fn account_name(uid: u32) -> io::Result<Option<Vec<u8>>> {
             return Ok(None);
         }
         // SAFETY: a zero status with a non-null result means `found` points at `entry`, which
-        // getpwuid_r(3) filled, and whose `pw_name`, when not null, points at a NUL-terminated
-        // string inside `buffer`, which is still alive here.
-        let name = unsafe {
-            let name = (*found).pw_name;
-            if name.is_null() {
+        // getpwuid_r(3) filled, and whose string fields (`pw_name`, `pw_dir`, ...), when not
+        // null, point at NUL-terminated strings inside `buffer`, which is still alive here.
+        let value = unsafe {
+            let value = field(&*found);
+            if value.is_null() {
                 return Ok(None);
             }
-            std::ffi::CStr::from_ptr(name).to_bytes().to_vec()
+            std::ffi::CStr::from_ptr(value).to_bytes().to_vec()
         };
-        return Ok(Some(name));
+        return Ok(Some(value));
     }
 }
 
@@ -649,6 +674,30 @@ mod tests {
         // A UID no ordinary database assigns has no entry, which is not an error.
         assert_eq!(
             account_name(3_999_999_937).expect("an absent entry is not an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn account_homes_come_from_the_user_database_not_from_home() {
+        // Root's home is `/root` on Linux and `/var/root` on macOS: absolute either way.
+        let root = account_home(0)
+            .expect("the user database answers for uid 0")
+            .expect("uid 0 has a home directory");
+        assert!(root.is_absolute(), "{root:?}");
+        assert!(root.ends_with("root"), "{root:?}");
+        // This process's own account: its database home, whatever `HOME` says. A test run as
+        // an unprivileged account never gets root's home.
+        let uid = effective_uid();
+        let own = account_home(uid)
+            .expect("the user database answers for this process's uid")
+            .expect("this process's account has a home directory");
+        assert!(own.is_absolute(), "{own:?}");
+        if uid != 0 {
+            assert_ne!(own, root);
+        }
+        assert_eq!(
+            account_home(3_999_999_937).expect("an absent entry is not an error"),
             None
         );
     }

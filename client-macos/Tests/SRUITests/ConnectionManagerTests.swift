@@ -2856,9 +2856,15 @@ struct ConnectionManagerTests {
         let first = try #require(harness.requests.first).context
         let window = try mountTitledSurface(in: first, shown: true)
         defer { window.orderOut(nil); window.close() }
-        window.setFrame(NSRect(x: 140, y: 120, width: 910, height: 610), display: false)
+        // A frame the user could have dragged to: inside the screen's visible frame. AppKit
+        // constrains a window to the screen when it is ordered in, so a frame hanging off a
+        // small display (a CI runner's) would be moved on the rebuilt window, not restored.
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_024, height: 768)
+        let size = NSSize(width: min(910, visible.width - 80), height: min(610, visible.height - 80))
+        window.setFrame(NSRect(x: visible.minX + 40, y: visible.minY + 40, width: size.width, height: size.height), display: false)
         let kept = window.frame
-        #expect(kept.size == NSSize(width: 910, height: 610))
+        #expect(kept.size == size)
+        #expect(visible.contains(kept), "\(kept) inside \(visible)")
         await attempt.emit(.ready(sessionID: "old-session", revision: 1))
         try await AsyncTestSupport.observed("ready") { manager.status(for: saved.id) == .connected }
 

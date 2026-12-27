@@ -3891,9 +3891,16 @@ struct ProcessExplorerShellTests {
         let placedFrame = first.frame
         #expect(placedFrame != defaultFrame, "moved away from the default window")
         let startDivider = try #require(divider())
-        try #require(split()).setPosition(startDivider + 140, ofDividerAt: 0)
+        // Toward the side with room. The panes' minimum sizes can clamp the move in a short window
+        // (a CI runner's small display), so the divider the user is left with is wherever AppKit
+        // put it: it must have moved, and it is what the rebuilt window must show.
+        let placedSplit = try #require(split())
+        let splitLength = placedSplit.isVertical ? placedSplit.bounds.width : placedSplit.bounds.height
+        let move: CGFloat = startDivider > splitLength / 2 ? -140 : 140
+        placedSplit.setPosition(startDivider + move, ofDividerAt: 0)
         let placedDivider = try #require(divider())
-        #expect(abs(placedDivider - (startDivider + 140)) < 1, "the divider moved: \(startDivider) -> \(placedDivider)")
+        #expect((placedDivider - startDivider) * move > 0 && abs(placedDivider - startDivider) >= 20,
+                "the divider moved: \(startDivider) -> \(placedDivider) (asked \(move))")
         record("placed")
         func expectPlaced(_ step: String) throws {
             let current = try #require(window(), "\(step): a window")

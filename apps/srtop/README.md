@@ -245,7 +245,7 @@ The views are server-side, per user. A row of standard controls under the shell 
 
 Where they are kept:
 
-- `--live-source` uses `$XDG_CONFIG_HOME/srtop/settings` when `XDG_CONFIG_HOME` is an absolute path, otherwise `~/.config/srtop/settings` (`~/Library/Application Support/srtop/settings` on macOS).
+- `--live-source` uses `$XDG_CONFIG_HOME/srtop/settings` when `XDG_CONFIG_HOME` is an absolute path, otherwise `<home>/.config/srtop/settings` (`<home>/Library/Application Support/srtop/settings` on macOS), where `<home>` is the home directory the user database gives srtop's own UID. `HOME` is never read, so srtop started as `srui` from a root shell that kept `HOME=/root` still uses `srui`'s directory (PX-073-G08). With neither, saved views are off and the log says why (`srtop: saved views are off: ...`).
 - `--settings-path PATH` names another file; `--no-settings` keeps none and creates no view controls.
 - The fixture sources keep none unless `--settings-path` is given, so tests never read or write the real user's settings.
 

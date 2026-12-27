@@ -2436,3 +2436,137 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
         .map(|op| framed(vec![op]) - empty)
         .sum()
 }
+
+/// PX-073-G08 (checklist run 1, item 17): a client without the metrics
+/// profile reads each graph as its Standard Widget fallback table. The
+/// profile fixes the rows oldest first, series-major (F2), so the table asks
+/// to keep at least eight rows in view (a `minimum_size` hint) and names the
+/// first series' newest row as `keep_visible` after every sample, pause and
+/// selection; its label names the time zone of its Time cells, which are the
+/// graph's sample times in UTC.
+#[test]
+fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_time_zone() {
+    use srui_process_explorer::dashboard::{
+        FALLBACK_TABLE_MIN_HEIGHT, FALLBACK_TABLE_MIN_ROWS, FALLBACK_TIME_ZONE_NOTE,
+    };
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    assert_eq!(h.toggle(Panel::Disk), Presentation::Expanded);
+    assert_eq!(h.toggle(Panel::Network), Presentation::Expanded);
+    h.select(300);
+    let graphs: Vec<(NodeId, NodeId)> = Panel::ALL
+        .iter()
+        .map(|panel| (panel.ids().graph, panel.ids().fallback))
+        .chain([(DRILL_GRAPH, DRILL_FALLBACK)])
+        .collect();
+    let property = |node: NodeId, property: PropertyRef| {
+        h.session.with_store(|store| {
+            store
+                .get_node(node)
+                .and_then(|node| node.get_property(property))
+                .cloned()
+        })
+    };
+    // Eight rows: a header of up to 28 points and rows of up to 26.
+    const { assert!(FALLBACK_TABLE_MIN_ROWS >= 8) };
+    const { assert!(FALLBACK_TABLE_MIN_HEIGHT >= 28.0 + 8.0 * 26.0) };
+    for (_, fallback) in &graphs {
+        assert_eq!(
+            property(*fallback, PropertyRef::MINIMUM_SIZE),
+            Some(Value::Size(srui_sdk::Size::new(
+                0.0,
+                FALLBACK_TABLE_MIN_HEIGHT
+            ))),
+            "#{fallback} keeps eight rows in view"
+        );
+        match property(*fallback, PropertyRef::LABEL) {
+            Some(Value::String(label)) => {
+                assert!(label.ends_with(FALLBACK_TIME_ZONE_NOTE), "{label}");
+                assert!(label.contains("UTC"), "{label}");
+            }
+            other => panic!("a fallback label: {other:?}"),
+        }
+    }
+
+    // Past the 60-row bound, so every sample also drops the oldest row.
+    let check = |h: &Harness, when: &str| {
+        for (graph, fallback) in &graphs {
+            let series = h.series(*graph);
+            let Some((first_label, first_items)) = series.first() else {
+                panic!("#{graph} {when}: a first series");
+            };
+            let rows = h.fallback(*fallback);
+            assert!(rows.len() >= 8, "#{fallback} {when}: {} rows", rows.len());
+            // The first series' block is the leading rows with its cell.
+            let block = rows.iter().take_while(|row| row[0] == rows[0][0]).count();
+            assert_eq!(block, first_items.len().min(60), "#{fallback} {when}");
+            let newest_row = h.session.with_store(|store| {
+                let model = match store
+                    .get_node(*fallback)
+                    .and_then(|node| node.get_property(PropertyRef::MODEL_REF))
+                {
+                    Some(Value::UnsignedInt(model)) => ModelId::new(*model),
+                    other => panic!("a fallback model: {other:?}"),
+                };
+                store
+                    .get_model(model)
+                    .unwrap()
+                    .get_item_by_index(block as u64 - 1)
+                    .unwrap()
+                    .item_id
+            });
+            assert_eq!(
+                h.session
+                    .with_store(|store| store.get_node(*fallback).unwrap().keep_visible()),
+                Some(newest_row),
+                "#{fallback} {when}: the first series' ({first_label}) newest row is kept in view"
+            );
+            // That row is the newest sample, at its time in UTC.
+            let epoch = match h.session.with_store(|store| {
+                store
+                    .get_node(*graph)
+                    .unwrap()
+                    .properties
+                    .iter()
+                    .find(|(p, _)| p.local_id == srui_sdk::metrics::props::EPOCH_UNIX_MS)
+                    .map(|(_, value)| value.clone())
+            }) {
+                Some(Value::UnsignedInt(epoch)) => epoch,
+                other => panic!("an epoch: {other:?}"),
+            };
+            let (newest_offset, _) = *first_items.last().unwrap();
+            assert_eq!(
+                rows[block - 1][1],
+                srui_sdk::metrics::format_clock(epoch + newest_offset, 0),
+                "#{fallback} {when}"
+            );
+        }
+    };
+    for second in 1..=70 {
+        h.refresh_at(second * SECOND);
+    }
+    check(&h, "after 70 samples");
+    // A pause appends gap rows; the hint follows them, and the gap row's
+    // later duration update keeps it.
+    h.at(70 * SECOND + 500);
+    h.view.pause_view(&h.session).unwrap();
+    check(&h, "after a pause");
+    h.at(72 * SECOND);
+    h.view.resume_view(&h.session).unwrap();
+    h.refresh_at(72 * SECOND);
+    h.refresh_at(73 * SECOND);
+    check(&h, "after the pause ended");
+    // A selection replaces the drill-down's series at once, from what the
+    // history recorded (no sample in between); the hint follows.
+    h.select(1);
+    for second in 74..=85 {
+        h.refresh_at(second * SECOND);
+    }
+    check(&h, "after samples of a new selection");
+    h.select(300);
+    h.select(1);
+    check(&h, "after selecting init again");
+    // No read past the deadline: the timer's stale gaps; the hint follows.
+    h.at(90 * SECOND);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() > 0);
+    check(&h, "after the stale gaps");
+}

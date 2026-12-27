@@ -147,6 +147,7 @@ extension ProcessExplorerShellTests {
                 #expect(Self.fallbackTable(registry, graph) != nil, "#\(graph.value)'s fallback table is a native table \(when)")
             }
             #expect(!registry.allHandles.contains { $0.view is MetricsGraphView }, "no native graph anywhere \(when)")
+            try await expectReadableFallbacks(context, graphs: graphs, when: when)
         } else {
             do {
                 try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "graph samples \(when)") {
@@ -163,6 +164,76 @@ extension ProcessExplorerShellTests {
                 #expect(registry.handle(for: NodeId(graph.value + 1)) == nil, "#\(graph.value + 1), the fallback, is suppressed \(when)")
             }
         }
+    }
+
+    /// PX-073-G08 (PX-073-G06 checklist run 1, item 17): each fallback table of `graphs` is at
+    /// least as tall as the server's `minimum_size` hint, shows the newest row of its first series
+    /// (the server's `keep_visible`; the profile fixes the rows oldest first), and its
+    /// accessibility label names the zone of its Time cells, UTC. The CPU and Memory panels, which
+    /// record every 250 ms read (the fake source's disk and network figures repeat, so their
+    /// tables stay short), must hold eight rows and keep eight in view.
+    @MainActor
+    fileprivate static func expectReadableFallbacks(
+        _ context: ConnectionSessionContext, graphs: [NodeId], when: String
+    ) async throws {
+        let registry = context.renderer.registry
+        var problems: [String] = []
+        func problem(_ graph: NodeId) -> String? {
+            let fallback = NodeId(graph.value + 1)
+            guard let table = fallbackTable(registry, graph),
+                  let scroll = registry.view(for: fallback) as? NSScrollView else { return "no table" }
+            scroll.window?.layoutIfNeeded()
+            let store = context.applier.currentSnapshot.store
+            guard let model = store.getModelForNode(fallback) else { return "no model" }
+            let rows = model.items.sorted { $0.key < $1.key }.map(\.value)
+            let busy = Self.declinedProfileGraphIDs.prefix(2).contains(graph)
+            guard !busy || rows.count >= 8 else { return "\(rows.count) rows" }
+            guard !rows.isEmpty else { return "no rows" }
+            guard let hint = store.getNode(fallback)?.properties[.minimumSize]?.asSize, hint.height >= 230 else {
+                return "no eight-row minimum_size hint"
+            }
+            guard scroll.frame.height >= CGFloat(hint.height) - 0.5 else {
+                return "\(scroll.frame.height) pt tall, below the \(hint.height) pt hint"
+            }
+            func series(_ item: ModelItem) -> Value? {
+                if case .list(let cells) = item.value { return cells.first }
+                return nil
+            }
+            let block = rows.prefix { series($0) == series(rows[0]) }.count
+            let newest = rows[block - 1].itemID
+            let hinted = store.getNode(fallback)?.keepVisible
+            guard hinted == newest else {
+                return "keep_visible \(String(describing: hinted)) is not the first series' newest row \(newest)"
+            }
+            let visible = table.rows(in: scroll.contentView.documentVisibleRect)
+            guard visible.length >= min(8, rows.count) else {
+                return "\(visible.length) rows in view in \(scroll.frame.height) pt"
+            }
+            guard NSLocationInRange(block - 1, visible) else {
+                return "newest row \(block - 1) of the first series is not in view \(NSStringFromRange(visible))"
+            }
+            let label = scroll.accessibilityLabel() ?? ""
+            guard label.contains("UTC") else { return "label \"\(label)\" names no time zone" }
+            return nil
+        }
+        do {
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "readable fallbacks \(when)") {
+                problems = graphs.compactMap { graph in problem(graph).map { "#\(graph.value + 1): \($0)" } }
+                return problems.isEmpty
+            }
+        } catch {
+            Issue.record("\(error): \(problems.joined(separator: "; "))")
+            throw error
+        }
+        print("PX-073-G08 evidence \(when): " + graphs.map { graph -> String in
+            let fallback = NodeId(graph.value + 1)
+            let scroll = registry.view(for: fallback) as? NSScrollView
+            let visible = fallbackTable(registry, graph).flatMap { table in
+                scroll.map { table.rows(in: $0.contentView.documentVisibleRect) }
+            }
+            return "#\(fallback.value) \(scroll?.frame.height ?? 0) pt, rows in view "
+                + "\(visible.map(NSStringFromRange) ?? "none"), label \"\(scroll?.accessibilityLabel() ?? "")\""
+        }.joined(separator: "; "))
     }
 
     @MainActor

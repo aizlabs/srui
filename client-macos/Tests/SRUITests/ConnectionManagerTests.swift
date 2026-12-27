@@ -189,6 +189,28 @@ private final class ConnectionControllerHarness {
     }
 }
 
+/// PX-073-G07: records every alert the manager puts on a session window, with the window. Internal
+/// so the live explorer test (ProcessExplorerShellTests.swift) records the same way.
+@MainActor
+final class RecordingWindowAlertPresenter: SessionWindowAlertPresenting {
+    struct Presentation {
+        let alert: ConnectionAlert
+        let window: NSWindow
+        let interrupted: @MainActor () -> Void
+    }
+
+    private(set) var presentations: [Presentation] = []
+
+    func present(
+        _ alert: ConnectionAlert,
+        on window: NSWindow,
+        interrupted: @escaping @MainActor () -> Void
+    ) -> Bool {
+        presentations.append(Presentation(alert: alert, window: window, interrupted: interrupted))
+        return true
+    }
+}
+
 private struct TemporaryConnectionStore {
     let directory: URL
     let file: URL
@@ -264,7 +286,7 @@ struct ConnectionManagerTests {
             manager.status(for: saved.id) == .resynchronizing
                 && manager.entries.first?.sessionID == replacementSessionID
                 && manager.entries.first?.lastKnownRevision == 0
-                && manager.alert?.kind == .sessionReplaced
+                && manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced
         }
         return attempt
     }
@@ -484,14 +506,16 @@ struct ConnectionManagerTests {
         }
         let context = try #require(harness.requests.first?.context)
         if replaced {
-            // Saved and alerted before the snapshot is applied or shown.
+            // Saved before the snapshot is applied or shown; the alert waits for the replacement's
+            // window (PX-073-G07).
             try await AsyncTestSupport.eventuallyAsync(timeout: .roundTrip, description: "the replacement saved and alerted") {
                 (try? await temporary.store.load().first?.sessionID) == "replacement-session"
-                    && manager.alert?.kind == .sessionReplaced
+                    && manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced
             }
             #expect(manager.entries.first?.sessionID == "replacement-session")
             #expect(manager.entries.first?.lastKnownRevision == 0)
-            let alert = try #require(manager.alert)
+            #expect(manager.alert == nil, "not on the Connections window the new window would cover")
+            let alert = try #require(manager.pendingWindowAlertForTesting(saved.id))
             #expect(alert.kind == .sessionReplaced)
             #expect(alert.message.contains("saved-session") && alert.message.contains("replacement-session"))
             #expect(context.renderer.sessionWindowStatus == ConnectionStatus.sessionReplacedWindowStatus)
@@ -858,9 +882,10 @@ struct ConnectionManagerTests {
         let attempt = try #require(harness.attempts.first)
         let hostile = "evil\u{0}\n\u{1B}[31mtrusted"
         await attempt.emit(.replaced(previousSessionID: "good-session", newSessionID: hostile))
-        try await AsyncTestSupport.observed("the replacement alert") { manager.alert?.kind == .sessionReplaced }
+        try await AsyncTestSupport.observed("the replacement alert") { manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced }
         #expect(manager.entries.first?.sessionID == nil)
-        #expect(manager.alert?.message.contains("\u{1B}") == false && manager.alert?.message.contains("\u{0}") == false)
+        let pending = try #require(manager.pendingWindowAlertForTesting(saved.id))
+        #expect(pending.message.contains("\u{1B}") == false && pending.message.contains("\u{0}") == false)
         await attempt.emit(.ready(sessionID: String(repeating: "x", count: SavedConnection.maximumSessionIDScalars + 1), revision: 5))
         try await AsyncTestSupport.observed("ready") { manager.status(for: saved.id) == .connected }
         #expect(manager.entries.first?.sessionID == nil && manager.entries.first?.lastKnownRevision == 0)
@@ -1188,8 +1213,9 @@ struct ConnectionManagerTests {
         ))
         try await AsyncTestSupport.observed("replacement notification") {
             manager.status(for: saved.id) == .resynchronizing
-                && manager.alert?.kind == .sessionReplaced
+                && manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced
         }
+        #expect(manager.alert == nil, "it waits for the replacement's window (PX-073-G07)")
         #expect(manager.entries.first?.sessionID == "new-session")
         #expect(manager.entries.first?.lastKnownRevision == 0)
         #expect(try await temporary.store.load().first?.sessionID == "new-session")
@@ -1199,6 +1225,9 @@ struct ConnectionManagerTests {
             manager.status(for: saved.id) == .connected
         }
         #expect(manager.entries.first?.lastKnownRevision == 5)
+        // No session window on screen: the alert falls back to the Connections window.
+        #expect(manager.alert?.kind == .sessionReplaced)
+        #expect(manager.pendingWindowAlertForTesting(saved.id) == nil)
         await manager.shutdown()
     }
 
@@ -1884,7 +1913,7 @@ struct ConnectionManagerTests {
         await attempt.emit(.replaced(previousSessionID: "old-session", newSessionID: "new-session"))
         try await AsyncTestSupport.observed("replacement decision") {
             manager.status(for: saved.id) == .resynchronizing
-                && manager.alert?.kind == .sessionReplaced
+                && manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced
         }
         #expect(context.renderer.sessionWindowStatus == ConnectionStatus.sessionReplacedWindowStatus)
         // The replacement's snapshot mounts while the decision stands.
@@ -2521,13 +2550,14 @@ struct ConnectionManagerTests {
         // A's server is replaced: A's windows name the new incarnation; B's are untouched.
         await harness.attempts[0].emit(.replaced(previousSessionID: "session-a", newSessionID: "session-a2"))
         try await AsyncTestSupport.observed("A replaced") {
-            manager.status(for: a.id) == .resynchronizing && manager.alert?.kind == .sessionReplaced
+            manager.status(for: a.id) == .resynchronizing && manager.pendingWindowAlertForTesting(a.id)?.kind == .sessionReplaced
         }
         #expect(contextA.renderer.sessionWindowIdentity?.text == "alice@host-a.example:2228 · session session-a2 · saved as “srtop”")
         #expect(windowB.sessionIdentityText == "alice@host-b.example:2229 · session session-b · saved as “srtop”")
-        #expect(manager.alert?.connectionID == a.id)
-        #expect(manager.alert?.message.contains("Remote session session-a on alice@host-a.example:2228 was replaced by session-a2") == true,
-                "\(manager.alert?.message ?? "no alert")")
+        let replacedAlert = manager.pendingWindowAlertForTesting(a.id)
+        #expect(replacedAlert?.connectionID == a.id)
+        #expect(replacedAlert?.message.contains("Remote session session-a on alice@host-a.example:2228 was replaced by session-a2") == true,
+                "\(replacedAlert?.message ?? "no alert")")
 
         // A server-reported ID that fails the saved file's rule is never shown.
         await harness.attempts[1].emit(.ready(sessionID: "bad\u{1B}id", revision: 1))
@@ -2591,8 +2621,8 @@ struct ConnectionManagerTests {
         try await AsyncTestSupport.observed("A ready under a decoy ID") { manager.status(for: idA.id) == .connected }
         #expect(window.sessionIdentityText == invalid)
         await harness.attempts[0].emit(.replaced(previousSessionID: decoy, newSessionID: "y · root@host-b.example:22"))
-        try await AsyncTestSupport.observed("A replaced under a decoy ID") { manager.alert?.kind == .sessionReplaced }
-        let message = try #require(manager.alert?.message)
+        try await AsyncTestSupport.observed("A replaced under a decoy ID") { manager.pendingWindowAlertForTesting(idA.id)?.kind == .sessionReplaced }
+        let message = try #require(manager.pendingWindowAlertForTesting(idA.id)?.message)
         #expect(message.hasPrefix("The saved remote session on alice@host-a.example:2228 was replaced by a session with an invalid ID."), "\(message)")
         #expect(!message.contains("root@"), "\(message)")
         #expect(window.sessionIdentityText == invalid)
@@ -2659,12 +2689,10 @@ struct ConnectionManagerTests {
         let temporary = TemporaryConnectionStore()
         defer { temporary.cleanUp() }
         let (manager, harness, a, b) = try await connectTwoHosts(temporary)
-        await harness.attempts[0].emit(.ready(sessionID: "session-a", revision: 1))
         await harness.attempts[1].emit(.ready(sessionID: "session-b", revision: 1))
-        try await AsyncTestSupport.observed("both ready") {
-            manager.status(for: a.id) == .connected && manager.status(for: b.id) == .connected
-        }
+        try await AsyncTestSupport.observed("B ready") { manager.status(for: b.id) == .connected }
 
+        // A's Connect fails before it is ready: a blocking alert (PX-073-G07 keeps those).
         await harness.attempts[0].emit(.failed("A's link dropped"))
         try await AsyncTestSupport.observed("A's failure") { manager.alert?.connectionID == a.id }
         manager.connect(id: b.id)
@@ -2674,14 +2702,183 @@ struct ConnectionManagerTests {
         #expect(manager.alert == nil, "A's own reconnect does")
         #expect(harness.requests.map(\.connection.id) == [a.id, b.id, b.id, a.id])
 
-        await harness.attempts[3].emit(.ready(sessionID: "session-a", revision: 1))
+        // A's attempt is replaced, then fails before the replacement is ready: the waiting
+        // disclosure goes to the Connections window with the failure folded in.
         await harness.attempts[3].emit(.replaced(previousSessionID: "session-a", newSessionID: "session-a2"))
-        try await AsyncTestSupport.observed("A replaced") { manager.alert?.kind == .sessionReplaced }
+        await harness.attempts[3].emit(.failed("catch-up failed"))
+        try await AsyncTestSupport.observed("A replaced, then failed") { manager.alert?.kind == .sessionReplaced }
+        #expect(manager.alert?.message.contains("The replacement connection then failed: catch-up failed") == true)
         await harness.attempts[2].emit(.failed("B's link dropped"))
         try await AsyncTestSupport.observed("B's failure folded in") {
             manager.alert?.message.contains("Connection Failed (alice@host-b.example:2229): B's link dropped") == true
         }
         #expect(manager.alert?.kind == .sessionReplaced && manager.alert?.connectionID == a.id)
+        await manager.shutdown()
+    }
+
+    // MARK: - PX-073-G07: windows and alerts stay where the user is looking
+
+    @Test("a transport lost after ready shows no alert, so the Connections window stays put; a failed Connect still alerts")
+    func transportLossIsReportedWithoutAnAlert() async throws {
+        let temporary = TemporaryConnectionStore()
+        defer { temporary.cleanUp() }
+        let saved = SavedConnection(label: "Loss", host: "loss.example", user: "alice", sessionID: "loss-session")
+        try await temporary.store.save([saved])
+        let harness = ConnectionAttemptHarness()
+        let presenter = RecordingWindowAlertPresenter()
+        let manager = ConnectionManager(
+            store: temporary.store,
+            sessionWindowAlertPresenter: presenter,
+            attemptFactory: { harness.makeAttempt($0) }
+        )
+        await manager.load()
+        manager.connect(id: saved.id)
+        let first = try #require(harness.attempts.first)
+        let context = try #require(harness.requests.first).context
+        let window = try mountTitledSurface(in: context, shown: true)
+        defer { window.orderOut(nil); window.close() }
+        await first.emit(.ready(sessionID: "loss-session", revision: 1))
+        try await AsyncTestSupport.observed("ready") { manager.status(for: saved.id) == .connected }
+
+        // The checklist's `cut` (PX-073-G06 item 12): the transport of a ready session ends.
+        let loss = "transport ended: Transport connection failed: SSH process terminated with exit code 255: "
+            + "Connection to 127.0.0.1 closed by remote host."
+        await first.emit(.failed(loss))
+        try await AsyncTestSupport.observed("the loss reported") {
+            manager.status(for: saved.id) == .disconnected(resumeAvailable: true)
+                && manager.lostConnectionReasons[saved.id] == loss
+        }
+        // `alert` is the only thing that brings the Connections window front (its sheet).
+        #expect(manager.alert == nil, "no modal alert: \(manager.alert?.message ?? "")")
+        #expect(presenter.presentations.isEmpty)
+        #expect(window.isVisible && window.subtitle == stale("disconnected", 1), "the stale window says it")
+
+        // Connect pressed: the row's reason goes with the new attempt, whose failure before ready
+        // is the user's failed Connect and still a blocking alert.
+        manager.connect(id: saved.id)
+        #expect(manager.lostConnectionReasons[saved.id] == nil)
+        let second = try #require(harness.attempts.last)
+        await second.emit(.failed("transport ended: receive stream closed by peer"))
+        try await AsyncTestSupport.observed("the failed Connect alerted") { manager.alert?.kind == .connectionFailed }
+        #expect(manager.alert?.title == "Connection Failed")
+        #expect(manager.alert?.message == "transport ended: receive stream closed by peer")
+        #expect(manager.lostConnectionReasons[saved.id] == nil)
+
+        // A resumed session that is lost again: again no alert.
+        manager.dismissAlert()
+        manager.connect(id: saved.id)
+        let third = try #require(harness.attempts.last)
+        await third.emit(.ready(sessionID: "loss-session", revision: 1))
+        try await AsyncTestSupport.observed("resumed") { manager.status(for: saved.id) == .connected }
+        await third.emit(.failed("lost again"))
+        try await AsyncTestSupport.observed("lost again") { manager.lostConnectionReasons[saved.id] == "lost again" }
+        #expect(manager.alert == nil)
+
+        manager.remove(id: saved.id)
+        #expect(manager.lostConnectionReasons.isEmpty, "a forgotten entry keeps no reason")
+        await manager.shutdown()
+    }
+
+    @Test("the Session Replaced alert waits for the replacement's window and is shown on it, naming both sessions")
+    func sessionReplacedAlertIsPresentedOnTheReplacementWindow() async throws {
+        let temporary = TemporaryConnectionStore()
+        defer { temporary.cleanUp() }
+        let saved = SavedConnection(label: "Saved", host: "saved.example", user: "alice",
+                                    sessionID: "saved-session", lastKnownRevision: 40)
+        try await temporary.store.save([saved])
+        let harness = ConnectionControllerHarness()
+        let presenter = RecordingWindowAlertPresenter()
+        let manager = ConnectionManager(
+            store: temporary.store,
+            sessionWindowAlertPresenter: presenter,
+            attemptFactory: { harness.makeAttempt($0) }
+        )
+        await manager.load()
+        manager.connect(id: saved.id)
+        let transport = try #require(harness.transports.first)
+        _ = try await waitForFrame(0, from: transport)
+        let context = try #require(harness.requests.first?.context)
+        defer {
+            for handle in context.renderer.registry.surfaceHandles {
+                handle.window?.orderOut(nil)
+                handle.window?.close()
+            }
+        }
+
+        // The WELCOME names another session: the alert waits; nothing is on the Connections window.
+        try await transport.receive(welcome(sessionID: "replacement-session"))
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "the replacement decision") {
+            manager.pendingWindowAlertForTesting(saved.id)?.kind == .sessionReplaced
+        }
+        #expect(manager.alert == nil && presenter.presentations.isEmpty)
+
+        // The snapshot opens the replacement's window; at ready the alert is shown on it.
+        try await transport.receive(textSnapshot(value: "current"))
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "the alert on the new window") {
+            manager.status(for: saved.id) == .connected && presenter.presentations.count == 1
+        }
+        let window = try #require(context.renderer.registry.handle(for: NodeId(1))?.window)
+        let shown = presenter.presentations[0]
+        #expect(shown.window === window && window.isVisible, "on the session's window")
+        #expect(shown.alert.kind == .sessionReplaced && shown.alert.title == "Session Replaced")
+        #expect(shown.alert.message.hasPrefix(
+            "Remote session saved-session on alice@saved.example was replaced by replacement-session."
+        ), "\(shown.alert.message)")
+        #expect(manager.alert == nil, "the Connections window is not brought front")
+        #expect(manager.pendingWindowAlertForTesting(saved.id) == nil)
+
+        // A remount rebuilds the window under the sheet: the alert is shown again on the new one.
+        try context.renderer.attach(store: context.applier.store)
+        context.renderer.showWindows()
+        let rebuilt = try #require(context.renderer.registry.handle(for: NodeId(1))?.window)
+        #expect(rebuilt !== window)
+        shown.interrupted()
+        try await AsyncTestSupport.eventually(timeout: .roundTrip, description: "the alert on the rebuilt window") {
+            presenter.presentations.count == 2
+        }
+        #expect(presenter.presentations[1].window === rebuilt)
+        #expect(presenter.presentations[1].alert == shown.alert)
+        #expect(manager.alert == nil)
+        await manager.shutdown()
+    }
+
+    @Test("a fresh context for the same entry opens its window at the frame the emptied one had")
+    func freshContextKeepsTheWindowFrame() async throws {
+        let temporary = TemporaryConnectionStore()
+        defer { temporary.cleanUp() }
+        let saved = SavedConnection(label: "Frame", host: "frame.example", user: "alice", sessionID: "old-session")
+        try await temporary.store.save([saved])
+        let harness = ConnectionAttemptHarness()
+        let manager = ConnectionManager(store: temporary.store, attemptFactory: { harness.makeAttempt($0) })
+        await manager.load()
+        manager.connect(id: saved.id)
+        let attempt = try #require(harness.attempts.first)
+        let first = try #require(harness.requests.first).context
+        let window = try mountTitledSurface(in: first, shown: true)
+        defer { window.orderOut(nil); window.close() }
+        window.setFrame(NSRect(x: 140, y: 120, width: 910, height: 610), display: false)
+        let kept = window.frame
+        #expect(kept.size == NSSize(width: 910, height: 610))
+        await attempt.emit(.ready(sessionID: "old-session", revision: 1))
+        try await AsyncTestSupport.observed("ready") { manager.status(for: saved.id) == .connected }
+
+        // REPLACED, and the transport drops before the replacement's snapshot: the controller's
+        // reset has emptied the replica and closed the window, so the next attempt needs a fresh
+        // context (PX-024 round 3).
+        await attempt.emit(.replaced(previousSessionID: "old-session", newSessionID: "new-session"))
+        try await AsyncTestSupport.observed("replaced") { manager.status(for: saved.id) == .resynchronizing }
+        first.applier.resetReplica()
+        try first.renderer.attach(store: first.applier.store)
+        #expect(!window.isVisible)
+        await attempt.emit(.stopped)
+        try await AsyncTestSupport.observed("stopped") { manager.status(for: saved.id) == .disconnected(resumeAvailable: true) }
+
+        manager.connect(id: saved.id)
+        let fresh = try #require(harness.requests.last).context
+        #expect(fresh !== first)
+        let rebuilt = try mountTitledSurface(in: fresh, shown: true)
+        defer { rebuilt.orderOut(nil); rebuilt.close() }
+        #expect(rebuilt.frame == kept, "\(rebuilt.frame) != \(kept)")
         await manager.shutdown()
     }
 }

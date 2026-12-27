@@ -556,13 +556,17 @@ struct SavedEndpointRelaunchLiveTests {
         relaunched.recorder.holdReady(of: 1)
         relaunched.manager.connect(id: id)
         try await waitFor("the replacement decision, held at ready") {
-            relaunched.recorder.isHoldingReady && relaunched.manager.alert?.kind == .sessionReplaced
+            relaunched.recorder.isHoldingReady
+                && relaunched.manager.pendingWindowAlertForTesting(id)?.kind == .sessionReplaced
         }
         #expect(relaunched.recorder.events(of: 1) == ["connecting", "replaced", "ready"])
         let replacementSession = try #require(relaunched.manager.entries.first?.sessionID)
         #expect(replacementSession != session)
         #expect(relaunched.manager.status(for: id) == .resynchronizing)
-        let alert = try #require(relaunched.manager.alert)
+        // PX-073-G07: the alert waits for the replacement's window, so the window that opens on
+        // ready cannot cover it.
+        #expect(relaunched.manager.alert == nil)
+        let alert = try #require(relaunched.manager.pendingWindowAlertForTesting(id))
         #expect(alert.title == "Session Replaced" && alert.message.contains(session) && alert.message.contains(replacementSession))
         let atDecision = try #require(try await SavedConnectionStore(url: storeURL).load().first)
         #expect(atDecision.sessionID == replacementSession, "the stale session ID is replaced before ready")
@@ -577,6 +581,9 @@ struct SavedEndpointRelaunchLiveTests {
         try await waitFor("rebuilt from the new incarnation") {
             relaunched.manager.status(for: id) == .connected && relaunched.showsRows
         }
+        // A test host shows no window on screen (`SurfacePresentation.concealed`), so the default
+        // presenter declines and the alert is on the Connections window instead.
+        #expect(relaunched.manager.alert == alert)
         let identity = try #require(relaunched.context?.outbox.clientInstanceId)
         #expect(identity != firstIdentity)
         try await expectHello(relaunched, attempt: 0, identity: identity)

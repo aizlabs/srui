@@ -113,6 +113,8 @@ public final class WrappingRowView: NSView {
     }
     private var appliedVerticalKey: VerticalKey?
     private var singleLineWidth: CGFloat = 0
+    /// The lines' height at the last layout pass, reported as the intrinsic height.
+    private var linesHeight: CGFloat = NSView.noIntrinsicMetric
     private var arrangedWidth: CGFloat = -1
     private var needsArrange = true
 
@@ -160,13 +162,17 @@ public final class WrappingRowView: NSView {
         }
     }
 
-    /// The single-line width; the height comes from the lines' constraints.
+    /// The single-line width, and the lines' height at the last layout pass. The lines'
+    /// constraints set the height; reporting it as well lets a containing stack treat the row
+    /// like any other child (its hugging and compression resistance, and a stack's own tie-break
+    /// between equally hugging children), so which child a stack stretches does not depend on how
+    /// the layout engine got to its state (a property changed in place or a fresh mount).
     public override var intrinsicContentSize: NSSize {
         let visible = arrangedSubviews.filter { !$0.isHidden }
         let width = visible.map { naturalSize(of: $0).width }.reduce(0, +)
             + spacing * CGFloat(max(0, visible.count - 1)) + edgeInsets.left + edgeInsets.right
         singleLineWidth = width
-        return NSSize(width: width, height: NSView.noIntrinsicMetric)
+        return NSSize(width: width, height: linesHeight)
     }
 
     public override func updateConstraints() {
@@ -182,6 +188,17 @@ public final class WrappingRowView: NSView {
             arrange(for: bounds.width)
         }
         super.layout()
+        let height: CGFloat
+        if let last = lineGuides.last {
+            height = (isFlipped ? last.frame.maxY : bounds.height - last.frame.minY) + edgeInsets.bottom
+        } else {
+            height = edgeInsets.top + edgeInsets.bottom
+        }
+        let rounded = ceil(height - 0.01)
+        if linesHeight == NSView.noIntrinsicMetric || abs(rounded - linesHeight) > 0.5 {
+            linesHeight = rounded
+            invalidateIntrinsicContentSize()
+        }
     }
 
     // MARK: - Measuring
@@ -222,39 +239,57 @@ public final class WrappingRowView: NSView {
         return children.contains { takesAvailableWidth($0, depth: depth + 1) }
     }
 
-    /// The width bounds `view`'s size hints set (`minimum_size`, `maximum_size`, `preferred_size`,
-    /// tagged `ControlFactory.sizeHintIdentifier`): a `>=` or `==` is a lower bound, a `<=` or `==`
-    /// an upper bound. A preferred size (750) is held like the stack it replaces held it.
-    static func widthBounds(of view: NSView) -> (minimum: CGFloat, maximum: CGFloat) {
-        var minimum: CGFloat = 0, maximum = CGFloat.greatestFiniteMagnitude
+    /// What `view`'s size hints say about its width (`minimum_size`, `maximum_size`,
+    /// `preferred_size`, tagged `ControlFactory.sizeHintIdentifier`). A minimum and a maximum are
+    /// required, so they bound every placement; a preferred width is a 750 preference, so it is
+    /// only the child's natural width (still within the bounds), never a lower bound when a line
+    /// is narrower than it.
+    struct WidthHints: Equatable {
+        var minimum: CGFloat = 0
+        var maximum: CGFloat = .greatestFiniteMagnitude
+        var preferred: CGFloat?
+
+        func bounded(_ width: CGFloat) -> CGFloat {
+            min(max(width, minimum), max(minimum, maximum))
+        }
+    }
+
+    static func widthHints(of view: NSView) -> WidthHints {
+        var hints = WidthHints()
         for c in view.constraints where c.isActive && c.identifier == ControlFactory.sizeHintIdentifier
             && c.firstAttribute == .width && (c.firstItem as? NSView) === view {
             switch c.relation {
-            case .greaterThanOrEqual: minimum = max(minimum, c.constant)
-            case .lessThanOrEqual: maximum = min(maximum, c.constant)
-            case .equal: minimum = max(minimum, c.constant); maximum = min(maximum, c.constant)
+            case .greaterThanOrEqual: hints.minimum = max(hints.minimum, c.constant)
+            case .lessThanOrEqual: hints.maximum = min(hints.maximum, c.constant)
+            case .equal:
+                if c.priority >= .required {
+                    hints.minimum = max(hints.minimum, c.constant)
+                    hints.maximum = min(hints.maximum, c.constant)
+                } else {
+                    hints.preferred = c.constant
+                }
             @unknown default: break
             }
         }
-        return (minimum, max(minimum, maximum))
+        return hints
     }
 
-    /// `width` held within `view`'s own width bounds.
-    private static func bounded(_ width: CGFloat, _ bounds: (minimum: CGFloat, maximum: CGFloat)) -> CGFloat {
-        min(max(width, bounds.minimum), bounds.maximum)
-    }
-
-    /// The child's natural width, within its own width bounds (a Text's cell does not know them).
+    /// The child's natural width: its preferred width when it has one, otherwise its measured
+    /// width (a Text's cell, which knows nothing of the hints; any other view's `fittingSize`),
+    /// within its minimum and maximum.
     private func naturalSize(of view: NSView) -> NSSize {
-        let bounds = Self.widthBounds(of: view)
+        let hints = Self.widthHints(of: view)
+        let measured: NSSize
         if Self.wraps(view), let cell = (view as? NSTextField)?.cell {
             let size = cell.cellSize(forBounds: NSRect(
                 x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
             ))
-            return NSSize(width: Self.bounded(ceil(size.width), bounds), height: ceil(size.height))
+            measured = NSSize(width: ceil(size.width), height: ceil(size.height))
+        } else {
+            let fitting = view.fittingSize
+            measured = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
         }
-        let fitting = view.fittingSize
-        return NSSize(width: Self.bounded(ceil(fitting.width), bounds), height: ceil(fitting.height))
+        return NSSize(width: hints.bounded(hints.preferred ?? measured.width), height: measured.height)
     }
 
     // MARK: - Arranging
@@ -282,7 +317,7 @@ public final class WrappingRowView: NSView {
             }
             let left = available - used - gap
             if !current.isEmpty, Self.wraps(view),
-               left >= max(Self.widthBounds(of: view).minimum,
+               left >= max(Self.widthHints(of: view).minimum,
                            min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare))) {
                 current.append(Placement(view: view, x: 0, width: left))
                 used = available
@@ -294,7 +329,7 @@ public final class WrappingRowView: NSView {
             }
             // A required minimum wider than the row still wins: the child overflows rather than
             // being placed narrower than it can be and overlapping the next child.
-            let fitted = max(min(natural, available), Self.widthBounds(of: view).minimum)
+            let fitted = max(min(natural, available), Self.widthHints(of: view).minimum)
             current.append(Placement(view: view, x: 0, width: fitted))
             used = fitted
         }
@@ -309,7 +344,7 @@ public final class WrappingRowView: NSView {
             if spare > 0, !flexible.isEmpty {
                 let share = (spare / CGFloat(flexible.count)).rounded(.down)
                 for f in flexible {
-                    line[f].width = Self.bounded(line[f].width + share, Self.widthBounds(of: line[f].view))
+                    line[f].width = Self.widthHints(of: line[f].view).bounded(line[f].width + share)
                 }
             }
             let filled = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)

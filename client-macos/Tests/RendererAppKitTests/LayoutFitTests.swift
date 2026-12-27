@@ -456,6 +456,106 @@ struct LayoutFitTests {
         #expect(growing ? innerWidth > 600 : innerWidth < 300, "inner column \(innerWidth) pt")
     }
 
+    /// A wrapping Text's `preferred_size` is its natural width, not a requirement: wider than its
+    /// line it wraps inside the line; with room it takes its preferred width.
+    @Test
+    func aPreferredWidthIsAPreferenceNotAMinimumInAWrappingRow() throws {
+        let surface = SplitRenderingTests.surfaceID, column = NodeId(2)
+        let long = String(repeating: "a preferred width is only a preference ", count: 4)
+        let (renderer, _, _) = try Self.mounted([
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(column, .column, surface, [Self.fill]),
+            // A 300 pt row: the fill Column is held at 300 by its maximum.
+            Self.node(NodeId(3), .row, column, [(.maximumSize, .size(Size(width: 300, height: 10_000)))]),
+            Self.node(NodeId(30), .text, NodeId(3), [(.text, .string(long)), (.preferredSize, .size(Size(width: 600, height: 0)))]),
+            Self.node(NodeId(4), .row, column),
+            Self.node(NodeId(40), .text, NodeId(4), [(.text, .string("short")), (.preferredSize, .size(Size(width: 200, height: 0)))]),
+            Self.button(NodeId(41), NodeId(4), "Next"),
+        ])
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let row = Self.rect(try #require(renderer.registry.view(for: NodeId(3))))
+        let wide = Self.rect(try #require(renderer.registry.view(for: NodeId(30))))
+        #expect(abs(row.width - 300) < 0.5, "the row is 300 pt: \(row)")
+        #expect(wide.minX >= row.minX - 0.5 && wide.maxX <= row.maxX + 0.5, "the 600 pt preference wraps inside the row: \(wide) in \(row)")
+        // Its height is the preferred height's business (0 here, a 750 preference); the width it
+        // was given wraps the text onto several lines.
+        let field = try #require(renderer.registry.view(for: NodeId(30)) as? NSTextField)
+        let wrapped = field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.frame.width, height: 100_000))
+        #expect(field.preferredMaxLayoutWidth <= 300 + 0.5 && wrapped.height > 20,
+                "and wraps at the row's width: \(field.preferredMaxLayoutWidth), \(wrapped)")
+        let short = Self.rect(try #require(renderer.registry.view(for: NodeId(40))))
+        let next = Self.rect(try #require(renderer.registry.view(for: NodeId(41))))
+        #expect(abs(short.width - 200) < 0.5, "with room the Text takes its 200 pt preference: \(short)")
+        #expect(next.minX >= short.maxX, "the button \(next) follows it")
+    }
+
+    /// Every property a wrapping row reads, changed in place, lays the window out as mounting the
+    /// updated tree does.
+    nonisolated static let inPlaceChanges: [(String, SemanticModel.Operation)] = [
+        ("text", .setProperty(id: NodeId(30), property: .text, value: .string(String(repeating: "a longer status line ", count: 8)))),
+        ("button label", .setProperty(id: NodeId(31), property: .label, value: .string("A much longer button title"))),
+        ("collapsed", .setProperty(id: NodeId(30), property: .visibility, value: .enumToken(.visibilityCollapsed))),
+        ("hidden", .setProperty(id: NodeId(31), property: .visibility, value: .enumToken(.visibilityHidden))),
+        ("minimum", .setProperty(id: NodeId(30), property: .minimumSize, value: .size(Size(width: 300, height: 0)))),
+        ("maximum", .setProperty(id: NodeId(30), property: .maximumSize, value: .size(Size(width: 120, height: 10_000)))),
+        ("preferred", .setProperty(id: NodeId(30), property: .preferredSize, value: .size(Size(width: 500, height: 40)))),
+        ("preferred cleared", .clearProperty(id: NodeId(32), property: .preferredSize)),
+        ("spacing", .setProperty(id: NodeId(3), property: .spacingRole, value: .enumToken(.spacingRoleRelaxed))),
+        ("padding", .setProperty(id: NodeId(3), property: .paddingRole, value: .enumToken(.paddingRoleRelaxed))),
+        ("vertical alignment", .setProperty(id: NodeId(3), property: .verticalAlignment, value: .enumToken(.verticalAlignmentTop))),
+        ("column alignment", .setProperty(id: NodeId(2), property: .horizontalAlignment, value: .enumToken(.horizontalAlignmentTrailing))),
+        ("grow", .setProperty(id: NodeId(33), property: .grow, value: .float64(1))),
+        ("shrink", .setProperty(id: NodeId(30), property: .shrink, value: .float64(1))),
+        ("role", .setProperty(id: NodeId(30), property: .role, value: .enumToken(.textRoleHeading))),
+    ]
+
+    static func inPlaceTree() -> [SemanticModel.Operation] {
+        let surface = SplitRenderingTests.surfaceID
+        return [
+            .createNode(id: surface, nodeType: .surface),
+            node(NodeId(2), .column, surface, [(.horizontalAlignment, .enumToken(.horizontalAlignmentCenter))]),
+            node(NodeId(3), .row, NodeId(2)),
+            text(NodeId(30), NodeId(3), "Status: none"),
+            button(NodeId(31), NodeId(3), "Apply"),
+            node(NodeId(32), .text, NodeId(3), [(.text, .string("sized")), (.preferredSize, .size(Size(width: 150, height: 0)))]),
+            node(NodeId(33), .column, NodeId(3)),
+            text(NodeId(34), NodeId(33), "inner"),
+            node(NodeId(4), .row, NodeId(2)),
+            button(NodeId(40), NodeId(4), "Below"),
+        ]
+    }
+
+    @Test(arguments: 0..<inPlaceChanges.count)
+    func aWrappingRowPropertyChangedInPlaceMatchesAFreshMount(index: Int) throws {
+        let (name, op) = Self.inPlaceChanges[index]
+        let (renderer, store, layout) = try Self.mounted(Self.inPlaceTree())
+        defer { renderer.registry.handle(for: SplitRenderingTests.surfaceID)?.window?.close() }
+        var next = store
+        try op.apply(to: &next)
+        let classes = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: [op]), newStore: next)
+        let structural = classes.contains { $0.isStructureAffecting }
+        #expect(!structural, "\(name) is applied in place")
+        layout()
+        let updated = Self.frames(renderer)
+        var fresh = SemanticStore()
+        for o in Self.inPlaceTree() + [op] { try o.apply(to: &fresh) }
+        let other = LayoutRenderer()
+        try other.mount(store: fresh)
+        let window = other.registry.handle(for: SplitRenderingTests.surfaceID)?.window
+        defer { window?.close() }
+        window?.setContentSize(NSSize(width: 760, height: 560))
+        window?.contentView?.layoutSubtreeIfNeeded()
+        window?.contentView?.layoutSubtreeIfNeeded()
+        for (id, frame) in Self.frames(other) {
+            // A collapsed view takes no space; where its frame was left is not layout.
+            if other.registry.view(for: id)?.isHiddenOrHasHiddenAncestor == true { continue }
+            let got = try #require(updated[id])
+            #expect(abs(got.minX - frame.minX) < 0.5 && abs(got.width - frame.width) < 0.5
+                    && abs(got.minY - frame.minY) < 0.5 && abs(got.height - frame.height) < 0.5,
+                    "\(name) in place: #\(id.value) \(got), a fresh mount \(frame)")
+        }
+    }
+
     // MARK: - Reach at the default divider
 
     @Test

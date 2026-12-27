@@ -95,8 +95,11 @@ minute, pause, see it exit), `disk` 48 s, `net` about 60 s, each within `box_hel
 If the session is killed where it cannot clean up (SIGKILL, or a runner that ends it without a
 signal), its watchdog does: every session records what it set up in
 `$SRTOP_CLOUDBOX_STATE/.rdash-sessions/session-PID` and starts a watchdog in its own process
-session. When the session is gone with its record still there, the watchdog quits its client, stops
-its relay, restores `~/.ssh/config`, runs `gate.sh down` for the boxes that session launched (never
+session. Each setup step (`gate.sh up`, `deploy`, `configure`, `build`) runs in its own recorded
+process group. When the session is gone with its record still there, the watchdog first ends a
+setup step still running and makes sure its group is gone (otherwise it takes nothing down and
+keeps the record and locks), so an `up` cannot launch a box after the `down`; then it quits its
+client, stops its relay, restores `~/.ssh/config`, runs `gate.sh down` for the boxes that session launched (never
 a box it found up) and removes that session's box locks (never another holder's), logging to
 `session-PID.log`. The next start shows that log once and removes it. If the watchdog was killed
 too, or `gate.sh down` failed, the record stays (with the locks, so no other run takes a box that

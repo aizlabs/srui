@@ -18,7 +18,9 @@
 # end, SIGHUP and SIGKILL of the session each leave nothing behind (SIGKILL: the watchdog takes the
 # launched boxes down, quits the client, restores ~/.ssh/config and removes only that session's
 # locks); a record whose session and watchdog both died is offered at the next start
-# (--recover-only, --recover yes|no), and a lock another live holder has is never removed.
+# (--recover-only, --recover yes|no), and a lock another live holder has is never removed. PR #158
+# review: SIGKILL (watchdog, and watchdog plus --recover-only) or SIGTERM while a delayed
+# `gate.sh up` runs: the up's process group ends before `down`, and no box is launched afterwards.
 # Bash 3.2 compatible. Exit 0 only if every case passes.
 # shellcheck disable=SC2016 # the fakes' scripts are written literally, their expansions are theirs
 set -uo pipefail
@@ -177,8 +179,12 @@ mkdir -p "$F/bin" "$F/interp" "$F/target/release"
 ln -s /bin/bash "$F/interp/srtop-demo"
 ln -s /bin/bash "$F/interp/RendererDemoApp"
 # gate.sh: records its arguments; `down` fails while FAKE_GATE_DOWN_FAILS is set.
+# With FAKE_UP_DELAY, `up` launches its boxes one after the other, each a resource file made after
+# that delay (PR #158 review: an `up` that outlives the session); `down` removes them.
 printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$FAKE_DIR/gate-calls"' \
-  '[ "$1" = down ] && [ -n "${FAKE_GATE_DOWN_FAILS:-}" ] && exit 1' 'exit 0' > "$F/bin/gate.sh"
+  '[ "$1" = down ] && [ -n "${FAKE_GATE_DOWN_FAILS:-}" ] && exit 1' \
+  'if [ "$1" = up ] && [ -n "${FAKE_UP_DELAY:-}" ]; then shift; for box; do sleep "$FAKE_UP_DELAY"; : > "$FAKE_DIR/resource-$box"; done; fi' \
+  'if [ "$1" = down ]; then shift; for box; do rm -f "$FAKE_DIR/resource-$box"; done; fi' 'exit 0' > "$F/bin/gate.sh"
 # cloudbox.sh: a host, a region, an instance id; `exec` records the box and the helper's arguments.
 printf '%s\n' '#!/bin/bash' 'case "$1 $2" in' \
   '  "get host") echo 192.0.2.10 ;;' '  "get region") echo eu-central-1 ;;' '  "get instance_id") echo i-0123456789abcdef0 ;;' \
@@ -419,6 +425,52 @@ status=$?
 SOUT=$ROOT/recover-after-fail.out
 check_status "  then --recover-only --recover yes: down again, record, log and locks removed" \
   "$([ "$status" -eq 0 ] && [ "$(grep -c '^down' "$FAKE_DIR/gate-calls")" -eq 3 ] && no_locks && no_records && echo 0 || echo 1)"
+
+# 8. PR #158 review: SIGKILL while `gate.sh up` runs. The up (4 s per box) must not outlive the
+#    recovery: the watchdog ends its process group before `down`, so no box is launched after it,
+#    and the record goes only once the group is gone.
+resources() { ls "$FAKE_DIR"/resource-* 2>/dev/null; }
+up_running() { pgrep -f "$F/bin/gate.sh up" >/dev/null; }
+new_session
+SESSION_EXTRA_ENV=FAKE_UP_DELAY=4 start_session --yes
+wait_for 20 grep -q '^up' "$FAKE_DIR/gate-calls"
+setup=$(recorded "$SPID" setup_pid)
+kill -KILL "$SPID"
+wait "$SPID" 2>/dev/null
+end_input
+ok=1; [ -n "$setup" ] && wait_for 60 sh -c '[ ! -e "$1" ]' _ "$(record_of "$SPID")" && ! up_running && ok=0
+up_at_removal=$(up_running && echo running || echo gone)
+sleep 9   # past the end of the up it interrupted
+SOUT=$(record_of "$SPID").log
+ok2=1; [ "$ok" -eq 0 ] && [ -z "$(resources)" ] && grep -q '^down rdash-a rdash-b' "$FAKE_DIR/gate-calls" \
+  && no_locks && grep -q 'stopping its unfinished setup' "$SOUT" && ok2=0
+check_status "SIGKILL during gate.sh up: the watchdog ends the up first (it was $up_at_removal when the record went), no box is launched after down, record and locks removed" "$ok2"
+# SIGTERM during gate.sh up: the session's own teardown ends the up before its down.
+new_session
+SESSION_EXTRA_ENV=FAKE_UP_DELAY=4 start_session --yes
+wait_for 20 grep -q '^up' "$FAKE_DIR/gate-calls"
+kill -TERM "$SPID"
+wait "$SPID"
+status=$?
+end_input
+up_after=$(up_running && echo running || echo gone)
+sleep 9
+check_status "SIGTERM during gate.sh up: exit 143, the up ended by the teardown (it is $up_after), no box launched afterwards, nothing left" \
+  "$([ "$status" -eq 143 ] && [ "$up_after" = gone ] && [ -z "$(resources)" ] && no_locks && wait_for 10 no_records && echo 0 || echo 1)"
+# The same with the watchdog killed too: the next start's recovery ends the up first.
+new_session
+SESSION_EXTRA_ENV=FAKE_UP_DELAY=4 start_session --yes
+wait_for 20 grep -q '^up' "$FAKE_DIR/gate-calls"
+kill -KILL "$(recorded "$SPID" watchdog_pid)" "$SPID"
+wait "$SPID" 2>/dev/null
+end_input
+session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-mid-up.out" 2>&1
+status=$?
+SOUT=$ROOT/recover-mid-up.out
+up_after=$(up_running && echo running || echo gone)
+sleep 9
+check_status "--recover-only after a SIGKILL during gate.sh up: the up ended first (it is $up_after), no box launched afterwards, record removed" \
+  "$([ "$status" -eq 0 ] && [ "$up_after" = gone ] && [ -z "$(resources)" ] && no_records && no_locks && echo 0 || echo 1)"
 
 echo "rdash selftest: $CASES case(s), $FAILURES failure(s)"
 [ "$FAILURES" -eq 0 ]

@@ -32,7 +32,9 @@
 # $SRTOP_CLOUDBOX_STATE/.rdash-sessions/session-PID (boxes launched and found, relay and client
 # pids, the alias's backup), and starts a watchdog in its own process session, which survives the
 # session's process group and terminal: when the session is gone with its record still there, the
-# watchdog takes down what the record names (the client, the relay, the alias, `gate.sh down` for
+# watchdog takes down what the record names (first a setup step still running, gate.sh up,
+# deploy, configure or build, each run in its own recorded process group, which must be gone before
+# anything else is taken down; then the client, the relay, the alias, `gate.sh down` for
 # the boxes the session launched, never one it found up, and the locks the session held, never
 # another holder's), logging to session-PID.log. A record whose session and watchdog are both gone
 # is found at the next start, which offers to take it down ([y/N], --recover), or by
@@ -131,13 +133,67 @@ state_value() { [ ! -f "$1" ] || awk -v key="$2=" 'index($0, key) == 1 { print s
 # What this session set up, rewritten whole at each change.
 STATE_FILE="" SELF_START="" WORK="" ALIAS_STATE=""
 client_pid="" client_start="" relay_pid="" relay_start="" launched="" reused="" watchdog_pid="" watchdog_start=""
+setup_pid="" setup_start=""
 record() {
   [ -n "$STATE_FILE" ] || return 0
   printf '%s\n' "pid=$$" "start=$SELF_START" "a=$A" "b=$B" "region=$SRTOP_CLOUDBOX_REGION" "work=$WORK" \
     "alias_state=$ALIAS_STATE" "launched=$launched" "reused=$reused" "relay_pid=$relay_pid" \
     "relay_start=$relay_start" "client_pid=$client_pid" "client_start=$client_start" \
-    "watchdog_pid=$watchdog_pid" "watchdog_start=$watchdog_start" > "$STATE_FILE.new"
+    "watchdog_pid=$watchdog_pid" "watchdog_start=$watchdog_start" \
+    "setup_pid=$setup_pid" "setup_start=$setup_start" > "$STATE_FILE.new"
   mv -f "$STATE_FILE.new" "$STATE_FILE"
+}
+
+# PR #158 review: a setup step (gate.sh up, deploy, configure, build, with their cloudbox.sh and
+# aws children) outlives a killed session, and an `up` still running after a recovery's `down`
+# would launch a box nobody takes down. So each runs as the leader of its own process group,
+# recorded (setup_pid, setup_start) before the command is started: the wrapper waits until the
+# record names it and exits 125 without running anything if the session dies first. Every
+# teardown and recovery ends that group, and makes sure it is gone, before it takes boxes down.
+run_setup() { # COMMAND...
+  local status=0
+  python3 -I -c '
+import os, sys, time
+os.setpgid(0, 0)
+record, argv = sys.argv[1], sys.argv[2:]
+mine, parent, deadline = "setup_pid=%d\n" % os.getpid(), os.getppid(), time.monotonic() + 30
+while True:
+    try:
+        if mine in open(record).read():
+            break
+    except OSError:
+        pass
+    if os.getppid() != parent or time.monotonic() > deadline:
+        sys.exit(125)
+    time.sleep(0.05)
+os.execvp(argv[0], argv)' "$STATE_FILE" "$@" </dev/null &
+  setup_pid=$!
+  setup_start=$(proc_start "$setup_pid")
+  record
+  wait "$setup_pid" || status=$?
+  setup_pid="" setup_start=""
+  record
+  return "$status"
+}
+
+# Whether process group PGID has a member that is not a zombie.
+group_alive() { ps -A -o pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/ { found = 1 } END { exit !found }'; }
+# stop_setup PID START: 0 once the setup group led by PID (started at START) is gone, ended with
+# TERM, then KILL after 30 s; 1 if it is still there 5 s later. A leader pid now held by another
+# process means the group is gone: a pid is not reused while a group of that id exists.
+stop_setup() {
+  local pid=$1 start=$2 tries
+  [ -n "$pid" ] || return 0
+  case "$pid" in *[!0-9]*) echo "checklist-session: not a setup pid: '$pid'" >&2; return 1 ;; esac
+  if kill -0 "$pid" 2>/dev/null && [ "$(proc_start "$pid")" != "$start" ]; then return 0; fi
+  group_alive "$pid" || return 0
+  echo "checklist-session: stopping its unfinished setup (process group $pid) before anything is taken down"
+  kill -TERM -- "-$pid" 2>/dev/null
+  for tries in $(seq 1 300); do group_alive "$pid" || return 0; sleep 0.1; done
+  kill -KILL -- "-$pid" 2>/dev/null
+  for tries in $(seq 1 50); do group_alive "$pid" || return 0; sleep 0.1; done
+  echo "checklist-session: its setup (process group $pid) is still running; nothing taken down" >&2
+  return 1
 }
 
 # Takes down what the session recorded in FILE left, once that session is gone: the same steps as
@@ -159,6 +215,9 @@ recover_session() { # FILE
     return 1
   fi
   echo "checklist-session: taking down what session $pid left ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+  # First its setup step, if one was running: nothing is taken down, and the record and locks
+  # stay, until it is gone.
+  stop_setup "$(state_value "$file" setup_pid)" "$(state_value "$file" setup_start)" || return 1
   if same_process "$(state_value "$file" client_pid)" "$(state_value "$file" client_start)"; then
     comm=$(ps -p "$(state_value "$file" client_pid)" -o comm= 2>/dev/null || true)
     case "$comm" in *srui-client|*RendererDemoApp) kill -TERM "$(state_value "$file" client_pid)" && echo "checklist-session: quit its client" ;; esac
@@ -275,7 +334,11 @@ record
 
 teardown() {
   set +e
-  local status=0
+  local status=0 setup_gone=1
+  # A setup step this session was waiting for (^C, a closed Terminal) ends first.
+  if [ -n "$setup_pid" ]; then
+    if stop_setup "$setup_pid" "$setup_start"; then wait "$setup_pid" 2>/dev/null; else setup_gone="" status=1; fi
+  fi
   if [ -n "$client_pid" ] && kill -0 "$client_pid" 2>/dev/null; then
     case "$(ps -p "$client_pid" -o comm= 2>/dev/null)" in
       *srui-client|*RendererDemoApp) kill -TERM "$client_pid" ;;
@@ -292,7 +355,7 @@ teardown() {
   # The boxes this session launched end, whatever happened (gate.sh down prints what is left
   # tagged); the ones it found up are left as they were.
   # shellcheck disable=SC2086 # box names, split on purpose
-  if [ -n "$launched" ]; then "$GATE" down $launched || status=1; fi
+  if [ -n "$launched" ] && [ -n "$setup_gone" ]; then "$GATE" down $launched || status=1; fi
   [ -n "$reused" ] && echo "checklist-session: left running as found:$reused (end with: $GATE down$reused)"
   # The record and the locks go only once everything it names is down; otherwise the watchdog
   # (or the next start) tries again, and removes this session's locks when it succeeds.
@@ -328,17 +391,17 @@ record
 # shellcheck disable=SC2086 # box names, split on purpose
 if [ -n "$launched" ]; then
   echo "checklist-session: launching$launched"
-  "$GATE" up $launched
-  "$GATE" deploy $launched
+  run_setup "$GATE" up $launched
+  run_setup "$GATE" deploy $launched
 fi
 # shellcheck disable=SC2086 # box names, split on purpose
 if [ -n "$reused" ]; then
   # Boxes that are up may have been deployed by plain cloudbox.sh (R1's arguments, no dashboard)
   # or at another revision: checked, and srtop restarted with the gate's arguments (PR #151 review).
   echo "checklist-session: using the running box(es)$reused"
-  "$GATE" configure $reused
+  run_setup "$GATE" configure $reused
 fi
-"$GATE" build >/dev/null
+run_setup "$GATE" build >/dev/null
 
 host=$("$CLOUDBOX" get host --name "$A")
 mkfifo "$WORK/relay.in"

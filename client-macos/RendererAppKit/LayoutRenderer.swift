@@ -543,6 +543,12 @@ public final class LayoutRenderer {
         // A new text, title, visibility or size hint can change where an enclosing wrapping
         // Row breaks its lines, which does not lay that Row out by itself (PX-070-G04).
         WrappingRowView.contentDidChange(in: handle.view)
+        // `grow` decides whether this child, and every container above it, takes the available
+        // width (`WrappingRowView.takesAvailableWidth`, recursive): reconcile each ancestor's fill
+        // constraints, as a remount would build them.
+        if property == .grow {
+            reconcileAncestorFillConstraints(of: handle)
+        }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that
         // inset as a constant: without a rebuild children stay sized for the previous padding.
         if property == .horizontalAlignment
@@ -630,6 +636,17 @@ public final class LayoutRenderer {
         }
         NSLayoutConstraint.activate(constraints)
         handle.propertyConstraints[property] = constraints
+    }
+
+    /// Rebuilds the fill constraints of every container above `handle`, nearest first, so a
+    /// change to whether `handle` takes the available width reaches every ancestor whose own
+    /// eligibility depends on it (PX-070-G04).
+    private func reconcileAncestorFillConstraints(of handle: RenderHandle) {
+        var parentID = handle.parentID
+        while let id = parentID, let parent = registry.handle(for: id) {
+            reconcileFillConstraints(for: parent)
+            parentID = parent.parentID
+        }
     }
 
     /// A Row, Column, Grid or Split view: what fills a Scroll's width (PX-070-G04).

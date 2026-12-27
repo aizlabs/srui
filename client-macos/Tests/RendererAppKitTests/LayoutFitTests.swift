@@ -355,6 +355,107 @@ struct LayoutFitTests {
         #expect(abs(padded.gap - 16) < 0.5, "the gaps keep the spacing: \(padded)")
     }
 
+    // MARK: - Size hints and grow in place
+
+    /// Mounts `operations` in a 760 x 560 Surface window and returns the renderer, its store and
+    /// a function laying the window out.
+    static func mounted(_ operations: [SemanticModel.Operation]) throws -> (LayoutRenderer, SemanticStore, () -> Void) {
+        var store = SemanticStore()
+        for op in operations { try op.apply(to: &store) }
+        let renderer = LayoutRenderer()
+        try renderer.mount(store: store)
+        let window = renderer.registry.handle(for: SplitRenderingTests.surfaceID)?.window
+        let layout = {
+            window?.setContentSize(NSSize(width: 760, height: 560))
+            window?.contentView?.layoutSubtreeIfNeeded()
+            window?.contentView?.layoutSubtreeIfNeeded()
+        }
+        layout()
+        return (renderer, store, layout)
+    }
+
+    /// Every mounted node's frame in window coordinates.
+    static func frames(_ renderer: LayoutRenderer) -> [NodeId: NSRect] {
+        Dictionary(uniqueKeysWithValues: renderer.registry.allHandles.compactMap { handle in
+            handle.window == nil ? (handle.nodeID, handle.view.convert(handle.view.bounds, to: nil)) : nil
+        })
+    }
+
+    /// A Text's `minimum_size` and `maximum_size` hold in a wrapping row: the row gives the Text at
+    /// least its minimum and at most its maximum, and the next child starts after it.
+    @Test
+    func aTextSizeHintHoldsItsPlaceInAWrappingRow() throws {
+        let surface = SplitRenderingTests.surfaceID, column = NodeId(2)
+        let (renderer, _, _) = try Self.mounted([
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(column, .column, surface, [Self.fill]),
+            Self.node(NodeId(3), .row, column),
+            Self.node(NodeId(30), .text, NodeId(3), [(.text, .string("Hi")), (.minimumSize, .size(Size(width: 300, height: 0)))]),
+            Self.button(NodeId(31), NodeId(3), "Press"),
+            Self.node(NodeId(4), .row, column),
+            Self.node(NodeId(40), .text, NodeId(4), [
+                (.text, .string(String(repeating: "a capped line wraps at its maximum ", count: 4))),
+                (.maximumSize, .size(Size(width: 200, height: 10_000))),
+            ]),
+            Self.button(NodeId(41), NodeId(4), "Next"),
+        ])
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let short = Self.rect(try #require(renderer.registry.view(for: NodeId(30))))
+        let press = Self.rect(try #require(renderer.registry.view(for: NodeId(31))))
+        #expect(short.width >= 300 - 4, "the label keeps its 300 pt minimum: \(short)")
+        #expect(press.minX >= short.maxX, "the button \(press) starts after the label \(short)")
+        #expect(abs(press.midY - short.midY) < 1, "one line: \(short) \(press)")
+        let capped = try #require(renderer.registry.view(for: NodeId(40)) as? NSTextField)
+        let cappedRect = Self.rect(capped), next = Self.rect(try #require(renderer.registry.view(for: NodeId(41))))
+        #expect(cappedRect.width <= 200 + 0.5, "the line keeps its 200 pt maximum: \(cappedRect)")
+        #expect(capped.frame.height > 20, "and wraps there: \(cappedRect)")
+        #expect(next.minX >= cappedRect.maxX, "the button \(next) starts after the line \(cappedRect)")
+    }
+
+    /// Setting or clearing `grow` in place lays the window out as mounting the updated tree does:
+    /// whether a child, and each container holding it, takes the available width is reconciled up
+    /// the ancestor chain.
+    @Test(arguments: [false, true])
+    func aGrowChangeInPlaceMatchesAFreshMount(growing: Bool) throws {
+        let surface = SplitRenderingTests.surfaceID
+        let outer = NodeId(2), inner = NodeId(3)
+        func tree(grow: Bool) -> [SemanticModel.Operation] {
+            [
+                .createNode(id: surface, nodeType: .surface),
+                Self.node(outer, .column, surface),
+                Self.text(NodeId(20), outer, "A line wider than the short one below it"),
+                Self.node(inner, .column, outer, grow ? [(.grow, .float64(1))] : []),
+                Self.text(NodeId(30), inner, "short"),
+            ]
+        }
+        // Start from the other state, change `grow` in place, compare with the fresh mount.
+        let (renderer, store, layout) = try Self.mounted(tree(grow: !growing))
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let op: SemanticModel.Operation = growing
+            ? .setProperty(id: inner, property: .grow, value: .float64(1))
+            : .clearProperty(id: inner, property: .grow)
+        var next = store
+        try op.apply(to: &next)
+        let classes = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: [op]), newStore: next)
+        let structural = classes.contains { $0.isStructureAffecting }
+        #expect(!structural, "grow is applied in place")
+        layout()
+        let updated = Self.frames(renderer)
+        let (fresh, _, _) = try Self.mounted(tree(grow: growing))
+        defer { fresh.registry.handle(for: surface)?.window?.close() }
+        let expected = Self.frames(fresh)
+        #expect(Set(updated.keys) == Set(expected.keys))
+        for (id, frame) in expected {
+            let got = try #require(updated[id])
+            #expect(abs(got.minX - frame.minX) < 0.5 && abs(got.width - frame.width) < 0.5
+                    && abs(got.minY - frame.minY) < 0.5 && abs(got.height - frame.height) < 0.5,
+                    "grow \(growing ? "set" : "cleared") in place: #\(id.value) \(got), a fresh mount \(frame)")
+        }
+        // The change is visible: growing, the inner column takes the window's width.
+        let innerWidth = try #require(updated[inner]).width
+        #expect(growing ? innerWidth > 600 : innerWidth < 300, "inner column \(innerWidth) pt")
+    }
+
     // MARK: - Reach at the default divider
 
     @Test

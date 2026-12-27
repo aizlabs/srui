@@ -222,15 +222,39 @@ public final class WrappingRowView: NSView {
         return children.contains { takesAvailableWidth($0, depth: depth + 1) }
     }
 
+    /// The width bounds `view`'s size hints set (`minimum_size`, `maximum_size`, `preferred_size`,
+    /// tagged `ControlFactory.sizeHintIdentifier`): a `>=` or `==` is a lower bound, a `<=` or `==`
+    /// an upper bound. A preferred size (750) is held like the stack it replaces held it.
+    static func widthBounds(of view: NSView) -> (minimum: CGFloat, maximum: CGFloat) {
+        var minimum: CGFloat = 0, maximum = CGFloat.greatestFiniteMagnitude
+        for c in view.constraints where c.isActive && c.identifier == ControlFactory.sizeHintIdentifier
+            && c.firstAttribute == .width && (c.firstItem as? NSView) === view {
+            switch c.relation {
+            case .greaterThanOrEqual: minimum = max(minimum, c.constant)
+            case .lessThanOrEqual: maximum = min(maximum, c.constant)
+            case .equal: minimum = max(minimum, c.constant); maximum = min(maximum, c.constant)
+            @unknown default: break
+            }
+        }
+        return (minimum, max(minimum, maximum))
+    }
+
+    /// `width` held within `view`'s own width bounds.
+    private static func bounded(_ width: CGFloat, _ bounds: (minimum: CGFloat, maximum: CGFloat)) -> CGFloat {
+        min(max(width, bounds.minimum), bounds.maximum)
+    }
+
+    /// The child's natural width, within its own width bounds (a Text's cell does not know them).
     private func naturalSize(of view: NSView) -> NSSize {
+        let bounds = Self.widthBounds(of: view)
         if Self.wraps(view), let cell = (view as? NSTextField)?.cell {
             let size = cell.cellSize(forBounds: NSRect(
                 x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
             ))
-            return NSSize(width: ceil(size.width), height: ceil(size.height))
+            return NSSize(width: Self.bounded(ceil(size.width), bounds), height: ceil(size.height))
         }
         let fitting = view.fittingSize
-        return NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+        return NSSize(width: Self.bounded(ceil(fitting.width), bounds), height: ceil(fitting.height))
     }
 
     // MARK: - Arranging
@@ -258,7 +282,8 @@ public final class WrappingRowView: NSView {
             }
             let left = available - used - gap
             if !current.isEmpty, Self.wraps(view),
-               left >= min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)) {
+               left >= max(Self.widthBounds(of: view).minimum,
+                           min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare))) {
                 current.append(Placement(view: view, x: 0, width: left))
                 used = available
                 continue
@@ -267,7 +292,9 @@ public final class WrappingRowView: NSView {
                 lineList.append(current)
                 current = []
             }
-            let fitted = min(natural, available)
+            // A required minimum wider than the row still wins: the child overflows rather than
+            // being placed narrower than it can be and overlapping the next child.
+            let fitted = max(min(natural, available), Self.widthBounds(of: view).minimum)
             current.append(Placement(view: view, x: 0, width: fitted))
             used = fitted
         }
@@ -281,7 +308,9 @@ public final class WrappingRowView: NSView {
             let flexible = line.indices.filter { Self.isFlexible(line[$0].view) }
             if spare > 0, !flexible.isEmpty {
                 let share = (spare / CGFloat(flexible.count)).rounded(.down)
-                for f in flexible { line[f].width += share }
+                for f in flexible {
+                    line[f].width = Self.bounded(line[f].width + share, Self.widthBounds(of: line[f].view))
+                }
             }
             let filled = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)
             let leftover = max(0, available - filled)

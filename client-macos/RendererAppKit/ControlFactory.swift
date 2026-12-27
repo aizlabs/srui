@@ -1200,9 +1200,15 @@ public final class ControlFactory {
             ]
             constraints.forEach { $0.priority = .defaultHigh }
         }
+        // A wrapping Row reads a child's size hints by this tag (PX-070-G04): a Text's cell knows
+        // nothing of them, and the view's other width constraints (content size) are not hints.
+        constraints.forEach { $0.identifier = Self.sizeHintIdentifier }
         NSLayoutConstraint.activate(constraints)
         handle.propertyConstraints[property] = constraints
     }
+
+    /// Identifies the constraints of `minimum_size`, `maximum_size` and `preferred_size`.
+    static let sizeHintIdentifier = "srui.size-hint"
 
     /// Whether `node`, a Row, is rendered as a `WrappingRowView` (PX-070-G04): its parent lays its
     /// children out vertically (a Column, a Surface, a Scroll's content, or an extension node

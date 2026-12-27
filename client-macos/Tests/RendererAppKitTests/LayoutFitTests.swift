@@ -287,6 +287,74 @@ struct LayoutFitTests {
         #expect(widths[1].allSatisfy { $0 > 440 + 50 }, "every panel widens past its minimum: \(widths[1])")
     }
 
+    // MARK: - Spacing and padding of a wrapping row
+
+    /// A committed `spacing_role` or `padding_role` reaches the gaps between a wrapping row's lines
+    /// and its height even when no child moves sideways (one fixed-width child per line, so every
+    /// child keeps its x and width): the line constraints are rebuilt, not kept from before.
+    @Test
+    func aSpacingOrPaddingChangeMovesTheLinesOfAWrappingRow() throws {
+        let surface = NodeId(1), column = NodeId(2), row = NodeId(3)
+        let children = (0..<3).map { NodeId(10 + UInt64($0)) }
+        var store = SemanticStore()
+        var ops: [SemanticModel.Operation] = [
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(column, .column, surface, [Self.fill]),
+            Self.node(row, .row, column, [(.spacingRole, .enumToken(.spacingRoleTight))]),
+        ]
+        for (index, id) in children.enumerated() {
+            ops.append(Self.node(id, .button, row, [
+                (.label, .string("Line \(index)")), (.minimumSize, .size(Size(width: 400, height: 0))),
+            ]))
+        }
+        for op in ops { try op.apply(to: &store) }
+        let renderer = LayoutRenderer()
+        try renderer.mount(store: store)
+        let window = try #require(renderer.registry.handle(for: surface)?.window)
+        defer { window.close() }
+        func layout() {
+            window.setContentSize(NSSize(width: 760, height: 560))
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        func commit(_ property: PropertyRef, _ token: EnumToken) throws {
+            var next = store
+            let op = SemanticModel.Operation.setProperty(id: row, property: property, value: .enumToken(token))
+            try op.apply(to: &next)
+            _ = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: [op]), newStore: next)
+            store = next
+            layout()
+        }
+        /// The gap between lines 0 and 1, the first line's inset from the row's top, and the height
+        /// from the row's top to its last line's bottom (the column stretches the row itself).
+        func measure() throws -> (gap: CGFloat, top: CGFloat, height: CGFloat, lines: Int) {
+            let rowView = try #require(renderer.registry.view(for: row) as? WrappingRowView)
+            let first = try #require(renderer.registry.view(for: children[0]))
+            let second = try #require(renderer.registry.view(for: children[1]))
+            let a = first.convert(first.bounds, to: rowView), b = second.convert(second.bounds, to: rowView)
+            let last = try #require(renderer.registry.view(for: children[2]))
+            let r = rowView.convert(rowView.bounds, to: nil), f = first.convert(first.bounds, to: nil)
+            let l = last.convert(last.bounds, to: nil)
+            return (abs(b.minY - a.maxY) < abs(a.minY - b.maxY) ? abs(b.minY - a.maxY) : abs(a.minY - b.maxY),
+                    r.maxY - f.maxY, r.maxY - l.minY, rowView.lines.count)
+        }
+        layout()
+        let tight = try measure()
+        #expect(tight.lines == 3, "one child per line: \(tight)")
+        #expect(abs(tight.gap - 4) < 0.5, "tight spacing: \(tight)")
+
+        try commit(.spacingRole, .spacingRoleRelaxed)
+        let relaxed = try measure()
+        #expect(abs(relaxed.gap - 16) < 0.5, "relaxed spacing moves the lines apart: \(relaxed), was \(tight)")
+        #expect(abs(relaxed.height - (tight.height + 2 * 12)) < 0.5, "the lines grow by the two wider gaps: \(relaxed), was \(tight)")
+
+        try commit(.paddingRole, .paddingRoleRelaxed)
+        let padded = try measure()
+        #expect(abs(padded.top - 16) < 0.5, "the first line starts below the top inset: \(padded)")
+        #expect(abs(padded.height - (relaxed.height + 16)) < 0.5, "the lines move down by the top inset: \(padded), was \(relaxed)")
+        #expect(abs(padded.gap - 16) < 0.5, "the gaps keep the spacing: \(padded)")
+    }
+
     // MARK: - Reach at the default divider
 
     @Test

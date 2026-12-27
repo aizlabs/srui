@@ -103,7 +103,15 @@ public final class WrappingRowView: NSView {
     private var placements: [[Placement]] = []
     private var arrangedConstraints: [NSLayoutConstraint] = []
     private var lineGuides: [NSLayoutGuide] = []
-    private var appliedAlignment: ChildAlignment?
+    /// Everything besides the placements that `rebuildConstraints` turns into a constant or a
+    /// relation: a change to any of them rebuilds the constraints even when no child moved.
+    private struct VerticalKey: Equatable {
+        var alignment: ChildAlignment
+        var spacing: CGFloat
+        var top: CGFloat
+        var bottom: CGFloat
+    }
+    private var appliedVerticalKey: VerticalKey?
     private var singleLineWidth: CGFloat = 0
     private var arrangedWidth: CGFloat = -1
     private var needsArrange = true
@@ -294,9 +302,10 @@ public final class WrappingRowView: NSView {
                 }
             }
         }
-        guard lineList != placements || appliedAlignment != alignment || lineGuides.isEmpty else { return }
+        let key = VerticalKey(alignment: alignment, spacing: spacing, top: edgeInsets.top, bottom: edgeInsets.bottom)
+        guard lineList != placements || appliedVerticalKey != key || lineGuides.isEmpty else { return }
         placements = lineList
-        appliedAlignment = alignment
+        appliedVerticalKey = key
         rebuildConstraints()
     }
 
@@ -324,9 +333,11 @@ public final class WrappingRowView: NSView {
             } else {
                 _ = make(guide.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
             }
-            // The guide hugs its tallest child; a child without an intrinsic height (a scroll
-            // view) stretches to its line rather than being left ambiguous.
-            _ = make(guide.heightAnchor.constraint(equalToConstant: 0), 1)
+            // The guide hugs its tallest child (3, above the row's bottom below, so a row its
+            // container stretches keeps `spacing` between lines and leaves the extra height under
+            // its last line); a child without an intrinsic height (a scroll view) stretches to its
+            // line (2) rather than being left ambiguous.
+            _ = make(guide.heightAnchor.constraint(equalToConstant: 0), 3)
             for item in line {
                 let view = item.view
                 _ = make(view.heightAnchor.constraint(equalTo: guide.heightAnchor), 2)
@@ -349,7 +360,8 @@ public final class WrappingRowView: NSView {
             previous = guide
         }
         if let previous {
-            _ = make(bottomAnchor.constraint(equalTo: previous.bottomAnchor, constant: edgeInsets.bottom))
+            _ = make(bottomAnchor.constraint(greaterThanOrEqualTo: previous.bottomAnchor, constant: edgeInsets.bottom))
+            _ = make(bottomAnchor.constraint(equalTo: previous.bottomAnchor, constant: edgeInsets.bottom), 1)
         } else {
             _ = make(heightAnchor.constraint(equalToConstant: edgeInsets.top + edgeInsets.bottom))
         }

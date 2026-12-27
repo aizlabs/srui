@@ -408,6 +408,22 @@ HOME=$E bash "$ALIAS" remove "$state" >/dev/null 2>&1
 expected=$(printf 'Host a\n  User x\nHost added-later\n  Port 2201\n' | shasum -a 256 | awk '{print $1}')
 check "ssh-config-alias: a config edited during the session loses only the block" [ "$(sha "$E/.ssh/config")" = "$expected" ]
 
+# PX-073-G09 (PR #158 review): a block removed by hand and then added again by another session is
+# not the first state's; that state's late remove leaves it (and the file) as they are.
+O2=$ROOT/alias-other-owner
+mkdir -p "$O2/.ssh" && chmod 700 "$O2/.ssh"
+printf 'Host a\n  User x\n' > "$O2/.ssh/config"
+first=$(mktemp -d "$ROOT/alias-state.XXXXXX")
+second=$(mktemp -d "$ROOT/alias-state.XXXXXX")
+HOME=$O2 bash "$ALIAS" add "$first" 2222 "$O2/.codex/a" >/dev/null 2>&1
+printf 'Host a\n  User x\n' > "$O2/.ssh/config"
+HOME=$O2 bash "$ALIAS" add "$second" 3333 "$O2/.codex/b" >/dev/null 2>&1
+with_second=$(sha "$O2/.ssh/config")
+HOME=$O2 bash "$ALIAS" remove "$first" >/dev/null 2>&1
+check "ssh-config-alias: a late remove never takes another session's block" [ "$(sha "$O2/.ssh/config")" = "$with_second" ]
+HOME=$O2 bash "$ALIAS" remove "$second" >/dev/null 2>&1
+check "ssh-config-alias: that session's own remove still restores the file" grep -qxF '  User x' "$O2/.ssh/config"
+
 # PX-073-G02: a cloudbox behind a local relay gets its known_hosts name, and the block still goes
 # away byte for byte; an alias that is not a host name is refused before anything is written.
 K=$ROOT/alias-hostkey

@@ -19,7 +19,9 @@
 # still exactly the original plus the block: an originally absent file is removed (and a ~/.ssh it
 # created, if empty), an originally empty one is left empty. If the file was edited meanwhile, it
 # removes only the lines from the begin marker to the end marker, keeps everything else, and says
-# the result may differ from the original in that block's surroundings.
+# the result may differ from the original in that block's surroundings. PX-073-G09: a block that
+# is not the one this STATE_DIR added (removed by hand and added again by another session) is left
+# as it is, with the file, and only the state is cleared.
 set -euo pipefail
 
 CONFIG=$HOME/.ssh/config
@@ -98,6 +100,15 @@ cmd_add() {
     block "$port" "$devbox" "$alias"
   } >> "$CONFIG"
   sha "$CONFIG" > "$state/config.expected-sha256"
+  block "$port" "$devbox" "$alias" > "$state/block"
+}
+
+# The marked block now in ~/.ssh/config, markers included (empty when there is none).
+current_block() {
+  awk -v begin="$BEGIN_MARK" -v end="$END_MARK" '
+    $0 == begin { inside = 1 }
+    inside { print }
+    inside && $0 == end { exit }' "$CONFIG"
 }
 
 cmd_remove() {
@@ -106,6 +117,10 @@ cmd_remove() {
   original=$(cat "$state/config.state")
   if [ ! -e "$CONFIG" ]; then
     echo "ssh-config-alias: ~/.ssh/config is gone; nothing to remove"
+  elif [ -f "$state/block" ] && [ "$(current_block)" != "$(cat "$state/block")" ]; then
+    # PX-073-G09 (PR #158 review): a block that is not the one this state added (removed by
+    # hand, then another session's) is never removed by this one's late cleanup.
+    echo "ssh-config-alias: the srtop-devbox block in ~/.ssh/config is not the one this state added; left as is" >&2
   elif [ "$(sha "$CONFIG")" = "$(cat "$state/config.expected-sha256")" ]; then
     if [ "$original" = absent ]; then
       rm -f "$CONFIG"
@@ -125,7 +140,7 @@ cmd_remove() {
     echo "ssh-config-alias: ~/.ssh/config changed during the session; removed only the srtop-devbox block" >&2
   fi
   rm -f "$state/config.state" "$state/config.original" "$state/config.expected-sha256" \
-        "$state/config.edited" "$state/ssh-dir.state"
+        "$state/config.edited" "$state/ssh-dir.state" "$state/block"
 }
 
 case "${1:-}" in

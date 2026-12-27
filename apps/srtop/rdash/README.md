@@ -99,8 +99,11 @@ session. Each setup step (`gate.sh up`, `deploy`, `configure`, `build`) runs in 
 process group. When the session is gone with its record still there, the watchdog first ends a
 setup step still running and makes sure its group is gone (otherwise it takes nothing down and
 keeps the record and locks), so an `up` cannot launch a box after the `down`; then it quits its
-client, stops its relay, restores `~/.ssh/config`, runs `gate.sh down` for the boxes that session launched (never
-a box it found up) and removes that session's box locks (never another holder's), logging to
+client, stops its relay, restores `~/.ssh/config` (only while the `srtop-devbox` block is still the
+one that session added), runs `gate.sh down` for the boxes that session launched and still owns
+(never a box it found up; a box counts as its own while its lock is still the dead session's, or,
+unlocked, while it is still the instance id recorded at launch, and the recovery then holds its lock
+for the `down`; a box another run has locked or relaunched since is left alone) and removes that session's box locks (never another holder's), logging to
 `session-PID.log`. The next start shows that log once and removes it. If the watchdog was killed
 too, or `gate.sh down` failed, the record stays (with the locks, so no other run takes a box that
 may still be up) and the next start offers to finish the job; `checklist-session.sh

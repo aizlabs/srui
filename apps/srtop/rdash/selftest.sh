@@ -183,8 +183,8 @@ ln -s /bin/bash "$F/interp/RendererDemoApp"
 # that delay (PR #158 review: an `up` that outlives the session); `down` removes them.
 printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$FAKE_DIR/gate-calls"' \
   '[ "$1" = down ] && [ -n "${FAKE_GATE_DOWN_FAILS:-}" ] && exit 1' \
-  'if [ "$1" = up ] && [ -n "${FAKE_UP_DELAY:-}" ]; then shift; for box; do sleep "$FAKE_UP_DELAY"; : > "$FAKE_DIR/resource-$box"; done; fi' \
-  'if [ "$1" = down ]; then shift; for box; do rm -f "$FAKE_DIR/resource-$box"; done; fi' 'exit 0' > "$F/bin/gate.sh"
+  'if [ "$1" = up ]; then shift; for box; do sleep "${FAKE_UP_DELAY:-0}"; : > "$FAKE_DIR/resource-$box"; mkdir -p "$SRTOP_CLOUDBOX_STATE/$box"; echo "instance_id=i-$box-$$-$RANDOM" > "$SRTOP_CLOUDBOX_STATE/$box/instance"; done; fi' \
+  'if [ "$1" = down ]; then shift; for box; do rm -f "$FAKE_DIR/resource-$box"; rm -rf "$SRTOP_CLOUDBOX_STATE/$box"; done; fi' 'exit 0' > "$F/bin/gate.sh"
 # cloudbox.sh: a host, a region, an instance id; `exec` records the box and the helper's arguments.
 printf '%s\n' '#!/bin/bash' 'case "$1 $2" in' \
   '  "get host") echo 192.0.2.10 ;;' '  "get region") echo eu-central-1 ;;' '  "get instance_id") echo i-0123456789abcdef0 ;;' \
@@ -384,10 +384,10 @@ mkdir "$SST/.rdash-rdash-b.lock" && echo $$ > "$SST/.rdash-rdash-b.lock/pid"
 session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$ROOT/recover-yes.out" 2>&1
 status=$?
 SOUT=$ROOT/recover-yes.out
-ok=1; [ "$status" -eq 0 ] && grep -qx 'down rdash-a rdash-b' "$FAKE_DIR/gate-calls" && config_restored && is_gone "$client" \
-  && [ ! -e "$(record_of "$SPID")" ] && [ ! -e "$SST/.rdash-rdash-a.lock" ] \
+ok=1; [ "$status" -eq 0 ] && [ "$(tail -1 "$FAKE_DIR/gate-calls")" = 'down rdash-a' ] && config_restored && is_gone "$client" \
+  && [ ! -e "$(record_of "$SPID")" ] && [ ! -e "$SST/.rdash-rdash-a.lock" ] && [ -f "$SST/rdash-b/instance" ] \
   && [ "$(cat "$SST/.rdash-rdash-b.lock/pid" 2>/dev/null)" = $$ ] && ok=0
-check_status "--recover-only --recover yes: boxes down, client quit, config restored, record and its lock removed, another holder's lock kept" "$ok"
+check_status "--recover-only --recover yes with box B now locked by another live run: only A down (B untouched), client quit, config restored, record and its lock removed, the other lock kept" "$ok"
 rm -rf "$SST/.rdash-rdash-b.lock"
 session_env bash "$SESSION" --recover-only < /dev/null > "$ROOT/recover-none.out" 2>&1
 status=$?
@@ -433,7 +433,8 @@ resources() { ls "$FAKE_DIR"/resource-* 2>/dev/null; }
 up_running() { pgrep -f "$F/bin/gate.sh up" >/dev/null; }
 new_session
 SESSION_EXTRA_ENV=FAKE_UP_DELAY=4 start_session --yes
-wait_for 20 grep -q '^up' "$FAKE_DIR/gate-calls"
+# Killed once box A is launched (its state written) and while B's launch is under way.
+wait_for 20 test -f "$SST/rdash-a/instance"
 setup=$(recorded "$SPID" setup_pid)
 kill -KILL "$SPID"
 wait "$SPID" 2>/dev/null
@@ -442,7 +443,7 @@ ok=1; [ -n "$setup" ] && wait_for 60 sh -c '[ ! -e "$1" ]' _ "$(record_of "$SPID
 up_at_removal=$(up_running && echo running || echo gone)
 sleep 9   # past the end of the up it interrupted
 SOUT=$(record_of "$SPID").log
-ok2=1; [ "$ok" -eq 0 ] && [ -z "$(resources)" ] && grep -q '^down rdash-a rdash-b' "$FAKE_DIR/gate-calls" \
+ok2=1; [ "$ok" -eq 0 ] && [ -z "$(resources)" ] && [ "$(grep '^down' "$FAKE_DIR/gate-calls")" = 'down rdash-a' ] && [ ! -e "$SST/rdash-b" ] \
   && no_locks && grep -q 'stopping its unfinished setup' "$SOUT" && ok2=0
 check_status "SIGKILL during gate.sh up: the watchdog ends the up first (it was $up_at_removal when the record went), no box is launched after down, record and locks removed" "$ok2"
 # SIGTERM during gate.sh up: the session's own teardown ends the up before its down.
@@ -471,6 +472,72 @@ up_after=$(up_running && echo running || echo gone)
 sleep 9
 check_status "--recover-only after a SIGKILL during gate.sh up: the up ended first (it is $up_after), no box launched afterwards, record removed" \
   "$([ "$status" -eq 0 ] && [ "$up_after" = gone ] && [ -z "$(resources)" ] && no_records && no_locks && echo 0 || echo 1)"
+
+# 9. PR #158 review round 3: a stale record never takes down a box another run owns now.
+# killed_session: a session up to its prompt, then it and its watchdog SIGKILLed (record left).
+killed_session() {
+  new_session
+  start_session --yes
+  wait_for 20 prompted_for_commands
+  KILLED_CLIENT=$(recorded "$SPID" client_pid)
+  kill -KILL "$(recorded "$SPID" watchdog_pid)" "$SPID"
+  wait "$SPID" 2>/dev/null
+  end_input
+  sleep 1
+  : > "$FAKE_DIR/gate-calls"
+}
+recover_yes() { session_env bash "$SESSION" --recover-only --recover yes < /dev/null > "$1" 2>&1; }
+# (a) Codex's case: `gate.sh unlock` and a new run on the same names; both locks are the new run's.
+killed_session
+ok=1; grep -q "^instances= *rdash-a=i-rdash-a-[0-9]*-[0-9]* rdash-b=i-rdash-b-" "$(record_of "$SPID")" && ok=0
+check_status "the record holds the instance id each launch made" "$ok"
+for box in rdash-a rdash-b; do rm -rf "$SST/.rdash-$box.lock"; mkdir "$SST/.rdash-$box.lock"; echo $$ > "$SST/.rdash-$box.lock/pid"; done
+recover_yes "$ROOT/recover-owned-a.out"
+status=$?
+SOUT=$ROOT/recover-owned-a.out
+ok=1; [ "$status" -eq 0 ] && ! grep -q '^down' "$FAKE_DIR/gate-calls" && [ -f "$SST/rdash-a/instance" ] && [ -f "$SST/rdash-b/instance" ] \
+  && [ "$(cat "$SST/.rdash-rdash-a.lock/pid")" = $$ ] && [ "$(cat "$SST/.rdash-rdash-b.lock/pid")" = $$ ] \
+  && [ ! -e "$(record_of "$SPID")" ] && grep -q 'another run' "$SOUT" && is_gone "$KILLED_CLIENT" && ok=0
+check_status "stale record, both boxes now locked by another live run: no gate.sh down, their state and locks untouched, the record dropped" "$ok"
+rm -rf "$SST"/.rdash-*.lock
+# (b) `gate.sh unlock` (no lock), box A relaunched by someone else (another instance id), B still its own.
+killed_session
+rm -rf "$SST"/.rdash-*.lock
+echo "instance_id=i-someone-else" > "$SST/rdash-a/instance"
+recover_yes "$ROOT/recover-owned-b.out"
+status=$?
+SOUT=$ROOT/recover-owned-b.out
+ok=1; [ "$status" -eq 0 ] && [ "$(grep '^down' "$FAKE_DIR/gate-calls")" = 'down rdash-b' ] && [ -f "$SST/rdash-a/instance" ] \
+  && [ ! -e "$SST/rdash-b" ] && no_locks && [ ! -e "$(record_of "$SPID")" ] && grep -q 'not proven the instance' "$SOUT" && ok=0
+check_status "stale record, no locks, box A relaunched as another instance: only B (still its instance) down, A untouched, the recovery's own lock released" "$ok"
+# (c) the same with no lock and both instances its own: both down (the normal path after an unlock).
+killed_session
+rm -rf "$SST"/.rdash-*.lock
+recover_yes "$ROOT/recover-owned-c.out"
+status=$?
+SOUT=$ROOT/recover-owned-c.out
+check_status "stale record, no locks, both still its instances: down rdash-a rdash-b, no lock left" \
+  "$([ "$status" -eq 0 ] && [ "$(grep '^down' "$FAKE_DIR/gate-calls")" = 'down rdash-a rdash-b' ] && no_locks && no_records && echo 0 || echo 1)"
+# (d) its srtop-devbox block replaced by another session's: the late cleanup leaves that one alone.
+killed_session
+other_state=$(mktemp -d "$ROOT/other-alias.XXXXXX")
+HOME=$SH bash "$RDASH_DIR/../r1/ssh-config-alias.sh" remove "$(recorded "$SPID" alias_state)" >/dev/null 2>&1
+cp -R "$(recorded "$SPID" alias_state)" "$ROOT/alias-saved-$sn" 2>/dev/null
+HOME=$SH bash "$RDASH_DIR/../r1/ssh-config-alias.sh" add "$other_state" 51999 "$SST/rdash-a" 192.0.2.99 >/dev/null 2>&1
+other_config=$(shasum -a 256 "$SH/.ssh/config" | awk '{print $1}')
+# The dead session's alias state as it was when it died (the remove above emptied it).
+rm -rf "$(recorded "$SPID" alias_state)"
+mkdir -p "$(recorded "$SPID" alias_state)"
+printf 'present\n' > "$(recorded "$SPID" alias_state)/config.state"
+printf 'Host a\n  User x\n' > "$(recorded "$SPID" alias_state)/config.original"
+echo 0 > "$(recorded "$SPID" alias_state)/config.expected-sha256"
+sed 's/51999/40123/; s/192.0.2.99/192.0.2.10/' "$other_state/block" > "$(recorded "$SPID" alias_state)/block"
+recover_yes "$ROOT/recover-owned-d.out"
+status=$?
+SOUT=$ROOT/recover-owned-d.out
+check_status "stale record whose srtop-devbox block was replaced by another session's: that block is kept byte for byte" \
+  "$([ "$status" -eq 0 ] && [ "$(shasum -a 256 "$SH/.ssh/config" | awk '{print $1}')" = "$other_config" ] && grep -q 'not the one this state added' "$SOUT" && echo 0 || echo 1)"
+HOME=$SH bash "$RDASH_DIR/../r1/ssh-config-alias.sh" remove "$other_state" >/dev/null 2>&1
 
 echo "rdash selftest: $CASES case(s), $FAILURES failure(s)"
 [ "$FAILURES" -eq 0 ]

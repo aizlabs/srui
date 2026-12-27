@@ -34,8 +34,9 @@
 # session's process group and terminal: when the session is gone with its record still there, the
 # watchdog takes down what the record names (first a setup step still running, gate.sh up,
 # deploy, configure or build, each run in its own recorded process group, which must be gone before
-# anything else is taken down; then the client, the relay, the alias, `gate.sh down` for
-# the boxes the session launched, never one it found up, and the locks the session held, never
+# anything else is taken down; then the client, the relay, the alias while its block is still the
+# session's, `gate.sh down` for the boxes the session launched and still owns (box_owned: never one
+# it found up, nor one another run has locked or relaunched since), and the locks the session held, never
 # another holder's), logging to session-PID.log. A record whose session and watchdog are both gone
 # is found at the next start, which offers to take it down ([y/N], --recover), or by
 # --recover-only, which does only that. A session that ends normally removes its record.
@@ -133,14 +134,14 @@ state_value() { [ ! -f "$1" ] || awk -v key="$2=" 'index($0, key) == 1 { print s
 # What this session set up, rewritten whole at each change.
 STATE_FILE="" SELF_START="" WORK="" ALIAS_STATE=""
 client_pid="" client_start="" relay_pid="" relay_start="" launched="" reused="" watchdog_pid="" watchdog_start=""
-setup_pid="" setup_start=""
+setup_pid="" setup_start="" instances=""
 record() {
   [ -n "$STATE_FILE" ] || return 0
   printf '%s\n' "pid=$$" "start=$SELF_START" "a=$A" "b=$B" "region=$SRTOP_CLOUDBOX_REGION" "work=$WORK" \
     "alias_state=$ALIAS_STATE" "launched=$launched" "reused=$reused" "relay_pid=$relay_pid" \
     "relay_start=$relay_start" "client_pid=$client_pid" "client_start=$client_start" \
     "watchdog_pid=$watchdog_pid" "watchdog_start=$watchdog_start" \
-    "setup_pid=$setup_pid" "setup_start=$setup_start" > "$STATE_FILE.new"
+    "setup_pid=$setup_pid" "setup_start=$setup_start" "instances=$instances" > "$STATE_FILE.new"
   mv -f "$STATE_FILE.new" "$STATE_FILE"
 }
 
@@ -196,6 +197,57 @@ stop_setup() {
   return 1
 }
 
+# The instance id cloudbox.sh's state holds for BOX now (empty when the box has no state).
+box_instance() { awk 'index($0, "instance_id=") == 1 { print substr($0, 13); exit }' "$STATE_ROOT/$1/instance" 2>/dev/null || true; }
+# recorded_instance INSTANCES BOX: BOX's id in a record's `instances` (BOX=ID words).
+recorded_instance() { local pair; for pair in $1; do case "$pair" in "$2="*) echo "${pair#*=}"; return ;; esac; done; }
+
+# box_owned PID BOX RECORDED_INSTANCE: 0 when BOX is still the one the dead session PID launched,
+# so a recovery may take it down. PR #158 review: after `gate.sh unlock` and `gate.sh down`, the
+# same name may be another run's box, and `gate.sh down` acts on whatever box the name has now.
+#  - its lock held by another process (alive, or a dead one other than PID): another run's; no;
+#  - its lock still PID's: no run has had it since, so it is the session's (its `up` may have been
+#    cut before an instance id was recorded); yes, unless the id is known and differs;
+#  - no lock: yes only if its instance id is the one recorded at launch, and only once this
+#    recovery holds the lock (taken here, released by recover_session after `down`), so no run
+#    takes the box between this check and `down`.
+# A box with no state now has nothing left to take down. RECOVERY_LOCKS lists the locks taken.
+box_owned() {
+  local pid=$1 box=$2 recorded=$3 dir holder current
+  dir=$(rdash_lock_dir "$box")
+  # cloudbox.sh writes the state file before it creates anything in AWS.
+  if [ ! -f "$STATE_ROOT/$box/instance" ]; then
+    echo "checklist-session: box $box has no state now; nothing of it to take down"
+    return 1
+  fi
+  current=$(box_instance "$box")
+  if [ -d "$dir" ]; then
+    holder=$(cat "$dir/pid" 2>/dev/null || true)
+    if [ "$holder" != "$pid" ] || kill -0 "$holder" 2>/dev/null; then
+      echo "checklist-session: box $box is locked by pid ${holder:-?}, not session $pid: it is another run's now; not taken down" >&2
+      return 1
+    fi
+    if [ -n "$recorded" ] && [ -n "$current" ] && [ "$recorded" != "$current" ]; then
+      echo "checklist-session: box $box is instance $current, not the $recorded session $pid launched; not taken down" >&2
+      return 1
+    fi
+    return 0
+  fi
+  if [ -z "$recorded" ] || [ "$recorded" != "$current" ]; then
+    echo "checklist-session: box $box (instance ${current:-not yet recorded}) is unlocked and not proven the instance session $pid launched (${recorded:-none recorded}); not taken down. If it is no one's: $GATE down $box" >&2
+    return 1
+  fi
+  rdash_take_one "$box" || { echo "checklist-session: box $box was just locked by another run; not taken down" >&2; return 1; }
+  RECOVERY_LOCKS="$RECOVERY_LOCKS $box"
+  if [ "$(box_instance "$box")" != "$recorded" ]; then
+    rdash_release_one "$box"
+    RECOVERY_LOCKS=${RECOVERY_LOCKS% "$box"}
+    echo "checklist-session: box $box changed while it was checked; not taken down" >&2
+    return 1
+  fi
+  return 0
+}
+
 # Takes down what the session recorded in FILE left, once that session is gone: the same steps as
 # its teardown, each only for what the record names and only if it is still what was recorded.
 # The record (and its directory of work files) is removed only when every step succeeded.
@@ -226,14 +278,28 @@ recover_session() { # FILE
     comm=$(ps -p "$(state_value "$file" relay_pid)" -o comm= 2>/dev/null || true)
     case "$comm" in *srtop-demo) kill -TERM "$(state_value "$file" relay_pid)" && echo "checklist-session: stopped its relay" ;; esac
   fi
+  # ssh-config-alias.sh removes the block only if it is still the one this session added.
   if [ -n "$alias_state" ] && [ -d "$alias_state" ]; then "$ALIAS" remove "$alias_state" || status=1; fi
-  boxes=""
+  # PR #158 review: only boxes the session still owns are taken down (box_owned); the others are
+  # dropped from the record, never touched.
+  boxes="" RECOVERY_LOCKS=""
   for box in $(state_value "$file" launched); do
-    if [ "$box" = "$a" ] || [ "$box" = "$b" ]; then boxes="$boxes $box"; fi
+    if [ "$box" = "$a" ] || [ "$box" = "$b" ]; then
+      if box_owned "$pid" "$box" "$(recorded_instance "$(state_value "$file" instances)" "$box")"; then
+        boxes="$boxes $box"
+      fi
+    fi
   done
   if [ -n "$boxes" ]; then
     # shellcheck disable=SC2086 # box names, split on purpose
     SRTOP_RDASH_A=$a SRTOP_RDASH_B=$b SRTOP_CLOUDBOX_REGION=${region:-$SRTOP_CLOUDBOX_REGION} "$GATE" down $boxes || status=1
+  fi
+  # The locks this recovery took for unlocked boxes it owns; a retry takes them again.
+  for box in $RECOVERY_LOCKS; do rdash_release_one "$box"; done
+  if [ "$status" -ne 0 ]; then
+    # Kept for a retry: only the boxes still its own.
+    awk -v keep="launched=${boxes# }" 'index($0, "launched=") == 1 { print keep; next } { print }' "$file" > "$file.new" \
+      && mv -f "$file.new" "$file"
   fi
   [ -z "$(state_value "$file" reused)" ] \
     || echo "checklist-session: left running as found: $(state_value "$file" reused) (end with: $GATE down $(state_value "$file" reused))"
@@ -392,6 +458,9 @@ record
 if [ -n "$launched" ]; then
   echo "checklist-session: launching$launched"
   run_setup "$GATE" up $launched
+  # The instance each launch made: a recovery takes a box down only while it is still this one.
+  for box in $launched; do instances="$instances $box=$(box_instance "$box")"; done
+  record
   run_setup "$GATE" deploy $launched
 fi
 # shellcheck disable=SC2086 # box names, split on purpose

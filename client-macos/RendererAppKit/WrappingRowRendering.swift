@@ -103,6 +103,7 @@ public final class WrappingRowView: NSView {
     private var placements: [[Placement]] = []
     private var arrangedConstraints: [NSLayoutConstraint] = []
     private var lineGuides: [NSLayoutGuide] = []
+    private var blockGuide: NSLayoutGuide?
     /// Everything besides the placements that `rebuildConstraints` turns into a constant or a
     /// relation: a change to any of them rebuilds the constraints even when no child moved.
     private struct VerticalKey: Equatable {
@@ -188,12 +189,7 @@ public final class WrappingRowView: NSView {
             arrange(for: bounds.width)
         }
         super.layout()
-        let height: CGFloat
-        if let last = lineGuides.last {
-            height = (isFlipped ? last.frame.maxY : bounds.height - last.frame.minY) + edgeInsets.bottom
-        } else {
-            height = edgeInsets.top + edgeInsets.bottom
-        }
+        let height = (blockGuide?.frame.height ?? 0) + edgeInsets.top + edgeInsets.bottom
         let rounded = ceil(height - 0.01)
         if linesHeight == NSView.noIntrinsicMetric || abs(rounded - linesHeight) > 0.5 {
             linesHeight = rounded
@@ -211,8 +207,23 @@ public final class WrappingRowView: NSView {
 
     /// Whether `view` takes what its line leaves over: it grows (`grow > 0`, hugging below 250)
     /// or it is greedy (`takesAvailableWidth`).
-    static func isFlexible(_ view: NSView) -> Bool {
-        view.contentHuggingPriority(for: .horizontal) < .defaultLow || takesAvailableWidth(view)
+    ///
+    /// As in the one-line `NSStackView` it replaces (.fill distribution), a child with no width of
+    /// its own also takes the spare width: a Spacer, a TextInput, a Progress bar, a Separator (no
+    /// intrinsic width), and a Row or Column holding such a child.
+    static func isFlexible(_ view: NSView, depth: Int = 0) -> Bool {
+        guard depth < 64 else { return false }
+        if view.contentHuggingPriority(for: .horizontal) < .defaultLow || takesAvailableWidth(view, depth: depth) {
+            return true
+        }
+        if let stack = view as? NSStackView {
+            return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+        }
+        if let row = view as? WrappingRowView {
+            return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+        }
+        if view is NSGridView { return false }
+        return view.intrinsicContentSize.width == NSView.noIntrinsicMetric
     }
 
     /// Whether `view` has no width of its own and takes the width it is offered: a graph, a
@@ -221,22 +232,25 @@ public final class WrappingRowView: NSView {
     /// takes the Column's width (`LayoutRenderer.reconcileFillConstraints`) instead of an
     /// ambiguous one, so a panel's graph widens with its panel.
     static func takesAvailableWidth(_ view: NSView, depth: Int = 0) -> Bool {
-        // Collapsed children count: a later visibility change is not structural and does not
-        // rebuild the fill constraints, and a collapsed view takes no space either way.
-        guard depth < 64 else { return false }
+        // Collapsed children do not count; a visibility change reconciles every ancestor's fill
+        // constraints (`LayoutRenderer.apply(property:)`), as a remount would build them.
+        guard depth < 64, !view.isHidden else { return false }
         if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
         if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView {
             return true
         }
-        let children: [NSView]
+        // A row holding a child that takes its line's spare width takes the available width
+        // itself, as a one-line stack holding a child without a width of its own does.
         if let stack = view as? NSStackView {
-            children = stack.arrangedSubviews
-        } else if let row = view as? WrappingRowView {
-            children = row.arrangedSubviews
-        } else {
-            return false
+            if stack.orientation == .horizontal {
+                return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+            }
+            return stack.arrangedSubviews.contains { takesAvailableWidth($0, depth: depth + 1) }
         }
-        return children.contains { takesAvailableWidth($0, depth: depth + 1) }
+        if let row = view as? WrappingRowView {
+            return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+        }
+        return false
     }
 
     /// What `view`'s size hints say about its width (`minimum_size`, `maximum_size`,
@@ -280,17 +294,29 @@ public final class WrappingRowView: NSView {
     private func naturalSize(of view: NSView) -> NSSize {
         let hints = Self.widthHints(of: view)
         let measured: NSSize
-        if Self.wraps(view), let cell = (view as? NSTextField)?.cell {
-            let size = cell.cellSize(forBounds: NSRect(
-                x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
-            ))
-            measured = NSSize(width: ceil(size.width), height: ceil(size.height))
+        if Self.wraps(view), let field = view as? NSTextField {
+            // The single-line width the field itself reports with no wrap width, as a one-line
+            // stack laid it out; the field's own `preferredMaxLayoutWidth` is the row's to set.
+            let probe = Self.measuringLabel
+            probe.font = field.font
+            probe.attributedStringValue = field.attributedStringValue
+            let size = probe.intrinsicContentSize
+            measured = NSSize(width: size.width, height: size.height)
         } else {
             let fitting = view.fittingSize
             measured = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
         }
         return NSSize(width: hints.bounded(hints.preferred ?? measured.width), height: measured.height)
     }
+
+    /// A wrapping label never in a window, measuring a Text's single-line intrinsic width.
+    private static let measuringLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "")
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.preferredMaxLayoutWidth = 0
+        return label
+    }()
 
     // MARK: - Arranging
 
@@ -379,14 +405,42 @@ public final class WrappingRowView: NSView {
         NSLayoutConstraint.deactivate(arrangedConstraints)
         lineGuides.forEach(removeLayoutGuide)
         lineGuides = []
+        if let blockGuide { removeLayoutGuide(blockGuide) }
         var constraints: [NSLayoutConstraint] = []
         func make(_ c: NSLayoutConstraint, _ priority: Float = 1000) -> NSLayoutConstraint {
             c.priority = .init(priority)
             constraints.append(c)
             return c
         }
+        // The lines as one block, placed in the row like the one-line stack placed its children:
+        // at the top, centered (the default) or at the bottom of a row its container makes taller
+        // than its lines, or (fill) from the top inset to the bottom inset.
+        let block = NSLayoutGuide()
+        addLayoutGuide(block)
+        blockGuide = block
+        _ = make(block.leadingAnchor.constraint(equalTo: leadingAnchor))
+        _ = make(block.trailingAnchor.constraint(equalTo: trailingAnchor))
+        let insetCenter = (edgeInsets.top - edgeInsets.bottom) / 2
+        switch alignment {
+        case .top:
+            _ = make(block.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
+        case .center:
+            _ = make(block.centerYAnchor.constraint(equalTo: centerYAnchor, constant: insetCenter), 999)
+            _ = make(block.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: edgeInsets.top), 999)
+        case .bottom:
+            _ = make(block.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -edgeInsets.bottom), 999)
+            _ = make(block.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: edgeInsets.top), 999)
+        case .fill:
+            _ = make(block.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
+            _ = make(block.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -edgeInsets.bottom), 999)
+        }
+        // The row holds its lines (999, so its own required size hints win and the lines overflow
+        // instead of breaking a constraint), and prefers no more (1). An empty row (or one whose
+        // children are all collapsed) prefers its padding's height the same way.
+        _ = make(bottomAnchor.constraint(greaterThanOrEqualTo: block.bottomAnchor, constant: edgeInsets.bottom), 999)
+        _ = make(bottomAnchor.constraint(equalTo: block.bottomAnchor, constant: edgeInsets.bottom), 1)
         var previous: NSLayoutGuide?
-        for line in placements {
+        for (index, line) in placements.enumerated() {
             let guide = NSLayoutGuide()
             addLayoutGuide(guide)
             lineGuides.append(guide)
@@ -395,39 +449,39 @@ public final class WrappingRowView: NSView {
             if let previous {
                 _ = make(guide.topAnchor.constraint(equalTo: previous.bottomAnchor, constant: spacing))
             } else {
-                _ = make(guide.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
+                _ = make(guide.topAnchor.constraint(equalTo: block.topAnchor))
             }
-            // The guide hugs its tallest child (3, above the row's bottom below, so a row its
-            // container stretches keeps `spacing` between lines and leaves the extra height under
-            // its last line); a child without an intrinsic height (a scroll view) stretches to its
+            // A line hugs its tallest child (above the row's own preference, so the lines keep
+            // `spacing` between them); only the last line takes what a filled block leaves over
+            // (it hugs less). A child without an intrinsic height (a scroll view) stretches to its
             // line (2) rather than being left ambiguous.
-            _ = make(guide.heightAnchor.constraint(equalToConstant: 0), 3)
+            _ = make(guide.heightAnchor.constraint(equalToConstant: 0), index == placements.count - 1 ? 3 : 4)
             for item in line {
                 let view = item.view
                 _ = make(view.heightAnchor.constraint(equalTo: guide.heightAnchor), 2)
                 _ = make(view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: item.x))
                 _ = make(view.trailingAnchor.constraint(equalTo: leadingAnchor, constant: item.x + item.width), 999)
-                _ = make(view.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor))
-                _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor))
+                // 999, not required: a child's own required size hints win over its line.
+                _ = make(view.topAnchor.constraint(greaterThanOrEqualTo: guide.topAnchor), 999)
+                _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor), 999)
                 switch alignment {
                 case .top:
-                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor))
+                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor), 999)
                 case .center:
-                    _ = make(view.centerYAnchor.constraint(equalTo: guide.centerYAnchor))
+                    _ = make(view.centerYAnchor.constraint(equalTo: guide.centerYAnchor), 999)
                 case .bottom:
-                    _ = make(view.bottomAnchor.constraint(equalTo: guide.bottomAnchor))
+                    _ = make(view.bottomAnchor.constraint(equalTo: guide.bottomAnchor), 999)
                 case .fill:
-                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor))
+                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor), 999)
                     _ = make(view.bottomAnchor.constraint(equalTo: guide.bottomAnchor), 999)
                 }
             }
             previous = guide
         }
         if let previous {
-            _ = make(bottomAnchor.constraint(greaterThanOrEqualTo: previous.bottomAnchor, constant: edgeInsets.bottom))
-            _ = make(bottomAnchor.constraint(equalTo: previous.bottomAnchor, constant: edgeInsets.bottom), 1)
+            _ = make(block.bottomAnchor.constraint(equalTo: previous.bottomAnchor))
         } else {
-            _ = make(heightAnchor.constraint(equalToConstant: edgeInsets.top + edgeInsets.bottom))
+            _ = make(block.heightAnchor.constraint(equalToConstant: 0))
         }
         NSLayoutConstraint.activate(constraints)
         arrangedConstraints = constraints

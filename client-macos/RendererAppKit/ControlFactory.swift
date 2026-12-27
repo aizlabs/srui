@@ -206,7 +206,7 @@ public final class ControlFactory {
             result = (surfaceView, window, nil, nil)
 
         case .row:
-            if Self.rowWraps(node, store: store) {
+            if wrapsRows, Self.rowWraps(node, store: store) {
                 // A Row in a vertical container wraps at the container's width (PX-070-G04).
                 result = (WrappingRowView(), nil, nil, nil)
             } else {
@@ -1209,6 +1209,12 @@ public final class ControlFactory {
 
     /// Identifies the constraints of `minimum_size`, `maximum_size` and `preferred_size`.
     static let sizeHintIdentifier = "srui.size-hint"
+
+    /// Whether a Row in a vertical container is a `WrappingRowView` (PX-070-G04). Only tests turn
+    /// it off, to render the one-line `NSStackView` row a wrapping row must match whenever it fits
+    /// on one line. (The PX-068 sideways scroller around that stack is no oracle: its row was at
+    /// least as wide as the scroller, and AppKit gave the spare width to an arbitrary child.)
+    var wrapsRows = true
 
     /// Whether `node`, a Row, is rendered as a `WrappingRowView` (PX-070-G04): its parent lays its
     /// children out vertically (a Column, a Surface, a Scroll's content, or an extension node

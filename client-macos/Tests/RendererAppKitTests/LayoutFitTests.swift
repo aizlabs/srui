@@ -300,7 +300,9 @@ struct LayoutFitTests {
         var ops: [SemanticModel.Operation] = [
             .createNode(id: surface, nodeType: .surface),
             Self.node(column, .column, surface, [Self.fill]),
-            Self.node(row, .row, column, [(.spacingRole, .enumToken(.spacingRoleTight))]),
+            // At the top of the row its Column stretches, so the top inset is measured from the row.
+            Self.node(row, .row, column, [(.spacingRole, .enumToken(.spacingRoleTight)),
+                                          (.verticalAlignment, .enumToken(.verticalAlignmentTop))]),
         ]
         for (index, id) in children.enumerated() {
             ops.append(Self.node(id, .button, row, [
@@ -507,6 +509,8 @@ struct LayoutFitTests {
         ("grow", .setProperty(id: NodeId(33), property: .grow, value: .float64(1))),
         ("shrink", .setProperty(id: NodeId(30), property: .shrink, value: .float64(1))),
         ("role", .setProperty(id: NodeId(30), property: .role, value: .enumToken(.textRoleHeading))),
+        ("collapsed input", .setProperty(id: NodeId(35), property: .visibility, value: .enumToken(.visibilityCollapsed))),
+        ("spacer added by visibility", .setProperty(id: NodeId(36), property: .visibility, value: .enumToken(.visibilityVisible))),
     ]
 
     static func inPlaceTree() -> [SemanticModel.Operation] {
@@ -520,8 +524,15 @@ struct LayoutFitTests {
             node(NodeId(32), .text, NodeId(3), [(.text, .string("sized")), (.preferredSize, .size(Size(width: 150, height: 0)))]),
             node(NodeId(33), .column, NodeId(3)),
             text(NodeId(34), NodeId(33), "inner"),
+            node(NodeId(35), .textInput, NodeId(3), [(.label, .string("Filter"))]),
             node(NodeId(4), .row, NodeId(2)),
             button(NodeId(40), NodeId(4), "Below"),
+            node(NodeId(36), .spacer, NodeId(4), [(.visibility, .enumToken(.visibilityCollapsed))]),
+            button(NodeId(41), NodeId(4), "Trailing"),
+            // Takes the window's spare height: two rows that hug alike would otherwise leave
+            // AppKit's stack to stretch either, whichever its engine's history favours.
+            // (A Spacer: no height of its own, and unlike `grow` it leaves the Column's width alone.)
+            node(NodeId(5), .spacer, NodeId(2)),
         ]
     }
 
@@ -554,6 +565,244 @@ struct LayoutFitTests {
                     && abs(got.minY - frame.minY) < 0.5 && abs(got.height - frame.height) < 0.5,
                     "\(name) in place: #\(id.value) \(got), a fresh mount \(frame)")
         }
+    }
+
+    // MARK: - Parity with the one-line stack, and constraints that hold
+
+    /// What may sit between two buttons in a Row, as created by `ControlFactory`.
+    nonisolated static let rowChildKinds: [(String, [SemanticModel.Operation])] = {
+        let row = NodeId(3), child = NodeId(31)
+        func one(_ type: TypeRef, _ properties: [(PropertyRef, Value)] = []) -> [SemanticModel.Operation] {
+            [.createNode(id: child, nodeType: type, parentID: row, properties: properties)]
+        }
+        return [
+            ("text", one(.text, [(.text, .string("Status: 3 rows"))])),
+            ("heading text", one(.text, [(.text, .string("Panel")), (.role, .enumToken(.textRoleHeading))])),
+            ("button", one(.button, [(.label, .string("Refresh now"))])),
+            ("toggle", one(.toggle, [(.label, .string("Follow selected process"))])),
+            ("text input", one(.textInput, [(.label, .string("Filter"))])),
+            ("progress", one(.progress, [(.value, .float64(0.4))])),
+            ("image", one(.image)),
+            ("separator", one(.separator)),
+            ("collapsed text", one(.text, [(.text, .string("gone")), (.visibility, .enumToken(.visibilityCollapsed))])),
+            ("hidden text", one(.text, [(.text, .string("keeps its place")), (.visibility, .enumToken(.visibilityHidden))])),
+            ("sized text", one(.text, [(.text, .string("Hi")), (.minimumSize, .size(Size(width: 120, height: 30)))])),
+            ("column", [
+                .createNode(id: child, nodeType: .column, parentID: row),
+                .createNode(id: NodeId(310), nodeType: .text, parentID: child, properties: [(.text, .string("CPU 31%"))]),
+                .createNode(id: NodeId(311), nodeType: .button, parentID: child, properties: [(.label, .string("Hide CPU meter"))]),
+            ]),
+            ("nested row", [
+                .createNode(id: child, nodeType: .row, parentID: row),
+                .createNode(id: NodeId(310), nodeType: .progress, parentID: child, properties: [(.value, .float64(0.3))]),
+                .createNode(id: NodeId(311), nodeType: .text, parentID: child, properties: [(.text, .string("Memory 25%"))]),
+            ]),
+            ("grid", [
+                .createNode(id: child, nodeType: .grid, parentID: row),
+                .createNode(id: NodeId(310), nodeType: .text, parentID: child, properties: [(.text, .string("a"))]),
+                .createNode(id: NodeId(311), nodeType: .button, parentID: child, properties: [(.label, .string("b"))]),
+            ]),
+            ("padded spacing", one(.text, [(.text, .string("padded"))])),
+        ]
+    }()
+
+    static func parityTree(_ kind: Int) -> [SemanticModel.Operation] {
+        let (name, child) = rowChildKinds[kind]
+        let surface = SplitRenderingTests.surfaceID
+        var rowProperties: [(PropertyRef, Value)] = []
+        if name == "padded spacing" {
+            rowProperties = [(.spacingRole, .enumToken(.spacingRoleRelaxed)), (.paddingRole, .enumToken(.paddingRoleTight))]
+        }
+        return [
+            .createNode(id: surface, nodeType: .surface),
+            node(NodeId(2), .column, surface),
+            node(NodeId(3), .row, NodeId(2), rowProperties),
+            button(NodeId(30), NodeId(3), "Pause view"),
+        ] + child + [button(NodeId(32), NodeId(3), "Apply interval")]
+    }
+
+    /// Every required constraint held by `root` or a view under it, as far as it relates the
+    /// edges, centers or sizes of views and layout guides, holds within 1 pt.
+    static func brokenRequiredConstraints(under root: NSView) -> [String] {
+        guard let window = root.window else { return ["no window"] }
+        let height = window.contentView?.bounds.height ?? 0
+        func rect(_ item: AnyObject?) -> NSRect? {
+            // Anchors constrain alignment rects (a text field's frame reaches 2 pt past its own).
+            if let view = item as? NSView, let superview = view.superview {
+                return superview.convert(view.alignmentRect(forFrame: view.frame), to: nil)
+            }
+            if let view = item as? NSView { return view.convert(view.bounds, to: nil) }
+            if let guide = item as? NSLayoutGuide, let owner = guide.owningView { return owner.convert(guide.frame, to: nil) }
+            return nil
+        }
+        func value(_ item: AnyObject?, _ attribute: NSLayoutConstraint.Attribute) -> CGFloat? {
+            if attribute == .notAnAttribute { return 0 }
+            guard let r = rect(item) else { return nil }
+            let top = height - r.maxY
+            switch attribute {
+            case .leading, .left: return r.minX
+            case .trailing, .right: return r.maxX
+            case .top: return top
+            case .bottom: return top + r.height
+            case .centerY: return top + r.height / 2
+            case .centerX: return r.midX
+            case .width: return r.width
+            case .height: return r.height
+            default: return nil
+            }
+        }
+        // The constraints the row holds (its arrangement and its own size hints) and its children's
+        // size hints: what this renderer installs, not a control's private internals.
+        var held = root.constraints
+        for child in root.subviews {
+            held += child.constraints.filter { $0.identifier == ControlFactory.sizeHintIdentifier }
+        }
+        var broken: [String] = []
+        do {
+            // Content-size constraints (hugging, compression resistance) are not required.
+            for c in held where c.isActive && c.priority == .required
+                && !String(describing: type(of: c)).contains("ContentSize") {
+                guard let first = value(c.firstItem, c.firstAttribute),
+                      let second = value(c.secondItem, c.secondAttribute) else { continue }
+                let rhs = second * c.multiplier + c.constant
+                let ok: Bool = switch c.relation {
+                case .equal: abs(first - rhs) <= 1
+                case .greaterThanOrEqual: first >= rhs - 1
+                case .lessThanOrEqual: first <= rhs + 1
+                @unknown default: true
+                }
+                if !ok { broken.append("\(c) (\(first) vs \(rhs))") }
+            }
+        }
+        return broken
+    }
+
+    /// A Row that fits on one line lays every kind of child out exactly as the one-line
+    /// `NSStackView` row it replaces: same x, width, height and vertical center relative to the
+    /// row, with no ambiguous view and no broken required constraint.
+    @Test(arguments: 0..<rowChildKinds.count)
+    func aRowThatFitsOnOneLineMatchesTheOneLineStack(kind: Int) throws {
+        let name = Self.rowChildKinds[kind].0
+        func render(wrapping: Bool) throws -> (LayoutRenderer, [NodeId: NSRect]) {
+            var store = SemanticStore()
+            for op in Self.parityTree(kind) { try op.apply(to: &store) }
+            let renderer = LayoutRenderer()
+            renderer.controlFactory.wrapsRows = wrapping
+            try renderer.mount(store: store)
+            let window = try #require(renderer.registry.handle(for: SplitRenderingTests.surfaceID)?.window)
+            window.setContentSize(NSSize(width: 760, height: 560))
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+            let row = try #require(renderer.registry.view(for: NodeId(3)))
+            let origin = row.convert(row.bounds, to: nil)
+            var frames: [NodeId: NSRect] = [:]
+            for handle in renderer.registry.allHandles where handle.view.isDescendant(of: row) && handle.view !== row
+                && !handle.view.isHiddenOrHasHiddenAncestor {
+                let r = handle.view.convert(handle.view.bounds, to: nil)
+                frames[handle.nodeID] = NSRect(x: r.minX - origin.minX, y: r.midY - origin.minY, width: r.width, height: r.height)
+            }
+            return (renderer, frames)
+        }
+        let (wrapping, got) = try render(wrapping: true)
+        let (stacked, expected) = try render(wrapping: false)
+        defer {
+            wrapping.registry.handle(for: SplitRenderingTests.surfaceID)?.window?.close()
+            stacked.registry.handle(for: SplitRenderingTests.surfaceID)?.window?.close()
+        }
+        let row = try #require(wrapping.registry.view(for: NodeId(3)) as? WrappingRowView)
+        let stack = try #require(stacked.registry.view(for: NodeId(3)) as? NSStackView, "the oracle is the one-line stack")
+        // Where the one-line stack's own layout was ambiguous (a child without an intrinsic width
+        // or height, which AppKit then sized arbitrarily), it is no oracle: those children are
+        // compared only for staying inside the row.
+        var stackViews: [NSView] = [stack]
+        var ambiguous: Set<NodeId> = []
+        while let view = stackViews.popLast() {
+            stackViews += view.subviews
+            if view.hasAmbiguousLayout, let id = stacked.registry.allHandles.first(where: { $0.view === view })?.nodeID {
+                ambiguous.insert(id)
+            }
+        }
+        if !ambiguous.isEmpty { print("PX-070-G04 parity \(name): ambiguous in the one-line stack: \(ambiguous.map(\.value).sorted())") }
+        #expect(row.lines.count == 1, "\(name): fits on one line")
+        #expect(Set(got.keys) == Set(expected.keys), "\(name): \(got.keys) vs \(expected.keys)")
+        for (id, frame) in expected where ambiguous.isEmpty || id == NodeId(30) {
+            let r = try #require(got[id])
+            #expect(abs(r.minX - frame.minX) < 1 && abs(r.width - frame.width) < 1
+                    && abs(r.height - frame.height) < 1 && abs(r.minY - frame.minY) < 1,
+                    "\(name): #\(id.value) wrapping \(r), one-line stack \(frame) (x, width, height, center y from the row)")
+        }
+        let rowRect = Self.rect(row)
+        for (id, r) in got {
+            _ = r
+            let view = try #require(wrapping.registry.view(for: id))
+            let frame = Self.rect(view)
+            #expect(frame.minX >= rowRect.minX - 0.5 && frame.maxX <= rowRect.maxX + 0.5, "\(name): #\(id.value) \(frame) inside the row \(rowRect)")
+        }
+        let views = ([row] + row.arrangedSubviews).filter { !$0.isHidden }
+        #expect(views.allSatisfy { !$0.hasAmbiguousLayout }, "\(name): no ambiguous view: \(views.filter(\.hasAmbiguousLayout))")
+        #expect(Self.brokenRequiredConstraints(under: row).isEmpty, "\(name): \(Self.brokenRequiredConstraints(under: row))")
+    }
+
+    /// A Spacer between two buttons takes the line's spare width without `grow`, as in a stack.
+    @Test
+    func aSpacerPushesTheTrailingButtonOutward() throws {
+        let surface = SplitRenderingTests.surfaceID
+        let (renderer, _, _) = try Self.mounted([
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(NodeId(2), .column, surface, [Self.fill]),
+            Self.node(NodeId(3), .row, NodeId(2)),
+            Self.button(NodeId(30), NodeId(3), "Back"),
+            Self.node(NodeId(31), .spacer, NodeId(3)),
+            Self.button(NodeId(32), NodeId(3), "Next"),
+        ])
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let row = Self.rect(try #require(renderer.registry.view(for: NodeId(3))))
+        let back = Self.rect(try #require(renderer.registry.view(for: NodeId(30))))
+        let next = Self.rect(try #require(renderer.registry.view(for: NodeId(32))))
+        #expect(row.width >= 720 - 0.5, "a Row holding a Spacer takes the window's width, as a one-line stack does: \(row)")
+        #expect(abs(back.minX - row.minX) < 1, "Back at the leading edge: \(back) in \(row)")
+        #expect(abs(next.maxX - row.maxX) < 1, "Next pushed to the trailing edge: \(next) in \(row)")
+    }
+
+    /// A Row's own size hints stay satisfiable whatever its content: empty, all collapsed, or
+    /// taller than its maximum height.
+    @Test
+    func aRowsOwnHeightHintsHoldWhateverItsContent() throws {
+        let surface = SplitRenderingTests.surfaceID
+        let (renderer, store, layout) = try Self.mounted([
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(NodeId(2), .column, surface, [Self.fill]),
+            Self.node(NodeId(3), .row, NodeId(2), [(.minimumSize, .size(Size(width: 0, height: 40)))]),
+            Self.text(NodeId(30), NodeId(3), "the only child"),
+            Self.node(NodeId(4), .row, NodeId(2), [(.minimumSize, .size(Size(width: 0, height: 40)))]),
+            // Top-aligned: its lines are pinned to its top, so only priorities below required let
+            // the row's maximum height win over a taller child.
+            Self.node(NodeId(5), .row, NodeId(2), [(.maximumSize, .size(Size(width: 10_000, height: 10))),
+                                                   (.verticalAlignment, .enumToken(.verticalAlignmentTop))]),
+            // A required minimum height on the child: its row's required maximum must still win.
+            Self.node(NodeId(50), .button, NodeId(5), [(.label, .string("Taller than its row")),
+                                                       (.minimumSize, .size(Size(width: 0, height: 30)))]),
+            // Takes the window's spare height, so no row is stretched ambiguously.
+            Self.node(NodeId(6), .column, NodeId(2), [(.grow, .float64(1))]),
+        ])
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        func check(_ when: String) throws {
+            for id in [NodeId(3), NodeId(4), NodeId(5)] {
+                let row = try #require(renderer.registry.view(for: id))
+                #expect(Self.brokenRequiredConstraints(under: row).isEmpty, "\(when): #\(id.value) \(Self.brokenRequiredConstraints(under: row))")
+                #expect(!row.hasAmbiguousLayout, "\(when): #\(id.value) is not ambiguous")
+            }
+            #expect(Self.rect(try #require(renderer.registry.view(for: NodeId(4)))).height >= 40 - 0.5, "\(when): the empty row keeps its minimum")
+            #expect(Self.rect(try #require(renderer.registry.view(for: NodeId(5)))).height <= 10.5, "\(when): the row keeps its maximum")
+        }
+        try check("mounted")
+        let op = SemanticModel.Operation.setProperty(id: NodeId(30), property: .visibility, value: .enumToken(.visibilityCollapsed))
+        var next = store
+        try op.apply(to: &next)
+        _ = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: [op]), newStore: next)
+        layout()
+        try check("its last child collapsed")
+        #expect(Self.rect(try #require(renderer.registry.view(for: NodeId(3)))).height >= 40 - 0.5, "the emptied row keeps its minimum")
     }
 
     // MARK: - Reach at the default divider

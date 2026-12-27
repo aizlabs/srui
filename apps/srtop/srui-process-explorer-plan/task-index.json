@@ -3740,6 +3740,94 @@
       ]
     },
     {
+      "id": "PX-070-G04",
+      "key": "layout-fit",
+      "title": "Fit the dashboard window's panes and text to the window",
+      "depends_on": [
+        "PX-070-G03"
+      ],
+      "gate": "none",
+      "build": "Generic renderer prerequisite found by the person's checklist run 1 of PX-073-G06 (docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md, item 16 FAIL). On a real window the Process Explorer dashboard still does not fit its window: (a) the process-list pane draws over the panels pane (the Disk and Network 'Select a disk/interface …' buttons and the device tables sit under the list's rows and controls); (b) status lines, meter text and control rows are cut at the pane's right edge instead of wrapping at the pane's width ('…showing all 133 pro', '…(5.7% of tot', 'Move Network p', 'Hide Resident'); (c) the list pane's width follows its longest status text, so it jumps (1280 px to 840 px) as the text changes; (d) at full width (1665 px) the four panels use about 360 px each and leave the rest empty; (e) the default divider hides the Disk and Network panels and, after a window zoom, the inspector can only be reached by dragging the divider. Fix these in the generic AppKit renderer (Split, Stack/Grid layout, text wrapping), not with a srtop-specific client path: each Split pane clips to its own bounds and scrolls its overflow; wrapping text and control rows take the pane's width; a pane's width never depends on its text's intrinsic width; the dashboard grid widens its columns with the window; the initial divider gives each pane a usable share.",
+      "verify": "Tests (RendererAppKit, deterministic trees): at 760x560 and at 1728x1084 no two panes' visible frames overlap and no descendant draws outside its pane; a long status line wraps within the pane (its frame width <= the pane's, height grows); a control row wraps instead of clipping; the list pane's width is unchanged when its status text shortens; a four-panel grid widens with the window; the inspector is reachable by scrolling at the default divider. Reverting mutants for each. Native: screenshots of the srtop dashboard at 760x560 and full width with nothing cut off, recorded in the completion note; PX-073-G06 checklist item 16 passes in its next run.",
+      "out": "No protocol, registry or srtop collection change; no per-application client path; no new widget unless a missing generic facility is split into its own suffixed ticket.",
+      "phase": "G",
+      "size": "M",
+      "status": "planned",
+      "refs": "D1 §§12.2, 23; dashboard.md §§4, 11.3 (E1, E2(d)); PX-070-G03 completion note",
+      "sources": "",
+      "file": "tickets/PX-070-G04-layout-fit.md",
+      "deps": [
+        "split-width"
+      ]
+    },
+    {
+      "id": "PX-073-G07",
+      "key": "window-continuity",
+      "title": "Keep the Process Explorer window and its alerts in place across disconnect, reconnect and replacement",
+      "depends_on": [
+        "PX-073",
+        "PX-022-G03"
+      ],
+      "gate": "none",
+      "build": "Generic client defects found by the PX-073-G06 checklist run 1 (docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md, items 12, 14, 15). (a) Reconnecting the same session recreates the Process Explorer window at 440x352 in a new place: the frame and the Split divider are lost (selection and filter are kept); keep the window's frame and divider positions for a resumed session and for a replaced incarnation of the same saved connection. (b) A transport loss brings the Connections window to the front with a modal 'Connection Failed' alert that takes focus from the stale window; the stale window's subtitle already states the disconnect, so report it there and in the Connections list without stealing focus, keeping a modal alert for failures the user started (Connect pressed). (c) The 'Session Replaced' alert is attached to the Connections window while the new Process Explorer window opens on top of it, so the alert is invisible until the Connections window is clicked; present it where the user is looking (on the session's window, or bring its window forward).",
+      "verify": "Tests (ConnectionManager / ProcessExplorerShell): a resume and a replacement keep the window frame and divider; a transport loss does not order the Connections window front and presents no modal alert, while a failed user-started Connect still does; the Session Replaced alert is presented on (or with) the frontmost session window and names both sessions. Reverting mutants for each. Native: PX-073-G06 checklist items 12, 14 and 15 pass in its next run with the window kept in place and the alert visible.",
+      "out": "No protocol or server change; no change to what is replayed or rebuilt on resume; no persisted window state beyond the saved connection's own record.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§18, 21, 22.8; dashboard.md §11.3 (E4); PX-022-G03 completion note",
+      "sources": "",
+      "file": "tickets/PX-073-G07-window-continuity.md",
+      "deps": [
+        "metricclient",
+        "stale-controls"
+      ]
+    },
+    {
+      "id": "PX-073-G08",
+      "key": "dashboard-polish",
+      "title": "Fix the settings path and the numeric fallback's readability found by the checklist",
+      "depends_on": [
+        "PX-073-G05"
+      ],
+      "gate": "none",
+      "build": "Small defects found by the PX-073-G06 checklist run 1 (docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md, items 8 and 17). (a) srtop on the box reports 'Not saving: the settings file /root/.config/srtop/settings …' although it runs as the unprivileged `srui` account: resolve the settings path from the running account (XDG_CONFIG_HOME, then that account's home from the password database), never /root for a non-root uid, and say so plainly when it cannot save. (b) The Standard Widget fallback tables that replace graphs show three rows, open at the oldest samples, and give server-clock UTC times without a zone while the graphs' axes use the Mac's local time: show enough rows to read a busy/idle phase, put the newest sample first (or keep the table scrolled to it), and label the time zone consistently with the graphs.",
+      "verify": "Tests: settings path for a non-root uid with and without XDG_CONFIG_HOME and with HOME unset resolves under that account, never /root; the fallback table for a dashboard series lists the newest sample first (or scrolled to it), shows at least eight rows, and its time cells carry the zone used by the graphs. Reverting mutants. Native: PX-073-G06 checklist item 17 passes in its next run; the Views status no longer names /root on the cloudbox.",
+      "out": "No new protocol semantics; the fallback stays the Standard Widget table the metrics profile defines; no change to what is sampled.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§15, 22.8; metrics-profile.md §8; dashboard.md §§7, 11.3 (E1–E4 fallback)",
+      "sources": "",
+      "file": "tickets/PX-073-G08-dashboard-polish.md",
+      "deps": [
+        "decline-profile"
+      ]
+    },
+    {
+      "id": "PX-073-G09",
+      "key": "checklist-drivable",
+      "title": "Make the person's checklist session drivable and robust",
+      "depends_on": [
+        "PX-073-G02",
+        "PX-073-G05"
+      ],
+      "gate": "none",
+      "build": "Tooling found by the PX-073-G06 checklist run 1 (docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md). (a) The installed client is a bare executable (`srui-client` -> `RendererDemoApp`) with no bundle identifier, so macOS accessibility tooling and assistive automation cannot be granted to it and the run had to wrap it in a temporary bundle: have srui-r1-install.sh install the client as an application bundle with a stable bundle identifier (keeping the `srui-client` command) and keep `--decline-profile` working through it. (b) checklist-session.sh's `trend` worker (80 s) ended before the person could select it and items 5–8 needed a hand-started worker: give the workload commands durations that fit the items (or a `trend long`), within box_helper.py's bounds. (c) A session driven from a non-interactive runner died at a prompt and left its boxes, relay and locks behind: make every prompt's answer passable by flag or environment, and keep the teardown running on SIGHUP/SIGKILL of the parent (a reaper or `gate.sh down` guidance).",
+      "verify": "Tests: srui-r1-install selftest installs a bundle whose Info.plist carries the identifier and whose `srui-client` command still runs (including `--decline-profile`); checklist-session.sh accepts its answers non-interactively and its teardown runs when the parent dies; trend durations stay within box_helper.py's bounds. Native: the next PX-073-G06 checklist run is driven with the installed client, no temporary bundle.",
+      "out": "No srtop product change; no change to the gate's criteria or to gate.sh's measured runs.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "dashboard.md §11.3; apps/srtop/rdash/CHECKLIST.md; R1 package (PX-026, PX-027)",
+      "sources": "",
+      "file": "tickets/PX-073-G09-checklist-drivable.md",
+      "deps": [
+        "dashboard-gate",
+        "decline-profile"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -3748,7 +3836,11 @@
         "PX-022-G03",
         "PX-031-G01",
         "PX-073-G05",
-        "PX-070-G03"
+        "PX-070-G03",
+        "PX-070-G04",
+        "PX-073-G07",
+        "PX-073-G08",
+        "PX-073-G09"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -3765,7 +3857,11 @@
         "stale-controls",
         "historical-prepare",
         "decline-profile",
-        "split-width"
+        "split-width",
+        "layout-fit",
+        "window-continuity",
+        "dashboard-polish",
+        "checklist-drivable"
       ]
     },
     {
@@ -3860,6 +3956,10 @@
     "PX-022-G03",
     "PX-031-G01",
     "PX-073-G05",
+    "PX-070-G04",
+    "PX-073-G07",
+    "PX-073-G08",
+    "PX-073-G09",
     "PX-073-G06",
     "PX-091",
     "PX-092",

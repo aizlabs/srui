@@ -23,6 +23,14 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// A Split's children are mounted as its panes (`SplitRendering.swift`, PX-070-G02). Its divider
 /// positions are local: a non-structural commit leaves the split view and its dividers alone, and
 /// a remount restores the remembered pane proportions (§7.6, §22.5).
+///
+/// A Surface window's frame is local too (PX-073-G07; §7.6 "resize locally", §22.5): a remount
+/// that rebuilds the window, as a resume's or a replacement's snapshot does (§18), gives the new
+/// window the frame its predecessor had. Neither memory is dropped by a mount of a store with no
+/// roots (the gap a REPLACED decision or a fresh WELCOME leaves between two trees, §18), only by
+/// the next tree that lacks the node, so a replaced incarnation that rebuilds the same window keeps
+/// its frame and divider. `localWindowPresentation` / `adoptLocalWindowPresentation` carry both to
+/// another renderer of the same saved connection.
 @MainActor
 public final class LayoutRenderer {
     public let registry: RenderRegistry
@@ -30,6 +38,12 @@ public final class LayoutRenderer {
 
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
     private var surfacesShown = false
+
+    /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
+    /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
+    /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
+    /// entry per Surface of the last tree; never sent (§7.6, §22.5).
+    public private(set) var surfaceFrameMemory: [NodeId: NSRect] = [:]
 
     /// Client-owned status line on every Surface window of this session (PX-022-G01), or `nil`.
     ///
@@ -119,7 +133,13 @@ public final class LayoutRenderer {
         applyPromotedSelections(store: store, explicit: promotedNodeIDs, only: nil)
         applyKeepVisible(store: store, explicit: keepVisibleNodeIDs, only: nil)
         controlFactory.pruneCollectionSelectionMemory(keeping: present)
-        controlFactory.pruneSplitProportionMemory(keeping: present)
+        // PX-073-G07: a store with no roots is the gap between two trees (a REPLACED reset, a
+        // fresh WELCOME, a dropped context's close), not a tree without these nodes, so the
+        // window frames and divider positions wait for the next tree to say which survive.
+        if !store.rootIDs.isEmpty {
+            controlFactory.pruneSplitProportionMemory(keeping: present)
+            surfaceFrameMemory = surfaceFrameMemory.filter { present.contains($0.key) }
+        }
         controlFactory.textEditingSession.syncPresentNodes(present)
         Task {
             await controlFactory.terminalSession.syncPresentNodes(present)
@@ -427,6 +447,10 @@ public final class LayoutRenderer {
         )
         try registry.register(handle)
         if let window = handle.window {
+            // PX-073-G07: the window a remount rebuilds opens where its predecessor was.
+            if let frame = surfaceFrameMemory[node.id] {
+                window.setFrame(frame, display: false)
+            }
             applySessionWindowStatus(to: window)
             if let sessionWindowIdentity {
                 window.applySessionWindowIdentity(sessionWindowIdentity)
@@ -671,7 +695,47 @@ public final class LayoutRenderer {
                 scroll.removeFromSuperview()
             }
             handle.view.removeFromSuperview()
-            handle.window?.close()
+            if let window = handle.window {
+                surfaceFrameMemory[handle.nodeID] = window.frame
+                window.close()
+            }
         }
+    }
+
+    /// The local window geometry of this renderer's session (PX-073-G07): each Surface window's
+    /// frame (the open window's, else the one remembered from its last remount) and each Split's
+    /// remembered pane proportions.
+    public var localWindowPresentation: LocalWindowPresentation {
+        var frames = surfaceFrameMemory
+        for handle in registry.surfaceHandles {
+            if let window = handle.window {
+                frames[handle.nodeID] = window.frame
+            }
+        }
+        return LocalWindowPresentation(
+            surfaceFrames: frames,
+            splitProportions: controlFactory.splitProportionMemory
+        )
+    }
+
+    /// Takes `presentation` as this renderer's remembered geometry, for a renderer that replaces
+    /// another one of the same saved connection (PX-073-G07). Applied to windows mounted from now
+    /// on; pruned like the renderer's own memory by the next non-empty tree.
+    public func adoptLocalWindowPresentation(_ presentation: LocalWindowPresentation) {
+        surfaceFrameMemory.merge(presentation.surfaceFrames) { _, adopted in adopted }
+        controlFactory.splitProportionMemory.merge(presentation.splitProportions) { _, adopted in adopted }
+    }
+}
+
+/// Local, never-sent window geometry of one session's renderer (PX-073-G07; §7.6, §22.5).
+public struct LocalWindowPresentation: Equatable, Sendable {
+    /// Surface node → window frame.
+    public var surfaceFrames: [NodeId: NSRect]
+    /// Split node → pane node → fraction of the panes' length.
+    public var splitProportions: [NodeId: [NodeId: Double]]
+
+    public init(surfaceFrames: [NodeId: NSRect] = [:], splitProportions: [NodeId: [NodeId: Double]] = [:]) {
+        self.surfaceFrames = surfaceFrames
+        self.splitProportions = splitProportions
     }
 }

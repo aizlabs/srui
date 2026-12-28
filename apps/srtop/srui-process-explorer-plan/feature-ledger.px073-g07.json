@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G07",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic client defects found by the PX-073-G06 checklist run 1 (items 12, 14, 15): a session window keeps its frame and Split divider when a resume's or a replacement's snapshot rebuilds it, a lost transport of a ready session raises no modal alert, and the Session Replaced alert is shown on the replacement's window; no protocol, registry, server or per-application change, nothing persisted beyond the saved connection's own record",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G07-001",
+      "feature": "A remount that rebuilds a Surface window (a RESYNC_REQUIRED{SAME_SESSION} snapshot after a resume, a REPLACED incarnation's snapshot, any structural remount) gives the new NSWindow the frame its predecessor had, and the Split keeps the divider the user dragged: LayoutRenderer remembers each Surface window's frame at tearDown, keyed by its Surface node, and a mount of a store with no roots (the REPLACED reset, a fresh WELCOME, a dropped context's close) no longer drops the remembered frames or Split proportions; the next non-empty tree prunes both to the nodes it mounts. A fresh session context that replaces an emptied one of the same saved entry adopts both (localWindowPresentation / adoptLocalWindowPresentation). Local presentation only: nothing sent, nothing persisted",
+      "scope": "PX-073-G07/client-macos RendererAppKit/LayoutRenderer.swift surfaceFrameMemory, tearDown, mount, LocalWindowPresentation; ConnectionManager/ConnectionManager.swift beginAttempt; Tests/RendererAppKitTests/SurfaceWindowContinuityTests.swift; Tests/SRUITests/ConnectionManagerTests.swift freshContextKeepsTheWindowFrame; Tests/SRUITests/ProcessExplorerShellTests.swift theExplorerWindowAndItsAlertsStayInPlaceAcrossResumeAndReplacement",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G07",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G07.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G07-002",
+      "feature": "The end of the transport of an attempt whose session had been ready is a lost connection, not a failed Connect: ConnectionManager presents no modal alert for it (so the Connections window is not ordered front and the stale window keeps focus), the session window's subtitle says it as before, and the Connections row shows 'Connection lost: <reason>' (lostConnectionReasons) until the entry's next attempt, its removal or a reload. A failure of an attempt that never became ready (the user pressed Connect) is still the blocking 'Connection Failed' alert",
+      "scope": "PX-073-G07/client-macos ConnectionManager/ConnectionManager.swift recordFailure, establishedTokens, lostConnectionReasons; ConnectionManager/ConnectionManagerView.swift SavedConnectionRow; Tests/SRUITests/ConnectionManagerTests.swift transportLossIsReportedWithoutAnAlert, alertsStayBoundToTheirConnection; Tests/SRUITests/ProcessExplorerShellTests.swift theExplorerWindowAndItsAlertsStayInPlaceAcrossResumeAndReplacement",
+      "source_refs": ["D1"],
+      "owner": "PX-073-G07",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G07.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G07-003",
+      "feature": "The 'Session Replaced' alert (naming the replaced and the new session) waits for the replacement's window and is shown at ready as a sheet on the session's frontmost window, brought front, instead of on the Connections window that window would cover; if the sheet's window closes under it (a remount) it is shown again on the rebuilt window; if the attempt fails or stops before ready, or the session has no window on screen, or the host shows no windows, it goes to the Connections window as before, with a following failure folded in",
+      "scope": "PX-073-G07/client-macos ConnectionManager/ConnectionManager.swift SessionWindowAlertPresenting, SheetSessionWindowAlertPresenter, pendingWindowAlerts, presentPendingWindowAlert, frontmostWindow; Tests/SRUITests/ConnectionManagerTests.swift sessionReplacedAlertIsPresentedOnTheReplacementWindow and the updated replacement tests; Tests/SRUITests/SavedEndpointRelaunchLiveTests.swift; Tests/SRUITests/ProcessExplorerShellTests.swift",
+      "source_refs": ["D1"],
+      "owner": "PX-073-G07",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G07.md"]
+    }
+  ]
+}

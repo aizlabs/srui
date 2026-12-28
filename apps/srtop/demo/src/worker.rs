@@ -14,23 +14,31 @@
 //! * **Hard limits.** Every size is validated against a fixed ceiling
 //!   ([`MAX_DURATION`], [`MAX_CPU_THREADS`], [`MAX_MEMORY_MIB`],
 //!   [`MAX_THREADS`], [`MAX_CHILDREN`], [`MAX_LIVE_CHILDREN`],
-//!   [`MAX_CHILD_LIFETIME`]); a value past one is refused, not clamped.
+//!   [`MAX_CHILD_LIFETIME`], and PX-096's [`MIN_RAMP_STEP`] and
+//!   [`MAX_RAMP_STEP`]); a value past one is refused, not clamped.
 //! * **It ends by itself.** The main thread waits for the deadline and then
 //!   exits the process, so a worker whose owner died still ends on time. Its
 //!   standard input is a lifeline: end of file (the owner exited, however it
 //!   was stopped, including SIGKILL) ends it at once. A short-lived child's
-//!   lifeline is its worker, so the chain unwinds the same way.
+//!   lifeline is its worker, so the chain unwinds the same way. Once its
+//!   workload runs, it writes [`STARTED_LINE`] to standard output: its
+//!   deadline counts from there, so an owner measures it from that line, not
+//!   from the spawn, which a loaded host can delay by seconds.
 
 use std::{
-    io::BufRead,
+    io::{BufRead, Write},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// The line a worker writes to standard output when its workload is running
+/// and its deadline has started counting.
+pub const STARTED_LINE: &str = "started";
 
 /// The flag that carries the owner token in a worker's argument vector.
 pub const OWNER_FLAG: &str = "--srtop-test-owner";
@@ -58,6 +66,10 @@ pub const MAX_CHILD_LIFETIME: Duration = Duration::from_secs(2);
 /// The shortest and longest pause between two children.
 pub const MIN_SPAWN_INTERVAL: Duration = Duration::from_millis(10);
 pub const MAX_SPAWN_INTERVAL: Duration = Duration::from_secs(1);
+/// The shortest and longest pause between two 1 MiB steps of a memory-ramp
+/// worker (PX-096).
+pub const MIN_RAMP_STEP: Duration = Duration::from_millis(10);
+pub const MAX_RAMP_STEP: Duration = Duration::from_secs(10);
 
 /// How a worker ended, as its exit status.
 pub mod exit {
@@ -80,6 +92,10 @@ pub enum Mode {
     Cpu { threads: u32 },
     /// Allocates `mib` MiB and touches every page, so it is resident.
     Memory { mib: u32 },
+    /// Grows by 1 MiB, every page touched, every `step`, until it holds
+    /// `mib` MiB, then holds it (PX-096: a resident figure that rises, then
+    /// stops rising). The total is bounded like [`Mode::Memory`]'s.
+    MemoryRamp { mib: u32, step: Duration },
     /// Starts `count` threads that only park.
     Threads { count: u32 },
     /// Starts `count` children, one every `interval`, each living `lifetime`
@@ -98,6 +114,7 @@ impl Mode {
         match self {
             Mode::Cpu { .. } => "cpu",
             Mode::Memory { .. } => "memory",
+            Mode::MemoryRamp { .. } => "memory-ramp",
             Mode::Threads { .. } => "threads",
             Mode::ShortLived { .. } => "short-lived",
             Mode::Child => "child",
@@ -171,6 +188,15 @@ impl WorkerSpec {
             Mode::Memory { mib } => {
                 bounded("--mib", u64::from(*mib), 1, u64::from(MAX_MEMORY_MIB))?;
             }
+            Mode::MemoryRamp { mib, step } => {
+                bounded("--mib", u64::from(*mib), 1, u64::from(MAX_MEMORY_MIB))?;
+                bounded(
+                    "--step-ms",
+                    millis(*step),
+                    millis(MIN_RAMP_STEP),
+                    millis(MAX_RAMP_STEP),
+                )?;
+            }
             Mode::Threads { count } => {
                 bounded("--threads", u64::from(*count), 1, u64::from(MAX_THREADS))?;
             }
@@ -211,6 +237,12 @@ impl WorkerSpec {
         match &self.mode {
             Mode::Cpu { threads } => args.extend(["--threads".into(), threads.to_string()]),
             Mode::Memory { mib } => args.extend(["--mib".into(), mib.to_string()]),
+            Mode::MemoryRamp { mib, step } => args.extend([
+                "--mib".into(),
+                mib.to_string(),
+                "--step-ms".into(),
+                millis(*step).to_string(),
+            ]),
             Mode::Threads { count } => args.extend(["--threads".into(), count.to_string()]),
             Mode::ShortLived {
                 count,
@@ -239,8 +271,8 @@ impl WorkerSpec {
         let mut mode = None;
         let mut duration = None;
         let mut fail_after = None;
-        let (mut threads, mut mib, mut count, mut lifetime, mut interval) =
-            (None, None, None, None, None);
+        let (mut threads, mut mib, mut count, mut lifetime, mut interval, mut step) =
+            (None, None, None, None, None, None);
         let mut rest = args.iter();
         while let Some(flag) = rest.next() {
             let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -265,6 +297,7 @@ impl WorkerSpec {
                 "--count" => &mut count,
                 "--lifetime-ms" => &mut lifetime,
                 "--interval-ms" => &mut interval,
+                "--step-ms" => &mut step,
                 other => return Err(format!("unknown argument {other:?}")),
             };
             if slot.replace(number()?).is_some() {
@@ -294,6 +327,7 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Cpu {
                     threads: small(required(threads, "--threads")?, "--threads")?,
@@ -305,9 +339,22 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Memory {
                     mib: small(required(mib, "--mib")?, "--mib")?,
+                }
+            }
+            "memory-ramp" => {
+                unused(&[
+                    (threads, "--threads"),
+                    (count, "--count"),
+                    (lifetime, "--lifetime-ms"),
+                    (interval, "--interval-ms"),
+                ])?;
+                Mode::MemoryRamp {
+                    mib: small(required(mib, "--mib")?, "--mib")?,
+                    step: Duration::from_millis(required(step, "--step-ms")?),
                 }
             }
             "threads" => {
@@ -316,13 +363,14 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Threads {
                     count: small(required(threads, "--threads")?, "--threads")?,
                 }
             }
             "short-lived" => {
-                unused(&[(threads, "--threads"), (mib, "--mib")])?;
+                unused(&[(threads, "--threads"), (mib, "--mib"), (step, "--step-ms")])?;
                 Mode::ShortLived {
                     count: small(required(count, "--count")?, "--count")?,
                     lifetime: Duration::from_millis(required(lifetime, "--lifetime-ms")?),
@@ -336,6 +384,7 @@ impl WorkerSpec {
                     (count, "--count"),
                     (lifetime, "--lifetime-ms"),
                     (interval, "--interval-ms"),
+                    (step, "--step-ms"),
                 ])?;
                 Mode::Child
             }
@@ -370,6 +419,9 @@ struct Workload {
     threads: Vec<thread::JoinHandle<()>>,
     /// The memory a memory worker holds.
     _memory: Vec<u8>,
+    /// The memory a memory-ramp worker holds, 1 MiB per chunk, shared with
+    /// the thread that grows it.
+    _ramp: Arc<Mutex<Vec<Vec<u8>>>>,
     /// A short-lived worker's children still running, which it owns.
     children: Arc<Mutex<Vec<Child>>>,
 }
@@ -380,6 +432,7 @@ impl Workload {
         let children = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         let mut memory = Vec::new();
+        let ramp = Arc::new(Mutex::new(Vec::new()));
         match &spec.mode {
             Mode::Cpu { threads: count } => {
                 for index in 0..*count {
@@ -409,6 +462,31 @@ impl Workload {
                     memory[page] = 1;
                 }
                 std::hint::black_box(&memory);
+            }
+            Mode::MemoryRamp { mib, step } => {
+                let (mib, step) = (*mib as usize, *step);
+                let stop = Arc::clone(&stop);
+                let held = Arc::clone(&ramp);
+                threads.push(
+                    thread::Builder::new()
+                        .name("demo-ramp".into())
+                        .spawn(move || {
+                            // At most `mib` chunks, whatever the deadline:
+                            // the bound is the count, not the time.
+                            for _ in 0..mib {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let mut chunk = vec![0_u8; 1 << 20];
+                                for page in (0..chunk.len()).step_by(4096) {
+                                    chunk[page] = 1;
+                                }
+                                std::hint::black_box(&chunk);
+                                held.lock().unwrap().push(chunk);
+                                nap(&stop, step);
+                            }
+                        })?,
+                );
             }
             Mode::Threads { count } => {
                 for index in 0..*count {
@@ -491,6 +569,7 @@ impl Workload {
             stop,
             threads,
             _memory: memory,
+            _ramp: ramp,
             children,
         })
     }
@@ -564,7 +643,51 @@ pub fn run(spec: &WorkerSpec) -> i32 {
     };
     // The hard deadline: whatever the lifeline and the workload do, this
     // thread returns by then and the process exits.
-    let code = why.recv_timeout(spec.duration).unwrap_or(exit::COMPLETED);
+    let deadline = Instant::now() + spec.duration;
+    // Tell the owner the deadline has started. An owner that does not listen
+    // (standard output discarded or closed) changes nothing.
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{STARTED_LINE}").and_then(|()| stdout.flush());
+    }
+    let received = why.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let code = outcome(received, Instant::now(), deadline);
     workload.finish();
     code
+}
+
+/// A worker's exit status, from what its main thread `received` while it
+/// waited for its `deadline`, and the instant it saw that (`seen`).
+fn outcome(received: Result<i32, mpsc::RecvTimeoutError>, seen: Instant, deadline: Instant) -> i32 {
+    match received {
+        // A stop this thread sees only once the deadline has passed (it was
+        // descheduled across it) asked for nothing the deadline had not
+        // already done: the worker ran its whole duration.
+        Ok(exit::STOPPED) if seen >= deadline => exit::COMPLETED,
+        Ok(code) => code,
+        Err(_) => exit::COMPLETED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_seen_at_or_past_the_deadline_is_a_completion_and_before_it_a_stop() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let before = deadline - Duration::from_millis(1);
+        let after = deadline + Duration::from_secs(3);
+        assert_eq!(outcome(Ok(exit::STOPPED), before, deadline), exit::STOPPED);
+        assert_eq!(
+            outcome(Ok(exit::STOPPED), deadline, deadline),
+            exit::COMPLETED
+        );
+        assert_eq!(outcome(Ok(exit::STOPPED), after, deadline), exit::COMPLETED);
+        // Only the owner's stop: an orphaned or failed worker says so.
+        assert_eq!(outcome(Ok(exit::ORPHANED), after, deadline), exit::ORPHANED);
+        assert_eq!(outcome(Ok(exit::FAILED), after, deadline), exit::FAILED);
+        let timeout = Err(mpsc::RecvTimeoutError::Timeout);
+        assert_eq!(outcome(timeout, deadline, deadline), exit::COMPLETED);
+    }
 }

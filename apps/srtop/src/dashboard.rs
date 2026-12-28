@@ -68,9 +68,9 @@ use srui_sdk::metrics::{
     STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
-    Button, Column, EnumToken, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row, Scroll,
-    SelectionMode, SpacingRole, Split, SplitAxis, Text, TextRole, TypeRef, UiTransaction, Value,
-    Visibility, LABEL,
+    Button, Column, EnumToken, ItemId, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row,
+    Scroll, SelectionMode, SpacingRole, Split, SplitAxis, Text, TextRole, TypeRef, UiTransaction,
+    Value, Visibility, LABEL,
 };
 use srui_semantic_tree::{SemanticStore, StoreError};
 use srui_sessiond::{Session, SessionError};
@@ -255,6 +255,21 @@ const DEVICE_TABLE_HEIGHT: f64 = 150.0;
 /// The height the process table and tree keep in the scrolling process
 /// pane, at least, in points: a layout hint (§10).
 const PROCESS_TABLE_MIN_HEIGHT: f64 = 280.0;
+/// The rows a graph's Standard Widget fallback table keeps in view, at
+/// least, for a client without the metrics profile (PX-073-G08): enough to
+/// read a busy/idle phase. Checklist run 1 found three.
+pub const FALLBACK_TABLE_MIN_ROWS: u32 = 8;
+/// The height, in points, that keeps [`FALLBACK_TABLE_MIN_ROWS`] rows in view:
+/// a header of up to 28 points and rows of up to 26 (the AppKit table's
+/// default 24-point row and its 2-point spacing), plus the 2-point bezel. A
+/// layout hint on the fallback `Table` (§10); a client with the profile
+/// suppresses the fallback and never lays it out.
+pub const FALLBACK_TABLE_MIN_HEIGHT: f64 = 28.0 + FALLBACK_TABLE_MIN_ROWS as f64 * 26.0 + 2.0;
+/// The time zone of the fallback tables' Time cells and the panels' own
+/// sentences (`last read 08:00:01 UTC`): the server writes every time in
+/// UTC, and the fallback's label says so, since its 8-byte Time cell cannot
+/// (metrics-profile.md §8.2 F3; PX-073-G08).
+pub const FALLBACK_TIME_ZONE_NOTE: &str = "times in UTC";
 /// The lowest the process pane goes when the divider is dragged, in
 /// points: the split keeps it on the pane (PX-070-G02's generic `Split`
 /// child `minimum_size`), so a drag or a short window never collapses the
@@ -1212,7 +1227,7 @@ impl Dashboard {
             ids: GraphIds::sequential(ids.graph, ids.fallback, ids.first_model),
             label: panel.graph_label().to_string(),
             value_description: compact_summary(panel),
-            fallback_label: format!("{} samples", panel.graph_label()),
+            fallback_label: format!("{} samples, {FALLBACK_TIME_ZONE_NOTE}", panel.graph_label()),
             epoch_unix_ms: self.epoch_unix_ms,
             window_ms: HOST_WINDOW_MS,
             primary_axis: panel.axis(),
@@ -1423,6 +1438,7 @@ impl Dashboard {
         profile.transaction(ui, |m| {
             for panel in Panel::ALL {
                 let graph = m.create_graph(self.graph_spec(panel))?;
+                hint_fallback_height(m, panel.ids().fallback)?;
                 self.panels.push(PanelState {
                     panel,
                     graph,
@@ -1473,13 +1489,14 @@ impl Dashboard {
             ),
             label: "Selected process history".to_string(),
             value_description: summary.clone(),
-            fallback_label: "Selected process history samples".to_string(),
+            fallback_label: format!("Selected process history samples, {FALLBACK_TIME_ZONE_NOTE}"),
             epoch_unix_ms,
             window_ms: history.window_ms(),
             primary_axis: AxisSpec::zero_based(Unit::Percent),
             secondary_axis: Some(AxisSpec::zero_based(Unit::Bytes)),
             utc_offset_seconds: 0,
         })?;
+        hint_fallback_height(m, DRILL_FALLBACK)?;
         self.drill = Some(Drill {
             graph,
             shown: None,
@@ -2061,7 +2078,8 @@ impl Dashboard {
                         m.apply(operation)?;
                     }
                     Ok(())
-                })
+                })?;
+                staged.follow_newest_fallback_rows(ui)
             })
         };
         let mut staged = self.clone();
@@ -2253,7 +2271,8 @@ impl Dashboard {
                     }
                 }
                 staged.sync_drill(m, interval, history, target)
-            })
+            })?;
+            staged.follow_newest_fallback_rows(ui)
         })?;
         *self = staged;
         Ok(())
@@ -2299,7 +2318,8 @@ impl Dashboard {
                 }
                 staged.rebaseline = true;
                 staged.sync_drill(m, interval, history, target)
-            })
+            })?;
+            staged.follow_newest_fallback_rows(ui)
         })?;
         *self = staged;
         Ok(())
@@ -2320,7 +2340,8 @@ impl Dashboard {
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
         session.transaction(|ui| {
-            profile.transaction(ui, |m| staged.sync_drill(m, interval, history, target))
+            profile.transaction(ui, |m| staged.sync_drill(m, interval, history, target))?;
+            staged.follow_newest_fallback_rows(ui)
         })?;
         *self = staged;
         Ok(())
@@ -2536,7 +2557,7 @@ impl Dashboard {
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
         let marked = session.transaction(|ui| {
-            profile.transaction(ui, |m| {
+            let marked = profile.transaction(ui, |m| {
                 let mut marked = 0;
                 let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
                 for state in &mut staged.panels {
@@ -2609,11 +2630,88 @@ impl Dashboard {
                     }
                 }
                 Ok(marked)
-            })
+            })?;
+            staged.follow_newest_fallback_rows(ui)?;
+            Ok(marked)
         })?;
         *self = staged;
         Ok(marked)
     }
+
+    /// Keeps each graph's Standard Widget fallback table (metrics-profile.md
+    /// §8.2) showing the newest row of its first series (PX-073-G08). The
+    /// profile fixes the rows oldest first, series-major (F2), so a client
+    /// without the profile would open the table at the oldest sample; the
+    /// standard `keep_visible` hint (§6.3) on the fallback `Table` names the
+    /// first series' newest row, which the generic renderer scrolls to on
+    /// mount and again whenever a commit names a new row. The first series is
+    /// the panel's headline figure (CPU busy, memory used, read, receive, the
+    /// process's CPU share); later series are one scroll away. A row the hint
+    /// already names writes nothing, and a client with the profile suppresses
+    /// the fallback, so it never scrolls there.
+    ///
+    /// The hint is a plain `SET_PROPERTY` naming a row that every replica
+    /// holds (the fallback model is never windowed), so it adds no
+    /// `MODEL_RESET_RANGE` to the sample's commit.
+    fn follow_newest_fallback_rows(&self, ui: &mut UiTransaction) -> Result<(), StoreError> {
+        let graphs = self
+            .panels
+            .iter()
+            .map(|state| &state.graph)
+            .chain(self.drill.as_ref().map(|drill| &drill.graph));
+        for graph in graphs {
+            let ids = graph.ids();
+            let Some(newest) = ui.get_model(ids.fallback_model).and_then(|model| {
+                first_series_newest_row(model.item_count(), |index| model.get_item_by_index(index))
+            }) else {
+                continue;
+            };
+            if ui.keep_visible(ids.fallback_node) != Some(newest) {
+                ui.set(
+                    ids.fallback_node,
+                    PropertyRef::KEEP_VISIBLE,
+                    Value::ItemId(newest),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Asks the fallback `Table` of a graph to keep [`FALLBACK_TABLE_MIN_ROWS`]
+/// rows in view (PX-073-G08): a standard `minimum_size` layout hint (§10),
+/// in the transaction that creates the graph. The profile (S1) fixes the
+/// fallback's shape, not its layout hints.
+fn hint_fallback_height(m: &mut MetricsTxn<'_>, fallback: NodeId) -> Result<(), StoreError> {
+    m.apply(Column::op_set_minimum_size_for(
+        fallback,
+        srui_sdk::Size::new(0.0, FALLBACK_TABLE_MIN_HEIGHT),
+    ))
+}
+
+/// The newest row of the first series in a fallback table of `count` rows:
+/// the last row of the leading block whose Series cell (F3) is row 0's.
+/// Series cells are distinct within a graph (D1), so a block ends exactly where
+/// the cell changes. `None` for an empty table or a row that is not the
+/// profile's three cells.
+fn first_series_newest_row<'a>(
+    count: u64,
+    row: impl Fn(u64) -> Option<&'a ModelItem>,
+) -> Option<ItemId> {
+    let series = |item: &'a ModelItem| match &item.value {
+        Value::List(cells) => cells.first(),
+        _ => None,
+    };
+    let first = series(row(0)?)?;
+    let mut newest = None;
+    for index in 0..count {
+        let item = row(index)?;
+        if series(item)? != first {
+            break;
+        }
+        newest = Some(item.item_id);
+    }
+    newest
 }
 
 /// Writes `tracked`'s `stale` gap at its deadline when the deadline is

@@ -37,6 +37,7 @@ public struct ConnectionManagerView: View {
                         SavedConnectionRow(
                             entry: entry,
                             status: manager.status(for: entry.id),
+                            lostConnection: manager.lostConnectionReasons[entry.id],
                             onConnect: { manager.connect(id: entry.id) },
                             onOpen: { manager.open(id: entry.id) },
                             onRemove: { manager.remove(id: entry.id) }
@@ -75,6 +76,9 @@ public struct ConnectionManagerView: View {
 private struct SavedConnectionRow: View {
     let entry: SavedConnection
     let status: ConnectionStatus
+    /// Why the session's transport ended, reported here and in its windows' subtitle rather than
+    /// in an alert that would take focus (PX-073-G07).
+    let lostConnection: String?
     let onConnect: () -> Void
     let onOpen: () -> Void
     let onRemove: () -> Void
@@ -99,6 +103,15 @@ private struct SavedConnectionRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
+                }
+                if let lostConnection {
+                    Text("Connection lost: \(lostConnection)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .textSelection(.enabled)
+                        .help(lostConnection)
                 }
             }
 

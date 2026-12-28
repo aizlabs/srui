@@ -3701,7 +3701,8 @@ struct ProcessExplorerShellTests {
         let second = try #require(window())
         #expect(second !== beforeReplacement && !beforeReplacement.isVisible, "the old incarnation's window is closed")
         #expect(second.subtitle == replaced && second.accessibilityHelp() == replaced)
-        #expect(status() == .resynchronizing && manager.alert?.kind == .sessionReplaced)
+        // PX-073-G07: the alert waits for the replacement's window, not on the Connections window.
+        #expect(status() == .resynchronizing && manager.pendingWindowAlertForTesting(connection)?.kind == .sessionReplaced)
         record("replaced before ready")
         recorder.releaseReady()
         try await waitFor("rebuilt") { status() == .connected && second.subtitle == "" }
@@ -3810,6 +3811,163 @@ struct ProcessExplorerShellTests {
             FileManager.default.fileExists(atPath: socket)
         }
         return server
+    }
+
+    /// PX-073-G07 (PX-073-G06 checklist items 12, 14, 15): the dashboard explorer's window keeps
+    /// the frame and the Split divider the user gave it through a resume that rebuilds it from a
+    /// snapshot and through a replaced incarnation; a lost transport raises no alert (the stale
+    /// window says it), a Connect that fails still does, and the Session Replaced alert is shown on
+    /// the replacement's window, naming both sessions.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func theExplorerWindowAndItsAlertsStayInPlaceAcrossResumeAndReplacement() async throws {
+        let arguments = ["--fake-source", "--dashboard", "--refresh-interval-ms", "200", "--journal-capacity", "1"]
+        var harness = try await Self.launch(arguments: arguments)
+        defer { Self.shutDown(harness) }
+        _ = NSApplication.shared
+        let socket = harness.temp.appendingPathComponent("s.sock").path
+        let configuration = harness.configuration
+        let recorder = ContinuityRecorder()
+        let presenter = RecordingWindowAlertPresenter()
+        let manager = ConnectionManager(
+            store: SavedConnectionStore(url: harness.temp.appendingPathComponent("connections.json")),
+            sessionWindowAlertPresenter: presenter,
+            attemptFactory: { request in
+                let generation = recorder.adopt(request.context)
+                return RecordingConnectionAttempt(
+                    inner: ConnectionManager.makeSessionControllerAttempt(
+                        request: request, transport: SSHTransport(configuration: configuration)),
+                    generation: generation, recorder: recorder)
+            })
+        var managerShutDown = false
+        defer {
+            recorder.closeWindows()
+            for window in presenter.presentations.map(\.window) { window.orderOut(nil); window.close() }
+            if !managerShutDown { Task { @MainActor in await manager.shutdown() } }
+        }
+        let splitID = NodeId(150)
+        func window() -> NSWindow? { recorder.renderer?.registry.handle(for: NodeId(1))?.window }
+        func split() -> SemanticSplitView? { recorder.renderer?.registry.view(for: splitID) as? SemanticSplitView }
+        func status() -> ConnectionStatus? { manager.entries.first.map { manager.status(for: $0.id) } }
+        func waitFor(_ description: String, _ condition: @MainActor () -> Bool) async throws {
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: description) {
+                recorder.watch(window())
+                return condition()
+            }
+        }
+        func layOut() {
+            window()?.contentView?.layoutSubtreeIfNeeded()
+            split()?.layoutSubtreeIfNeeded()
+        }
+        func divider() -> CGFloat? {
+            layOut()
+            return split()?.positionOfDivider(at: 0)
+        }
+        var evidence: [String] = []
+        func record(_ phase: String) {
+            evidence.append("\(phase): frame=\(window().map { NSStringFromRect($0.frame) } ?? "<no window>") "
+                + "divider=\(divider().map { String(format: "%.1f", $0) } ?? "-") subtitle=\"\(window()?.subtitle ?? "")\" "
+                + "status=\(status().map { "\($0)" } ?? "none") alert=\(manager.alert.map { "\($0.title): \($0.message)" } ?? "none") "
+                + "row=\(manager.entries.first.flatMap { manager.lostConnectionReasons[$0.id] } ?? "-") "
+                + "sheets=\(presenter.presentations.map { "\($0.alert.title) on \($0.window === window() ? "the session window" : "another window")" })")
+        }
+
+        let connection = try #require(manager.connect(
+            ConnectDraft(label: "srtop", host: "127.0.0.1", user: NSUserName())))
+        try await waitFor("the first connection with the dashboard Split") {
+            status() == .connected && split().map { $0.visiblePaneIDs.count == 2 } == true
+        }
+        let first = try #require(window())
+        SurfacePresentation.forHostApplication().present(first)
+        let session = try #require(manager.entries.first?.sessionID)
+        let defaultFrame = first.frame
+
+        // The user's geometry: a moved, larger window and a dragged divider, inside the screen's
+        // visible frame as a window the user dragged is (AppKit constrains one ordered in).
+        let visible = (first.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1_440, height: 900)
+        first.setFrame(NSRect(x: visible.minX + 70, y: visible.minY + 40,
+                              width: min(1_180, visible.width - 140), height: min(820, visible.height - 80)),
+                       display: false)
+        let placedFrame = first.frame
+        #expect(placedFrame != defaultFrame, "moved away from the default window")
+        let startDivider = try #require(divider())
+        // Toward the side with room. The panes' minimum sizes can clamp the move in a short window
+        // (a CI runner's small display), so the divider the user is left with is wherever AppKit
+        // put it: it must have moved, and it is what the rebuilt window must show.
+        let placedSplit = try #require(split())
+        let splitLength = placedSplit.isVertical ? placedSplit.bounds.width : placedSplit.bounds.height
+        let move: CGFloat = startDivider > splitLength / 2 ? -140 : 140
+        placedSplit.setPosition(startDivider + move, ofDividerAt: 0)
+        let placedDivider = try #require(divider())
+        #expect((placedDivider - startDivider) * move > 0 && abs(placedDivider - startDivider) >= 20,
+                "the divider moved: \(startDivider) -> \(placedDivider) (asked \(move))")
+        record("placed")
+        func expectPlaced(_ step: String) throws {
+            let current = try #require(window(), "\(step): a window")
+            #expect(current.frame == placedFrame, "\(step): frame \(current.frame) != \(placedFrame)")
+            let now = try #require(divider(), "\(step): a divider")
+            #expect(abs(now - placedDivider) < 2, "\(step): divider \(now) != \(placedDivider)")
+        }
+
+        // Item 12: the transport is cut. The window says it is stale; nothing takes focus.
+        try await Self.killBridges(serving: socket)
+        try await waitFor("disconnected, the reason in the row") {
+            status() == .disconnected(resumeAvailable: true) && manager.lostConnectionReasons[connection] != nil
+        }
+        let detached = try #require(recorder.applier).lastAppliedRevision.value
+        #expect(first.subtitle == "disconnected — showing data from revision \(detached) (stale)")
+        #expect(manager.alert == nil, "no modal alert brings the Connections window front: \(manager.alert?.message ?? "")")
+        #expect(manager.lostConnectionReasons[connection] != nil, "the Connections row says why")
+        #expect(presenter.presentations.isEmpty)
+        record("cut")
+
+        // Item 14: Connect after the journal moved on: the same session resynchronizes from a
+        // snapshot, which rebuilds the window, at the frame and divider the user gave it.
+        try await Task.sleep(for: .milliseconds(1_200))
+        manager.connect(id: connection)
+        #expect(manager.lostConnectionReasons[connection] == nil)
+        try await waitFor("resumed") { status() == .connected && window()?.subtitle == "" }
+        #expect(recorder.events(of: 2) == ["connecting", "resynchronizing", "ready"], "\(recorder.events(of: 2))")
+        #expect(manager.entries.first?.sessionID == session)
+        #expect(window() !== first, "the snapshot rebuilt the window")
+        try expectPlaced("after the resume")
+        #expect(manager.alert == nil)
+        record("resumed")
+
+        // Item 15: srtop restarts. Its loss is no alert either; a Connect while it is down fails
+        // before any session is ready, and that, the user's own failed Connect, is an alert.
+        kill(harness.server.processIdentifier, SIGTERM)
+        harness.server.waitUntilExit()
+        try await waitFor("disconnected by the restart") { status() == .disconnected(resumeAvailable: true) }
+        #expect(manager.alert == nil, "\(manager.alert?.message ?? "")")
+        manager.connect(id: connection)
+        try await waitFor("the failed Connect alerted") { manager.alert?.kind == .connectionFailed }
+        #expect(status() == .disconnected(resumeAvailable: true))
+        record("connect while srtop is down")
+        manager.dismissAlert()
+
+        harness.server = try await Self.relaunchServer(in: harness, arguments: arguments)
+        let beforeReplacement = try #require(window())
+        manager.connect(id: connection)
+        try await waitFor("rebuilt from the new incarnation, its alert on its window") {
+            status() == .connected && window()?.subtitle == "" && window() !== beforeReplacement
+                && presenter.presentations.count == 1
+        }
+        #expect(recorder.events(of: 4) == ["connecting", "replaced", "ready"], "\(recorder.events(of: 4))")
+        let replacement = try #require(manager.entries.first?.sessionID)
+        #expect(replacement != session)
+        try expectPlaced("after the replacement")
+        let sheet = presenter.presentations[0]
+        #expect(sheet.window === window() && sheet.window.isVisible, "on the replacement's window")
+        #expect(sheet.alert.title == "Session Replaced")
+        #expect(sheet.alert.message.contains(session) && sheet.alert.message.contains(replacement), "\(sheet.alert.message)")
+        #expect(manager.alert == nil, "nothing on the Connections window")
+        record("replaced")
+
+        await manager.shutdown()
+        managerShutDown = true
+        for line in evidence { print("PX-073-G07 native evidence: \(line)") }
+        print("PX-073-G07 native evidence: attempts=\(recorder.allEvents) session \(session) -> \(replacement)")
     }
 
     /// PX-010-G01: 1,000 synthetic rows over real SSH with continuous churn.

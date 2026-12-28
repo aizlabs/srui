@@ -549,6 +549,125 @@ extension ProcessExplorerShellTests {
         print("PX-093 alerts evidence (\(evidence)): status \(status); rules \(rules.map(\.cells)); alerts \(alerts.map(\.cells))")
     }
 
+    // PX-096: the explanations view's node identities (apps/srtop/src/explain_view.rs).
+    fileprivate static let explainStatusID = NodeId(225)
+    fileprivate static let explainDefinitionsID = NodeId(226)
+    fileprivate static let explainSummariesID = NodeId(227)
+    fileprivate static let explainObservationsID = NodeId(228)
+    fileprivate static let explainGuideID = NodeId(229)
+
+    /// PX-096: the guided demo followed through local semantic inspection (§22.9, T35) in the
+    /// unchanged generic client over SSH. Every table is located by role and label; the guide's
+    /// steps and the explanations are server-owned structured text. Selecting the fixture's PID
+    /// 4101 (250% of one CPU every scan) records it; after five scans its summary is observed,
+    /// with its window, formula and unknown conditions, and its number links exactly five rows of
+    /// Recorded observations. Pause view (activated semantically, as the guide's step 5 says)
+    /// turns it uncertain with the paused gap. The guide's optional action step goes through the
+    /// ordinary Prepare, which only prepares: the dry-run intent waits for its own Confirm; the
+    /// test cancels it, and no node of the explanations view accepts any event.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func guidedDemoIsFollowedThroughLocalSemanticInspection() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--guided-demo", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await client.waitUntilReady(
+                NodeId(5), Self.explainSummariesID, Self.explainObservationsID, Self.explainGuideID
+            )
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let guide = try client.locate(role: .table, label: "Guided demo steps")
+            let definitions = try client.locate(role: .table, label: "Metric definitions")
+            let summaries = try client.locate(role: .table, label: "Observation summaries")
+            let observations = try client.locate(role: .table, label: "Recorded observations")
+            #expect(guide.id == Self.explainGuideID && definitions.id == Self.explainDefinitionsID)
+            #expect(summaries.id == Self.explainSummariesID && observations.id == Self.explainObservationsID)
+            for table in [guide, definitions, summaries, observations] {
+                #expect(!table.supportedEventTypes.contains(.EVENT_ACTIVATE), "#\(table.id.value) is read-only")
+            }
+            let steps = try client.semanticRows(of: guide.id)
+            #expect(steps.count == 7, "\(steps.map(\.cells))")
+            #expect(steps.allSatisfy { $0.cells.count == 3 })
+            #expect(steps[5].cells[2].contains("this guide prepares, confirms and sends nothing itself"))
+            let metrics = try client.semanticRows(of: definitions.id).map { $0.cells[0] }
+            #expect(metrics == ["CPU", "Resident", "Host CPU", "Host memory used", "Gap"], "\(metrics)")
+            #expect(try client.semanticRows(of: summaries.id).isEmpty, "nothing is recorded before a selection")
+
+            // Step 2: select the worker in Processes, semantically.
+            let processes = try client.locate(role: .table, label: "Processes")
+            let rows = try client.semanticRows(of: processes.id)
+            let worker = try #require(rows.first { $0.cells.first == "4101" }, "PID 4101: \(rows)")
+            _ = try await processes.select(worker.itemID)
+
+            // Step 3: five scans later, the summary is observed and linked to its observations.
+            @MainActor func cpuSummary() -> [String]? {
+                ((try? client.semanticRows(of: Self.explainSummariesID)) ?? [])
+                    .map(\.cells)
+                    .first { $0.count == 8 && $0[1] == "PID 4101 · worker" && $0[3].contains("sustained high sampled CPU") }
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "observed") {
+                cpuSummary()?[3].hasPrefix("observed: ") == true
+            }
+            let observed = try #require(cpuSummary())
+            #expect(observed[3] == "observed: sustained high sampled CPU; 250.0% of one CPU to 250.0% of one CPU in 5 samples", "\(observed)")
+            #expect(observed[2].hasPrefix("instance "))
+            #expect(observed[4].contains("the newest 5 of the 5 items needed, recording "), "\(observed)")
+            #expect(observed[5].hasPrefix("each of the newest 5 recorded CPU items is a sample of at least 80.0% of one CPU"))
+            #expect(observed[6].contains("no cause is implied"), "\(observed)")
+            #expect(observed[7] == "5 items in Recorded observations as \(observed[0])")
+            let linked = try client.semanticRows(of: observations.id).map(\.cells).filter { $0.first == observed[0] }
+            #expect(linked.count == 5, "\(linked)")
+            #expect(linked.map { $0[1] } == (1...5).map { "\($0) of 5" }, "\(linked)")
+            #expect(linked.allSatisfy { $0[3] == "CPU" && $0[4] == "250.0% of one CPU" && $0[2].hasSuffix(" UTC") }, "\(linked)")
+            #expect(!(try client.semanticRows(of: summaries.id)).contains { $0.cells[1] == "PID 4102 · worker" }, "unrecorded: no summary")
+
+            // Step 5: Pause view, activated semantically: uncertain with the paused gap.
+            let pause = try client.locate(role: .button, label: Self.automationPauseLabel)
+            _ = try await pause.activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "uncertain while paused") {
+                cpuSummary()?[3].hasPrefix("uncertain: ") == true
+            }
+            let paused = try #require(cpuSummary())
+            #expect(paused[6].hasPrefix("1 of the 5 items is a gap (paused): a gap is neither high nor low, rising nor zero"), "\(paused)")
+            let gap = try client.semanticRows(of: observations.id).map(\.cells).filter { $0.first == paused[0] }.last
+            #expect(gap?[4] == "gap: paused until the next item", "\(String(describing: gap))")
+            let status = inspector.snapshot().node(Self.explainStatusID)?.text ?? ""
+            #expect(status.contains("never a cause") && status.contains("Nothing here acts on a process."), "\(status)")
+            try await client.waitForLabel(Self.automationPauseID, Self.automationResumeLabel)
+            _ = try await client.locate(role: .button, label: Self.automationResumeLabel).activate()
+            try await client.waitForLabel(Self.automationPauseID, Self.automationPauseLabel)
+
+            // Step 6: the ordinary action controls. Prepare prepares a dry-run intent that waits
+            // for its own Confirm; nothing is confirmed here, and Cancel discards it.
+            @MainActor func actionStatus() -> String {
+                inspector.snapshot().node(NodeId(ProcessExplorerShellTests.actionsStatusID))?.text ?? ""
+            }
+            // Until the resume's first scan is applied the rows are the frozen ones, and Prepare
+            // stays disabled (PX-028).
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Prepare enabled after the resume's scan") {
+                inspector.snapshot().node(NodeId(ProcessExplorerShellTests.actionPrepareID))?.state.enabled == true
+            }
+            let prepare = try client.locate(role: .button, label: "Prepare dry run: terminate selected")
+            #expect(prepare.id == NodeId(ProcessExplorerShellTests.actionPrepareID))
+            _ = try await prepare.activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "prepared, awaiting Confirm") {
+                actionStatus().hasPrefix("Prepared #1: terminate PID 4101 · worker (dry run)")
+            }
+            #expect(ProcessExplorerShellTests.panelConfirm(client.renderer.registry, 0) != nil, "a Confirm of its own")
+            _ = try await client.locate(role: .button, label: "Cancel").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "cancelled") {
+                actionStatus() == "Cancelled #1: nothing was requested"
+            }
+            let report = SemanticInspectionReport.render(inspector.snapshot(), under: NodeId(224))
+            try client.expectNoNativeType(in: report, tree: inspector.snapshot())
+            try SemanticInspectionReport.write(report, name: "px096-guided-demo")
+            print("PX-096 guided demo evidence: observed \(observed); linked \(linked); paused \(paused); actions \(actionStatus())")
+        }
+    }
+
     @MainActor
     fileprivate static func exerciseHistoryView(_ client: AutomationClient, actions: Bool, evidence: String) async throws {
         try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.historyTableID)

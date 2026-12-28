@@ -23,7 +23,8 @@
 //! Saved views (PX-069) live in this user's settings file on the server:
 //! with `--live-source` it is [`settings_file::default_path`]
 //! (`$XDG_CONFIG_HOME/srtop/settings`, or the platform's configuration
-//! directory), `--settings-path PATH` names another file, and
+//! directory under the home the user database gives this process's UID;
+//! never `HOME`, PX-073-G08), `--settings-path PATH` names another file, and
 //! `--no-settings` keeps none. The fixture sources keep none unless
 //! `--settings-path` is given, so no test run reads or writes the real
 //! user's settings. Without a settings file the view switcher is not created.
@@ -45,6 +46,16 @@
 //! outside its grammar is refused. Alerts are observations only: nothing is
 //! stopped, signalled, launched, sent or notified.
 //!
+//! `--explanations` (PX-096, only with `--process-history`) adds the
+//! read-only explanations view: fixed metric definitions and observation
+//! summaries (sustained high sampled CPU, increasing sampled resident
+//! memory, and the same over the host summary) computed on the server from
+//! the newest recorded items, each with its window, formula, unknown
+//! conditions and the recorded observations it was computed from.
+//! `--guided-demo` adds the same view with the opt-in guided demo's steps,
+//! which go with `srtop-demo guided`'s disposable workers; neither adds a
+//! handler or acts on a process.
+//!
 //! `--dashboard` (PX-073-G01, only with a process source) installs the host
 //! dashboard: a stacked split of the host panels (CPU, memory and swap, disk,
 //! network, each with a metrics-profile history graph) above the process
@@ -59,10 +70,10 @@ use srui_process_explorer::{
     alerts::{parse_rules, Rule, ALERT_RULE_OPTION, MAX_ALERT_RULES},
     history::{HistoryConfig, HISTORY_OPTION},
     initialize, install_actions, install_alerts, install_column_handlers, install_dashboard,
-    install_filter_handlers, install_follow_handlers, install_history_view, install_inspector,
-    install_meter_handlers, install_owner_handlers, install_sampling_handlers, install_saved_views,
-    install_search_handlers, install_sort_handlers, install_tag_handlers, install_thread_handlers,
-    install_view_handlers,
+    install_explanations, install_filter_handlers, install_follow_handlers, install_history_view,
+    install_inspector, install_meter_handlers, install_owner_handlers, install_sampling_handlers,
+    install_saved_views, install_search_handlers, install_sort_handlers, install_tag_handlers,
+    install_thread_handlers, install_view_handlers,
     procfs::ProcFsSource,
     refresh::{poll, ProcessView, DEFAULT_REFRESH_INTERVAL},
     sampling::parse_interval,
@@ -142,6 +153,9 @@ struct Features<'a> {
     dashboard: bool,
     /// The threshold rules (PX-093); none installs nothing.
     alerts: &'a [Rule],
+    /// The explanations view (PX-096): `Some(guide)` installs it, with the
+    /// guided demo's steps when `guide`.
+    explanations: Option<bool>,
 }
 
 /// Publishes the first snapshot and starts the refresh loop for one source.
@@ -162,6 +176,7 @@ where
         history,
         dashboard,
         alerts,
+        explanations,
     } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
@@ -243,6 +258,11 @@ where
     if !alerts.is_empty() {
         install_alerts(session, &view, alerts.to_vec())?;
     }
+    // The explanations view (PX-096): read-only, no handler; it reads the
+    // process history, installed above.
+    if let Some(guide) = explanations {
+        install_explanations(session, &view, guide)?;
+    }
     let session = Arc::clone(session);
     let shutdown = shutdown.child_token();
     connections.spawn(poll(view, source, session, interval, shutdown));
@@ -259,7 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
              [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
-             [--alert-rule RULE]... \
+             [--alert-rule RULE]... [--explanations] [--guided-demo] \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
     }
@@ -272,6 +292,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = SettingsChoice::Default;
     let mut history = None;
     let mut dashboard = false;
+    let mut explanations = false;
+    let mut guided_demo = false;
     let mut alert_rules: Vec<String> = Vec::new();
     let mut protected: Vec<u32> = Vec::new();
     let mut args = args.peekable();
@@ -337,6 +359,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings = SettingsChoice::Disabled;
             }
             Some("--dashboard") if !dashboard => dashboard = true,
+            Some("--explanations") if !explanations => explanations = true,
+            Some("--guided-demo") if !guided_demo => guided_demo = true,
             Some(HISTORY_OPTION) if history.is_none() => {
                 // A window past 15 minutes is refused, never clamped
                 // (PX-090).
@@ -412,6 +436,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dashboard && collection == Collection::None {
         return Err("--dashboard needs a process source".into());
     }
+    // The explanations read the process history (PX-096).
+    if (explanations || guided_demo) && history.is_none() {
+        return Err("--explanations and --guided-demo need --process-history".into());
+    }
+    let explanations = (explanations || guided_demo).then_some(guided_demo);
     // The rule arguments are dropped once parsed: only numbers remain.
     let alert_rules = {
         let texts = std::mem::take(&mut alert_rules);
@@ -426,9 +455,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings: Option<PathBuf> = match settings {
         SettingsChoice::Path(path) => Some(path),
         SettingsChoice::Disabled => None,
-        // With neither `XDG_CONFIG_HOME` nor `HOME` absolute there is no
-        // per-user directory: saved views are off, and no view control exists.
-        SettingsChoice::Default if collection == Collection::Live => settings_file::default_path(),
+        // With neither an absolute `XDG_CONFIG_HOME` nor a home directory
+        // for this UID in the user database there is no per-user directory:
+        // saved views are off, no view control exists, and the log says why.
+        SettingsChoice::Default if collection == Collection::Live => {
+            match settings_file::default_path() {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    eprintln!("srtop: saved views are off: {error}");
+                    None
+                }
+            }
+        }
         SettingsChoice::Default => None,
     };
     let settings = settings.as_deref();
@@ -448,6 +486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         history,
         dashboard,
         alerts: &alert_rules,
+        explanations,
     };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;

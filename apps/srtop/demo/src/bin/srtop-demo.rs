@@ -25,6 +25,14 @@
 //!     end. However this process ends — normally, SIGINT, SIGTERM or SIGKILL —
 //!     its workers end with it (their lifelines close).
 //!
+//! srtop-demo guided [--duration-ms MS]
+//!     PX-096's guided demo: starts a one-thread CPU worker and a memory-ramp
+//!     worker (1 MiB every 500 ms up to 64 MiB) under one fresh owner token,
+//!     prints `owner TOKEN` and `worker MODE PID`, waits until they end at the
+//!     duration (default and at most 60000 ms), stops and reaps any still
+//!     running, and prints `cleanup owner=TOKEN live=N`; exits non-zero unless
+//!     N is 0. Interrupted, its workers end with it (their lifelines close).
+//!
 //! srtop-demo scenarios --srtop PATH [--trials N]
 //!     Runs the remote-result matrix at 0/100/300/600 ms RTT, a transport
 //!     interruption and a collector failure against srtop's own fixtures,
@@ -43,6 +51,7 @@
 //! ```
 
 use srtop_demo::{
+    guided,
     harness::{fresh_owner, DemoWorker},
     relay::DelayRelay,
     scenario::{self, RTTS_MS},
@@ -210,6 +219,30 @@ fn workers(args: &[String]) -> Result<()> {
             .wait_timeout(duration + Duration::from_secs(5))
             .map_err(|error| error.to_string())?;
         let _ = writeln!(out, "ended {mode} {status:?}");
+    }
+    Ok(())
+}
+
+/// PX-096's guided demo ([`guided::run`]).
+fn guided_demo(args: &[String]) -> Result<()> {
+    let mut duration = guided::DEFAULT_DURATION;
+    for (flag, value) in flag_values(args)? {
+        match flag.as_str() {
+            "--duration-ms" => duration = Duration::from_millis(number(&flag, &value)?),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| error.to_string())?
+        .with_file_name("srtop-demo-worker");
+    let report = guided::run(&exe, duration, &mut std::io::stdout())?;
+    if !report.left.is_empty() {
+        return Err(format!(
+            "{} processes of {} are still running: {:?}",
+            report.left.len(),
+            report.owner,
+            report.left
+        ));
     }
     Ok(())
 }
@@ -550,10 +583,11 @@ fn main() {
         Some("relay") => relay(&args[1..]),
         Some("tcp-relay") => tcp_relay(&args[1..]),
         Some("workers") => workers(&args[1..]),
+        Some("guided") => guided_demo(&args[1..]),
         Some("scenarios") => scenarios(&args[1..]),
         Some("showcase") => showcase(&args[1..]),
         _ => Err(
-            "usage: srtop-demo relay|tcp-relay|workers|scenarios|showcase … (see the source header)"
+            "usage: srtop-demo relay|tcp-relay|workers|guided|scenarios|showcase … (see the source header)"
                 .into(),
         ),
     };

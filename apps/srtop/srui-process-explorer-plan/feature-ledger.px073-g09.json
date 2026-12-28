@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G09",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Tooling found by the PX-073-G06 checklist run 1: the R1 client installed as an application bundle with a stable identifier, the checklist session's workload durations fitted to the checklist items within box_helper.py's bounds, and the session's questions answerable up front with its leftovers taken down by a watchdog or at the next start when it is killed; no srtop, protocol, client-source or gate-criteria change",
+    "references": {
+      "DB": "docs/process-explorer/design/dashboard.md",
+      "RUN1": "docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G09-001",
+      "feature": "srui-r1-install.sh installs each release as the application bundle SRUIClient.app (Contents/MacOS/RendererDemoApp, an Info.plist with CFBundleIdentifier io.github.aizlabs.srui.client, CFBundlePackageType APPL and NSPrincipalClass NSApplication), signed ad hoc as a bundle and verified (codesign --verify --strict); bin/srui-client is a launcher script that execs the current bundle's executable with every argument unchanged (--decline-profile included, same pid), so Launch Services registers the process under the bundle identifier; the MANIFEST records the built binary's digest, the signed executable's digest and the bundle identifier; a prefix installed before the bundle is updated, rolled back and uninstalled",
+      "scope": "PX-073-G09/apps/srtop/r1 srui-r1-install.sh, selftest.sh, clean-account-walkthrough.sh current_sha, README.md",
+      "source_refs": ["RUN1"],
+      "owner": "PX-073-G09",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G09.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G09-002",
+      "feature": "checklist-session.sh's workloads last long enough for their checklist items and stay within box_helper.py's bounds: busy 120 s, trend 180 s with a 10 s period (items 5-8), disk 1024 MiB over 48 s, net 600 MiB at 10 MiB/s with a 90 s receive window; the selftest runs the arguments the session sends through box_helper.py's own argument checks and shows the same checks refuse one past a bound",
+      "scope": "PX-073-G09/apps/srtop/rdash checklist-session.sh, selftest.sh, CHECKLIST.md item 8",
+      "source_refs": ["DB", "RUN1"],
+      "owner": "PX-073-G09",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G09.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G09-003",
+      "feature": "Every question of checklist-session.sh can be answered up front (--client, --alias, --recover yes|no, --yes; SRUI_RDASH_ANSWER_CLIENT/ALIAS/RECOVER). Each session records what it set up and starts a watchdog in its own process session; when the session is killed (SIGKILL) the watchdog quits its client, stops its relay, restores ~/.ssh/config, runs gate.sh down for the boxes it launched (never one found up) and removes only that session's locks; a record left when the watchdog also died or gate.sh down failed is offered at the next start or by --recover-only, and keeps its box locks until its boxes are down",
+      "scope": "PX-073-G09/apps/srtop/rdash checklist-session.sh, client-check.sh, lock.sh rdash_unlock_left_by, selftest.sh, README.md",
+      "source_refs": ["RUN1"],
+      "owner": "PX-073-G09",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G09.md"]
+    }
+  ]
+}

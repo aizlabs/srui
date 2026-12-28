@@ -1285,6 +1285,77 @@ fn a_real_srtop_lists_threshold_alerts_at_the_wire() {
     );
 }
 
+/// PX-096 at the wire: the explanations are opt-in and read the process
+/// history, so `--explanations` or `--guided-demo` without
+/// `--process-history` (or given twice) is refused before a socket exists;
+/// with it a real srtop publishes the fixed definitions and guide steps, and
+/// no summary before a process is recorded. Without either option no node of
+/// the view exists.
+#[test]
+fn the_explanations_are_opt_in_and_need_the_process_history_at_the_wire() {
+    use srui_process_explorer::explain_view::{
+        DEFINITIONS_MODEL, EXPLAIN_VIEW, GUIDE_MODEL, GUIDE_TABLE, SUMMARIES_MODEL,
+    };
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    for options in [
+        vec!["--fake-source", "--explanations"],
+        vec!["--fake-source", "--guided-demo"],
+        vec!["--explanations", "--process-history", "60"],
+        vec![
+            "--fake-source",
+            "--process-history",
+            "60",
+            "--explanations",
+            "--explanations",
+        ],
+    ] {
+        let exit = Command::new(env!("CARGO_BIN_EXE_srtop"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(&options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!exit.success(), "{options:?} must be refused");
+        assert!(!socket.exists(), "{options:?} published a socket");
+    }
+    let server = Server::start(&socket, &["--fake-source", "--process-history", "60"]);
+    let client = Client::hello(&socket);
+    assert!(client.replica.get_node(EXPLAIN_VIEW).is_none(), "opt-in");
+    drop(client);
+    server.stop();
+    let server = Server::start(
+        &socket,
+        &["--fake-source", "--process-history", "60", "--explanations"],
+    );
+    let client = Client::hello(&socket);
+    assert!(client.replica.get_node(EXPLAIN_VIEW).is_some());
+    assert!(
+        client.replica.get_node(GUIDE_TABLE).is_none(),
+        "no guide without --guided-demo"
+    );
+    assert_eq!(client.model_rows(DEFINITIONS_MODEL).len(), 5);
+    drop(client);
+    server.stop();
+    let server = Server::start(
+        &socket,
+        &["--fake-source", "--process-history", "60", "--guided-demo"],
+    );
+    let client = Client::hello(&socket);
+    let guide = client.model_rows(GUIDE_MODEL);
+    assert_eq!(guide.len(), 7);
+    assert_eq!(guide[0][0], "1");
+    assert!(
+        client.model_rows(SUMMARIES_MODEL).is_empty(),
+        "nothing recorded yet"
+    );
+    drop(client);
+    server.stop();
+}
+
 /// PX-073-G01: the host dashboard is opt-in (`--dashboard`, which needs a
 /// process source), so an instance started without it publishes the shell
 /// it always did and the R1 package is unchanged (dashboard.md §1).

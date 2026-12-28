@@ -7,7 +7,12 @@
 # 1. privacy-audit.sh --self-test: one planted secret of every class is found, a clean file passes.
 # 2. srui-r1-install.sh: refuses root; install, update, retention, rollback; refuses a foreign or
 #    out-of-home prefix; uninstall removes exactly what it installed, keeps planted files inside
-#    the prefix and the settings directory, and touches no ~/.ssh file.
+#    the prefix and the settings directory, and touches no ~/.ssh file. PX-073-G09: a release is the
+#    bundle SRUIClient.app, its Info.plist naming io.github.aizlabs.srui.client and its ad-hoc
+#    signature verifying; srui-client execs the bundle's executable with every argument unchanged
+#    (--decline-profile included), from any link to it; a prefix from before the bundle is updated,
+#    rolled back and uninstalled, and an update with the same binary and revision as its release
+#    migrates that release to the bundle.
 # 3. clean-account-walkthrough.sh: refuses root before writing anything; a --dry-run (under
 #    sandbox-exec, allowed to write only inside the throwaway HOME) ends DRY-RUN-OK, verifies its
 #    own checksum, leaves a planted file intact and lists every file it created; a failing
@@ -57,24 +62,60 @@ mkdir -p "$H/.ssh" "$H/Library/Application Support/SRUI" "$H/bin"
 printf '[example.invalid]:22 ssh-ed25519 AAAAplanted\n' > "$H/.ssh/known_hosts"
 printf '{"connections":[],"version":1}\n' > "$H/Library/Application Support/SRUI/saved-connections.json"
 printf 'not srui\n' > "$H/Library/Application Support/SRUI/other-app-notes.txt"
+# Stand-ins print their name and arguments; STAND_IN_SHOW=argv0 or pid prints how they were run.
 for name in a b c; do
-  printf '#!/bin/sh\necho stand-in %s\n' "$name" > "$H/bin/client-$name"
+  # shellcheck disable=SC2016 # the stand-in's own expansions
+  printf '#!/bin/sh\ncase "${STAND_IN_SHOW:-}" in argv0) echo "$0"; exit ;; pid) echo "$$"; exit ;; args) for a in "$@"; do echo "[$a]"; done; exit ;; esac\necho stand-in %s "$@"\n' "$name" > "$H/bin/client-$name"
   chmod 755 "$H/bin/client-$name"
 done
 known_before=$(sha "$H/.ssh/known_hosts")
 notes_before=$(sha "$H/Library/Application Support/SRUI/other-app-notes.txt")
 inst() { HOME=$H SRUI_R1_PREFIX=${PREFIX_OVERRIDE:-$H/.local/share/srui-r1} bash "$R1_DIR/srui-r1-install.sh" "$@"; }
 P=$H/.local/share/srui-r1
-current() { sha "$P/current/bin/RendererDemoApp"; }
+# PX-073-G09: a release is the bundle SRUIClient.app; its executable is the stand-in, signed in place
+# (codesign keeps a script's bytes and puts its signature beside it).
+APP_EXE=SRUIClient.app/Contents/MacOS/RendererDemoApp
+current() { sha "$P/current/$APP_EXE"; }
+release_of_link() { basename "$(readlink "$1/current")"; }
 
 SRUI_R1_SELFTEST_AS_ROOT=1 inst status >/dev/null 2>&1
 check "install: refuses to run as root (exit 3)" [ "$?" -eq 3 ]
 check "install: the refusal created nothing" [ ! -e "$P" ]
 inst install --from "$H/bin/client-a" --revision aaaa111 >/dev/null
 check "install: release a is current" [ "$(current)" = "$(sha "$H/bin/client-a")" ]
+# PX-073-G09 (a): the release is an application bundle with the stable identifier, signed as one.
+plist=$P/current/SRUIClient.app/Contents/Info.plist
+check "install: the bundle's Info.plist names io.github.aizlabs.srui.client" \
+  [ "$(plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null)" = io.github.aizlabs.srui.client ]
+ok=1; [ "$(plutil -extract CFBundleExecutable raw -o - "$plist" 2>/dev/null)" = RendererDemoApp ] \
+  && [ "$(plutil -extract CFBundlePackageType raw -o - "$plist" 2>/dev/null)" = APPL ] \
+  && [ "$(plutil -extract NSPrincipalClass raw -o - "$plist" 2>/dev/null)" = NSApplication ] && ok=0
+check "install: the Info.plist names the executable, an APPL package and NSApplication" [ "$ok" -eq 0 ]
+check "install: the bundle's signature verifies (codesign --verify --strict)" \
+  codesign --verify --strict "$P/current/SRUIClient.app"
+check "install: the signature's identifier is the bundle's" \
+  sh -c 'codesign -dv "$1" 2>&1 | grep -qx "Identifier=io.github.aizlabs.srui.client"' _ "$P/current/SRUIClient.app"
+check "install: the MANIFEST records the bundle identifier and the built binary's digest" \
+  sh -c 'grep -qx "bundle_id=io.github.aizlabs.srui.client" "$1" && grep -qx "sha256=$2" "$1"' _ "$P/current/MANIFEST" "$(sha "$H/bin/client-a")"
+check "install: srui-client runs the client" [ "$("$P/bin/srui-client")" = "stand-in a" ]
+check "install: srui-client passes --decline-profile through unchanged" \
+  [ "$("$P/bin/srui-client" --decline-profile io.github.aizlabs.srui.metrics/1)" = "stand-in a --decline-profile io.github.aizlabs.srui.metrics/1" ]
+# shellcheck disable=SC2016 # a literal $HOME argument: it must arrive unexpanded
+check "install: srui-client passes arguments with blanks and empty ones unchanged" \
+  [ "$(STAND_IN_SHOW=args "$P/bin/srui-client" --ssh 'a  b' '' '$HOME')" = "$(printf '[--ssh]\n[a  b]\n[]\n[$HOME]')" ]
+check "install: srui-client runs the executable inside the bundle (what makes it the bundle's process)" \
+  [ "$(STAND_IN_SHOW=argv0 "$P/bin/srui-client")" = "$P/current/$APP_EXE" ]
+STAND_IN_SHOW=pid "$P/bin/srui-client" >"$ROOT/launcher-pid" &
+launcher_pid=$!
+wait "$launcher_pid"
+check "install: srui-client execs the client (the pid a caller holds is the client's)" [ "$(cat "$ROOT/launcher-pid")" = "$launcher_pid" ]
+mkdir -p "$H/elsewhere" && ln -s "$P/bin/srui-client" "$H/elsewhere/srui-client"
+check "install: srui-client run through a link elsewhere still runs the bundle's executable" \
+  [ "$(STAND_IN_SHOW=argv0 "$H/elsewhere/srui-client")" = "$P/current/$APP_EXE" ]
+check "install: the launcher holds no home path (privacy audit)" sh -c '! grep -qF "$1" "$2"' _ "$H" "$P/bin/srui-client"
 inst update --from "$H/bin/client-b" --revision bbbb222 >/dev/null
 check "update: release b is current" [ "$(current)" = "$(sha "$H/bin/client-b")" ]
-check "update: a is previous" [ "$(sha "$P/previous/bin/RendererDemoApp")" = "$(sha "$H/bin/client-a")" ]
+check "update: a is previous" [ "$(sha "$P/previous/$APP_EXE")" = "$(sha "$H/bin/client-a")" ]
 check "update: the launcher runs the current release" [ "$("$P/bin/srui-client")" = "stand-in b" ]
 inst rollback >/dev/null
 check "rollback: a is current again" [ "$(current)" = "$(sha "$H/bin/client-a")" ]
@@ -82,8 +123,52 @@ check "rollback: the launcher follows" [ "$("$P/bin/srui-client")" = "stand-in a
 inst rollback >/dev/null
 inst update --from "$H/bin/client-c" --revision cccc333 >/dev/null
 check "retention: only current and previous are kept" [ "$(ls "$P/releases" | grep -c .)" -eq 2 ]
-ok=1; [ "$(current)" = "$(sha "$H/bin/client-c")" ] && [ "$(sha "$P/previous/bin/RendererDemoApp")" = "$(sha "$H/bin/client-b")" ] && ok=0
+ok=1; [ "$(current)" = "$(sha "$H/bin/client-c")" ] && [ "$(sha "$P/previous/$APP_EXE")" = "$(sha "$H/bin/client-b")" ] && ok=0
 check "retention: c current, b previous" [ "$ok" -eq 0 ]
+check "retention: the pruned release a's bundle is removed whole" sh -c '! ls -d "$1"/releases/aaaa111-* >/dev/null 2>&1' _ "$P"
+
+# PX-073-G09: a prefix installed before the bundle (bin/RendererDemoApp, a symbolic-link launcher)
+# is updated to a bundle, rolled back to the old release through the new launcher, and uninstalled
+# whole.
+OLDP=$H/.local/share/srui-r1-old
+mkdir -p "$OLDP/releases/old0000-000000000000/bin" "$OLDP/bin"
+printf 'srui-r1 install prefix v1\n' > "$OLDP/.srui-r1-prefix"
+cp "$H/bin/client-a" "$OLDP/releases/old0000-000000000000/bin/RendererDemoApp"
+printf 'format=srui-r1 install prefix v1\nrevision=old0000\nsha256=x\n' > "$OLDP/releases/old0000-000000000000/MANIFEST"
+ln -s releases/old0000-000000000000 "$OLDP/current"
+ln -s ../current/bin/RendererDemoApp "$OLDP/bin/srui-client"
+PREFIX_OVERRIDE=$OLDP inst update --from "$H/bin/client-b" --revision bbbb222 >/dev/null
+ok=1; [ ! -L "$OLDP/bin/srui-client" ] && [ "$("$OLDP/bin/srui-client" --decline-profile x)" = "stand-in b --decline-profile x" ] && ok=0
+check "old layout: update replaces the link launcher with the script, which runs the bundle" [ "$ok" -eq 0 ]
+PREFIX_OVERRIDE=$OLDP inst rollback >/dev/null
+check "old layout: rollback to the pre-bundle release runs it through the launcher" \
+  [ "$("$OLDP/bin/srui-client" --decline-profile x)" = "stand-in a --decline-profile x" ]
+PREFIX_OVERRIDE=$OLDP inst uninstall >/dev/null 2>&1
+check "old layout: uninstall removes both layouts and the prefix" [ ! -e "$OLDP" ]
+
+# PR #158 review: the same binary and revision as an installed pre-bundle release (same release id)
+# is migrated to the bundle, never taken as already installed.
+SAMEP=$H/.local/share/srui-r1-same
+same_id=aaaa111-$(sha "$H/bin/client-a" | cut -c1-12)
+mkdir -p "$SAMEP/releases/$same_id/bin" "$SAMEP/bin"
+printf 'srui-r1 install prefix v1\n' > "$SAMEP/.srui-r1-prefix"
+cp "$H/bin/client-a" "$SAMEP/releases/$same_id/bin/RendererDemoApp"
+printf 'format=srui-r1 install prefix v1\nrevision=aaaa111\nsha256=%s\n' "$(sha "$H/bin/client-a")" > "$SAMEP/releases/$same_id/MANIFEST"
+ln -s "releases/$same_id" "$SAMEP/current"
+ln -s ../current/bin/RendererDemoApp "$SAMEP/bin/srui-client"
+PREFIX_OVERRIDE=$SAMEP inst update --from "$H/bin/client-a" --revision aaaa111 >"$ROOT/same-id.log" 2>&1
+status=$?
+ok=1; [ "$status" -eq 0 ] && [ "$(release_of_link "$SAMEP")" = "$same_id" ] \
+  && [ "$(plutil -extract CFBundleIdentifier raw -o - "$SAMEP/current/SRUIClient.app/Contents/Info.plist" 2>/dev/null)" = io.github.aizlabs.srui.client ] \
+  && codesign --verify --strict "$SAMEP/current/SRUIClient.app" 2>/dev/null \
+  && grep -qx 'bundle_id=io.github.aizlabs.srui.client' "$SAMEP/current/MANIFEST" \
+  && [ ! -e "$SAMEP/releases/$same_id/bin" ] \
+  && [ "$(STAND_IN_SHOW=argv0 "$SAMEP/bin/srui-client")" = "$SAMEP/current/$APP_EXE" ] \
+  && [ "$("$SAMEP/bin/srui-client" --decline-profile x)" = "stand-in a --decline-profile x" ] && ok=0
+check "old layout, same binary and revision: update migrates the release to the bundle (identifier, signature, MANIFEST, no bare executable) and srui-client runs it" [ "$ok" -eq 0 ]
+[ "$ok" -eq 0 ] || sed 's/^/  | /' "$ROOT/same-id.log"
+PREFIX_OVERRIDE=$SAMEP inst uninstall >/dev/null 2>&1
+check "old layout, same id: uninstall afterwards removes the prefix" [ ! -e "$SAMEP" ]
 mkdir -p "$H/foreign" && printf 'mine\n' > "$H/foreign/keep.txt"
 PREFIX_OVERRIDE=$H/foreign inst install --from "$H/bin/client-a" --revision aaaa111 >/dev/null 2>&1
 check "install: refuses a non-empty directory it did not create" [ "$?" -ne 0 ]
@@ -322,6 +407,22 @@ printf 'Host added-later\n  Port 2201\n' >> "$E/.ssh/config"
 HOME=$E bash "$ALIAS" remove "$state" >/dev/null 2>&1
 expected=$(printf 'Host a\n  User x\nHost added-later\n  Port 2201\n' | shasum -a 256 | awk '{print $1}')
 check "ssh-config-alias: a config edited during the session loses only the block" [ "$(sha "$E/.ssh/config")" = "$expected" ]
+
+# PX-073-G09 (PR #158 review): a block removed by hand and then added again by another session is
+# not the first state's; that state's late remove leaves it (and the file) as they are.
+O2=$ROOT/alias-other-owner
+mkdir -p "$O2/.ssh" && chmod 700 "$O2/.ssh"
+printf 'Host a\n  User x\n' > "$O2/.ssh/config"
+first=$(mktemp -d "$ROOT/alias-state.XXXXXX")
+second=$(mktemp -d "$ROOT/alias-state.XXXXXX")
+HOME=$O2 bash "$ALIAS" add "$first" 2222 "$O2/.codex/a" >/dev/null 2>&1
+printf 'Host a\n  User x\n' > "$O2/.ssh/config"
+HOME=$O2 bash "$ALIAS" add "$second" 3333 "$O2/.codex/b" >/dev/null 2>&1
+with_second=$(sha "$O2/.ssh/config")
+HOME=$O2 bash "$ALIAS" remove "$first" >/dev/null 2>&1
+check "ssh-config-alias: a late remove never takes another session's block" [ "$(sha "$O2/.ssh/config")" = "$with_second" ]
+HOME=$O2 bash "$ALIAS" remove "$second" >/dev/null 2>&1
+check "ssh-config-alias: that session's own remove still restores the file" grep -qxF '  User x' "$O2/.ssh/config"
 
 # PX-073-G02: a cloudbox behind a local relay gets its known_hosts name, and the block still goes
 # away byte for byte; an alias that is not a host name is refused before anything is written.

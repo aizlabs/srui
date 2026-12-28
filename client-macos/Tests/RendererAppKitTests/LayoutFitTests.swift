@@ -231,11 +231,22 @@ struct LayoutFitTests {
 
     // MARK: - Widths that follow the pane, not the text
 
-    @Test(arguments: [true, false])
-    func theListPaneWidthIsUnchangedWhenItsStatusShortens(chooser: Bool) throws {
+    /// Every scroll view in `view`'s window given `style`: legacy scrollers (always shown, 15 pt;
+    /// a Mac with a mouse, CI) or overlay ones (a trackpad).
+    static func force(_ style: NSScroller.Style, in window: NSWindow) {
+        var views: [NSView] = window.contentView.map { [$0] } ?? []
+        while let view = views.popLast() {
+            views += view.subviews
+            (view as? NSScrollView)?.scrollerStyle = style
+        }
+    }
+
+    @Test(arguments: [true, false], [NSScroller.Style.overlay, .legacy])
+    func theListPaneWidthIsUnchangedWhenItsStatusShortens(chooser: Bool, scrollers: NSScroller.Style) throws {
         let h = try Harness(Self.dashboard(status: Self.shortStatus, chooser: chooser))
         defer { h.tearDown() }
         for size in Self.sizes {
+            Self.force(scrollers, in: h.window)
             h.place(size: size)
             let when = "window \(size)"
             let scroll = try #require(try Self.view(h, Self.listPane) as? NSScrollView)
@@ -244,6 +255,7 @@ struct LayoutFitTests {
                           clip: scroll.contentView.bounds.width)
             for status in [Self.shortStatus, Self.longStatus] {
                 _ = try h.commit([.setProperty(id: Self.filterStatus, property: .text, value: .string(status))])
+                Self.force(scrollers, in: h.window)
                 h.place(size: size)
                 let column = try Self.view(h, Self.listColumn)
                 let scroll = try #require(try Self.view(h, Self.listPane) as? NSScrollView)

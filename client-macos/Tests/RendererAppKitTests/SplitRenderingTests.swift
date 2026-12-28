@@ -503,7 +503,9 @@ struct SplitRenderingTests {
                 let scrollRect = scrollView.convert(scrollView.bounds, to: nil)
                 #expect(abs(scrollRect.width - paneRect.width) < 0.5, "\(when): the scroll view \(scrollRect) keeps its pane's width \(paneRect)")
                 #expect(abs(h.proportion(NodeId(20)) - 0.5) < 0.01, "\(when): the 900 pt minimum moved no divider: \(h.proportion(NodeId(20)))")
-                #expect(scrollView.hasHorizontalScroller)
+                // A horizontal scroller exactly while the document is wider than the pane (PX-070-G04).
+                #expect(scrollView.hasHorizontalScroller == (document.frame.width > clip.bounds.width + 0.5),
+                        "\(when): horizontal scroller \(scrollView.hasHorizontalScroller), document \(document.frame) in \(clip.bounds)")
                 #expect(document.frame.width >= 900 - 0.5, "\(when): document \(document.frame)")
                 if clip.bounds.width < 900 {
                     // Scrolled sideways to its end, the document shows the rigid line's end.

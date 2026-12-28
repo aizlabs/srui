@@ -805,6 +805,93 @@ struct LayoutFitTests {
         #expect(Self.rect(try #require(renderer.registry.view(for: NodeId(3)))).height >= 40 - 0.5, "the emptied row keeps its minimum")
     }
 
+    // MARK: - A child's natural size changing outside the property path
+
+    static func bitmap(width: Int, height: Int) throws -> CGImage {
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: 0, green: 0.5, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try #require(context.makeImage())
+    }
+
+    /// An Image's bitmap arriving (and being evicted) after its wrapping row was laid out re-breaks
+    /// the row: the Image takes its new natural width and the next child moves, exactly as in a
+    /// fresh mount with the bitmap already cached (or never there). No property is committed.
+    @Test
+    func aResourceArrivingOrEvictedReArrangesItsWrappingRow() throws {
+        let hash = try ResourceHash(rawBytes: Array(repeating: 0x5a, count: 32))
+        let surface = SplitRenderingTests.surfaceID, image = NodeId(30), next = NodeId(31)
+        var store = SemanticStore()
+        for op: SemanticModel.Operation in [
+            .createNode(id: surface, nodeType: .surface),
+            Self.node(NodeId(2), .column, surface, [Self.fill]),
+            Self.node(NodeId(3), .row, NodeId(2)),
+            Self.node(image, .image, NodeId(3), [(.resource, .resourceHash(hash))]),
+            Self.button(next, NodeId(3), "Next"),
+        ] { try op.apply(to: &store) }
+        let cgImage = try Self.bitmap(width: 260, height: 40)
+        func laidOut(_ renderer: AppKitRenderer) throws -> (image: NSRect, next: NSRect) {
+            let window = try #require(renderer.registry.handle(for: surface)?.window)
+            window.setContentSize(NSSize(width: 760, height: 560))
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+            return (Self.rect(try #require(renderer.registry.view(for: image))), Self.rect(try #require(renderer.registry.view(for: next))))
+        }
+        func close(_ renderer: AppKitRenderer) { renderer.registry.handle(for: surface)?.window?.close() }
+        // The expected layouts: fresh mounts without and with the bitmap.
+        let bare = AppKitRenderer()
+        try bare.attach(store: store)
+        let placeholder = try laidOut(bare)
+        close(bare)
+        let cached = AppKitRenderer()
+        cached.commitResourceImage(hash: hash, cgImage: cgImage, pixelWidth: 260, pixelHeight: 40)
+        try cached.attach(store: store)
+        let arrived = try laidOut(cached)
+        close(cached)
+        #expect(arrived.image.width > placeholder.image.width + 100, "the bitmap is wider than the placeholder: \(arrived) vs \(placeholder)")
+
+        let renderer = AppKitRenderer()
+        try renderer.attach(store: store)
+        defer { close(renderer) }
+        let before = try laidOut(renderer)
+        #expect(before == placeholder, "mounted with the placeholder: \(before) vs \(placeholder)")
+        renderer.commitResourceImage(hash: hash, cgImage: cgImage, pixelWidth: 260, pixelHeight: 40)
+        let after = try laidOut(renderer)
+        #expect(abs(after.image.width - arrived.image.width) < 0.5 && abs(after.next.minX - arrived.next.minX) < 0.5,
+                "the bitmap arrived: \(after), a fresh mount \(arrived)")
+        #expect(after.next.minX >= after.image.maxX, "the next child follows the image: \(after)")
+        renderer.evictResourceImages([hash])
+        let evicted = try laidOut(renderer)
+        #expect(abs(evicted.image.width - placeholder.image.width) < 0.5 && abs(evicted.next.minX - placeholder.next.minX) < 0.5,
+                "the bitmap evicted: \(evicted), a fresh mount \(placeholder)")
+    }
+
+    /// A Text's string set outside the property path (as an editor adapter or a future caller
+    /// might) re-breaks its wrapping row too.
+    @Test
+    func aTextSetOutsideThePropertyPathReArrangesItsWrappingRow() throws {
+        let surface = SplitRenderingTests.surfaceID
+        let (renderer, _, layout) = try Self.mounted([
+            .createNode(id: surface, nodeType: .surface),
+            // 700 pt wide whatever the row holds, so only the row's own re-arrangement can move
+            // the button (a Column that followed its content would lay the row out anew anyway).
+            Self.node(NodeId(2), .column, surface, [Self.fill, (.minimumSize, .size(Size(width: 700, height: 0)))]),
+            Self.node(NodeId(3), .row, NodeId(2)),
+            Self.text(NodeId(30), NodeId(3), "Short"),
+            Self.button(NodeId(31), NodeId(3), "Next"),
+        ])
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let field = try #require(renderer.registry.view(for: NodeId(30)) as? NSTextField)
+        field.stringValue = "A much longer status line than before"
+        layout()
+        let text = Self.rect(field), next = Self.rect(try #require(renderer.registry.view(for: NodeId(31))))
+        #expect(text.width > 200, "the text takes its new width: \(text)")
+        #expect(next.minX >= text.maxX, "the button \(next) follows the longer text \(text)")
+    }
+
     // MARK: - Reach at the default divider
 
     @Test

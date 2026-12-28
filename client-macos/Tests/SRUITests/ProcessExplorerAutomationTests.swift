@@ -1914,7 +1914,9 @@ fileprivate final class AutomationClient {
     func expectNoNativeType(in report: String, tree: SemanticTreeSnapshot) throws {
         var nativeNames = Set(renderer.registry.allHandles.map { NSStringFromClass(type(of: $0.view)) })
         nativeNames.formUnion(renderer.registry.allHandles.compactMap { $0.window.map { NSStringFromClass(type(of: $0)) } })
-        try #require(nativeNames.contains("NSButton") && nativeNames.contains("NSScrollView"), "native classes: \(nativeNames)")
+        // Native views are there to be named (a Toggle is an NSButton subclass since PX-070-G04).
+        let views = renderer.registry.allHandles.map(\.view)
+        try #require(views.contains { $0 is NSButton } && views.contains { $0 is NSScrollView }, "native classes: \(nativeNames)")
         let named = nativeNames.filter { report.contains($0) }
         #expect(named.isEmpty, "the report names native classes \(named)")
         #expect(report.range(of: #"\bNS[A-Z][A-Za-z]+"#, options: .regularExpression) == nil, "an NS* type in the report")

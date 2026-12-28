@@ -46,6 +46,13 @@ public final class HoverFeedbackButton: NSButton {
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// A new title or bezel changes the button's natural size: re-break any wrapping row holding
+    /// it (PX-070-G04).
+    public override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        WrappingRowView.contentDidChange(in: self)
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         installApplicationStateObserversIfNeeded()

@@ -43,6 +43,37 @@
 
 import AppKit
 
+/// The leaf views `ControlFactory` creates whose natural size can change after they are laid out
+/// (a Text's string or font, a Toggle's title, an Image's bitmap arriving or being evicted; a
+/// Button is a `HoverFeedbackButton`, which does the same). AppKit invalidates a view's intrinsic
+/// size on every such change, whichever path made it, but nothing lays out the view's row: these
+/// views tell every enclosing `WrappingRowView` to re-break its lines (PX-070-G04).
+@MainActor
+public final class SizeReportingLabel: NSTextField {
+    public override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        WrappingRowView.contentDidChange(in: self)
+    }
+}
+
+/// See `SizeReportingLabel`.
+@MainActor
+public final class SizeReportingCheckbox: NSButton {
+    public override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        WrappingRowView.contentDidChange(in: self)
+    }
+}
+
+/// See `SizeReportingLabel`.
+@MainActor
+public final class SizeReportingImageView: NSImageView {
+    public override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        WrappingRowView.contentDidChange(in: self)
+    }
+}
+
 /// A standard Row whose children wrap onto further lines when its container is narrower than
 /// they are (PX-070-G04).
 @MainActor

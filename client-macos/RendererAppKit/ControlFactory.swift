@@ -244,7 +244,7 @@ public final class ControlFactory {
             result = (separator, nil, nil, nil)
 
         case .text:
-            let label = NSTextField(labelWithString: "")
+            let label = SizeReportingLabel(labelWithString: "")
             label.maximumNumberOfLines = 0
             label.lineBreakMode = .byWordWrapping
             result = (label, nil, nil, nil)
@@ -282,7 +282,7 @@ public final class ControlFactory {
             result = (button, nil, nil, trampoline)
 
         case .toggle:
-            let toggle = NSButton(checkboxWithTitle: "Toggle", target: nil, action: nil)
+            let toggle = SizeReportingCheckbox(checkboxWithTitle: "Toggle", target: nil, action: nil)
             let trampoline = ActionTrampoline(nodeID: node.id) { [weak self] interaction in
                 self?.onInteraction?(interaction)
             }
@@ -331,7 +331,7 @@ public final class ControlFactory {
             result = (progress, nil, nil, nil)
 
         case .image:
-            let imageView = NSImageView(frame: .zero)
+            let imageView = SizeReportingImageView(frame: .zero)
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.image = Self.placeholderImage
             imageView.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true

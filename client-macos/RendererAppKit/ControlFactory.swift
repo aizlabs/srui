@@ -660,12 +660,23 @@ public final class ControlFactory {
             handle.view.setContentHuggingPriority(priority, for: .vertical)
             // In a Split pane, `grow` weighs the pane's first share of the length (a hint).
             (handle.view.superview as? SplitPaneView)?.growWeight = numericValue(value)
+            // In a wrapping Row, it is the child's grow factor (PX-070-G04).
+            if let weight = numericValue(value) {
+                WrappingRowView.growWeights.setObject(NSNumber(value: weight), forKey: handle.view)
+            } else {
+                WrappingRowView.growWeights.removeObject(forKey: handle.view)
+            }
 
         case .shrink:
             let priority: NSLayoutConstraint.Priority =
                 (numericValue(value) ?? 0) > 0 ? .defaultLow : .defaultHigh
             handle.view.setContentCompressionResistancePriority(priority, for: .horizontal)
             handle.view.setContentCompressionResistancePriority(priority, for: .vertical)
+            if let weight = numericValue(value) {
+                WrappingRowView.shrinkWeights.setObject(NSNumber(value: weight), forKey: handle.view)
+            } else {
+                WrappingRowView.shrinkWeights.removeObject(forKey: handle.view)
+            }
 
         case .minimumSize:
             handle.layoutMetadata.minimumSize = value?.asSize

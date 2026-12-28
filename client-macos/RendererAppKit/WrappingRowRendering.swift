@@ -340,6 +340,91 @@ public final class WrappingRowView: NSView {
         return NSSize(width: hints.bounded(hints.preferred ?? measured.width), height: measured.height)
     }
 
+    // MARK: - Resolving flexible lengths
+
+    /// One child of a line for `resolveFlexibleWidths`: its hypothetical width (`base`, already
+    /// within its bounds), its required bounds and its grow and shrink factors.
+    struct FlexItem: Equatable {
+        var base: CGFloat
+        var minimum: CGFloat = 0
+        var maximum: CGFloat = .greatestFiniteMagnitude
+        var grow: CGFloat = 0
+        var shrink: CGFloat = 0
+    }
+
+    /// The widths of a line's children for `available` points (gaps already taken off), by CSS
+    /// Flexbox §9.7 "Resolving Flexible Lengths": positive free space goes to the children by
+    /// grow factor, negative free space comes from them by shrink factor times base width; a
+    /// child that crosses a bound is clamped and frozen (every maximum violator when the total
+    /// violation is negative, every minimum violator when it is positive, all when it is zero),
+    /// and the rest is distributed again until nothing is left or every child is frozen. When
+    /// space is negative and no child declares a shrink factor, every child shrinks by its base
+    /// width (a lone control wider than the row is squeezed to it, as a stack squeezed it).
+    static func resolveFlexibleWidths(_ items: [FlexItem], available: CGFloat) -> [CGFloat] {
+        guard !items.isEmpty else { return [] }
+        var items = items
+        let initialFree = available - items.map(\.base).reduce(0, +)
+        let growing = initialFree >= 0
+        if !growing, items.allSatisfy({ $0.shrink <= 0 }) {
+            for index in items.indices { items[index].shrink = 1 }
+        }
+        var target = items.map(\.base)
+        var frozen = items.map { growing ? $0.grow <= 0 : ($0.shrink <= 0 || $0.base <= 0) }
+        for _ in 0..<(items.count + 1) {
+            let open = items.indices.filter { !frozen[$0] }
+            guard !open.isEmpty else { break }
+            let used = items.indices.reduce(CGFloat(0)) { $0 + (frozen[$1] ? target[$1] : items[$1].base) }
+            var remaining = available - used
+            if growing {
+                let factors = open.map { items[$0].grow }.reduce(0, +)
+                if factors < 1 { remaining = min(remaining, initialFree * factors) }
+                for index in open { target[index] = items[index].base + remaining * items[index].grow / factors }
+            } else {
+                let scaled = open.map { items[$0].shrink * items[$0].base }.reduce(0, +)
+                if scaled > 0 {
+                    for index in open {
+                        target[index] = items[index].base + remaining * items[index].shrink * items[index].base / scaled
+                    }
+                }
+            }
+            var violation: CGFloat = 0
+            var clamped = target
+            for index in open {
+                clamped[index] = min(max(target[index], items[index].minimum), items[index].maximum)
+                violation += clamped[index] - target[index]
+            }
+            for index in open {
+                let delta = clamped[index] - target[index]
+                if abs(violation) < 0.001 || (violation > 0 && delta > 0) || (violation < 0 && delta < 0) {
+                    frozen[index] = true
+                }
+                target[index] = clamped[index]
+            }
+            if abs(violation) < 0.001 { break }
+        }
+        return target
+    }
+
+    /// Weights of `grow` and `shrink` the semantic tree set on a child (`ControlFactory`), kept
+    /// beside the view; a view without an entry has no explicit weight.
+    static let growWeights = NSMapTable<NSView, NSNumber>.weakToStrongObjects()
+    static let shrinkWeights = NSMapTable<NSView, NSNumber>.weakToStrongObjects()
+
+    /// A child's grow factor: its `grow` when positive; otherwise 1 when it takes spare width by
+    /// nature (`isFlexible`: a Spacer, a TextInput, a Progress bar, a graph, a table, as in the
+    /// one-line stack, which shares spare width equally among them), else 0.
+    static func growFactor(of view: NSView) -> CGFloat {
+        if let weight = growWeights.object(forKey: view)?.doubleValue, weight > 0 { return CGFloat(weight) }
+        return isFlexible(view) ? 1 : 0
+    }
+
+    /// A child's shrink factor: its explicit `shrink`, else 1 for a wrapping Text (which wraps
+    /// narrower), else 0.
+    static func shrinkFactor(of view: NSView) -> CGFloat {
+        if let weight = shrinkWeights.object(forKey: view)?.doubleValue { return CGFloat(max(0, weight)) }
+        return wraps(view) ? 1 : 0
+    }
+
     /// A wrapping label never in a window, measuring a Text's single-line intrinsic width.
     private static let measuringLabel: NSTextField = {
         let label = NSTextField(labelWithString: "")
@@ -362,13 +447,16 @@ public final class WrappingRowView: NSView {
         let visible = arrangedSubviews.filter { !$0.isHidden }
         let naturals = visible.map { naturalSize(of: $0).width }
 
-        var lineList: [[Placement]] = []
-        var current: [Placement] = []
+        // 1. Break lines on hypothetical sizes (natural or preferred width within the size hints).
+        // A wrapping Text that does not fit stays on its line when a useful width is left there;
+        // resolving the line then shrinks it to that width.
+        var breaks: [[(view: NSView, base: CGFloat)]] = []
+        var current: [(view: NSView, base: CGFloat)] = []
         var used: CGFloat = 0
         for (view, natural) in zip(visible, naturals) {
             let gap = current.isEmpty ? 0 : spacing
             if used + gap + natural <= available + 0.5 {
-                current.append(Placement(view: view, x: 0, width: natural))
+                current.append((view, natural))
                 used += gap + natural
                 continue
             }
@@ -376,43 +464,38 @@ public final class WrappingRowView: NSView {
             if !current.isEmpty, Self.wraps(view),
                left >= max(Self.widthHints(of: view).minimum,
                            min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare))) {
-                current.append(Placement(view: view, x: 0, width: left))
+                current.append((view, natural))
                 used = available
                 continue
             }
             if !current.isEmpty {
-                lineList.append(current)
+                breaks.append(current)
                 current = []
             }
-            // A required minimum wider than the row still wins: the child overflows rather than
-            // being placed narrower than it can be and overlapping the next child.
-            let fitted = max(min(natural, available), Self.widthHints(of: view).minimum)
-            current.append(Placement(view: view, x: 0, width: fitted))
-            used = fitted
+            current.append((view, natural))
+            used = natural
         }
-        if !current.isEmpty { lineList.append(current) }
+        if !current.isEmpty { breaks.append(current) }
 
-        // Growing children share what their line leaves over; then each child's x.
-        for index in lineList.indices {
-            var line = lineList[index]
-            let content = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)
-            let spare = max(0, available - content)
-            let flexible = line.indices.filter { Self.isFlexible(line[$0].view) }
-            if spare > 0, !flexible.isEmpty {
-                let share = (spare / CGFloat(flexible.count)).rounded(.down)
-                for f in flexible {
-                    line[f].width = Self.widthHints(of: line[f].view).bounded(line[f].width + share)
-                }
+        // 2. Resolve each line's widths (CSS Flexbox §9.7), then each child's x.
+        var lineList: [[Placement]] = []
+        for line in breaks {
+            let items = line.map { entry -> FlexItem in
+                let hints = Self.widthHints(of: entry.view)
+                return FlexItem(base: entry.base, minimum: hints.minimum, maximum: max(hints.minimum, hints.maximum),
+                                grow: Self.growFactor(of: entry.view), shrink: Self.shrinkFactor(of: entry.view))
             }
-            let filled = line.map(\.width).reduce(0, +) + spacing * CGFloat(line.count - 1)
+            let widths = Self.resolveFlexibleWidths(items, available: available - spacing * CGFloat(line.count - 1))
+            let filled = widths.reduce(0, +) + spacing * CGFloat(line.count - 1)
             let leftover = max(0, available - filled)
             var x = edgeInsets.left + (lineAlignment == .center ? (leftover / 2).rounded(.down)
                 : lineAlignment == .trailing ? leftover : 0)
-            for item in line.indices {
-                line[item].x = x
-                x += line[item].width + spacing
+            var placed: [Placement] = []
+            for (entry, width) in zip(line, widths) {
+                placed.append(Placement(view: entry.view, x: x, width: width))
+                x += width + spacing
             }
-            lineList[index] = line
+            lineList.append(placed)
         }
         lines = lineList.map { $0.map(\.view) }
         for line in lineList {

@@ -23,6 +23,8 @@ bash scripts/check-client-no-listener-api.sh
 # no Docker, no SSH; the live R1 checks against the devbox are apps/srtop/r1/live-checks.sh.
 bash apps/srtop/r1/selftest.sh
 # PX-073-G05: checklist-session.sh's client check asks before it installs or updates the client.
+# PX-073-G09: the session end to end with fakes: answers given up front, workloads within
+# box_helper.py's bounds, and nothing left behind after a normal end, SIGHUP or SIGKILL.
 bash apps/srtop/rdash/selftest.sh
 # PX-025: local versus remote latency at 0/100/300/600 ms RTT, and wire bytes versus render cadence.
 swift test --package-path client-macos --filter ProcessExplorerLatencyTests

@@ -23,7 +23,8 @@
 //! Saved views (PX-069) live in this user's settings file on the server:
 //! with `--live-source` it is [`settings_file::default_path`]
 //! (`$XDG_CONFIG_HOME/srtop/settings`, or the platform's configuration
-//! directory), `--settings-path PATH` names another file, and
+//! directory under the home the user database gives this process's UID;
+//! never `HOME`, PX-073-G08), `--settings-path PATH` names another file, and
 //! `--no-settings` keeps none. The fixture sources keep none unless
 //! `--settings-path` is given, so no test run reads or writes the real
 //! user's settings. Without a settings file the view switcher is not created.
@@ -454,9 +455,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings: Option<PathBuf> = match settings {
         SettingsChoice::Path(path) => Some(path),
         SettingsChoice::Disabled => None,
-        // With neither `XDG_CONFIG_HOME` nor `HOME` absolute there is no
-        // per-user directory: saved views are off, and no view control exists.
-        SettingsChoice::Default if collection == Collection::Live => settings_file::default_path(),
+        // With neither an absolute `XDG_CONFIG_HOME` nor a home directory
+        // for this UID in the user database there is no per-user directory:
+        // saved views are off, no view control exists, and the log says why.
+        SettingsChoice::Default if collection == Collection::Live => {
+            match settings_file::default_path() {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    eprintln!("srtop: saved views are off: {error}");
+                    None
+                }
+            }
+        }
         SettingsChoice::Default => None,
     };
     let settings = settings.as_deref();

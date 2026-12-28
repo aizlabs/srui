@@ -80,3 +80,33 @@ at most half that session's best round trip (recorded per run, about 15 ms).
   run of the fallback is CHECKLIST.md item 17 (`fallback` at the session prompt).
 - GPU is out of scope (CPU-only boxes, user decision 2026-12-18); per-CPU, frequency and
   temperature panels are not built (PX-052, PX-053).
+
+## Driving the checklist session from another program (PX-073-G09)
+
+`checklist-session.sh` asks at most three questions, and each answer can be given up front so
+nothing waits on a terminal: `--client yes|no` (install or update the client;
+`SRUI_RDASH_ANSWER_CLIENT`), `--alias yes|no` (the `srtop-devbox` block;
+`SRUI_RDASH_ANSWER_ALIAS`), `--recover yes|no` (what a killed session left;
+`SRUI_RDASH_ANSWER_RECOVER`), or `--yes` for all three. Workload commands still come on stdin, one
+per line; a runner keeps it open (a FIFO) between commands, since the end of stdin ends the session.
+The workloads last long enough for their items: `busy` 120 s, `trend` 180 s (select it, watch a
+minute, pause, see it exit), `disk` 48 s, `net` about 60 s, each within `box_helper.py`'s bounds.
+
+If the session is killed where it cannot clean up (SIGKILL, or a runner that ends it without a
+signal), its watchdog does: every session records what it set up in
+`$SRTOP_CLOUDBOX_STATE/.rdash-sessions/session-PID` and starts a watchdog in its own process
+session. Each setup step (`gate.sh up`, `deploy`, `configure`, `build`) runs in its own recorded
+process group. When the session is gone with its record still there, the watchdog first ends a
+setup step still running and makes sure its group is gone (otherwise it takes nothing down and
+keeps the record and locks), so an `up` cannot launch a box after the `down`; then it quits its
+client, stops its relay, restores `~/.ssh/config` (only while the `srtop-devbox` block is still the
+one that session added), runs `gate.sh down` for the boxes that session launched and still owns
+(never a box it found up; a box counts as its own while its lock is still the dead session's, or,
+unlocked, while it is still the instance id recorded at launch, and the recovery then holds its lock
+for the `down`; a box another run has locked or relaunched since is left alone) and removes that session's box locks (never another holder's), logging to
+`session-PID.log`. The next start shows that log once and removes it. If the watchdog was killed
+too, or `gate.sh down` failed, the record stays (with the locks, so no other run takes a box that
+may still be up) and the next start offers to finish the job; `checklist-session.sh
+--recover-only` does only that. A session that ends normally (Enter, `done`, ^C, a closed Terminal)
+takes everything down itself and removes its record. Should all of that fail, `gate.sh down` and
+`gate.sh unlock BOX` remain the manual way out.

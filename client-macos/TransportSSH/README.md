@@ -132,8 +132,9 @@ user 64 and the name 128. No field may hold a NUL or any other control or invisi
 `/usr/bin/ssh`, never a shell command, and a saved entry is checked again before every attempt.
 Every connection uses the same configuration whatever app serves `srui` (counter, srtop):
 `StrictHostKeyChecking=yes`, `BatchMode=yes`, your own agent, keys and `~/.ssh/known_hosts`. An
-unknown or changed host key stops the attempt. Every failure is a blocking **Connection Failed**
-alert, and no part of it is derived from `ssh`'s output, which a server can shape (a disconnect
+unknown or changed host key stops the attempt. Every failure of an attempt is a blocking **Connection Failed**
+alert (the loss of a session that was already ready is reported in its window's subtitle and the
+Connections row instead, PX-073-G07), and no part of it is derived from `ssh`'s output, which a server can shape (a disconnect
 reason, a key-exchange name list, a banner). When `ssh` exits 255 before any SRUI byte
 (`SSHTransport.localFailureBeforeStream()`), the alert says only "SRUI could not connect to
 <endpoint>.", adds a hint computed from your own known_hosts files, and then quotes `ssh`'s stderr

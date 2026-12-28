@@ -48,6 +48,18 @@
 // CLIENT_RESUME (§15). A launch with `--decline-profile NAME/VERSION` leaves that optional profile
 // out of the offer, so the server serves the session as one without it (§11.1 fallback).
 //
+// PX-073-G07: a session's windows stay where the user put them, and its alerts appear where the
+// user is looking. A resume's or a replacement's snapshot rebuilds the windows at the frame and
+// divider positions the session's renderer remembers (`LayoutRenderer.surfaceFrameMemory`, the
+// Split proportions); a fresh context that replaces an emptied one of the same saved entry adopts
+// them. The loss of a transport that had been ready is reported in the session's window subtitle
+// and the Connections row (`lostConnectionReasons`), never in a modal alert, which would bring the
+// Connections window front and take focus from the stale window; a failure of an attempt that never
+// became ready (the user pressed Connect) is still the blocking "Connection Failed" alert. The
+// "Session Replaced" alert waits for the replacement's window and is shown as a sheet on the
+// session's frontmost window (`SessionWindowAlertPresenting`); if the attempt ends first, or the
+// session has no window on screen, it is shown on the Connections window as before.
+//
 
 import AppKit
 import Foundation
@@ -470,6 +482,71 @@ protocol ConnectionAttempt: Sendable {
     func stop() async
 }
 
+/// Shows a connection's alert on one of its session's windows (PX-073-G07).
+@MainActor
+protocol SessionWindowAlertPresenting: AnyObject {
+    /// Shows `alert` attached to `window`. Returns `false` if this host puts no window on screen,
+    /// and the manager then shows the alert on the Connections window. Calls `interrupted` if the
+    /// window closes (a remount rebuilds it) before the user dismissed the alert.
+    func present(
+        _ alert: ConnectionAlert,
+        on window: NSWindow,
+        interrupted: @escaping @MainActor () -> Void
+    ) -> Bool
+}
+
+/// The production presenter: an informational sheet on the session window, brought front.
+@MainActor
+final class SheetSessionWindowAlertPresenter: SessionWindowAlertPresenting {
+    /// One sheet's state, shared by its completion and its parent window's close observer.
+    @MainActor
+    private final class Sheet {
+        var observer: NSObjectProtocol?
+        var finished = false
+
+        func finish() -> Bool {
+            guard !finished else { return false }
+            finished = true
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            observer = nil
+            return true
+        }
+    }
+
+    func present(
+        _ alert: ConnectionAlert,
+        on window: NSWindow,
+        interrupted: @escaping @MainActor () -> Void
+    ) -> Bool {
+        // A host that declared no UI (a test runner) gets no sheet: its surfaces are concealed.
+        guard SurfacePresentation.forHostApplication() == .onScreen else { return false }
+        let panel = NSAlert()
+        panel.alertStyle = .informational
+        panel.messageText = alert.title
+        panel.informativeText = alert.message
+        panel.addButton(withTitle: "OK")
+        let sheet = Sheet()
+        sheet.observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                guard sheet.finish() else { return }
+                window.endSheet(panel.window)
+                interrupted()
+            }
+        }
+        window.makeKeyAndOrderFront(nil)
+        panel.beginSheetModal(for: window) { _ in
+            _ = sheet.finish()
+        }
+        return true
+    }
+}
+
 @MainActor
 final class ConnectionSessionContext {
     let applier = TransactionApplier()
@@ -707,9 +784,22 @@ public final class ConnectionManager {
     public private(set) var entries: [SavedConnection] = []
     public private(set) var statuses: [SavedConnection.ID: ConnectionStatus] = [:]
     public private(set) var alert: ConnectionAlert?
+    /// Why each connection's transport was lost after its session had been ready (PX-073-G07),
+    /// shown in its Connections row instead of an alert. Cleared by its next attempt, `remove`,
+    /// and `load`; at most one entry per saved connection.
+    public private(set) var lostConnectionReasons: [SavedConnection.ID: String] = [:]
 
     @ObservationIgnored private let store: SavedConnectionStore
     @ObservationIgnored private let attemptFactory: ConnectionAttemptFactory
+    @ObservationIgnored private let sessionWindowAlertPresenter: any SessionWindowAlertPresenting
+    /// A "Session Replaced" alert waiting for the replacement's window (PX-073-G07), per saved
+    /// connection. Shown on that window at ready, or on the Connections window when the attempt
+    /// fails or stops first; dropped with the connection's context, its removal and shutdown.
+    /// Observed (not shown anywhere) so a test can wait for it.
+    private var pendingWindowAlerts: [SavedConnection.ID: ConnectionAlert] = [:]
+    /// Attempt tokens whose session has been ready (PX-073-G07): their transport's end is a loss,
+    /// not a failed Connect. Each leaves with its attempt in the `runAttempt` tail.
+    @ObservationIgnored private var establishedTokens: Set<UInt64> = []
     /// What every attempt offers (§15); `ClientProfileOffer.implemented` unless the launch declined
     /// an optional profile (PX-073-G05).
     @ObservationIgnored let clientCapabilities: CapabilitySet
@@ -738,16 +828,19 @@ public final class ConnectionManager {
                 transport: SSHTransport(configuration: request.configuration)
             )
         }
+        self.sessionWindowAlertPresenter = SheetSessionWindowAlertPresenter()
     }
 
     init(
         store: SavedConnectionStore,
         clientCapabilities: CapabilitySet = ClientProfileOffer.implemented,
+        sessionWindowAlertPresenter: (any SessionWindowAlertPresenting)? = nil,
         attemptFactory: @escaping ConnectionAttemptFactory
     ) {
         self.store = store
         self.clientCapabilities = clientCapabilities
         self.attemptFactory = attemptFactory
+        self.sessionWindowAlertPresenter = sessionWindowAlertPresenter ?? SheetSessionWindowAlertPresenter()
     }
 
     public func load() async {
@@ -760,6 +853,7 @@ public final class ConnectionManager {
                 initialStatuses[entry.id] = .unknown
             }
             statuses = initialStatuses
+            lostConnectionReasons = [:]
             alert = nil
         } catch {
             entries = []
@@ -884,6 +978,8 @@ public final class ConnectionManager {
         entries.removeAll(where: { $0.id == connectionID })
         statuses.removeValue(forKey: connectionID)
         pendingFirstSuccess.remove(connectionID)
+        lostConnectionReasons.removeValue(forKey: connectionID)
+        pendingWindowAlerts.removeValue(forKey: connectionID)
         if activeTokens[connectionID] == nil {
             discardContext(for: connectionID)
         }
@@ -923,6 +1019,8 @@ public final class ConnectionManager {
         tasksByToken.removeAll()
         attemptsByToken.removeAll()
         activeTokens.removeAll()
+        establishedTokens.removeAll()
+        pendingWindowAlerts.removeAll()
 
         let neverConnected = pendingFirstSuccess
         pendingFirstSuccess.removeAll()
@@ -1015,13 +1113,18 @@ public final class ConnectionManager {
         } else {
             // An emptied context is dropped like any other (its windows close); an attempt still
             // running on it is superseded below and closes them again in its `runAttempt` tail.
+            let created = ConnectionSessionContext()
             if let emptied = contexts.removeValue(forKey: connection.id) {
                 closeWindows(of: emptied)
+                // PX-073-G07: the same saved entry's windows open where they were.
+                created.renderer.layoutRenderer.adoptLocalWindowPresentation(
+                    emptied.renderer.layoutRenderer.localWindowPresentation
+                )
             }
-            let created = ConnectionSessionContext()
             contexts[connection.id] = created
             context = created
         }
+        lostConnectionReasons.removeValue(forKey: connection.id)
         // PX-095: the context's windows name this entry's host, account and incarnation.
         context.identifiedConnection = connection
         context.renderer.setSessionWindowIdentity(context.windowIdentity)
@@ -1118,6 +1221,7 @@ public final class ConnectionManager {
         await attempt.stop()
         attemptsByToken.removeValue(forKey: token)
         tasksByToken.removeValue(forKey: token)
+        establishedTokens.remove(token)
         if activeTokens[connectionID] == token {
             activeTokens.removeValue(forKey: connectionID)
             if entries.contains(where: { $0.id == connectionID }) == false {
@@ -1204,12 +1308,15 @@ public final class ConnectionManager {
             if let persistenceError {
                 message += "\n\nThe replacement could not be saved: \(persistenceError)"
             }
-            presentAlert(ConnectionAlert(
+            // PX-073-G07: shown on the replacement's window once it is ready, not now on the
+            // Connections window, which that window would then cover. A later replacement before
+            // ready supersedes it; its message names the incarnation it replaced.
+            pendingWindowAlerts[connectionID] = ConnectionAlert(
                 kind: .sessionReplaced,
                 connectionID: connectionID,
                 title: "Session Replaced",
                 message: message
-            ))
+            )
             return false
 
         case .ready(let sessionID, let revision):
@@ -1218,8 +1325,10 @@ public final class ConnectionManager {
             entries[index].lastKnownRevision = stored == nil ? 0 : revision
             contexts[connectionID]?.markPersistableRevisionReady(for: sessionID)
             pendingFirstSuccess.remove(connectionID)
+            establishedTokens.insert(token)
             showIncarnation(sessionID, for: connectionID)
             setStatus(.connected, for: connectionID)
+            presentPendingWindowAlert(for: connectionID)
             let persistenceError = await save(entries)
             guard activeTokens[connectionID] == token else { return true }
             if let persistenceError {
@@ -1280,6 +1389,27 @@ public final class ConnectionManager {
             token: token
         )
         guard activeTokens[connectionID] == token else { return true }
+        // A replacement disclosure still waiting for its window goes to the Connections window
+        // first, so a failure of the replacement's catch-up folds into it.
+        flushPendingWindowAlert(for: connectionID)
+
+        // PX-073-G07: the transport of a session that was ready ended. Its windows already say so
+        // in their subtitle; the Connections row says why. No modal alert: it would bring the
+        // Connections window front and take focus from the window the user is reading.
+        if establishedTokens.contains(token) {
+            if entries.contains(where: { $0.id == connectionID }) {
+                lostConnectionReasons[connectionID] = sshMessage ?? message
+            }
+            if let persistenceError {
+                presentAlert(ConnectionAlert(
+                    kind: .persistenceFailed,
+                    connectionID: connectionID,
+                    title: "Couldn’t Save Connection",
+                    message: persistenceError
+                ))
+            }
+            return true
+        }
 
         var fullMessage = sshMessage ?? message
         if let persistenceError {
@@ -1312,10 +1442,13 @@ public final class ConnectionManager {
         token: UInt64
     ) async {
         guard activeTokens[connectionID] == token else { return }
-        if let persistenceError = await markDisconnected(
+        let persistenceError = await markDisconnected(
             connectionID: connectionID,
             token: token
-        ), activeTokens[connectionID] == token {
+        )
+        guard activeTokens[connectionID] == token else { return }
+        flushPendingWindowAlert(for: connectionID)
+        if let persistenceError {
             presentAlert(ConnectionAlert(
                 kind: .persistenceFailed,
                 connectionID: connectionID,
@@ -1515,8 +1648,54 @@ public final class ConnectionManager {
     /// windows of every context the manager no longer owns again, after its shared `stop()` has
     /// finished and the controller can no longer render.
     private func discardContext(for connectionID: SavedConnection.ID) {
+        pendingWindowAlerts.removeValue(forKey: connectionID)
         guard let context = contexts.removeValue(forKey: connectionID) else { return }
         closeWindows(of: context)
+    }
+
+    /// Shows the connection's waiting "Session Replaced" alert on its session's frontmost window
+    /// (PX-073-G07), or on the Connections window when the session has none on screen or the host
+    /// shows no windows. If the window closes before the alert is dismissed (a remount rebuilds
+    /// it), the alert waits again and goes to the rebuilt window.
+    private func presentPendingWindowAlert(for connectionID: SavedConnection.ID) {
+        guard let pending = pendingWindowAlerts.removeValue(forKey: connectionID) else { return }
+        guard let context = contexts[connectionID],
+              let window = Self.frontmostWindow(of: context),
+              sessionWindowAlertPresenter.present(pending, on: window, interrupted: { [weak self] in
+                  self?.windowAlertInterrupted(pending, for: connectionID)
+              }) else {
+            presentAlert(pending)
+            return
+        }
+    }
+
+    /// A sheet's window closed under it: show the alert again once the rebuild has finished (the
+    /// remount that closed the window mounts its successor in the same main-actor turn).
+    private func windowAlertInterrupted(_ alert: ConnectionAlert, for connectionID: SavedConnection.ID) {
+        guard isShuttingDown == false, entries.contains(where: { $0.id == connectionID }) else { return }
+        pendingWindowAlerts[connectionID] = alert
+        Task { @MainActor [weak self] in
+            self?.presentPendingWindowAlert(for: connectionID)
+        }
+    }
+
+    /// Shows a waiting alert on the Connections window: its attempt ended before the window it
+    /// waited for was ready.
+    private func flushPendingWindowAlert(for connectionID: SavedConnection.ID) {
+        if let pending = pendingWindowAlerts.removeValue(forKey: connectionID) {
+            presentAlert(pending)
+        }
+    }
+
+    /// The session's Surface window the user is looking at: the key one, else the frontmost in
+    /// the window list, else any on screen; `nil` if none is.
+    static func frontmostWindow(of context: ConnectionSessionContext) -> NSWindow? {
+        let windows = context.renderer.registry.surfaceHandles.compactMap(\.window).filter(\.isVisible)
+        if let key = windows.first(where: \.isKeyWindow) {
+            return key
+        }
+        let ordered = NSApplication.shared.orderedWindows
+        return ordered.first { candidate in windows.contains { $0 === candidate } } ?? windows.first
     }
 
     /// Closes every Surface window of a context the manager no longer owns, by mounting an empty
@@ -1563,6 +1742,10 @@ public final class ConnectionManager {
 
     func waitForPersistenceForTesting() async {
         _ = await persistenceTail?.value
+    }
+
+    func pendingWindowAlertForTesting(_ connectionID: SavedConnection.ID) -> ConnectionAlert? {
+        pendingWindowAlerts[connectionID]
     }
 
     func hasActiveAttemptForTesting(_ connectionID: SavedConnection.ID) -> Bool {

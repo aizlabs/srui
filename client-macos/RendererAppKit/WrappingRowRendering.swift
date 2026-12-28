@@ -254,6 +254,10 @@ public final class WrappingRowView: NSView {
             return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
         }
         if view is NSGridView { return false }
+        // A Separator (`NSBox`) picks its orientation from its frame: placed narrow, it turns into a
+        // vertical rule with a 1 pt intrinsic width and would never be offered the spare width a
+        // one-line stack gives it. It takes the spare width whichever way it currently draws.
+        if (view as? NSBox)?.boxType == .separator { return true }
         return view.intrinsicContentSize.width == NSView.noIntrinsicMetric
     }
 
@@ -334,8 +338,14 @@ public final class WrappingRowView: NSView {
             let size = probe.intrinsicContentSize
             measured = NSSize(width: size.width, height: size.height)
         } else {
+            // `fittingSize` is a frame size; the row places alignment rects (anchors), and a
+            // control's frame reaches past its alignment rect by its bezel's inset (7 pt each
+            // side for a push button on macOS 15, none on macOS 26).
             let fitting = view.fittingSize
-            measured = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+            let aligned = view.alignmentRect(forFrame: NSRect(origin: .zero, size: fitting))
+            // A view with no size of its own (a Separator's 0 pt frame) has a negative alignment
+            // width when its insets are applied: it is 0 wide, not less.
+            measured = NSSize(width: max(0, ceil(aligned.width - 0.01)), height: max(0, ceil(aligned.height - 0.01)))
         }
         return NSSize(width: hints.bounded(hints.preferred ?? measured.width), height: measured.height)
     }

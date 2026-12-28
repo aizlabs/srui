@@ -240,7 +240,8 @@ struct LayoutFitTests {
             let when = "window \(size)"
             let scroll = try #require(try Self.view(h, Self.listPane) as? NSScrollView)
             let column = try Self.view(h, Self.listColumn)
-            let before = (pane: try Self.paneRect(h, Self.listPane), column: Self.rect(column), document: scroll.documentView!.frame)
+            let before = (pane: try Self.paneRect(h, Self.listPane), column: Self.rect(column), document: scroll.documentView!.frame,
+                          clip: scroll.contentView.bounds.width)
             for status in [Self.shortStatus, Self.longStatus] {
                 _ = try h.commit([.setProperty(id: Self.filterStatus, property: .text, value: .string(status))])
                 h.place(size: size)
@@ -248,8 +249,14 @@ struct LayoutFitTests {
                 let scroll = try #require(try Self.view(h, Self.listPane) as? NSScrollView)
                 let pane = try Self.paneRect(h, Self.listPane), columnRect = Self.rect(column)
                 #expect(abs(pane.width - before.pane.width) < 0.5, "\(when), status \(status.count) chars: pane \(pane) was \(before.pane)")
-                #expect(abs(columnRect.width - before.column.width) < 0.5, "\(when), status \(status.count) chars: list \(columnRect) was \(before.column)")
-                #expect(abs(scroll.documentView!.frame.width - before.document.width) < 0.5, "\(when): document \(scroll.documentView!.frame)")
+                // The list's width changes only with the pane's visible width: a legacy (always
+                // shown) vertical scroller appears or goes as the document's height changes and
+                // takes its 15 pt (macOS with a mouse, as on CI); an overlay scroller takes none.
+                let clipChange = scroll.contentView.bounds.width - before.clip
+                #expect(abs((columnRect.width - before.column.width) - clipChange) < 0.5,
+                        "\(when), status \(status.count) chars: list \(columnRect) was \(before.column), visible width changed \(clipChange)")
+                #expect(abs((scroll.documentView!.frame.width - before.document.width) - clipChange) < 0.5,
+                        "\(when): document \(scroll.documentView!.frame), was \(before.document), visible width changed \(clipChange)")
                 #expect(abs(columnRect.width - scroll.contentView.bounds.width) < 0.5,
                         "\(when): the list \(columnRect) takes the pane's visible width \(scroll.contentView.bounds.width)")
             }
@@ -333,10 +340,11 @@ struct LayoutFitTests {
             let rowView = try #require(renderer.registry.view(for: row) as? WrappingRowView)
             let first = try #require(renderer.registry.view(for: children[0]))
             let second = try #require(renderer.registry.view(for: children[1]))
-            let a = first.convert(first.bounds, to: rowView), b = second.convert(second.bounds, to: rowView)
+            // Alignment rects: what the row places (a push button's frame reaches 7 pt past its
+            // alignment rect on macOS 15, and not at all on macOS 26).
+            let a = Self.rect(first), b = Self.rect(second)
             let last = try #require(renderer.registry.view(for: children[2]))
-            let r = rowView.convert(rowView.bounds, to: nil), f = first.convert(first.bounds, to: nil)
-            let l = last.convert(last.bounds, to: nil)
+            let r = rowView.convert(rowView.bounds, to: nil), f = Self.rect(first), l = Self.rect(last)
             return (abs(b.minY - a.maxY) < abs(a.minY - b.maxY) ? abs(b.minY - a.maxY) : abs(a.minY - b.maxY),
                     r.maxY - f.maxY, r.maxY - l.minY, rowView.lines.count)
         }
@@ -727,8 +735,12 @@ struct LayoutFitTests {
         #expect(Set(got.keys) == Set(expected.keys), "\(name): \(got.keys) vs \(expected.keys)")
         for (id, frame) in expected where ambiguous.isEmpty || id == NodeId(30) {
             let r = try #require(got[id])
+            // A child without a height of its own (a TextInput on macOS 15) is stretched to the
+            // whole row by a stack its Column stretches; the old row's scroller never let that
+            // happen, so its height is no reference. Its x and width are.
+            let ownHeight = stacked.registry.view(for: id).map { $0.intrinsicContentSize.height != NSView.noIntrinsicMetric } ?? true
             #expect(abs(r.minX - frame.minX) < 1 && abs(r.width - frame.width) < 1
-                    && abs(r.height - frame.height) < 1 && abs(r.minY - frame.minY) < 1,
+                    && (!ownHeight || (abs(r.height - frame.height) < 1 && abs(r.minY - frame.minY) < 1)),
                     "\(name): #\(id.value) wrapping \(r), one-line stack \(frame) (x, width, height, center y from the row)")
         }
         let rowRect = Self.rect(row)

@@ -157,8 +157,39 @@ struct FlexibleLengthsTests {
         defer { renderer.registry.handle(for: surface)?.window?.close() }
         func rect(_ id: UInt64) throws -> NSRect { LayoutFitTests.rect(try #require(renderer.registry.view(for: NodeId(id)))) }
         let one = try rect(31), two = try rect(32)
-        #expect(one.width > 100 && abs(two.width - 2 * one.width) < 1, "1:2: \(one.width), \(two.width)")
+        // Within 1.5 pt: at a backing scale of 1 (CI) AppKit rounds each frame to whole points.
+        #expect(one.width > 100 && abs(two.width - 2 * one.width) <= 1.5, "1:2: \(one.width), \(two.width)")
         #expect(abs(try rect(33).maxX - (try rect(3)).maxX) < 0.5, "Next at the trailing edge")
+    }
+
+    /// A control whose frame reaches past its alignment rect (a push button on macOS 15: 7 pt each
+    /// side, 4 pt above and below) is placed by its alignment rect, as a stack places it: its
+    /// alignment width is its intrinsic width, and the next child starts `spacing` after it.
+    @Test
+    func aChildWithAlignmentInsetsIsPlacedByItsAlignmentRect() throws {
+        final class InsetControl: NSView {
+            override var intrinsicContentSize: NSSize { NSSize(width: 50, height: 20) }
+            override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets(top: 4, left: 7, bottom: 4, right: 7) }
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let row = WrappingRowView()
+        window.contentView?.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 20),
+            row.widthAnchor.constraint(equalToConstant: 300),
+            row.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 20),
+        ])
+        let first = InsetControl(), second = InsetControl()
+        row.addArrangedSubview(first)
+        row.addArrangedSubview(second)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        let a = first.alignmentRect(forFrame: first.frame), b = second.alignmentRect(forFrame: second.frame)
+        #expect(abs(a.width - 50) < 0.5 && abs(b.width - 50) < 0.5, "alignment widths are the intrinsic width: \(a), \(b)")
+        #expect(abs(b.minX - (a.maxX + row.spacing)) < 0.5, "the second starts spacing after the first: \(a), \(b)")
+        #expect(abs(first.frame.width - 64) < 0.5, "the frame keeps its insets: \(first.frame)")
     }
 
     /// 40 random one-line rows of buttons (random titles), with at most one child that takes the
@@ -222,7 +253,10 @@ struct FlexibleLengthsTests {
             compared += 1
             for (id, frame) in expected {
                 let r = try #require(got[id])
-                #expect(abs(r.minX - frame.minX) < 1 && abs(r.width - frame.width) < 1 && abs(r.minY - frame.minY) < 1,
+                // A child without a height of its own is stretched by the reference stack (see
+                // `aRowThatFitsOnOneLineMatchesTheOneLineStack`): compare its x and width only.
+                let ownHeight = stacked.registry.view(for: id).map { $0.intrinsicContentSize.height != NSView.noIntrinsicMetric } ?? true
+                #expect(abs(r.minX - frame.minX) < 1 && abs(r.width - frame.width) < 1 && (!ownHeight || abs(r.minY - frame.minY) < 1),
                         "case \(case_): #\(id.value) wrapping \(r), one-line stack \(frame)")
             }
         }

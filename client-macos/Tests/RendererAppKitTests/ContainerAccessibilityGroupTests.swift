@@ -75,7 +75,9 @@ struct ContainerAccessibilityGroupTests {
         try renderer.mount(store: try makeStore(panel(type, [
             (.label, .string("CPU panel")), (.accessibleDescription, .string("Processor use, all cores")),
         ])))
-        let view = try #require(renderer.registry.view(for: Self.containerID) as? NSStackView)
+        // A Row in a Column is a wrapping row (PX-070-G04), a Column a stack.
+        let view = try #require(renderer.registry.view(for: Self.containerID))
+        #expect(view is NSStackView || view is WrappingRowView)
         expectGroup(view, label: "CPU panel", help: "Processor use, all cores", in: renderer)
 
         // Without a description the group has no help.

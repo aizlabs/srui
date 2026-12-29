@@ -1036,19 +1036,26 @@ extension ProcessExplorerShellTests {
                         try await client.waitForLabel(toggle, label)
                     }
                 }
-                for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100))] {
+                for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100)), ("full", NSSize(width: 1728, height: 1084))] {
                     Self.resizeDashboardWindow(window, split: split, to: size)
                     try await Task.sleep(for: .milliseconds(300))
                     let (checked, clipped) = SplitPaneReach.check(
                         split: split, nodes: nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
+                    // PX-070-G04: no mounted node's view reaches past its pane sideways (a row, a
+                    // status line, a meter caption), and the panes do not overlap.
+                    let past = Self.nodesPastTheirPane(registry: registry, split: split)
                     let panes = split.arrangedSubviews.map { "\(Int($0.frame.width))x\(Int($0.frame.height))" }
                     let line = "\(name) \(layout): window \(Int(window.frame.width))x\(Int(window.frame.height)), panes \(panes); "
-                        + "checked \(checked) nodes; clipped: \(clipped.isEmpty ? "none" : clipped.joined(separator: "; "))"
+                        + "checked \(checked) nodes; clipped: \(clipped.isEmpty ? "none" : clipped.joined(separator: "; ")); "
+                        + "nodes past their pane: \(past.outside.isEmpty ? "none" : past.outside.joined(separator: "; ")) of \(past.checked)"
                     report.append(line)
                     print("PX-070-G03 split clipping: \(line)")
                     // The disk and network graphs are shown only when their panels are expanded.
                     #expect(checked == (layout == "default" ? 11 : 13), "\(line)")
                     #expect(clipped.isEmpty, "\(line)")
+                    #expect(past.outside.isEmpty && past.checked > 100, "\(line)")
+                    let paneFrames = split.arrangedSubviews.map(\.frame)
+                    #expect(paneFrames.count == 2 && paneFrames[0].intersection(paneFrames[1]).height < 0.5, "\(line)")
                     if let note = try DashboardEvidence.capture(window, name: "px070g03-\(name)-\(layout)") {
                         print("PX-070-G03 window image (\(name), \(layout)): \(note)")
                     }
@@ -1346,7 +1353,8 @@ extension ProcessExplorerShellTests {
                     && inspector.snapshot().node(Self.layoutButtonIDs(0)[1])?.state.enabled == true
             }
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native panels moved") {
-                let group = registry.view(for: Self.panelGroupIDs[0]) as? NSStackView
+                // A panel group is a Row in a Column: a wrapping row (PX-070-G04).
+                let group = registry.view(for: Self.panelGroupIDs[0]) as? WrappingRowView
                 return group?.arrangedSubviews.first === registry.view(for: Self.panelColumnIDs[1])
                     && (registry.view(for: Self.layoutButtonIDs(0)[1]) as? NSButton)?.isEnabled == true
             }
@@ -1444,7 +1452,7 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU panel moved later") {
                 client.tap.events.count == sent + 1
                     && inspector.snapshot().node(Self.panelGroupIDs[0])?.childIDs == [Self.panelColumnIDs[1], Self.panelColumnIDs[0]]
-                    && (registry.view(for: Self.panelGroupIDs[0]) as? NSStackView)?.arrangedSubviews.first
+                    && (registry.view(for: Self.panelGroupIDs[0]) as? WrappingRowView)?.arrangedSubviews.first
                         === registry.view(for: Self.panelColumnIDs[1])
             }
             try Self.expectPanelGroups(client, hidden: [], when: "CPU moved later")
@@ -1735,6 +1743,29 @@ extension ProcessExplorerShellTests {
             + "screen \(window.screen?.visibleFrame.size ?? .zero); split \(split.bounds.size)")
     }
 
+    /// PX-070-G04: every mounted, shown node under a pane of `split` whose view (its alignment
+    /// rect) reaches past its pane's left or right edge; a table's own rows are the table's.
+    @MainActor
+    fileprivate static func nodesPastTheirPane(
+        registry: RenderRegistry, split: SemanticSplitView
+    ) -> (checked: Int, outside: [String]) {
+        var checked = 0
+        var outside: [String] = []
+        for pane in split.arrangedSubviews {
+            let paneRect = pane.convert(pane.bounds, to: nil)
+            for handle in registry.allHandles where !handle.view.isHiddenOrHasHiddenAncestor
+                && handle.view !== pane.subviews.first && handle.view.isDescendant(of: pane) {
+                guard let superview = handle.view.superview else { continue }
+                let r = superview.convert(handle.view.alignmentRect(forFrame: handle.view.frame), to: nil)
+                checked += 1
+                if r.minX < paneRect.minX - 0.5 || r.maxX > paneRect.maxX + 0.5 {
+                    outside.append("#\(handle.nodeID.value) \(handle.nodeType) \(Int(r.minX))..\(Int(r.maxX)) in \(Int(paneRect.minX))..\(Int(paneRect.maxX))")
+                }
+            }
+        }
+        return (checked, outside)
+    }
+
     /// The process table (node 5), the inspector's history line (149) and the drill-down graph
     /// (180) each lie inside the process pane's visible rect, or do after the pane is scrolled to
     /// them: the pane (a `Scroll`, node 153) never hides them for good.
@@ -1883,7 +1914,9 @@ fileprivate final class AutomationClient {
     func expectNoNativeType(in report: String, tree: SemanticTreeSnapshot) throws {
         var nativeNames = Set(renderer.registry.allHandles.map { NSStringFromClass(type(of: $0.view)) })
         nativeNames.formUnion(renderer.registry.allHandles.compactMap { $0.window.map { NSStringFromClass(type(of: $0)) } })
-        try #require(nativeNames.contains("NSButton") && nativeNames.contains("NSScrollView"), "native classes: \(nativeNames)")
+        // Native views are there to be named (a Toggle is an NSButton subclass since PX-070-G04).
+        let views = renderer.registry.allHandles.map(\.view)
+        try #require(views.contains { $0 is NSButton } && views.contains { $0 is NSScrollView }, "native classes: \(nativeNames)")
         let named = nativeNames.filter { report.contains($0) }
         #expect(named.isEmpty, "the report names native classes \(named)")
         #expect(report.range(of: #"\bNS[A-Z][A-Za-z]+"#, options: .regularExpression) == nil, "an NS* type in the report")

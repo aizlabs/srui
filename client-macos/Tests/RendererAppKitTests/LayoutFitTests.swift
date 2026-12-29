@@ -916,6 +916,56 @@ struct LayoutFitTests {
         #expect(next.minX >= text.maxX, "the button \(next) follows the longer text \(text)")
     }
 
+    /// A fill-aligned row returns to its content's height when what made it tall goes: a child's
+    /// minimum height cleared in place, or a window widened so its lines no longer break, lays it
+    /// out as a fresh mount does.
+    @Test
+    func aFillAlignedRowShrinksBackToItsContent() throws {
+        let surface = SplitRenderingTests.surfaceID
+        func tree(minimum: Bool) -> [SemanticModel.Operation] {
+            [
+                .createNode(id: surface, nodeType: .surface),
+                Self.node(NodeId(2), .column, surface, [Self.fill]),
+                Self.node(NodeId(3), .row, NodeId(2), [(.verticalAlignment, .enumToken(.verticalAlignmentFill))]),
+                Self.node(NodeId(30), .text, NodeId(3), [(.text, .string("short"))]
+                          + (minimum ? [(.minimumSize, .size(Size(width: 0, height: 100)))] : [])),
+                Self.button(NodeId(31), NodeId(3), "Apply"),
+                Self.node(NodeId(4), .row, NodeId(2), [(.verticalAlignment, .enumToken(.verticalAlignmentFill))]),
+            ] + (0..<8).map { Self.button(NodeId(40 + UInt64($0)), NodeId(4), "Fill-aligned button \($0)") } + [
+                // Takes the window's spare height, so no row is stretched by its Column.
+                Self.node(NodeId(5), .spacer, NodeId(2)),
+            ]
+        }
+        let (renderer, store, layout) = try Self.mounted(tree(minimum: true))
+        defer { renderer.registry.handle(for: surface)?.window?.close() }
+        let window = try #require(renderer.registry.handle(for: surface)?.window)
+        #expect(Self.rect(try #require(renderer.registry.view(for: NodeId(3)))).height >= 100 - 0.5, "tall while the minimum holds")
+        let op = SemanticModel.Operation.clearProperty(id: NodeId(30), property: .minimumSize)
+        var next = store
+        try op.apply(to: &next)
+        _ = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: [op]), newStore: next)
+        // Narrow first (the button row breaks into several lines), then the 760 pt window.
+        window.setContentSize(NSSize(width: 320, height: 560))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        let narrow = Self.rect(try #require(renderer.registry.view(for: NodeId(4)))).height
+        layout()
+        let (fresh, _, _) = try Self.mounted(tree(minimum: false))
+        defer { fresh.registry.handle(for: surface)?.window?.close() }
+        for id in [NodeId(3), NodeId(4)] {
+            let got = Self.rect(try #require(renderer.registry.view(for: id)))
+            let expected = Self.rect(try #require(fresh.registry.view(for: id)))
+            #expect(abs(got.height - expected.height) < 0.5, "#\(id.value): \(got.height) in place, \(expected.height) fresh")
+        }
+        // And that height holds its content: the row is as tall as its tallest child.
+        let rowRect = Self.rect(try #require(renderer.registry.view(for: NodeId(3))))
+        let apply = Self.rect(try #require(renderer.registry.view(for: NodeId(31))))
+        #expect(abs(rowRect.height - apply.height) < 0.5 && rowRect.minY <= apply.minY + 0.5 && rowRect.maxY >= apply.maxY - 0.5,
+                "the row \(rowRect) holds its button \(apply)")
+        #expect(narrow > Self.rect(try #require(renderer.registry.view(for: NodeId(4)))).height + 10,
+                "the button row was taller while narrow: \(narrow)")
+    }
+
     // MARK: - Reach at the default divider
 
     @Test

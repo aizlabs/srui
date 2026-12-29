@@ -220,7 +220,25 @@ public final class WrappingRowView: NSView {
             arrange(for: bounds.width)
         }
         super.layout()
-        let height = (blockGuide?.frame.height ?? 0) + edgeInsets.top + edgeInsets.bottom
+        let height: CGFloat
+        if alignment == .fill {
+            // A filled block is as tall as the row its container stretches (999), so its frame is
+            // no measure of the lines: feeding it back would keep the row at any height it was
+            // once stretched to. Its lines' own heights are: each line's tallest child that has
+            // an intrinsic height (alignment-rect sized; a wrapped Text's for its width). A child
+            // without one (a scroll view) adds nothing; the row's `>=` hold on its lines (999)
+            // still keeps it tall enough.
+            let lineHeights = placements.map { line in
+                line.map { item -> CGFloat in
+                    let h = item.view.intrinsicContentSize.height
+                    return h == NSView.noIntrinsicMetric ? 0 : h
+                }.max() ?? 0
+            }
+            height = lineHeights.reduce(0, +) + spacing * CGFloat(max(0, lineHeights.count - 1))
+                + edgeInsets.top + edgeInsets.bottom
+        } else {
+            height = (blockGuide?.frame.height ?? 0) + edgeInsets.top + edgeInsets.bottom
+        }
         let rounded = ceil(height - 0.01)
         if linesHeight == NSView.noIntrinsicMetric || abs(rounded - linesHeight) > 0.5 {
             linesHeight = rounded

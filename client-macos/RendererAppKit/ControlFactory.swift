@@ -206,12 +206,17 @@ public final class ControlFactory {
             result = (surfaceView, window, nil, nil)
 
         case .row:
-            let stack = NSStackView()
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.distribution = .fill
-            stack.spacing = 8
-            result = (stack, nil, nil, nil)
+            if wrapsRows, Self.rowWraps(node, store: store) {
+                // A Row in a vertical container wraps at the container's width (PX-070-G04).
+                result = (WrappingRowView(), nil, nil, nil)
+            } else {
+                let stack = NSStackView()
+                stack.orientation = .horizontal
+                stack.alignment = .centerY
+                stack.distribution = .fill
+                stack.spacing = 8
+                result = (stack, nil, nil, nil)
+            }
 
         case .column:
             let stack = NSStackView()
@@ -239,7 +244,7 @@ public final class ControlFactory {
             result = (separator, nil, nil, nil)
 
         case .text:
-            let label = NSTextField(labelWithString: "")
+            let label = SizeReportingLabel(labelWithString: "")
             label.maximumNumberOfLines = 0
             label.lineBreakMode = .byWordWrapping
             result = (label, nil, nil, nil)
@@ -277,7 +282,7 @@ public final class ControlFactory {
             result = (button, nil, nil, trampoline)
 
         case .toggle:
-            let toggle = NSButton(checkboxWithTitle: "Toggle", target: nil, action: nil)
+            let toggle = SizeReportingCheckbox(checkboxWithTitle: "Toggle", target: nil, action: nil)
             let trampoline = ActionTrampoline(nodeID: node.id) { [weak self] interaction in
                 self?.onInteraction?(interaction)
             }
@@ -326,7 +331,7 @@ public final class ControlFactory {
             result = (progress, nil, nil, nil)
 
         case .image:
-            let imageView = NSImageView(frame: .zero)
+            let imageView = SizeReportingImageView(frame: .zero)
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.image = Self.placeholderImage
             imageView.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -655,12 +660,23 @@ public final class ControlFactory {
             handle.view.setContentHuggingPriority(priority, for: .vertical)
             // In a Split pane, `grow` weighs the pane's first share of the length (a hint).
             (handle.view.superview as? SplitPaneView)?.growWeight = numericValue(value)
+            // In a wrapping Row, it is the child's grow factor (PX-070-G04).
+            if let weight = numericValue(value) {
+                WrappingRowView.growWeights.setObject(NSNumber(value: weight), forKey: handle.view)
+            } else {
+                WrappingRowView.growWeights.removeObject(forKey: handle.view)
+            }
 
         case .shrink:
             let priority: NSLayoutConstraint.Priority =
                 (numericValue(value) ?? 0) > 0 ? .defaultLow : .defaultHigh
             handle.view.setContentCompressionResistancePriority(priority, for: .horizontal)
             handle.view.setContentCompressionResistancePriority(priority, for: .vertical)
+            if let weight = numericValue(value) {
+                WrappingRowView.shrinkWeights.setObject(NSNumber(value: weight), forKey: handle.view)
+            } else {
+                WrappingRowView.shrinkWeights.removeObject(forKey: handle.view)
+            }
 
         case .minimumSize:
             handle.layoutMetadata.minimumSize = value?.asSize
@@ -684,14 +700,19 @@ public final class ControlFactory {
             let spacing = spacing(for: value?.asEnumToken)
             if let stack = handle.view as? NSStackView {
                 stack.spacing = spacing
+            } else if let row = handle.view as? WrappingRowView {
+                row.spacing = spacing
             } else if let grid = handle.view as? NSGridView {
                 grid.rowSpacing = spacing
                 grid.columnSpacing = spacing
             }
 
         case .paddingRole:
+            let padding = spacing(for: value?.asEnumToken)
+            if let row = handle.view as? WrappingRowView {
+                row.edgeInsets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
+            }
             if let stack = handle.view as? NSStackView {
-                let padding = spacing(for: value?.asEnumToken)
                 stack.edgeInsets = NSEdgeInsets(
                     top: padding,
                     left: padding,
@@ -1117,6 +1138,16 @@ public final class ControlFactory {
     }
 
     private func applyAlignment(to handle: RenderHandle) {
+        if let row = handle.view as? WrappingRowView {
+            switch handle.layoutMetadata.verticalAlignment {
+            case nil, .verticalAlignmentCenter: row.alignment = .center
+            case .verticalAlignmentTop: row.alignment = .top
+            case .verticalAlignmentBottom: row.alignment = .bottom
+            case .verticalAlignmentFill: row.alignment = .fill
+            default: break
+            }
+            return
+        }
         guard let stack = handle.view as? NSStackView else { return }
 
         // A cleared alignment restores the platform default; a *known* token maps to its AppKit
@@ -1180,8 +1211,30 @@ public final class ControlFactory {
             ]
             constraints.forEach { $0.priority = .defaultHigh }
         }
+        // A wrapping Row reads a child's size hints by this tag (PX-070-G04): a Text's cell knows
+        // nothing of them, and the view's other width constraints (content size) are not hints.
+        constraints.forEach { $0.identifier = Self.sizeHintIdentifier }
         NSLayoutConstraint.activate(constraints)
         handle.propertyConstraints[property] = constraints
+    }
+
+    /// Identifies the constraints of `minimum_size`, `maximum_size` and `preferred_size`.
+    static let sizeHintIdentifier = "srui.size-hint"
+
+    /// Whether a Row in a vertical container is a `WrappingRowView` (PX-070-G04). Only tests turn
+    /// it off, to render the one-line `NSStackView` row a wrapping row must match whenever it fits
+    /// on one line. (The PX-068 sideways scroller around that stack is no oracle: its row was at
+    /// least as wide as the scroller, and AppKit gave the spare width to an arbitrary child.)
+    var wrapsRows = true
+
+    /// Whether `node`, a Row, is rendered as a `WrappingRowView` (PX-070-G04): its parent lays its
+    /// children out vertically (a Column, a Surface, a Scroll's content, or an extension node
+    /// shown as its fallback column), so the Row takes that container's width and wraps there.
+    /// A Row in a Row, a Grid or a Split pane stays a one-line stack.
+    static func rowWraps(_ node: Node, store: SemanticStore?) -> Bool {
+        guard let parentID = node.parentID, let parent = store?.getNode(parentID) else { return false }
+        let type = parent.nodeType
+        return type == .column || type == .surface || type == .scroll || !type.isStandard
     }
 
     /// Identifies a `Scroll` document's width constraints (PX-070-G03).

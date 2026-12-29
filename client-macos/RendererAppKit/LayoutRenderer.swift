@@ -472,6 +472,10 @@ public final class LayoutRenderer {
         for childID in node.orderedChildren {
             try mount(nodeID: childID, from: store)
         }
+        // Whether a child takes the available width depends on its own children, mounted only now.
+        if !node.orderedChildren.isEmpty {
+            reconcileFillConstraints(for: handle)
+        }
         configureCollectionScrolling(for: handle)
     }
 
@@ -482,28 +486,13 @@ public final class LayoutRenderer {
             controlFactory.attachSplitPane(childHandle, node: node, to: split)
             return
         }
+        // A Row in a vertical container is a `WrappingRowView` that takes the container's width
+        // and wraps there (PX-070-G04), no longer a one-line stack in its own sideways scroller.
+        if let row = parent.view as? WrappingRowView {
+            row.addArrangedSubview(child)
+            return
+        }
         if let stack = parent.view as? NSStackView {
-            if stack.orientation == .vertical,
-               let rowStack = child as? NSStackView,
-               rowStack.orientation == .horizontal {
-                let scrollView = NSScrollView(frame: .zero)
-                scrollView.hasHorizontalScroller = true
-                scrollView.hasVerticalScroller = false
-                scrollView.drawsBackground = false
-                scrollView.autohidesScrollers = true
-                rowStack.translatesAutoresizingMaskIntoConstraints = false
-                scrollView.documentView = rowStack
-                NSLayoutConstraint.activate([
-                    rowStack.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-                    rowStack.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-                    rowStack.bottomAnchor.constraint(equalTo: scrollView.contentView.bottomAnchor),
-                    rowStack.widthAnchor.constraint(greaterThanOrEqualTo: scrollView.contentView.widthAnchor),
-                    scrollView.heightAnchor.constraint(equalTo: rowStack.heightAnchor),
-                ])
-                stack.addArrangedSubview(scrollView)
-                reconcileFillConstraints(for: parent)
-                return
-            }
             stack.addArrangedSubview(child)
             reconcileFillConstraints(for: parent)
             return
@@ -517,6 +506,14 @@ public final class LayoutRenderer {
         if parent.nodeType == .scroll,
            let documentStack = (parent.view as? NSScrollView)?.documentView as? NSStackView {
             documentStack.addArrangedSubview(child)
+            // A container in a Scroll takes the visible width (PX-070-G04): its width never
+            // follows its widest line, so its Text and Rows wrap at the Scroll's width, and
+            // content that cannot narrow still widens the document (a required minimum wins).
+            if Self.isContainerView(child) {
+                let fill = child.widthAnchor.constraint(equalTo: documentStack.widthAnchor)
+                fill.priority = .init(999)
+                fill.isActive = true
+            }
             return
         }
 
@@ -567,6 +564,15 @@ public final class LayoutRenderer {
         if property == .shrink {
             applySplitPaneTextCompression(to: handle, node: node)
         }
+        // A new text, title, visibility or size hint can change where an enclosing wrapping
+        // Row breaks its lines, which does not lay that Row out by itself (PX-070-G04).
+        WrappingRowView.contentDidChange(in: handle.view)
+        // `grow` and `visibility` decide whether this child, and every container above it, takes
+        // the available width (`WrappingRowView.takesAvailableWidth`, recursive): reconcile each
+        // ancestor's fill constraints, as a remount would build them.
+        if property == .grow || property == .visibility {
+            reconcileAncestorFillConstraints(of: handle)
+        }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that
         // inset as a constant: without a rebuild children stay sized for the previous padding.
         if property == .horizontalAlignment
@@ -606,8 +612,29 @@ public final class LayoutRenderer {
             fill.priority = .defaultHigh
             return fill
         }
-        NSLayoutConstraint.activate(splitFills)
-        handle.propertyConstraints[.paddingRole] = splitFills
+        // A wrapping Row takes its column's width (999, as an explicit fill) and sits its lines'
+        // content at the column's horizontal alignment (PX-070-G04).
+        var rowFills: [NSLayoutConstraint] = []
+        if stack.orientation == .vertical {
+            let lineAlignment: WrappingRowView.LineAlignment = switch stack.alignment {
+            case .centerX: .center
+            case .trailing: .trailing
+            default: .leading
+            }
+            for case let row as WrappingRowView in stack.arrangedSubviews {
+                row.lineAlignment = lineAlignment
+            }
+            // A child without a width of its own (a graph, a table, a Column holding one) takes
+            // the Column's width rather than an ambiguous one.
+            for child in stack.arrangedSubviews where !(child is SemanticSplitView)
+                && (child is WrappingRowView || WrappingRowView.takesAvailableWidth(child)) {
+                let fill = child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
+                fill.priority = .init(999)
+                rowFills.append(fill)
+            }
+        }
+        NSLayoutConstraint.activate(splitFills + rowFills)
+        handle.propertyConstraints[.paddingRole] = splitFills + rowFills
 
         handle.propertyConstraints[property]?.forEach { $0.isActive = false }
         guard shouldFill else {
@@ -633,6 +660,22 @@ public final class LayoutRenderer {
         }
         NSLayoutConstraint.activate(constraints)
         handle.propertyConstraints[property] = constraints
+    }
+
+    /// Rebuilds the fill constraints of every container above `handle`, nearest first, so a
+    /// change to whether `handle` takes the available width reaches every ancestor whose own
+    /// eligibility depends on it (PX-070-G04).
+    private func reconcileAncestorFillConstraints(of handle: RenderHandle) {
+        var parentID = handle.parentID
+        while let id = parentID, let parent = registry.handle(for: id) {
+            reconcileFillConstraints(for: parent)
+            parentID = parent.parentID
+        }
+    }
+
+    /// A Row, Column, Grid or Split view: what fills a Scroll's width (PX-070-G04).
+    static func isContainerView(_ view: NSView) -> Bool {
+        view is NSStackView || view is WrappingRowView || view is NSGridView || view is SemanticSplitView
     }
 
     private func isCollectionProperty(_ property: PropertyRef) -> Bool {

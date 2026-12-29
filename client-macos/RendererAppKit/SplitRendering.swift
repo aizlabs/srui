@@ -133,8 +133,14 @@ public final class SplitPaneView: NSView {
         width.isActive = true
         documentWidth = width
         scrollContent = scrollView
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
+        // The vertical scroller never autohides (PX-070-G04): a legacy scroller (a Mac with a
+        // mouse) that came and went as the document's height crossed the pane's would change the
+        // visible width by its 15 pt, so the document's width, its wrapping and its height would
+        // follow, and the list's width would jump with its text. The horizontal scroller is shown
+        // only while the document is wider than the pane (`followClipWidth`); it changes only the
+        // visible height.
+        scrollView.autohidesScrollers = false
+        scrollView.hasHorizontalScroller = false
         clip.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(
             self, selector: #selector(clipFrameDidChange(_:)),
@@ -149,10 +155,15 @@ public final class SplitPaneView: NSView {
     /// Moves the document's width to the clip view's current width; the next layout pass wraps
     /// the document's Text to it.
     private func followClipWidth() {
-        guard let documentWidth, let clip = scrollContent?.contentView else { return }
+        guard let documentWidth, let scrollView = scrollContent else { return }
+        let clip = scrollView.contentView
         let width = clip.bounds.width
         if abs(documentWidth.constant - width) > 0.5 {
             documentWidth.constant = width
+        }
+        let sideways = (scrollView.documentView?.frame.width ?? 0) > width + 0.5
+        if scrollView.hasHorizontalScroller != sideways {
+            scrollView.hasHorizontalScroller = sideways
         }
     }
 
@@ -165,7 +176,13 @@ public final class SplitPaneView: NSView {
         self.nodeID = nodeID
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        // The pane is the boundary nothing inside it draws past (PX-070-G04): its own layer masks
+        // to its bounds, so a nested scroll view's layers (a table's rows and header, the
+        // scroll edge effect of macOS 26) are cut at the pane's edge too, not only views that
+        // draw through `draw(_:)`.
+        wantsLayer = true
         clipsToBounds = true
+        layer?.masksToBounds = true
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         func constraint(_ c: NSLayoutConstraint, _ priority: NSLayoutConstraint.Priority) -> NSLayoutConstraint {

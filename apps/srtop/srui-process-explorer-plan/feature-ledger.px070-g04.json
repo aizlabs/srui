@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-070-G04",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic renderer prerequisite found by checklist run 1 of PX-073-G06 (item 16 FAIL; §10, §12.2, §22.4, §23): in the macOS client a Row in a vertical container wraps at the container's width instead of scrolling sideways in its own scroller, a container in a Scroll and a child without a width of its own in a Column take the available width, growing children share a line's spare width, and a Split pane masks its own layer. No protocol, registry, SDK or srtop change; no per-application client path",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DASH": "docs/process-explorer/design/dashboard.md",
+      "RUN1": "docs/process-explorer/evidence/PX-073-G06/checklist-run-1.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX070G04-001",
+      "feature": "A standard Row whose parent lays children out vertically (Column, Surface, Scroll, an extension's fallback column) is a WrappingRowView: it takes its container's width, places children at their natural width and starts a new line for a child that does not fit; a wrapping Text stays beside the controls before it when a useful width is left and wraps there, otherwise it wraps on its own line; children with grow > 0, or without a width of their own (graph, table, scroll view, a container holding one), share a line's spare width; lines are stacked by constraints, so the row is as tall as its lines and nothing is drawn over the next node; spacing, padding and vertical alignment keep their meaning; nothing is sent. It replaces PX-068's one-line stack in a sideways-scrolling NSScrollView",
+      "scope": "PX-070-G04/client-macos/RendererAppKit WrappingRowRendering.swift WrappingRowView; ControlFactory.swift rowWraps, spacing/padding/alignment for WrappingRowView; LayoutRenderer.swift attach, reconcileFillConstraints, apply(property:) contentDidChange",
+      "source_refs": [
+        "D1",
+        "RUN1"
+      ],
+      "owner": "PX-070-G04",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-070-G04.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX070G04-002",
+      "feature": "Widths follow the pane, not the text: a Row, Column, Grid or Split in a Scroll takes the Scroll's visible width (999), so a Split pane's list keeps its width when its status text changes; in a Column, a child without a width of its own (a panel holding a graph or table) takes the Column's width, so a panel grid widens with the window; a Split pane is layer-backed and masks its bounds",
+      "scope": "PX-070-G04/client-macos/RendererAppKit LayoutRenderer.swift attach (Scroll), isContainerView, reconcileFillConstraints, mount; WrappingRowRendering.swift takesAvailableWidth; SplitRendering.swift SplitPaneView.init",
+      "source_refs": [
+        "D1",
+        "DASH",
+        "RUN1"
+      ],
+      "owner": "PX-070-G04",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-070-G04.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX070G04-003",
+      "feature": "Deterministic RendererAppKit tests at 760 x 560 and 1728 x 1084 on a dashboard-shaped tree (no overlap, nothing past its pane, a long status line and a control row wrap, the list's width does not follow its status, a four-panel grid widens, the inspector and the last panel are reached by scrolling at the default divider, also after a zoom), each with a reverting mutant; on srtop --dashboard over the real localhost SSH subsystem no mounted node reaches past its pane and the panes do not overlap at 760 x 560, 1500 x 1100 and 1728 x 1084 (clamped by the screen), default and expanded",
+      "scope": "PX-070-G04/client-macos/Tests/RendererAppKitTests LayoutFitTests.swift; client-macos/Tests/SRUITests ProcessExplorerAutomationTests.swift dashboardPaneContentFollowsThePaneWidth, nodesPastTheirPane",
+      "source_refs": [
+        "D1",
+        "DASH"
+      ],
+      "owner": "PX-070-G04",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-070-G04.md"
+      ]
+    }
+  ]
+}

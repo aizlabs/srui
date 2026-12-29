@@ -243,22 +243,7 @@ public final class WrappingRowView: NSView {
     /// its own also takes the spare width: a Spacer, a TextInput, a Progress bar, a Separator (no
     /// intrinsic width), and a Row or Column holding such a child.
     static func isFlexible(_ view: NSView, depth: Int = 0) -> Bool {
-        guard depth < 64 else { return false }
-        if view.contentHuggingPriority(for: .horizontal) < .defaultLow || takesAvailableWidth(view, depth: depth) {
-            return true
-        }
-        if let stack = view as? NSStackView {
-            return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
-        }
-        if let row = view as? WrappingRowView {
-            return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
-        }
-        if view is NSGridView { return false }
-        // A Separator (`NSBox`) picks its orientation from its frame: placed narrow, it turns into a
-        // vertical rule with a 1 pt intrinsic width and would never be offered the spare width a
-        // one-line stack gives it. It takes the spare width whichever way it currently draws.
-        if (view as? NSBox)?.boxType == .separator { return true }
-        return view.intrinsicContentSize.width == NSView.noIntrinsicMetric
+        flexibility(of: view, depth: depth).flexible
     }
 
     /// Whether `view` has no width of its own and takes the width it is offered: a graph, a
@@ -267,25 +252,54 @@ public final class WrappingRowView: NSView {
     /// takes the Column's width (`LayoutRenderer.reconcileFillConstraints`) instead of an
     /// ambiguous one, so a panel's graph widens with its panel.
     static func takesAvailableWidth(_ view: NSView, depth: Int = 0) -> Bool {
-        // Collapsed children do not count; a visibility change reconciles every ancestor's fill
-        // constraints (`LayoutRenderer.apply(property:)`), as a remount would build them.
-        guard depth < 64, !view.isHidden else { return false }
-        if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
-        if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView {
-            return true
-        }
-        // A row holding a child that takes its line's spare width takes the available width
-        // itself, as a one-line stack holding a child without a width of its own does.
+        flexibility(of: view, depth: depth).takes
+    }
+
+    /// `takesAvailableWidth` and `isFlexible` of `view`, from one walk of its subtree: each child
+    /// is classified once, so the walk is linear in the subtree however deeply containers nest.
+    /// - takes: not collapsed, and it grows (hugging below 250), is a graph, scroll view, Split or
+    ///   terminal, is a row (horizontal) holding a shown child that is flexible, or is a Column
+    ///   (vertical) holding a child that takes the available width. Collapsed children do not
+    ///   count; a visibility change reconciles every ancestor's fill constraints
+    ///   (`LayoutRenderer.apply(property:)`), as a remount would build them.
+    /// - flexible: it grows or takes the available width, it is a Row or Column holding a shown
+    ///   flexible child, or it is a leaf without a width of its own (not a Grid; a Separator
+    ///   always, whichever way it currently draws).
+    private static func flexibility(of view: NSView, depth: Int) -> (takes: Bool, flexible: Bool) {
+        guard depth < 64 else { return (false, false) }
+        let grows = view.contentHuggingPriority(for: .horizontal) < .defaultLow
+        let greedy = view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView
+        let shown = !view.isHidden
+        let children: [NSView]?
+        let horizontal: Bool
         if let stack = view as? NSStackView {
-            if stack.orientation == .horizontal {
-                return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
-            }
-            return stack.arrangedSubviews.contains { takesAvailableWidth($0, depth: depth + 1) }
+            children = stack.arrangedSubviews
+            horizontal = stack.orientation == .horizontal
+        } else if let row = view as? WrappingRowView {
+            children = row.arrangedSubviews
+            horizontal = true
+        } else {
+            children = nil
+            horizontal = false
         }
-        if let row = view as? WrappingRowView {
-            return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+        guard let children else {
+            let takes = shown && (grows || greedy)
+            // A Separator (`NSBox`) picks its orientation from its frame: placed narrow, it turns
+            // into a vertical rule with a 1 pt intrinsic width and would never be offered the
+            // spare width a one-line stack gives it.
+            let leaf = !(view is NSGridView)
+                && ((view as? NSBox)?.boxType == .separator || view.intrinsicContentSize.width == NSView.noIntrinsicMetric)
+            return (takes, grows || takes || leaf)
         }
-        return false
+        var shownFlexible = false
+        var childTakes = false
+        for child in children {
+            let classified = flexibility(of: child, depth: depth + 1)
+            if !child.isHidden && classified.flexible { shownFlexible = true }
+            if classified.takes { childTakes = true }
+        }
+        let takes = shown && (grows || greedy || (horizontal ? shownFlexible : childTakes))
+        return (takes, grows || takes || shownFlexible)
     }
 
     /// What `view`'s size hints say about its width (`minimum_size`, `maximum_size`,

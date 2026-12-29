@@ -118,6 +118,114 @@ struct FlexibleLengthsTests {
         }
     }
 
+    // MARK: - Flexibility classification
+
+    /// The two mutually recursive predicates as they were before the single walk (oracle).
+    enum Oracle {
+        @MainActor static func isFlexible(_ view: NSView, depth: Int = 0) -> Bool {
+            guard depth < 64 else { return false }
+            if view.contentHuggingPriority(for: .horizontal) < .defaultLow || takes(view, depth: depth) { return true }
+            if let stack = view as? NSStackView {
+                return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+            }
+            if let row = view as? WrappingRowView {
+                return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+            }
+            if view is NSGridView { return false }
+            if (view as? NSBox)?.boxType == .separator { return true }
+            return view.intrinsicContentSize.width == NSView.noIntrinsicMetric
+        }
+
+        @MainActor static func takes(_ view: NSView, depth: Int = 0) -> Bool {
+            guard depth < 64, !view.isHidden else { return false }
+            if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
+            if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView { return true }
+            if let stack = view as? NSStackView {
+                if stack.orientation == .horizontal {
+                    return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+                }
+                return stack.arrangedSubviews.contains { takes($0, depth: depth + 1) }
+            }
+            if let row = view as? WrappingRowView {
+                return row.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
+            }
+            return false
+        }
+    }
+
+    /// 500 random view trees (fixed seed): the single walk classifies every node exactly as the
+    /// two recursive predicates did.
+    @Test
+    func theSingleWalkMatchesTheRecursivePredicatesOnRandomTrees() {
+        var state: UInt64 = 0xF1E7_0704
+        func next(_ bound: Int) -> Int {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Int((state >> 33) % UInt64(bound))
+        }
+        func leaf() -> NSView {
+            let view: NSView = switch next(7) {
+            case 0: NSButton(title: "b", target: nil, action: nil)
+            case 1: NSTextField(string: "")
+            case 2: NSTextField(labelWithString: "text")
+            case 3: NSScrollView()
+            case 4: { let box = NSBox(); box.boxType = .separator; return box }()
+            case 5: NSGridView(views: [[NSView]]())
+            default: NSView()
+            }
+            return view
+        }
+        var all: [NSView] = []
+        func tree(_ depth: Int) -> NSView {
+            let view: NSView
+            if depth < 4, next(3) != 0 {
+                let kids = (0..<next(4)).map { _ in tree(depth + 1) }
+                switch next(3) {
+                case 0:
+                    let stack = NSStackView(views: kids)
+                    stack.orientation = .vertical
+                    view = stack
+                case 1:
+                    view = NSStackView(views: kids)
+                default:
+                    let row = WrappingRowView()
+                    kids.forEach(row.addArrangedSubview)
+                    view = row
+                }
+            } else {
+                view = leaf()
+            }
+            if next(5) == 0 { view.isHidden = true }
+            if next(4) == 0 { view.setContentHuggingPriority(.init(249), for: .horizontal) }
+            all.append(view)
+            return view
+        }
+        for index in 0..<500 {
+            all = []
+            _ = tree(0)
+            for view in all {
+                #expect(WrappingRowView.isFlexible(view) == Oracle.isFlexible(view), "tree \(index): \(type(of: view)) flexible")
+                #expect(WrappingRowView.takesAvailableWidth(view) == Oracle.takes(view), "tree \(index): \(type(of: view)) takes")
+            }
+        }
+    }
+
+    /// 30 nested Rows ending in a rigid button classify in well under a second (the two
+    /// predicates visited each rigid subtree twice per level: 2^30 visits).
+    @Test
+    func deeplyNestedRigidRowsClassifyInLinearTime() {
+        var view: NSView = NSButton(title: "end", target: nil, action: nil)
+        for _ in 0..<30 {
+            let row = WrappingRowView()
+            row.addArrangedSubview(view)
+            view = row
+        }
+        let start = Date()
+        let flexible = WrappingRowView.isFlexible(view), takes = WrappingRowView.takesAvailableWidth(view)
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(!flexible && !takes)
+        #expect(elapsed < 0.5, "30 nested rows took \(elapsed) s")
+    }
+
     // MARK: - Real rows
 
     /// The review's case in a real window: Back, a Spacer capped at 20 pt, a Spacer, Next.

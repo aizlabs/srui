@@ -322,9 +322,12 @@ struct ChoiceDialogTabsRenderingTests {
         #expect(radioGroup.accessibilityValue() as? String == "Every 750 milliseconds")
         #expect(host.radioButtons.allSatisfy { $0.cell?.accessibilityRole() == .radioButton })
         // Spare height in the window never stretches the column or opens gaps in it.
-        #expect(host.radioButtons.allSatisfy { $0.frame.height == $0.intrinsicContentSize.height })
+        // Measured on alignment rects, which Auto Layout places: on macOS 15 a radio button's
+        // frame is taller than its alignment rect, on macOS 26 the two are equal.
+        let rects = host.radioButtons.map { $0.alignmentRect(forFrame: $0.frame) }
+        #expect(zip(rects, host.radioButtons).allSatisfy { $0.height == $1.intrinsicContentSize.height })
         #expect(host.frame.height == host.groupControl.fittingSize.height)
-        let gaps = zip(host.radioButtons, host.radioButtons.dropFirst()).map { $0.frame.minY - $1.frame.maxY }
+        let gaps = zip(rects, rects.dropFirst()).map { $0.minY - $1.maxY }
         #expect(Set(gaps) == [6])
 
         h.click(host.radioButtons[5])

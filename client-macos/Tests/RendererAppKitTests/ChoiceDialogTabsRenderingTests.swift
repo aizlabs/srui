@@ -606,6 +606,40 @@ struct ChoiceDialogTabsRenderingTests {
     }
 
     @Test
+    func aPresentedSheetFollowsItsCommittedContent() async throws {
+        let h = try Harness()
+        let sheet = h.dialog.sheet
+        try h.commit([.setProperty(id: 7, property: .visibility, value: .enumToken(.visibilityVisible))])
+        await h.settle { h.window.attachedSheet != nil }
+        let content = try #require(sheet.contentView)
+        func fits() -> Bool {
+            content.layoutSubtreeIfNeeded()
+            let size = sheet.contentRect(forFrameRect: sheet.frame).size
+            let fitting = content.fittingSize
+            return abs(size.width - fitting.width) < 1 && abs(size.height - fitting.height) < 1
+        }
+        let presented = sheet.frame.size
+        #expect(fits())
+        // A structural change inside the sheet together with a property of a surviving child:
+        // the sheet is fitted after both (PX-073-G11), not between them.
+        let long = String(repeating: "A long sentence that names the view being saved. ", count: 4)
+        try h.commit([
+            .createNode(id: 74, nodeType: .text, parentID: 7, properties: [(.text, .string("One more line"))]),
+            .setProperty(id: 70, property: .text, value: .string(long)),
+        ])
+        #expect(fits())
+        #expect(sheet.frame.width > presented.width && sheet.frame.height > presented.height)
+        #expect(h.window.attachedSheet === sheet, "the sheet stays up")
+        // A property alone, in either direction.
+        try h.commit([.setProperty(id: 70, property: .text, value: .string("Name the view"))])
+        #expect(fits())
+        #expect(sheet.frame.width == presented.width)
+        try h.commit([.setProperty(id: 74, property: .visibility, value: .enumToken(.visibilityCollapsed))])
+        #expect(fits())
+        #expect(sheet.frame.size == presented)
+    }
+
+    @Test
     func aSheetIsSizedFromTheCommittedContentWhateverTheOperationOrder() async throws {
         let long = String(repeating: "A long sentence that names the view being saved. ", count: 4)
         let present = SemanticModel.Operation.setProperty(

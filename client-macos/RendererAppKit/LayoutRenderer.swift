@@ -52,6 +52,11 @@ public final class LayoutRenderer {
     /// content whatever the order of the commit's operations (PX-016-G03).
     private var dialogsNeedReconcile = false
 
+    /// Presented Dialogs whose content the commit being applied changed: a structural change
+    /// inside one, or a property of a node in its sheet. Each is fitted to its content once, at
+    /// the end of the commit, for the same reason (PX-073-G11).
+    private var dialogsNeedFit: Set<NodeId> = []
+
     /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
     /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
@@ -176,6 +181,7 @@ public final class LayoutRenderer {
         let keepVisibleNodeIDs = Self.keepVisibleTargets(of: transaction, in: newStore)
         shortcutRouter.store = newStore
         dialogsNeedReconcile = false
+        dialogsNeedFit = []
         // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
         captureScrollAnchors()
         let structural = classifications.contains(where: \.isStructureAffecting)
@@ -304,6 +310,15 @@ public final class LayoutRenderer {
             dialogsNeedReconcile = false
             reconcileDialogs(in: newStore)
         }
+        // A sheet that was already up follows its committed content; one just presented is fitted
+        // by its presentation, and fitting again changes nothing.
+        for dialogID in dialogsNeedFit {
+            if let handle = registry.handle(for: dialogID),
+               let controller = controlFactory.dialogController(of: handle), controller.isPresented {
+                controller.fitToContent()
+            }
+        }
+        dialogsNeedFit = []
 
         return classifications
     }
@@ -473,12 +488,8 @@ public final class LayoutRenderer {
         if mounted.contains(where: { registry.handle(for: $0)?.nodeType == .dialog }) {
             dialogsNeedReconcile = true
         }
-        for dialogID in changedDialogs where !mounted.contains(dialogID) {
-            if let handle = registry.handle(for: dialogID),
-               let controller = controlFactory.dialogController(of: handle), controller.isPresented {
-                controller.fitToContent()
-            }
-        }
+        // Fitted at the end of the commit, after its property operations reached the views.
+        dialogsNeedFit.formUnion(changedDialogs.subtracting(mounted))
         let present = registry.nodeIDs
         controlFactory.pruneCollectionSelectionMemory(keeping: present)
         controlFactory.pruneSplitProportionMemory(keeping: present)
@@ -1006,6 +1017,10 @@ public final class LayoutRenderer {
         // once the rest of the commit is applied.
         if property == .visibility, handle.nodeType == .dialog {
             dialogsNeedReconcile = true
+        }
+        // A property of a node in a presented sheet can change the size the sheet needs.
+        if handle.view.window?.isSheet == true, let dialogID = enclosingDialog(of: nodeID) {
+            dialogsNeedFit.insert(dialogID)
         }
         // Clearing `shrink` resets compression resistance to the generic default; a Text in a
         // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).

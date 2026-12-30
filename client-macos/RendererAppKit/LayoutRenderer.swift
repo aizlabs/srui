@@ -175,6 +175,7 @@ public final class LayoutRenderer {
         let promotedNodeIDs = Self.promotionTargets(of: transaction, in: newStore)
         let keepVisibleNodeIDs = Self.keepVisibleTargets(of: transaction, in: newStore)
         shortcutRouter.store = newStore
+        dialogsNeedReconcile = false
         // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
         captureScrollAnchors()
         let structural = classifications.contains(where: \.isStructureAffecting)
@@ -209,7 +210,6 @@ public final class LayoutRenderer {
             structural && (mounted.contains(nodeID) || newStore.getNode(nodeID) == nil)
         }
 
-        dialogsNeedReconcile = false
         var affectedCollectionNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
@@ -468,8 +468,10 @@ public final class LayoutRenderer {
         restore(focus)
         // A Dialog this commit created is presented on its window; nothing else is touched, and
         // a sheet already up stays up (PX-016-G03). One this commit deleted ended with its handle.
+        // Presented once the rest of the commit is applied (`apply(transaction:newStore:)`), so a
+        // Dialog the same commit also makes visible is sized from its committed content.
         if mounted.contains(where: { registry.handle(for: $0)?.nodeType == .dialog }) {
-            reconcileDialogs(in: store)
+            dialogsNeedReconcile = true
         }
         for dialogID in changedDialogs where !mounted.contains(dialogID) {
             if let handle = registry.handle(for: dialogID),

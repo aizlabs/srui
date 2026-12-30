@@ -630,6 +630,12 @@ struct ChoiceDialogTabsRenderingTests {
         let presentedFirst = try await sheetSize(after: [present, retitle])
         let presentedLast = try await sheetSize(after: [retitle, present])
         #expect(presentedFirst == presentedLast)
+        // The same when the commit is structural as well (PX-073-G11): another Dialog it creates
+        // is mounted before the text operation reaches its view.
+        let another = SemanticModel.Operation.createNode(id: 8, nodeType: .dialog, parentID: 1, properties: [
+            (.label, .string("Rename view")), (.visibility, .enumToken(.visibilityCollapsed)),
+        ])
+        #expect(try await sheetSize(after: [another, present, retitle]) == presentedLast)
         #expect(presentedFirst != (try await sheetSize(after: [present])), "the long text changes the sheet's size")
     }
 

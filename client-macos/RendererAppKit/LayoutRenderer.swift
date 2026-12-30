@@ -976,6 +976,14 @@ public final class LayoutRenderer {
         for childID in node.orderedChildren {
             try mount(nodeID: childID, from: store)
         }
+        if let window = handle.window, let frame = surfaceFrameMemory[node.id], window.frame != frame {
+            // PX-073-G07 for a window with a Toolbar (PX-016-G02): the Toolbar is a child, attached
+            // after the frame above was restored, and AppKit grows a window by its toolbar's
+            // height when it gets one. The remembered frame is the whole window's, toolbar
+            // included, so it is restored again now that the window's shell is in place; without
+            // this every remount made the window one toolbar taller.
+            window.setFrame(frame, display: false)
+        }
         // Whether a child takes the available width depends on its own children, mounted only now.
         if !node.orderedChildren.isEmpty {
             reconcileFillConstraints(for: handle)

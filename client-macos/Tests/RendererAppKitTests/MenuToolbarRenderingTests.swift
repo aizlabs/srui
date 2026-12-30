@@ -454,6 +454,25 @@ struct MenuToolbarRenderingTests {
     }
 
     @Test
+    func aRemountKeepsTheFrameOfAWindowWithAToolbar() throws {
+        let h = try Harness()
+        // The user's frame is the whole window's, toolbar included (PX-073-G07).
+        h.window.setFrame(NSRect(x: 80, y: 90, width: 940, height: 610), display: false)
+        let placed = h.window.frame
+        let old = h.window
+        // A remount (a resume's or a replacement's snapshot, §18) rebuilds the window. Its Toolbar is
+        // a child, attached after the remembered frame is restored, and AppKit grows a window by
+        // its toolbar's height when it gets one: the rebuilt window still has its predecessor's
+        // frame, however often it is rebuilt.
+        for remount in 1...2 {
+            try h.renderer.mount(store: h.store)
+            #expect(h.window !== old)
+            #expect(h.window.toolbar === h.nativeToolbar, "remount \(remount): the rebuilt window has its toolbar")
+            #expect(h.window.frame == placed, "remount \(remount): frame \(h.window.frame), was \(placed)")
+        }
+    }
+
+    @Test
     func menuItemsAreCommandsCheckItemsSeparatorsAndSubmenusWithTheirState() throws {
         let h = try Harness()
         let view = try #require(h.handle(Self.viewMenu).menu)

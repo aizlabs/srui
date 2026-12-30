@@ -46,17 +46,20 @@ this process owns.
 ### What you should see
 
 - The Blue Marble photograph, decoded locally from bytes that arrived as 16 KiB resource chunks.
-- Seven sections: hero, typography, controls, layout, collections, protocol inspector, connection.
+- Eight sections: hero, typography, controls, layout, collections, choices and dialogs, protocol
+  inspector, connection.
 - `Next Scene` / `Previous Scene` / `Reset` / `Auto Play` driving mutations **in place** — the
   window is never remounted, the scroll position never jumps.
-- Every button press, toggle, and row selection appearing in the protocol inspector within the
-  same revision as the change it caused.
+- Every button press, toggle, row selection, choice, and tab switch appearing in the protocol
+  inspector within the same revision as the change it caused.
+- `Open dialog…` presenting the "Save view" sheet; Return saves, Escape cancels, and the status
+  line under the button reports what the server committed.
 
 ---
 
 ## Support matrix
 
-### Rendered by the gallery (18 node types)
+### Rendered by the gallery (22 node types)
 
 | Category | Node types | Where |
 | --- | --- | --- |
@@ -64,18 +67,41 @@ this process owns.
 | Content | `Text`, `RichText`, `Image` | hero + typography sections |
 | Controls | `Button`, `Toggle`, `TextInput`, `TextArea`, `Progress` | controls section |
 | Collections | `List`, `Table`, `Tree` | collections + inspector sections |
+| Choices and dialogs | `ChoiceGroup`, `Select`, `Tabs`, `Dialog` | choices and dialogs section |
 
 `tests/gallery_test.rs::initial_graph_contains_every_supported_node_type` asserts this list is
 exactly what the initial graph instantiates — no more, no less.
 
 ### Deliberately absent
 
-`Dialog`, `Select`, `ChoiceGroup`, `Slider`, `NumberInput`, `Tabs`, `Toolbar`, `Menu`.
+`Slider`, `NumberInput`, `Toolbar`, `Menu`.
 
 These exist in `protocol/registry.yaml` but `ControlFactory` throws `unsupportedNodeType` for
-them. `Split` is renderable since PX-070-G02 but this gallery does not show it yet. Creating any listed type would put a node in the authoritative tree that no client can render — exactly
-the silent degradation §4 inv. 13 forbids. `unsupported_node_types_are_not_advertised` fails the
-build if one ever appears.
+them. `Split` is renderable since PX-070-G02 but this gallery does not show it yet. Creating any
+listed type would put a node in the authoritative tree that no client can render — exactly the
+silent degradation §4 inv. 13 forbids. `unsupported_node_types_are_not_advertised` fails the
+build if one ever appears, and also if a registry node type is in none of the three groups
+(shown, listed here, `Split`), so the list cannot go stale.
+
+### Choices and dialogs (PX-016-G03)
+
+| Node | What it shows | Server reaction |
+| --- | --- | --- |
+| `ChoiceGroup` "Mode" | two choices: Live, History | `SELECTION_CHANGED` → the item id becomes the node's `value` |
+| `ChoiceGroup` "Refresh interval" | seven choices with longer titles | same |
+| `Select` "Saved view" | Default, Busy processes, My processes | same |
+| `Tabs` "Resources" | three pages (Processes, Disks, Network), each a `Column` titled by its `label`; the Processes page holds a single-selection `Table` | `SELECTION_CHANGED` → the page's `NodeId`, as an item id, becomes the `Tabs` `value` |
+| `Dialog` "Save view" | a `Text`, a `TextInput`, and a `Row` with Cancel (`shortcut: "escape"`) and Save (`shortcut: "return"`, primary) | `Open dialog…` sets `visibility` to `visible`; Cancel and Save set it back to `collapsed` |
+
+The choices live in each control's `items` as `[ItemId, title]` pairs and the selection in its
+`value`. The server trusts only the id: one the control does not offer, or a node that is not a
+page of the `Tabs`, is refused on the status line and the authoritative value is echoed back; a
+report with no item id is rejected outright.
+
+The `Dialog` is in the tree from the first transaction with `visibility: collapsed`. Presenting
+and dismissing it are scalar commits, never `CREATE_NODE` or `DELETE_NODE`: a structural commit
+would remount the window (§23). The status line under the button reports the last choice, page,
+row, or dialog action the server committed, so a screenshot proves the round trip.
 
 ### Honest limitations, labelled in the UI
 
@@ -215,9 +241,15 @@ cargo test --manifest-path examples/ui-gallery/Cargo.toml
 
 | Test | Claim |
 | --- | --- |
-| `initial_graph_contains_every_supported_node_type` | all 18 renderer-supported node types appear, and only those |
-| `unsupported_node_types_are_not_advertised` | no unrenderable registry type is ever created |
-| `every_section_and_collection_is_present` | all seven sections, both models, all eight text roles |
+| `initial_graph_contains_every_supported_node_type` | all 22 renderer-supported node types appear, and only those |
+| `unsupported_node_types_are_not_advertised` | no unrenderable registry type is ever created, and every registry type is classified |
+| `every_section_and_collection_is_present` | all eight sections in order, the three content models, all eight text roles |
+| `choices_section_shows_all_four_types_in_their_baseline_state` | the two `ChoiceGroup`s, the `Select`, the three-page `Tabs` and the collapsed `Dialog` with its `escape` and `return` buttons |
+| `a_choice_selection_becomes_the_authoritative_value_in_one_transaction` | one `SELECTION_CHANGED` → one transaction that commits `value` and the status line |
+| `a_choice_the_control_does_not_offer_is_refused_and_its_value_is_kept` | a foreign item id never becomes the value; a report without an item id is rejected |
+| `a_tabs_page_selection_commits_the_page_and_refuses_a_node_that_is_not_one` | the page must be a child of the `Tabs` in authoritative state |
+| `a_row_selected_on_a_tabs_page_is_resolved_against_authoritative_state` | a collection inside a page reports selection; nothing is promoted |
+| `the_dialog_is_presented_and_dismissed_in_place` | open, cancel, and save change `visibility` only; no node is created, deleted, moved or reordered |
 | `gallery_image_is_published_and_referenced_by_the_image_node` | the asset bytes are published and the node holds the resulting `ResourceHash` |
 | `button_activation_commits_exactly_one_status_transaction` | one accepted event → exactly one transaction |
 | `toggle_value_changed_echoes_the_authoritative_value` | the server echoes state rather than trusting the client's view |
@@ -227,7 +259,7 @@ cargo test --manifest-path examples/ui-gallery/Cargo.toml
 | `model_scene_mutates_and_restores_both_collections` | exact item-id order after insert/update/delete and after revert |
 | `structure_scene_creates_moves_and_deletes_one_transient_node` | create → move → reorder → delete |
 | `transient_node_ids_are_never_reused` | `DELETE_NODE` retires an id permanently |
-| `a_full_scene_cycle_and_reset_restore_the_baseline` | reset restores node identity, toggles, autoplay, selections, and every writable editor value |
+| `a_full_scene_cycle_and_reset_restore_the_baseline` | reset restores node identity, toggles, autoplay, selections, choices, the `Tabs` page, the dismissed dialog, and every writable editor value |
 | `reaching_a_scene_by_any_route_produces_the_same_graph` | revert-then-apply makes the tour path-independent |
 | `inspector_records_both_directions_and_stays_bounded` | C→S and S→C rows, committed with the change, bounded at 40 rows |
 | `inspector_does_not_describe_its_own_bookkeeping` | no self-referential logging |

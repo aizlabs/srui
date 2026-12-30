@@ -136,13 +136,34 @@ fn a_bare_printable_key_never_binds_but_a_bare_function_key_does() {
         .create_node(field, TypeRef::TEXT_INPUT, Some(SURFACE), None, [])
         .unwrap();
     for bare in [
-        "a", "z", "0", "space", "tab", "return", "delete", "up", "shift+a", "alt+a",
+        "a",
+        "z",
+        "0",
+        "space",
+        "tab",
+        "delete",
+        "up",
+        "shift+a",
+        "alt+a",
+        "shift+return",
     ] {
         let (p, _) = shortcut(bare);
         assert_eq!(
             code(store.set_property(field, p, Value::String(bare.into()))),
             "invalid_shortcut",
             "{bare}"
+        );
+    }
+    // The dialog keys are in the grammar but belong to a Button in a Dialog (PX-016-G03).
+    for dialog_key in ["return", "escape"] {
+        assert_eq!(
+            code(store.set_property(
+                field,
+                PropertyRef::SHORTCUT,
+                Value::String(dialog_key.into())
+            )),
+            "shortcut_not_admitted",
+            "{dialog_key}"
         );
     }
     store
@@ -427,7 +448,7 @@ fn the_shared_grammar_table_matches_exactly() {
         serde_json::from_str(&std::fs::read_to_string(path).expect("table")).expect("json");
     assert_eq!(
         table.cases.len(),
-        53,
+        57,
         "update both languages' exact row count"
     );
     for case in &table.cases {

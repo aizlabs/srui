@@ -29,9 +29,16 @@
 //! - §8: per-column metadata of a `Table` or `Tree`, `column_units` ([`ColumnUnit`]) and
 //!   `column_sensitivities` ([`StandardColumnSensitivity`]), parallel to `columns`, checked at
 //!   decode and apply, undeclared when absent ([`column_metadata`]) (§4 inv. 13, §26)
+//! - §7.2, §7.6, §22.4: the choice controls `ChoiceGroup` and `Select` (choices in `items`, the
+//!   selection in `value`, [`parse_choices`], [`check_choice_state`]), the page container `Tabs`
+//!   ([`tabs_page_item_id`]) and the `Dialog` container: at most one presented per window, and
+//!   the dialog keys `return` and `escape` on its `Button`s ([`dialog_is_presented`],
+//!   [`Shortcut::is_dialog_key`]), checked at apply (§4 inv. 13)
 
 pub mod capability;
+pub mod choice;
 pub mod columns;
+pub mod dialog;
 pub mod event;
 pub mod ids;
 pub mod model;
@@ -71,6 +78,14 @@ pub use columns::{
     ColumnMetadata, ColumnSensitivitiesError, ColumnTouch, ColumnUnit, ColumnUnitsError,
     COLUMN_SENSITIVITY_ENUM_ID,
 };
+
+pub use choice::{
+    check_choice_state, choice_value, choices_value, is_choice_control, is_tabs, parse_choices,
+    tabs_page_item_id, tabs_page_node_id, Choice, ChoiceItemsError, ChoiceSelectionError,
+    ChoiceStateError,
+};
+
+pub use dialog::{dialog_is_presented, is_dialog, is_dialog_key_value};
 
 pub use model::{Model, ModelItem};
 

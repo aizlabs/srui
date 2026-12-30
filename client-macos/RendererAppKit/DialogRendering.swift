@@ -1,0 +1,184 @@
+// DialogRendering.swift
+// RendererAppKit
+//
+// Native mapping of the standard Dialog container (PX-016-G03).
+// Implements: §7.2 (a transient surface), §22.4 (panel/sheet/window: a sheet on the window of the
+// tree the Dialog belongs to), §22.5 (keyboard focus is local: it enters the sheet when it is
+// presented and the window keeps its first responder for when the sheet ends), §7.7 (the dialog
+// keys `return` and `escape` are the native default and cancel key equivalents of the Buttons
+// that carry them, so they send the same ACTIVATE as a click) and §23 (presenting and dismissing
+// through `visibility` rebuilds nothing).
+//
+// A Dialog is presented while its node exists and its `visibility` is absent or `visible`
+// (`SemanticModel/Dialog.swift`). It emits no event and has no close control of its own: the
+// server dismisses it by collapsing or removing it.
+//
+// RendererAppKit is the only AppKit-touching client layer.
+import AppKit
+import SemanticModel
+
+/// Owns the sheet window of one Dialog node. Kept by the node's `RenderHandle` (`modelAdapter`).
+@MainActor
+public final class DialogSheetController: NSObject {
+    public let nodeID: NodeId
+    /// The sheet window. Its content is the Dialog node's view.
+    public let sheet: NSWindow
+    /// The window the sheet is attached to, while presented.
+    public private(set) weak var parentWindow: NSWindow?
+
+    init(nodeID: NodeId, content: NSStackView, keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?) {
+        self.nodeID = nodeID
+        let frame = NSRect(x: 0, y: 0, width: 420, height: 120)
+        let sheet = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
+        // RenderHandle keeps the controller, which keeps the window; AppKit must not release it.
+        sheet.isReleasedWhenClosed = false
+        // Tab order follows the dialog's content, as in a Surface window (§22.5).
+        sheet.autorecalculatesKeyViewLoop = true
+        // Shortcuts of nodes inside the dialog route through the same `ShortcutRouter`.
+        let contentView = SurfaceContentView(frame: frame)
+        contentView.keyEquivalentHandler = keyEquivalentHandler
+        sheet.contentView = contentView
+        content.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            content.topAnchor.constraint(equalTo: contentView.topAnchor),
+            content.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            // A sheet narrower than this reads as a fragment of one; wider content widens it.
+            contentView.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.minimumWidth),
+        ])
+        self.sheet = sheet
+        super.init()
+    }
+
+    /// The least width of a dialog's sheet, in points.
+    static let minimumWidth: CGFloat = 360
+
+    /// Whether the sheet is attached to a window.
+    public var isPresented: Bool { parentWindow != nil }
+
+    /// Presents the sheet on `window`, sized to its content.
+    func present(on window: NSWindow, presentation: SurfacePresentation) {
+        guard parentWindow == nil else { return }
+        sheet.contentView?.layoutSubtreeIfNeeded()
+        if let fitting = sheet.contentView?.fittingSize, fitting.width > 0, fitting.height > 0 {
+            sheet.setContentSize(fitting)
+        }
+        switch presentation {
+        case .onScreen:
+            sheet.alphaValue = 1
+            sheet.ignoresMouseEvents = false
+        case .concealed:
+            // A host that presents no UI gets a real, attached, but invisible sheet, as its
+            // Surface windows are (`SurfacePresentation`).
+            sheet.alphaValue = 0
+            sheet.ignoresMouseEvents = true
+        }
+        parentWindow = window
+        // AppKit moves keyboard focus into the sheet (its first key view) and leaves `window`'s
+        // own first responder alone, so focus is back where it was when the sheet ends (§22.5).
+        window.beginSheet(sheet) { _ in }
+    }
+
+    /// Ends the sheet. The window it was attached to keeps the first responder it had.
+    func dismiss() {
+        guard let window = parentWindow else { return }
+        parentWindow = nil
+        window.endSheet(sheet)
+        sheet.orderOut(nil)
+    }
+
+}
+
+extension ControlFactory {
+    /// Builds a Dialog: a content stack laid out like a Surface's, inside a sheet window that
+    /// `LayoutRenderer.reconcileDialogs` presents and dismisses.
+    func makeDialog(for node: Node) -> (NSView, DialogSheetController) {
+        let content = NSStackView()
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.distribution = .fill
+        content.spacing = 14
+        content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        let controller = DialogSheetController(
+            nodeID: node.id,
+            content: content,
+            keyEquivalentHandler: { [weak self] event, window in
+                self?.shortcutKeyEquivalentHandler?(event, window) ?? false
+            }
+        )
+        return (content, controller)
+    }
+
+    /// The sheet controller of a Dialog handle.
+    func dialogController(of handle: RenderHandle) -> DialogSheetController? {
+        handle.modelAdapter as? DialogSheetController
+    }
+
+    /// The native key equivalent of a Button: its dialog key (`return`, `escape`), else Return
+    /// for the primary action role, else none. Both `shortcut` and `role` write it, so neither
+    /// clears what the other set.
+    func refreshKeyEquivalent(of handle: RenderHandle) {
+        guard handle.nodeType == .button, let button = handle.view as? NSButton else { return }
+        switch handle.dialogKey {
+        case .return?: button.keyEquivalent = "\r"
+        case .escape?: button.keyEquivalent = "\u{1b}"
+        default: button.keyEquivalent = handle.isPrimaryAction ? "\r" : ""
+        }
+        button.keyEquivalentModifierMask = []
+    }
+}
+
+extension LayoutRenderer {
+    /// Presents every Dialog whose node is presented and whose window is on screen, and dismisses
+    /// every other one (§22.4). Called after each mount, after the windows are shown, and after a
+    /// commit changes a Dialog's `visibility`; it rebuilds nothing.
+    func reconcileDialogs(in store: SemanticStore) {
+        let presentation = SurfacePresentation.forHostApplication()
+        // Dismiss first, so a commit that swaps two dialogs frees the window for the new one.
+        var wanted: [(DialogSheetController, NSWindow)] = []
+        for handle in registry.allHandles where handle.nodeType == .dialog {
+            guard let controller = controlFactory.dialogController(of: handle) else { continue }
+            let window = hostWindow(of: handle)
+            let presented = store.getNode(handle.nodeID).map {
+                dialogIsPresented(visibility: $0.getProperty(.visibility))
+            } ?? false
+            if presented, let window, window.isVisible {
+                wanted.append((controller, window))
+            } else {
+                controller.dismiss()
+            }
+        }
+        for (controller, window) in wanted where !controller.isPresented {
+            // The stores admit one presented Dialog per window. A second one here signals a
+            // replica bypass: it is not stacked on the first (§4 inv. 13).
+            guard window.attachedSheet == nil else {
+                RendererDiagnostics.log(
+                    "dialog node=\(controller.nodeID) not presented: its window already shows a sheet"
+                )
+                continue
+            }
+            controller.present(on: window, presentation: presentation)
+        }
+    }
+
+    /// The window a Dialog belongs to: that of the root Surface of its tree.
+    func hostWindow(of handle: RenderHandle) -> NSWindow? {
+        // The root's window: a nested Surface is laid out inside the enclosing window.
+        var root: RenderHandle?
+        var parentID = handle.parentID
+        while let id = parentID, let parent = registry.handle(for: id) {
+            root = parent
+            parentID = parent.parentID
+        }
+        return root?.window
+    }
+
+    /// Ends every presented sheet. A remount calls this before it closes the windows.
+    func dismissDialogs(of handles: [RenderHandle]) {
+        for handle in handles where handle.nodeType == .dialog {
+            controlFactory.dialogController(of: handle)?.dismiss()
+        }
+    }
+}

@@ -298,8 +298,9 @@ fn initial_graph_contains_every_supported_node_type() {
         "the gallery must instantiate exactly the node types implemented by the renderer"
     );
     // Surface, Scroll, Column, Row, Grid, Spacer, Separator, Text, RichText, Image, Button,
-    // Toggle, TextInput, TextArea, Progress, List, Table, and Tree.
-    assert_eq!(expected.len(), 18);
+    // Toggle, TextInput, TextArea, Progress, List, Table, and Tree, plus the standard
+    // ChoiceGroup, Select, Tabs, and Dialog (PX-016-G03).
+    assert_eq!(expected.len(), 22);
 }
 
 #[test]
@@ -318,6 +319,32 @@ fn unsupported_node_types_are_not_advertised() {
             "{name} is not renderable by ControlFactory and must not appear in the gallery"
         );
     }
+
+    // The list stays honest as the registry and the renderer move: every registry node type is
+    // either shown by the gallery, listed as unsupported, or `Split` (renderable since
+    // PX-070-G02 but not shown here). A type in no group, or in two, fails.
+    let supported: BTreeSet<u32> = ui::supported_node_types()
+        .iter()
+        .map(|type_ref| type_ref.local_id)
+        .collect();
+    let unsupported: BTreeSet<&str> = ui::unsupported_node_type_names().into_iter().collect();
+    assert_eq!(
+        unsupported,
+        BTreeSet::from(["Slider", "NumberInput", "Toolbar", "Menu"]),
+        "the four types the renderer cannot build yet"
+    );
+    for &(local_id, name) in srui_semantic_tree::STANDARD_NODE_TYPES {
+        let groups = [
+            supported.contains(&local_id),
+            unsupported.contains(name),
+            name == "Split",
+        ];
+        assert_eq!(
+            groups.iter().filter(|member| **member).count(),
+            1,
+            "{name} must be exactly one of: shown by the gallery, listed unsupported, or Split"
+        );
+    }
 }
 
 #[test]
@@ -332,7 +359,9 @@ fn every_section_and_collection_is_present() {
         ids::CTRL_COLUMN,
         ids::LAYOUT_COLUMN,
         ids::COLL_COLUMN,
+        ids::CHOICE_COLUMN,
         ids::INSPECT_COLUMN,
+        ids::CONN_COLUMN,
     ] {
         assert!(
             app.session().contains_node(node),
@@ -341,7 +370,31 @@ fn every_section_and_collection_is_present() {
         );
     }
 
+    // Eight sections, in gallery order.
+    assert_eq!(
+        app.session().with_store(|store| store
+            .children_of(ids::GALLERY_COLUMN)
+            .map(<[NodeId]>::to_vec)),
+        Some(vec![
+            ids::HERO_COLUMN,
+            ids::TYPO_COLUMN,
+            ids::CTRL_COLUMN,
+            ids::LAYOUT_COLUMN,
+            ids::COLL_COLUMN,
+            ids::CHOICE_COLUMN,
+            ids::INSPECT_COLUMN,
+            ids::CONN_COLUMN,
+        ])
+    );
+
     app.session().with_store(|store| {
+        assert_eq!(
+            store
+                .get_model(ids::TABS_PROCESS_MODEL)
+                .expect("tabs page model")
+                .item_count(),
+            ui::BASELINE_PROCESS_ROWS.len() as u64
+        );
         assert_eq!(
             store
                 .get_model(ids::LIST_MODEL)
@@ -706,6 +759,392 @@ fn a_cleared_collection_selection_forgets_the_recorded_item() {
 }
 
 // =============================================================================
+// Choices and dialogs (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03)
+// =============================================================================
+
+fn choice_status(app: &GalleryApp) -> String {
+    text_of(app.session(), ids::CHOICE_STATUS)
+}
+
+/// Every node with its parent and ordered children: equal before and after means no node was
+/// created, deleted, moved or reordered in between.
+fn structure(app: &GalleryApp) -> Vec<(NodeId, Option<NodeId>, Vec<NodeId>)> {
+    all_nodes(app.session())
+        .into_iter()
+        .map(|node| (node.id, node.parent_id, node.ordered_children))
+        .collect()
+}
+
+#[test]
+fn choices_section_shows_all_four_types_in_their_baseline_state() {
+    let app = app();
+    app.session().with_store(|store| {
+        let mode = ChoiceGroup::from_store(store, ids::CHOICE_MODE).expect("a ChoiceGroup");
+        assert_eq!(mode.choices(store), ui::choices(&ui::MODE_CHOICES));
+        assert_eq!(
+            mode.selected_choice(store).map(|choice| choice.title),
+            Some("Live".to_string())
+        );
+
+        let refresh = ChoiceGroup::from_store(store, ids::CHOICE_REFRESH).expect("a ChoiceGroup");
+        assert_eq!(refresh.choices(store).len(), 7);
+        assert_eq!(
+            refresh.selected_choice(store).map(|choice| choice.title),
+            Some("1 second".to_string())
+        );
+
+        let view = Select::from_store(store, ids::SELECT_VIEW).expect("a Select");
+        assert_eq!(view.label(store), Some("Saved view"));
+        assert_eq!(
+            view.choices(store)
+                .into_iter()
+                .map(|choice| choice.title)
+                .collect::<Vec<_>>(),
+            ["Default", "Busy processes", "My processes"]
+        );
+        assert_eq!(view.selected(store), Some(ui::BASELINE_VIEW));
+
+        // Three pages, each a Column child titled by its own label; the first is selected.
+        let tabs = Tabs::from_store(store, ids::TABS).expect("a Tabs");
+        assert_eq!(tabs.pages(store), &ids::TABS_PAGES);
+        for (page, title) in ids::TABS_PAGES.into_iter().zip(ui::TABS_PAGE_TITLES) {
+            assert!(Column::from_store(store, page).is_some());
+            assert_eq!(Tabs::page_title(store, page), Some(title));
+        }
+        assert_eq!(tabs.selection(store), Some(ui::BASELINE_TABS_PAGE));
+        assert_eq!(tabs.selected_page(store), Some(ids::TABS_PAGE_PROCESSES));
+        let table = Table::from_store(store, ids::TABS_PROCESS_TABLE).expect("a Table");
+        assert_eq!(
+            store.parent_of(table.id()),
+            Some(Some(ids::TABS_PAGE_PROCESSES))
+        );
+        assert_eq!(table.selection_mode(store), Some(SelectionMode::Single));
+
+        // The dialog exists from the start, not presented, with its cancel and default buttons.
+        let dialog = Dialog::from_store(store, ids::DIALOG).expect("a Dialog");
+        assert_eq!(dialog.label(store), Some("Save view"));
+        assert_eq!(dialog.visibility(store), Some(Visibility::Collapsed));
+        assert!(!dialog.is_presented(store));
+        assert_eq!(
+            store.children_of(ids::DIALOG),
+            Some(&[ids::DIALOG_TEXT, ids::DIALOG_INPUT, ids::DIALOG_BUTTON_ROW][..])
+        );
+        assert_eq!(
+            store.children_of(ids::DIALOG_BUTTON_ROW),
+            Some(&[ids::DIALOG_CANCEL, ids::DIALOG_SAVE][..])
+        );
+        let cancel = Button::new(ids::DIALOG_CANCEL);
+        let save = Button::new(ids::DIALOG_SAVE);
+        assert_eq!(cancel.label(store), Some("Cancel"));
+        assert_eq!(cancel.shortcut(store), Some("escape"));
+        assert_eq!(save.label(store), Some("Save"));
+        assert_eq!(save.shortcut(store), Some("return"));
+        assert_eq!(save.role(store), Some(ActionRole::Primary));
+        assert_eq!(
+            TextInput::new(ids::DIALOG_INPUT).label(store),
+            Some("View name")
+        );
+        assert_eq!(
+            Button::new(ids::BTN_OPEN_DIALOG).label(store),
+            Some("Open dialog\u{2026}")
+        );
+    });
+    assert_eq!(choice_status(&app), ui::BASELINE_CHOICE_STATUS);
+}
+
+#[test]
+fn a_choice_selection_becomes_the_authoritative_value_in_one_transaction() {
+    let app = app();
+    let mut client = Client::new();
+
+    for (node, item, status) in [
+        (ids::CHOICE_MODE, 2, "Mode \u{2192} History \u{b7} item 2"),
+        (
+            ids::CHOICE_REFRESH,
+            250,
+            "Refresh interval \u{2192} 250 milliseconds \u{b7} item 250",
+        ),
+        (
+            ids::SELECT_VIEW,
+            3,
+            "Saved view \u{2192} My processes \u{b7} item 3",
+        ),
+    ] {
+        let before = app.session().current_revision();
+        let event = client.selection(app.session(), node, ItemId::new(item));
+        let outcome = dispatch(app.session(), &event);
+        assert!(
+            matches!(outcome, EventOutcome::Processed { .. }),
+            "SELECTION_CHANGED on node {} must be accepted, got {outcome:?}",
+            node.get()
+        );
+        assert_eq!(
+            app.session().current_revision(),
+            before + 1,
+            "one accepted selection produces exactly one transaction"
+        );
+        assert_eq!(
+            app.session()
+                .get_node(node)
+                .and_then(|node| node.get_property(VALUE).cloned()),
+            Some(Value::ItemId(ItemId::new(item))),
+            "the server commits the user's choice as the node's value"
+        );
+        assert_eq!(choice_status(&app), status);
+    }
+
+    // The round trip is visible in the protocol inspector, both directions.
+    let rows = trace_rows(app.session());
+    let select = format!("node {} ", ids::SELECT_VIEW.get());
+    assert!(
+        rows.iter().any(|row| row[1] == "C\u{2192}S"
+            && row[2] == "SELECTION_CHANGED"
+            && row[3].starts_with(&select)
+            && row[3].ends_with("choice item 3")),
+        "the inbound selection must be traced, got {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row[1] == "S\u{2192}C" && row[2] == "SET_PROPERTY"),
+        "the committed value must be traced"
+    );
+}
+
+#[test]
+fn a_choice_the_control_does_not_offer_is_refused_and_its_value_is_kept() {
+    let app = app();
+    let mut client = Client::new();
+
+    // An item id that is another control's choice, not this one's.
+    let stale = client.selection(app.session(), ids::CHOICE_MODE, ItemId::new(5_000));
+    assert!(matches!(
+        dispatch(app.session(), &stale),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(
+        app.session()
+            .with_store(|store| ChoiceGroup::new(ids::CHOICE_MODE).selected(store)),
+        Some(ui::BASELINE_MODE),
+        "an item the control does not offer never becomes its value"
+    );
+    assert_eq!(
+        choice_status(&app),
+        "Mode choice refused \u{b7} item 5000 is not one of its choices"
+    );
+
+    // A report with no item id is malformed for a choice control: rejected, nothing committed.
+    let revision = app.session().current_revision();
+    let cleared = client.selection_cleared(app.session(), ids::SELECT_VIEW);
+    assert!(
+        matches!(
+            dispatch(app.session(), &cleared),
+            EventOutcome::Rejected {
+                error: EventValidationError::PolicyRejected(_),
+                ..
+            }
+        ),
+        "a choice control has no cleared-by-the-user state"
+    );
+    let seq = client.next_seq();
+    let by_title = client.wire(
+        SemanticEvent::selection_cleared(
+            seq,
+            format!("selection-{seq}"),
+            app.session().current_revision(),
+            ids::SELECT_VIEW,
+        )
+        .with_argument(VALUE, Value::String("My processes".to_string())),
+    );
+    assert!(
+        matches!(
+            dispatch(app.session(), &by_title),
+            EventOutcome::Rejected {
+                error: EventValidationError::PolicyRejected(_),
+                ..
+            }
+        ),
+        "a choice named by title instead of item id must be rejected"
+    );
+    assert_eq!(app.session().current_revision(), revision);
+    assert_eq!(
+        app.session()
+            .with_store(|store| Select::new(ids::SELECT_VIEW).selected(store)),
+        Some(ui::BASELINE_VIEW)
+    );
+}
+
+#[test]
+fn a_tabs_page_selection_commits_the_page_and_refuses_a_node_that_is_not_one() {
+    let app = app();
+    let mut client = Client::new();
+    let tabs = Tabs::new(ids::TABS);
+    let page_item = |page: NodeId| ItemId::new(page.get());
+
+    let before = app.session().current_revision();
+    let disks = client.selection(app.session(), ids::TABS, page_item(ids::TABS_PAGE_DISKS));
+    assert!(matches!(
+        dispatch(app.session(), &disks),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(app.session().current_revision(), before + 1);
+    assert_eq!(
+        app.session().with_store(|store| tabs.selection(store)),
+        Some(ids::TABS_PAGE_DISKS)
+    );
+    assert_eq!(
+        choice_status(&app),
+        format!(
+            "Tabs \u{2192} Disks \u{b7} page node {}",
+            ids::TABS_PAGE_DISKS.get()
+        )
+    );
+
+    // A node that exists but is not a page of this Tabs (a grandchild), and one that does not.
+    for stranger in [ids::TABS_PROCESS_TABLE, NodeId::new(9_999)] {
+        let event = client.selection(app.session(), ids::TABS, page_item(stranger));
+        assert!(matches!(
+            dispatch(app.session(), &event),
+            EventOutcome::Processed { .. }
+        ));
+        assert_eq!(
+            app.session().with_store(|store| tabs.selection(store)),
+            Some(ids::TABS_PAGE_DISKS),
+            "a node that is not a page never becomes the selection"
+        );
+        assert_eq!(
+            choice_status(&app),
+            format!(
+                "Tabs page refused \u{b7} node {} is not one of its pages",
+                stranger.get()
+            )
+        );
+    }
+
+    let revision = app.session().current_revision();
+    let cleared = client.selection_cleared(app.session(), ids::TABS);
+    assert!(
+        matches!(
+            dispatch(app.session(), &cleared),
+            EventOutcome::Rejected {
+                error: EventValidationError::PolicyRejected(_),
+                ..
+            }
+        ),
+        "a Tabs report with no page is malformed"
+    );
+    assert_eq!(app.session().current_revision(), revision);
+}
+
+#[test]
+fn a_row_selected_on_a_tabs_page_is_resolved_against_authoritative_state() {
+    let app = app();
+    let mut client = Client::new();
+
+    let known = client.selection(app.session(), ids::TABS_PROCESS_TABLE, ItemId::new(202));
+    dispatch(app.session(), &known);
+    assert_eq!(
+        choice_status(&app),
+        "Processes page \u{b7} row item 202 \u{b7} ui-gallery \u{b7} 977 \u{b7} 0.6%"
+    );
+
+    let unknown = client.selection(app.session(), ids::TABS_PROCESS_TABLE, ItemId::new(9_999));
+    dispatch(app.session(), &unknown);
+    assert!(choice_status(&app).contains("row refused"));
+
+    let cleared = client.selection_cleared(app.session(), ids::TABS_PROCESS_TABLE);
+    assert!(matches!(
+        dispatch(app.session(), &cleared),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(
+        choice_status(&app),
+        "Processes page \u{b7} row selection cleared"
+    );
+    assert_eq!(
+        app.session().with_store(|store| store
+            .get_node(ids::TABS_PROCESS_TABLE)
+            .and_then(|node| node.promoted_selection())),
+        None,
+        "the row highlight stays local: nothing is promoted"
+    );
+}
+
+#[test]
+fn the_dialog_is_presented_and_dismissed_in_place() {
+    let app = app();
+    let mut client = Client::new();
+    let dialog = Dialog::new(ids::DIALOG);
+    let nodes = structure(&app);
+    let presented = |app: &GalleryApp| app.session().with_store(|store| dialog.is_presented(store));
+    assert!(!presented(&app));
+
+    // Open: one transaction that flips `visibility`, never a structural operation.
+    let before = app.session().current_revision();
+    let open = client.activate(app.session(), ids::BTN_OPEN_DIALOG);
+    assert!(matches!(
+        dispatch(app.session(), &open),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(app.session().current_revision(), before + 1);
+    assert!(presented(&app));
+    assert_eq!(
+        app.session().with_store(|store| dialog.visibility(store)),
+        Some(Visibility::Visible)
+    );
+    assert_eq!(choice_status(&app), "Dialog presented \u{b7} Save view");
+    assert_eq!(structure(&app), nodes, "presenting is not structural");
+
+    // Cancel (the `escape` button) dismisses it and saves nothing.
+    let cancel = client.activate(app.session(), ids::DIALOG_CANCEL);
+    dispatch(app.session(), &cancel);
+    assert!(!presented(&app));
+    assert_eq!(
+        app.session().with_store(|store| dialog.visibility(store)),
+        Some(Visibility::Collapsed)
+    );
+    assert_eq!(
+        choice_status(&app),
+        "Dialog dismissed \u{b7} cancelled, nothing saved"
+    );
+
+    // Open again, type a name, Save (the `return` button).
+    let open = client.activate(app.session(), ids::BTN_OPEN_DIALOG);
+    dispatch(app.session(), &open);
+    assert!(presented(&app));
+    let edit = client.text_edit(app.session(), ids::DIALOG_INPUT, "Busy on battery", 1);
+    assert!(matches!(
+        dispatch(app.session(), &edit),
+        EventOutcome::Processed { .. }
+    ));
+    let save = client.activate(app.session(), ids::DIALOG_SAVE);
+    dispatch(app.session(), &save);
+    assert!(!presented(&app));
+    assert_eq!(
+        choice_status(&app),
+        "Dialog dismissed \u{b7} saved view \u{201c}Busy on battery\u{201d}"
+    );
+    assert_eq!(
+        structure(&app),
+        nodes,
+        "the whole round trip is scalar: the dialog and its content stay in the tree"
+    );
+
+    // The last step is visible in the protocol inspector, both directions.
+    let rows = trace_rows(app.session());
+    assert!(
+        rows.iter().any(|row| row[1] == "C\u{2192}S"
+            && row[2] == "ACTIVATE"
+            && row[3].ends_with("dialog save")),
+        "the Save activation must be traced, got {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row[1] == "S\u{2192}C" && row[2] == "SET_PROPERTY"),
+        "the visibility commit must be traced"
+    );
+}
+
+// =============================================================================
 // Scenes (§12.1, §13, §23)
 // =============================================================================
 
@@ -917,6 +1356,27 @@ fn a_full_scene_cycle_and_reset_restore_the_baseline() {
     dispatch(app.session(), &button);
     let selection = client.selection(app.session(), ids::LIST, ids::LIST_ITEMS[1]);
     dispatch(app.session(), &selection);
+    // Every choice, the Tabs page, the dialog and its editor leave their baseline too.
+    for (node, item) in [
+        (ids::CHOICE_MODE, 2),
+        (ids::CHOICE_REFRESH, 5_000),
+        (ids::SELECT_VIEW, 3),
+        (ids::TABS, ids::TABS_PAGE_NETWORK.get()),
+    ] {
+        let event = client.selection(app.session(), node, ItemId::new(item));
+        dispatch(app.session(), &event);
+    }
+    let open = client.activate(app.session(), ids::BTN_OPEN_DIALOG);
+    dispatch(app.session(), &open);
+    let rename = client.text_edit(app.session(), ids::DIALOG_INPUT, "changed view", 1);
+    dispatch(app.session(), &rename);
+    app.session().with_store(|store| {
+        assert!(Dialog::new(ids::DIALOG).is_presented(store));
+        assert_eq!(
+            Tabs::new(ids::TABS).selected_page(store),
+            Some(ids::TABS_PAGE_NETWORK)
+        );
+    });
     assert!(
         app.autoplay(),
         "the precondition must leave autoplay enabled"
@@ -937,6 +1397,7 @@ fn a_full_scene_cycle_and_reset_restore_the_baseline() {
         (ids::INPUT_COMMAND, ui::BASELINE_INPUT_COMMAND),
         (ids::INPUT_INVALID, ui::BASELINE_INPUT_INVALID),
         (ids::TEXT_AREA, ui::BASELINE_TEXT_AREA),
+        (ids::DIALOG_INPUT, ui::BASELINE_DIALOG_INPUT),
     ] {
         let actual = app.session().get_node(node).and_then(|node| {
             node.get_property(VALUE)

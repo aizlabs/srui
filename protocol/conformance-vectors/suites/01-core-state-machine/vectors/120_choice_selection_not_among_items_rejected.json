@@ -1,0 +1,118 @@
+{
+  "name": "choice_selection_not_among_items_rejected",
+  "description": "A ChoiceGroup's value must name one of its items: an ItemId no choice carries is refused (§4 inv. 13, §7.6).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "ChoiceGroup",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Mode",
+            "items": [
+              [
+                {
+                  "item_id": 1
+                },
+                "Live"
+              ],
+              [
+                {
+                  "item_id": 2
+                },
+                "History"
+              ]
+            ],
+            "value": {
+              "item_id": 1
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Select",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Saved view",
+            "items": [
+              [
+                {
+                  "item_id": 10
+                },
+                "Default"
+              ],
+              [
+                {
+                  "item_id": 11
+                },
+                "Busy"
+              ],
+              [
+                {
+                  "item_id": 12
+                },
+                "Mine"
+              ]
+            ],
+            "value": {
+              "item_id": 10
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "label",
+        "value": "Renamed"
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "value",
+        "value": {
+          "item_id": 9
+        }
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "invalid_choice_selection",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

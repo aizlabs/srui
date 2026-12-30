@@ -38,7 +38,9 @@ public final class ActionTrampoline: NSObject {
     }
 }
 
-/// Creates native controls for the required §7.3 tier and applies scalar properties in place.
+/// Creates native controls for the required §7.3 tier, and for Split, ChoiceGroup, Select, Tabs and
+/// Dialog (`SplitRendering.swift`, `ChoiceRendering.swift`, `TabsRendering.swift`,
+/// `DialogRendering.swift`), and applies scalar properties in place.
 @MainActor
 public final class ControlFactory {
 
@@ -377,6 +379,19 @@ public final class ControlFactory {
         case .split:
             result = (makeSplitView(for: node), nil, nil, nil)
 
+        case .choiceGroup:
+            result = (makeChoiceGroupView(for: node), nil, nil, nil)
+
+        case .select:
+            result = (makeSelectButton(for: node), nil, nil, nil)
+
+        case .tabs:
+            result = (makeTabsView(for: node), nil, nil, nil)
+
+        case .dialog:
+            let dialog = makeDialog(for: node)
+            result = (dialog.0, nil, dialog.1, nil)
+
         default:
             throw ControlFactoryError.unsupportedNodeType(node.nodeType)
         }
@@ -409,9 +424,12 @@ public final class ControlFactory {
     /// session drops (§18). TextInput and TextArea stay editable: their edit is pending text state
     /// the client keeps and replays when the same session resumes (§18.3, §22.6), not a dropped
     /// event. List/Table/Tree selection is held by `allowsUserSelectionChange` (PX-022-G02), and
-    /// they send no other user event.
+    /// they send no other user event. A ChoiceGroup's, a Select's and a Tabs' SELECTION_CHANGED is
+    /// such a discrete event too, and a choice changed locally while detached would disagree with
+    /// the server's `value` after the reconnect, so the three are held as well (PX-016-G03).
     public static func holdsActionWhileStale(_ nodeType: TypeRef) -> Bool {
         nodeType == .button || nodeType == .toggle
+            || nodeType == .choiceGroup || nodeType == .select || nodeType == .tabs
     }
 
     /// Shows `handle`'s server-published `enabled` state, or not enabled for an action control while
@@ -425,6 +443,12 @@ public final class ControlFactory {
         }
         if let control = handle.view as? NSControl {
             control.isEnabled = enabled
+        }
+        if let group = handle.view as? SemanticChoiceGroupView {
+            group.isEnabled = enabled
+        }
+        if let tabs = handle.view as? SemanticTabsView {
+            tabs.isEnabled = enabled
         }
     }
 
@@ -490,7 +514,13 @@ public final class ControlFactory {
                 applyContainerGrouping(label: label, to: handle)
             }
             handle.window?.title = label ?? "SRUI"
-            if let button = handle.view as? NSButton {
+            // A Dialog's label is its sheet's title, which accessibility announces (§22.8).
+            dialogController(of: handle)?.sheet.title = label ?? ""
+            // A page's label is its tab's title.
+            if let page = handle.view.superview as? TabsPageView {
+                page.owner?.setTitle(label, forPage: page.nodeID)
+            }
+            if handle.nodeType == .button || handle.nodeType == .toggle, let button = handle.view as? NSButton {
                 button.title = label ?? defaultLabel(for: handle.nodeType)
             }
             if handle.accessibilityMetadata.shortcut != nil {
@@ -538,6 +568,10 @@ public final class ControlFactory {
             if let pane = handle.view.superview as? SplitPaneView {
                 pane.owner?.setPane(pane, collapsed: handle.view.isHidden)
             }
+            // A collapsed page has no tab; `hidden` keeps its tab.
+            if let page = handle.view.superview as? TabsPageView {
+                page.owner?.setCollapsed(handle.view.isHidden, forPage: page.nodeID)
+            }
 
         case .enabled:
             handle.publishedEnabled = value?.asBool ?? true
@@ -569,7 +603,7 @@ public final class ControlFactory {
 
         case .selected:
             let selected = value?.asBool ?? false
-            if let button = handle.view as? NSButton {
+            if handle.nodeType == .button || handle.nodeType == .toggle, let button = handle.view as? NSButton {
                 button.state = selected ? .on : .off
             }
 
@@ -591,7 +625,7 @@ public final class ControlFactory {
         case .value:
             if let adapter = handle.textAdapter {
                 adapter.applyAuthoritative(resolvedEditorValue(value, handle: handle, store: store))
-            } else {
+            } else if !applyChoiceSelection(value, to: handle) {
                 applyValue(value, to: handle)
             }
 
@@ -604,6 +638,9 @@ public final class ControlFactory {
             applyResourceProperty(value?.asResourceHash, to: handle)
 
         case .items, .modelRef, .columns, .selectionMode:
+            if property == .items, applyChoices(value, to: handle) {
+                break
+            }
             if let adapter = handle.modelAdapter as? TableCollectionAdapter,
                let tableView = tableView(in: handle) {
                 if property == .columns {
@@ -1114,6 +1151,7 @@ public final class ControlFactory {
         }
 
         guard actionRole != nil || token == nil,
+              handle.nodeType == .button || handle.nodeType == .toggle,
               let button = handle.view as? NSButton else {
             return
         }
@@ -1121,19 +1159,22 @@ public final class ControlFactory {
         case .normal:
             button.bezelStyle = .rounded
             button.contentTintColor = nil
-            button.keyEquivalent = ""
         case .primary:
             button.bezelStyle = .rounded
             button.contentTintColor = .controlAccentColor
-            button.keyEquivalent = "\r"
         case .destructive:
             button.bezelStyle = .rounded
             button.contentTintColor = .systemRed
-            button.keyEquivalent = ""
         case .quiet:
             button.bezelStyle = .inline
             button.contentTintColor = nil
-            button.keyEquivalent = ""
+        }
+        // Return is the primary action's key equivalent, unless a dialog key says otherwise.
+        handle.isPrimaryAction = actionRole == .primary
+        if handle.nodeType == .button {
+            refreshKeyEquivalent(of: handle)
+        } else {
+            button.keyEquivalent = actionRole == .primary ? "\r" : ""
         }
     }
 

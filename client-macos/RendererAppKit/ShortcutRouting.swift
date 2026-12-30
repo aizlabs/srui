@@ -116,7 +116,8 @@ public enum ShortcutDispatchRefusal: Equatable, Sendable {
 ///
 /// Every Surface window's content view asks this router first (`SurfaceContentView`). A match is
 /// dispatched only when the window is key, the first responder holds no marked text, and the
-/// node and its ancestors are enabled and visible in the committed semantic state, and exactly
+/// node and its ancestors are enabled and visible in the committed semantic state, the node is
+/// not on a Tabs page other than the shown one, and exactly
 /// one bound node in the window matches (two would be `.ambiguous`, never a silent pick). A refused
 /// match returns `false`, so the event continues to the main menu and the first responder
 /// unchanged.
@@ -184,7 +185,20 @@ public final class ShortcutRouter {
             }
             current = checked.parentID.flatMap { store.getNode($0) }
         }
+        // A Tabs page that is not shown keeps its views in the window (§22.5), and switching
+        // tabs is local, so the semantic walk above never sees it.
+        if Self.isOnHiddenTabsPage(handle.view) { return .hidden }
         return nil
+    }
+
+    /// Whether `view` sits on a Tabs page other than the shown one.
+    static func isOnHiddenTabsPage(_ view: NSView) -> Bool {
+        var current = view.superview
+        while let checked = current {
+            if let page = checked as? TabsPageView, page.isHidden { return true }
+            current = checked.superview
+        }
+        return false
     }
 
     private func dispatch(_ handle: RenderHandle, in window: NSWindow) -> Bool {
@@ -254,7 +268,11 @@ extension ControlFactory {
         handle.shortcutBinding = nil
         handle.shortcutDiagnostic = nil
         handle.accessibilityMetadata.shortcut = nil
-        defer { refreshShortcutDiscoverability(of: handle) }
+        handle.dialogKey = nil
+        defer {
+            refreshKeyEquivalent(of: handle)
+            refreshShortcutDiscoverability(of: handle)
+        }
         guard let value else { return }
         let shortcut: Shortcut
         do {
@@ -268,6 +286,20 @@ extension ControlFactory {
             handle.shortcutDiagnostic = .notAdmitted(nodeID: handle.nodeID, nodeType: handle.nodeType)
             RendererDiagnostics.log("shortcut node=\(handle.nodeID) not admitted on \(handle.nodeType)")
             return
+        }
+        if shortcut.isDialogKey, case .named(let key) = shortcut.key {
+            // A dialog key is also the Button's native key equivalent (PX-016-G03), so AppKit's
+            // own default-button and cancel-button handling activates it where no view sees the
+            // key: Return pressed in a text field of the sheet. Everywhere else the sheet's content
+            // view asks the router first, as a Surface window's does, and one of the two handles
+            // the key. The stores admit it only on a Button inside a Dialog, so any other node
+            // type here signals a store bypass.
+            guard handle.nodeType == .button else {
+                handle.shortcutDiagnostic = .notAdmitted(nodeID: handle.nodeID, nodeType: handle.nodeType)
+                RendererDiagnostics.log("dialog key node=\(handle.nodeID) not admitted on \(handle.nodeType)")
+                return
+            }
+            handle.dialogKey = key
         }
         if let reserved = shortcut.reservedEntry(on: .macOS) {
             handle.shortcutDiagnostic = .reserved(

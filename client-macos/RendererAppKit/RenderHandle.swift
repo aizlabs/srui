@@ -74,6 +74,11 @@ public final class RenderHandle {
     /// not enabled and restores this value when live again (PX-022-G03,
     /// `ControlFactory.applyEnabledState(to:)`).
     public internal(set) var publishedEnabled = true
+    /// The dialog key (`return` or `escape`) of a Button's `shortcut`, when it holds one
+    /// (PX-016-G03): bound as the button's native key equivalent, not through `shortcutBinding`.
+    public internal(set) var dialogKey: ShortcutNamedKey?
+    /// Whether a Button's `role` is the primary action, whose key equivalent is Return.
+    var isPrimaryAction = false
 
     internal var propertyConstraints: [PropertyRef: [NSLayoutConstraint]] = [:]
 

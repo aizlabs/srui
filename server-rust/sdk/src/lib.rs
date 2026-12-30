@@ -13,6 +13,12 @@
 //! `columns` and reports local disclosure through [`Tree::on_expansion_changed`] (§7.6, §22.5).
 //! [`Split`] builds the standard user-resizable pane container with its `split_axis`
 //! ([`SplitAxis`]); each child is a pane, at most [`MAX_SPLIT_PANES`] (§7.3, §10, §22.4, §26).
+//! [`ChoiceGroup`] and [`Select`] build the standard choice controls, whose choices are `items`
+//! ([`Choice`]) and whose selection is `value`; [`Tabs`] builds the page container, whose
+//! selection names a page by `NodeId`; [`Dialog`] builds the transient surface a window presents
+//! one of at a time, with its `return` and `escape` Buttons. Their `SELECTION_CHANGED` reports
+//! are read by [`ChoiceSelection`] and [`TabsPageSelection`], and every invalid configuration is
+//! refused with a [`StoreError`] (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03).
 //! `Table` and `Tree` declare per-column units ([`ColumnUnit`]) and sensitivity
 //! ([`ColumnSensitivity`]) through `column_units`/`column_sensitivities` builders and
 //! `set_`/`clear_` methods, lists parallel to `columns` that the store checks (§4 inv. 13, §8).
@@ -54,6 +60,12 @@ pub use srui_semantic_tree::{
 
 // The standard Split container (§7.3, §10, §22.4, §26)
 pub use srui_semantic_tree::MAX_SPLIT_PANES;
+
+// The standard choice controls, Tabs and Dialog (§4 inv. 13, §7.2, §7.4, §7.6, §22.4; PX-016-G03)
+pub use srui_semantic_tree::{
+    check_choice_state, choices_value, dialog_is_presented, parse_choices, tabs_page_item_id,
+    tabs_page_node_id, Choice, ChoiceItemsError, ChoiceSelectionError, ChoiceStateError,
+};
 
 // Per-column metadata of a Table or Tree (§8)
 pub use srui_semantic_tree::{column_metadata, ColumnMetadata, ColumnUnit};

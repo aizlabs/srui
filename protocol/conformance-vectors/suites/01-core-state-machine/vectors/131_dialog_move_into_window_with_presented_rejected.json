@@ -1,0 +1,138 @@
+{
+  "name": "dialog_move_into_window_with_presented_rejected",
+  "description": "Each window may present its own Dialog, but MOVE_NODE of a subtree holding a presented Dialog into a window that already presents one is refused (§4 inv. 13, §13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 100,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Second window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 101,
+          "node_type": "Column",
+          "parent_id": 100,
+          "child_index": null,
+          "properties": {}
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Terminate"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 32,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 101,
+          "child_index": null,
+          "properties": {
+            "label": "Save view"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 41,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 42,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 101,
+        "property": "label",
+        "value": "Moved"
+      },
+      {
+        "type": "MOVE_NODE",
+        "node_id": 101,
+        "new_parent_id": 1,
+        "new_child_index": null
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "dialog_already_presented",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

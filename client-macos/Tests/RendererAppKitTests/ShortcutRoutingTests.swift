@@ -285,6 +285,88 @@ struct ShortcutRoutingTests {
         #expect(harness.interactions == [.activate(nodeID: 2)])
     }
 
+    /// A Tabs of two pages; each page holds a Button, a Toggle and a TextInput with shortcuts.
+    private static let tabbed: [SemanticModel.Operation] = [
+        .createNode(id: 1, nodeType: .surface, properties: [(.label, .string("Tabbed"))]),
+        .createNode(id: 10, nodeType: .tabs, parentID: 1, properties: [(.label, .string("Tables"))]),
+        .createNode(id: 11, nodeType: .column, parentID: 10, properties: [(.label, .string("One"))]),
+        .createNode(id: 20, nodeType: .button, parentID: 11, properties: [
+            (.label, .string("Alpha")), (.shortcut, .string("primary+r")),
+        ]),
+        .createNode(id: 12, nodeType: .column, parentID: 10, properties: [(.label, .string("Two"))]),
+        .createNode(id: 21, nodeType: .button, parentID: 12, properties: [
+            (.label, .string("Beta")), (.shortcut, .string("primary+b")),
+        ]),
+        .createNode(id: 22, nodeType: .toggle, parentID: 12, properties: [
+            (.label, .string("Follow")), (.shortcut, .string("primary+shift+t")),
+        ]),
+        .createNode(id: 23, nodeType: .textInput, parentID: 12, properties: [
+            (.label, .string("Filter")), (.shortcut, .string("primary+l")),
+        ]),
+        .createNode(id: 24, nodeType: .button, parentID: 12, properties: [
+            (.label, .string("Apply")), (.role, .enumToken(.actionRolePrimary)),
+        ]),
+    ]
+
+    @Test
+    func aShortcutOnATabsPageThatIsNotShownDispatchesNothing() throws {
+        var harness = try mount(Self.tabbed)
+        defer { harness.close() }
+        let router = harness.renderer.layoutRenderer.shortcutRouter
+        let registry = harness.renderer.registry
+        let tabs = try #require(registry.view(for: 10) as? SemanticTabsView)
+        let alpha = try key("r", [.command], keyCode: 15, in: harness.window)
+        let beta = try key("b", [.command], keyCode: 11, in: harness.window)
+        let follow = try key("t", [.command, .shift], keyCode: 17, in: harness.window)
+        let filter = try key("l", [.command], keyCode: 37, in: harness.window)
+        let returnKey = try key("\r", [], keyCode: 36, in: harness.window)
+        let toggle = try #require(registry.view(for: 22) as? NSButton)
+        let field = try #require(registry.view(for: 23) as? NSTextField)
+
+        // Page One shows: its Button answers; nothing on page Two does, though its views are in
+        // the window and no node's semantic `visibility` says hidden.
+        #expect(tabs.shownPageID == 11)
+        #expect(field.window === harness.window)
+        for event in [beta, follow, filter] {
+            #expect(harness.window.performKeyEquivalent(with: event) == false)
+            #expect(router.lastRefusal == .hidden)
+        }
+        #expect(toggle.state == .off)
+        #expect(field.currentEditor() == nil)
+        // Return is the hidden primary Button's native key equivalent; AppKit skips a hidden view.
+        #expect(harness.window.performKeyEquivalent(with: returnKey) == false)
+        #expect(harness.interactions.isEmpty)
+        #expect(harness.window.performKeyEquivalent(with: alpha))
+        #expect(harness.interactions == [.activate(nodeID: 20)])
+
+        // The user's own tab switch (local, no commit yet) moves which page answers.
+        let action = try #require(tabs.strip.action)
+        tabs.strip.selectedSegment = 1
+        #expect(tabs.strip.sendAction(action, to: tabs.strip.target))
+        #expect(tabs.shownPageID == 12)
+        #expect(harness.window.performKeyEquivalent(with: alpha) == false)
+        #expect(router.lastRefusal == .hidden)
+        #expect(harness.window.performKeyEquivalent(with: beta))
+        #expect(harness.window.performKeyEquivalent(with: follow))
+        #expect(toggle.state == .on)
+        #expect(harness.window.performKeyEquivalent(with: filter))
+        #expect(field.currentEditor() != nil)
+        #expect(harness.interactions == [
+            .activate(nodeID: 20),
+            .selectionChanged(nodeID: 10, itemID: tabsPageItemID(12)),
+            .activate(nodeID: 21),
+            .valueChanged(nodeID: 22, value: .bool(true)),
+        ])
+
+        // A server-set page does the same.
+        _ = try apply([.setProperty(id: 10, property: .value, value: .itemID(tabsPageItemID(11)))], to: &harness)
+        #expect(tabs.shownPageID == 11)
+        #expect(harness.window.performKeyEquivalent(with: beta) == false)
+        #expect(router.lastRefusal == .hidden)
+        #expect(harness.window.performKeyEquivalent(with: alpha))
+        #expect(harness.interactions.count == 5)
+    }
+
     // MARK: - Suite 6: local text interaction
 
     @Test

@@ -19,6 +19,8 @@ Hierarchical Tree (PX-018-G01): a model-backed `Tree` maps to `NSOutlineView` wi
 
 Split (PX-070-G02): `Split` maps to `NSSplitView` (`SemanticSplitView`): `side_by_side` (and an absent axis) to a vertical-divider split view, `stacked` to a horizontal-divider one (`ControlFactoryTests`, `SplitRenderingTests`). The accessibility tree exposes an `AXSplitGroup` labelled from the `Split`'s `label` whose splitters (`AXSplitter`) carry the divider position as their value and support increment and decrement; AppKit's own splitters, which expose a value but no working increment, are replaced rather than duplicated.
 
+ChoiceGroup, Select, Tabs and Dialog (PX-016-G03): `ChoiceGroup` maps to an `NSSegmentedControl` for at most 5 choices whose titles are all at most 20 characters and to a column of radio buttons otherwise (`SemanticChoiceGroupView`, the rule tested at and past both bounds); `Select` to an `NSPopUpButton` (`SemanticSelectButton`); `Tabs` to a segmented tab strip above its pages (`SemanticTabsView`); `Dialog` to a sheet on its window (`DialogSheetController`), with the dialog keys as the native cancel and default key equivalents of their Buttons.
+
 Column units and sensitivity (PX-094-G01) have no toolkit mapping: `NSTableView` and `NSOutlineView` columns are unchanged by them (`ColumnMetadataRenderingTests`).
 
 ## Runners
@@ -30,6 +32,7 @@ swift test --package-path client-macos --filter ControlFactoryTests
 swift test --package-path client-macos --filter ShortcutRoutingTests
 swift test --package-path client-macos --filter HierarchicalTreeTests
 swift test --package-path client-macos --filter SplitRenderingTests
+swift test --package-path client-macos --filter ChoiceDialogTabsRenderingTests
 swift test --package-path client-macos --filter ColumnMetadataRenderingTests
 ```
 

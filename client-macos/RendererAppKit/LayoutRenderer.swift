@@ -39,6 +39,11 @@ public final class LayoutRenderer {
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
     private var surfacesShown = false
 
+    /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
+    /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
+    /// content whatever the order of the commit's operations (PX-016-G03).
+    private var dialogsNeedReconcile = false
+
     /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
     /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
@@ -129,6 +134,8 @@ public final class LayoutRenderer {
         }
         // A remount rebuilds every view, so the Tab order is recomputed from the new hierarchy.
         recalculateKeyViewLoops()
+        // A presented Dialog's sheet goes up on the rebuilt window (PX-016-G03).
+        reconcileDialogs(in: store)
         let present = Set(registry.allHandles.map(\.nodeID))
         applyPromotedSelections(store: store, explicit: promotedNodeIDs, only: nil)
         applyKeepVisible(store: store, explicit: keepVisibleNodeIDs, only: nil)
@@ -180,6 +187,7 @@ public final class LayoutRenderer {
             return nil
         })
 
+        dialogsNeedReconcile = false
         var affectedCollectionNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
@@ -192,7 +200,7 @@ public final class LayoutRenderer {
                 if isColumnMetadataProperty(property) {
                     // Replica-only metadata: the renderer draws nothing from it (PX-094-G01).
                     continue
-                } else if isCollectionProperty(property) {
+                } else if isCollectionProperty(property), !isChoiceNode(nodeID, in: newStore) {
                     affectedCollectionNodeIDs.insert(nodeID)
                 } else if promotedNodeIDs.contains(nodeID), property == .value {
                     continue
@@ -210,7 +218,7 @@ public final class LayoutRenderer {
                 for property in properties {
                     if isColumnMetadataProperty(property.property) {
                         continue
-                    } else if isCollectionProperty(property.property) {
+                    } else if isCollectionProperty(property.property), !isChoiceNode(nodeID, in: newStore) {
                         affectedCollectionNodeIDs.insert(nodeID)
                     } else if promotedNodeIDs.contains(nodeID), property.property == .value {
                         continue
@@ -260,6 +268,11 @@ public final class LayoutRenderer {
         let keepVisibleCandidates = affectedCollectionNodeIDs.union(keepVisibleNodeIDs)
         if !keepVisibleCandidates.isEmpty {
             applyKeepVisible(store: newStore, explicit: keepVisibleNodeIDs, only: keepVisibleCandidates)
+        }
+        // Last, after every property, model and collection of this commit reached its view.
+        if dialogsNeedReconcile {
+            dialogsNeedReconcile = false
+            reconcileDialogs(in: newStore)
         }
 
         return classifications
@@ -389,6 +402,8 @@ public final class LayoutRenderer {
             guard let window = handle.window else { continue }
             presentation.present(window)
         }
+        // A sheet needs its window on screen: Dialogs mounted before now are presented here.
+        reconcileDialogs(in: shortcutRouter.store)
         RendererDiagnostics.log(
             "showWindows presentation=\(presentation) surfaces=\(registry.surfaceHandles.count)"
         )
@@ -480,8 +495,17 @@ public final class LayoutRenderer {
     }
 
     private func attach(_ childHandle: RenderHandle, node: Node, to parent: RenderHandle) {
+        // A Dialog's view lives in its own sheet window (`DialogRendering.swift`), never in its
+        // parent's layout.
+        if childHandle.nodeType == .dialog {
+            return
+        }
         let child = childHandle.view
         applySplitPaneTextCompression(to: childHandle, node: node)
+        if let tabs = parent.view as? SemanticTabsView {
+            controlFactory.attachTabsPage(childHandle, node: node, to: tabs)
+            return
+        }
         if let split = parent.view as? SemanticSplitView {
             controlFactory.attachSplitPane(childHandle, node: node, to: split)
             return
@@ -559,6 +583,11 @@ public final class LayoutRenderer {
             to: handle,
             store: store
         )
+        // A Dialog is presented and dismissed in place through its `visibility` (PX-016-G03),
+        // once the rest of the commit is applied.
+        if property == .visibility, handle.nodeType == .dialog {
+            dialogsNeedReconcile = true
+        }
         // Clearing `shrink` resets compression resistance to the generic default; a Text in a
         // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).
         if property == .shrink {
@@ -605,7 +634,9 @@ public final class LayoutRenderer {
         // constant is the stack's inset, so these are rebuilt with them on a padding change; they
         // are kept under `.paddingRole`, which no other constraint of a stack's handle uses.
         handle.propertyConstraints[.paddingRole]?.forEach { $0.isActive = false }
-        let splitFills = stack.arrangedSubviews.filter { $0 is SemanticSplitView }.map { child in
+        let splitFills = stack.arrangedSubviews.filter {
+            $0 is SemanticSplitView || $0 is SemanticTabsView
+        }.map { child in
             let fill = stack.orientation == .vertical
                 ? child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
                 : child.heightAnchor.constraint(equalTo: stack.heightAnchor, constant: -inset)
@@ -626,7 +657,7 @@ public final class LayoutRenderer {
             }
             // A child without a width of its own (a graph, a table, a Column holding one) takes
             // the Column's width rather than an ambiguous one.
-            for child in stack.arrangedSubviews where !(child is SemanticSplitView)
+            for child in stack.arrangedSubviews where !(child is SemanticSplitView || child is SemanticTabsView)
                 && (child is WrappingRowView || WrappingRowView.takesAvailableWidth(child)) {
                 let fill = child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
                 fill.priority = .init(999)
@@ -673,9 +704,16 @@ public final class LayoutRenderer {
         }
     }
 
-    /// A Row, Column, Grid or Split view: what fills a Scroll's width (PX-070-G04).
+    /// A Row, Column, Grid, Split or Tabs view: what fills a Scroll's width (PX-070-G04).
     static func isContainerView(_ view: NSView) -> Bool {
         view is NSStackView || view is WrappingRowView || view is NSGridView || view is SemanticSplitView
+            || view is SemanticTabsView
+    }
+
+    /// A ChoiceGroup's or Select's `items` are its choices, applied in place like any scalar
+    /// property, not a collection's rows (PX-016-G03).
+    private func isChoiceNode(_ nodeID: NodeId, in store: SemanticStore) -> Bool {
+        store.getNode(nodeID).map { isChoiceControl($0.nodeType) } ?? false
     }
 
     private func isCollectionProperty(_ property: PropertyRef) -> Bool {
@@ -733,6 +771,8 @@ public final class LayoutRenderer {
 
     private func tearDown() {
         let handles = registry.removeAll()
+        // Sheets end before the windows they are attached to close.
+        dismissDialogs(of: handles)
         for handle in handles {
             if let scroll = handle.view.enclosingScrollView, scroll.documentView === handle.view {
                 scroll.removeFromSuperview()

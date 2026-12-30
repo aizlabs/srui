@@ -29,9 +29,10 @@ import Testing
 @MainActor
 struct WidgetSemanticsConformanceTests {
 
-    /// §7.3: exactly the 18 required-tier node types construct, plus the SHOULD-tier types this
-    /// renderer implements (`Split`, PX-070-G02); everything else is refused outright rather than
-    /// silently substituted (§4 inv. 13).
+    /// §7.3: exactly the 18 required-tier node types construct, plus the STANDARD- and SHOULD-tier
+    /// types this renderer implements (`Split`, PX-070-G02; `Dialog`, `Select`, `ChoiceGroup` and
+    /// `Tabs`, PX-016-G03); everything else is refused outright rather than silently substituted
+    /// (§4 inv. 13).
     @Test
     func rendererImplementsExactlyTheRequiredTier() throws {
         // Tier comes from `standardNodeTypesTable`, which generate_swift_registry.py emits from
@@ -45,9 +46,15 @@ struct WidgetSemanticsConformanceTests {
         #expect(requiredTier.count == 18, "§7.3 defines 18 required-tier node types")
         // SHOULD-tier types implemented here, each named with its ticket. The tier itself still
         // comes from the registry table: a type listed here must really be SHOULD tier.
-        let implementedShouldTier: Set<TypeRef> = [.split]
+        // `Select`, `ChoiceGroup` and `Tabs` are PX-016-G03.
+        let implementedShouldTier: Set<TypeRef> = [.split, .select, .choiceGroup, .tabs]
         for nodeType in implementedShouldTier {
             #expect(standardNodeTypesTable.first { TypeRef.standard($0.id) == nodeType }?.tier == "should")
+        }
+        // STANDARD-tier types implemented here (`Dialog`; PX-016-G03).
+        let implementedStandardTier: Set<TypeRef> = [.dialog]
+        for nodeType in implementedStandardTier {
+            #expect(standardNodeTypesTable.first { TypeRef.standard($0.id) == nodeType }?.tier == "standard")
         }
 
         let factory = ControlFactory()
@@ -55,7 +62,8 @@ struct WidgetSemanticsConformanceTests {
             let nodeType = TypeRef.standard(entry.id)
             let node = Node(id: 1, nodeType: nodeType)
 
-            if requiredTier.contains(nodeType) || implementedShouldTier.contains(nodeType) {
+            if requiredTier.contains(nodeType) || implementedShouldTier.contains(nodeType)
+                || implementedStandardTier.contains(nodeType) {
                 let handle = try factory.makeHandle(for: node)
                 #expect(
                     handle.nodeType == nodeType,

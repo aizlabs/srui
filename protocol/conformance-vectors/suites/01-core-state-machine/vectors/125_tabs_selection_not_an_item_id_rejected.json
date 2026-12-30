@@ -1,0 +1,88 @@
+{
+  "name": "tabs_selection_not_an_item_id_rejected",
+  "description": "A Tabs value that is a NodeId value rather than the ItemId form SELECTION_CHANGED carries is refused (§4 inv. 13, §7.6).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Tabs",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Tables"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 10,
+          "node_type": "Column",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "label": "Processes"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 11,
+          "node_type": "Column",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "label": "Disks"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "label",
+        "value": "Renamed"
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "value",
+        "value": {
+          "node_id": 11
+        }
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "invalid_choice_selection",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

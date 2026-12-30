@@ -1,0 +1,221 @@
+{
+  "name": "choice_group_and_select_items_selection_success",
+  "description": "A ChoiceGroup and a Select hold their choices in items, each an [ItemId, title] pair, and the selection in value as the ItemId of one of them. A SET_PROPERTY moves the selection, one BATCH_PROPERTY_SET replaces the choices and the selection together, and clearing value leaves nothing selected (§7.4, §7.6).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "ChoiceGroup",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Mode",
+            "items": [
+              [
+                {
+                  "item_id": 1
+                },
+                "Live"
+              ],
+              [
+                {
+                  "item_id": 2
+                },
+                "History"
+              ]
+            ],
+            "value": {
+              "item_id": 1
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Select",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Saved view",
+            "items": [
+              [
+                {
+                  "item_id": 10
+                },
+                "Default"
+              ],
+              [
+                {
+                  "item_id": 11
+                },
+                "Busy"
+              ],
+              [
+                {
+                  "item_id": 12
+                },
+                "Mine"
+              ]
+            ],
+            "value": {
+              "item_id": 10
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 2,
+        "property": "value",
+        "value": {
+          "item_id": 2
+        }
+      },
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 3,
+        "properties": [
+          {
+            "property": "items",
+            "value": [
+              [
+                {
+                  "item_id": 20
+                },
+                "Disks"
+              ],
+              [
+                {
+                  "item_id": 21
+                },
+                "Network"
+              ]
+            ]
+          },
+          {
+            "property": "value",
+            "value": {
+              "item_id": 21
+            }
+          }
+        ]
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 4,
+        "node_type": "Select",
+        "parent_id": 1,
+        "child_index": null,
+        "properties": {
+          "label": "Empty"
+        }
+      },
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 2,
+        "property": "value"
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 2,
+    "store_state": {
+      "node_count": 4,
+      "roots": [
+        1
+      ],
+      "nodes": {
+        "2": {
+          "node_id": 2,
+          "node_type": "ChoiceGroup",
+          "parent_id": 1,
+          "ordered_children": [],
+          "properties": {
+            "label": "Mode",
+            "items": [
+              [
+                {
+                  "item_id": 1
+                },
+                "Live"
+              ],
+              [
+                {
+                  "item_id": 2
+                },
+                "History"
+              ]
+            ]
+          }
+        },
+        "3": {
+          "node_id": 3,
+          "node_type": "Select",
+          "parent_id": 1,
+          "ordered_children": [],
+          "properties": {
+            "label": "Saved view",
+            "items": [
+              [
+                {
+                  "item_id": 20
+                },
+                "Disks"
+              ],
+              [
+                {
+                  "item_id": 21
+                },
+                "Network"
+              ]
+            ],
+            "value": {
+              "item_id": 21
+            }
+          }
+        },
+        "4": {
+          "node_id": 4,
+          "node_type": "Select",
+          "parent_id": 1,
+          "ordered_children": [],
+          "properties": {
+            "label": "Empty"
+          }
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

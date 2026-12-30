@@ -1,4 +1,6 @@
-//! Strongly-typed widget builders, handles, and property accessors (§7.1–§7.5).
+//! Strongly-typed widget builders, handles, and property accessors (§7.1–§7.5), including the
+//! standard `ChoiceGroup`, `Select`, `Tabs` ([`choices`]) and `Dialog` ([`primitives`]) node types
+//! (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03).
 //!
 //! # Architecture & Design Invariants
 //!
@@ -72,6 +74,7 @@ pub trait Widget: Copy + Clone + PartialEq + Eq + std::hash::Hash + std::fmt::De
 pub mod macros;
 
 pub mod buttons;
+pub mod choices;
 pub mod collections;
 pub mod inputs;
 pub mod media;
@@ -87,6 +90,7 @@ pub mod controls {
 }
 
 pub use buttons::*;
+pub use choices::*;
 pub use collections::*;
 pub use inputs::*;
 pub use media::*;

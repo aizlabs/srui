@@ -18,7 +18,10 @@
 //!
 //! `primary` is Command on macOS and Control elsewhere; mapping it to a native key equivalent is
 //! the renderer's job. Every key except `f1`–`f12` requires `primary`, so a bare letter, digit or
-//! editing key never competes with a text editor, a collection or the key-view loop. Exactly one
+//! editing key never competes with a text editor, a collection or the key-view loop. The two
+//! dialog keys are the exception (PX-016-G03): `return` and `escape` with no modifier at all are
+//! in the grammar, and the store admits them only on a `Button` inside a `Dialog`, where they
+//! are the platform's default and cancel keys ([`Shortcut::is_dialog_key`]). Exactly one
 //! spelling is valid for each combination, so two shortcuts conflict exactly when their strings
 //! are equal. Tokens are split on the `+` byte and compared byte for byte. The Swift replica (`client-macos/SemanticModel/Shortcut.swift`) implements the same
 //! grammar and admission rules with the same error codes.
@@ -161,7 +164,7 @@ impl fmt::Display for ShortcutError {
             Self::MissingKey => write!(f, "a shortcut must end in a key"),
             Self::RequiresPrimary(key) => write!(
                 f,
-                "key \"{}\" requires the primary modifier; only f1-f12 may be bare",
+                "key \"{}\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare",
                 escape_token(key)
             ),
         }
@@ -235,10 +238,25 @@ impl Shortcut {
             alt: seen[2],
             key,
         };
-        if !shortcut.primary && !key.is_function_key() {
+        if !shortcut.primary && !key.is_function_key() && !shortcut.is_dialog_key() {
             return Err(ShortcutError::RequiresPrimary((*key_token).to_string()));
         }
         Ok(shortcut)
+    }
+
+    /// Whether this is a dialog key: `return` or `escape` with no modifier at all (PX-016-G03).
+    ///
+    /// The grammar accepts it, and the store admits it only on a `Button` inside a `Dialog`,
+    /// unique within that `Dialog` ([`crate::dialog`]): Return activates the default action of
+    /// the dialog and Escape its cancel action, the same `ACTIVATE` a click sends (§7.6).
+    pub fn is_dialog_key(&self) -> bool {
+        !self.primary
+            && !self.shift
+            && !self.alt
+            && matches!(
+                self.key,
+                ShortcutKey::Named(NamedKey::Return | NamedKey::Escape)
+            )
     }
 
     /// The canonical spelling; `Shortcut::parse(s)?.canonical() == s` for every valid `s`.
@@ -337,6 +355,8 @@ mod tests {
             "shift+f5",
             "alt+f3",
             "primary+f10",
+            "return",
+            "escape",
         ] {
             let parsed = Shortcut::parse(value).unwrap_or_else(|e| panic!("{value}: {e}"));
             assert_eq!(parsed.canonical(), value);

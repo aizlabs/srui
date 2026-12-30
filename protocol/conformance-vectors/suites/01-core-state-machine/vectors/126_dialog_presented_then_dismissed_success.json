@@ -1,0 +1,222 @@
+{
+  "name": "dialog_presented_then_dismissed_success",
+  "description": "Two Dialogs of one window, both collapsed, each with its own Buttons on the dialog keys escape and return, which are unique per Dialog rather than per window. One is presented by setting visibility to visible and dismissed by collapsing it; then the other is presented by clearing its visibility (§7.2, §7.7, §22.4).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Button",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Open",
+            "shortcut": "primary+o"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Terminate",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 32,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Save view",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 41,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 42,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "visibility",
+        "value": {
+          "enum": "Visibility",
+          "value": "visible"
+        }
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "visibility",
+        "value": {
+          "enum": "Visibility",
+          "value": "collapsed"
+        }
+      },
+      {
+        "type": "CLEAR_PROPERTY",
+        "node_id": 4,
+        "property": "visibility"
+      },
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 3,
+        "properties": [
+          {
+            "property": "label",
+            "value": "Terminate process"
+          },
+          {
+            "property": "visibility",
+            "value": {
+              "enum": "Visibility",
+              "value": "hidden"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 2,
+    "store_state": {
+      "node_count": 8,
+      "roots": [
+        1
+      ],
+      "nodes": {
+        "3": {
+          "node_id": 3,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "ordered_children": [
+            31,
+            32
+          ],
+          "properties": {
+            "label": "Terminate process",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "hidden"
+            }
+          }
+        },
+        "4": {
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "ordered_children": [
+            41,
+            42
+          ],
+          "properties": {
+            "label": "Save view"
+          }
+        },
+        "31": {
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 3,
+          "ordered_children": [],
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        "42": {
+          "node_id": 42,
+          "node_type": "Button",
+          "parent_id": 4,
+          "ordered_children": [],
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

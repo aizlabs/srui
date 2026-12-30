@@ -275,6 +275,30 @@ STATE_MACHINE_VECTORS_ADDED_AFTER_SPLIT = (
     "113_columns_reorder_not_restated_rejected.json",
     "114_columns_reorder_restating_lists_success.json",
     "115_columns_clear_restating_one_list_rejected.json",
+    # PX-016-G03: ChoiceGroup and Select choices and selection, Tabs page selection, one presented
+    # Dialog per window and the dialog keys `return` and `escape` (§7.2, §7.4, §7.6, §22.4).
+    "116_choice_group_and_select_items_selection_success.json",
+    "117_choice_items_not_choices_rejected.json",
+    "118_choice_items_duplicate_item_id_rejected.json",
+    "119_choice_items_empty_title_rejected.json",
+    "120_choice_selection_not_among_items_rejected.json",
+    "121_choice_selection_row_index_rejected.json",
+    "122_choice_items_replaced_under_selection_rejected.json",
+    "123_choice_items_cleared_under_selection_rejected.json",
+    "124_tabs_page_selection_success.json",
+    "125_tabs_selection_not_an_item_id_rejected.json",
+    "126_dialog_presented_then_dismissed_success.json",
+    "127_dialog_second_presented_rejected.json",
+    "128_dialog_created_while_one_is_presented_rejected.json",
+    "129_dialog_clear_visibility_presents_second_rejected.json",
+    "130_dialog_batch_presents_second_rejected.json",
+    "131_dialog_move_into_window_with_presented_rejected.json",
+    "132_dialog_key_outside_dialog_rejected.json",
+    "133_dialog_key_on_toggle_rejected.json",
+    "134_dialog_key_duplicate_in_dialog_rejected.json",
+    "135_dialog_key_moved_out_of_dialog_rejected.json",
+    "136_dialog_key_moved_into_dialog_duplicate_rejected.json",
+    "137_dialog_keys_move_with_their_dialog_success.json",
 )
 
 # Suite 3 vectors added after the split; the original suite 3 vector is one of the 49.

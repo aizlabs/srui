@@ -27,13 +27,25 @@ public final class TabsPageView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
+        // A page keeps its lines' height (PX-073-G15): every page of a Tabs is as tall as the
+        // page area, so with a required `content.bottom == page.bottom` a short page's Text
+        // (hugging 750) held the area to its own height and crushed a taller page's lines to
+        // nothing, as in a Scroll, where nothing else gives the area a height. The content
+        // must end inside the page (required) and fills it when it can stretch (749, under a
+        // Text's hugging): a page that cannot stretch stays at the top at its own height.
+        let fill = content.bottomAnchor.constraint(equalTo: bottomAnchor)
+        fill.priority = Self.fillPriority
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: leadingAnchor),
             content.trailingAnchor.constraint(equalTo: trailingAnchor),
             content.topAnchor.constraint(equalTo: topAnchor),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
+            fill,
         ])
     }
+
+    /// How strongly a page's content fills its page: just under a Text's own hugging (750).
+    static let fillPriority = NSLayoutConstraint.Priority(rawValue: 749)
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {

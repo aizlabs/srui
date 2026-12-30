@@ -1375,6 +1375,10 @@ struct TextEditingIntegrationTests {
                         Property(property: .text, value: .string("first remount")),
                     ]
                 ),
+                // The commit rebuilds the editor by moving it under a new parent: a structural
+                // commit elsewhere is applied in place and leaves the editor alone (PX-073-G11).
+                .createNode(id: NodeId(30), nodeType: .column, parentID: surfaceID),
+                .moveNode(id: editorID, newParentID: NodeId(30), newChildIndex: nil),
             ]
         ).toWire()
         await controller.handleIncomingMessage(firstStructural)
@@ -1429,6 +1433,8 @@ struct TextEditingIntegrationTests {
                         Property(property: .text, value: .string("second remount")),
                     ]
                 ),
+                .createNode(id: NodeId(31), nodeType: .column, parentID: surfaceID),
+                .moveNode(id: editorID, newParentID: NodeId(31), newChildIndex: nil),
             ]
         ).toWire()
         await controller.handleIncomingMessage(secondStructural)
@@ -2036,6 +2042,10 @@ struct TextEditingIntegrationTests {
                     parentID: surfaceID,
                     properties: [Property(property: .text, value: .string("structural"))]
                 ),
+                // The commit rebuilds the editor by moving it under a new parent: a structural
+                // commit elsewhere is applied in place and leaves the editor alone (PX-073-G11).
+                .createNode(id: NodeId(102), nodeType: .column, parentID: surfaceID),
+                .moveNode(id: editorID, newParentID: NodeId(102), newChildIndex: nil),
             ]
         ).toWire()
         try await serverTransport.send(data: try SRUIFraming.encodeFramed(intervening))

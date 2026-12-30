@@ -1414,6 +1414,159 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// PX-073-G11 on a real window (PX-073-G06 checklist run 2, items 11 and 16): srtop's own
+    /// panel layout transactions and a window resize, over the real SSH subsystem, in the
+    /// unchanged generic client.
+    ///
+    ///  - `Hide Memory and swap panel` and `Restore default panels` (MOVE_NODEs into the panel
+    ///    groups and the collapsed container) keep the same `NSWindow` (same window number and
+    ///    frame), the same split view, panes and pane scroll views, and the same process table.
+    ///  - The panels pane keeps the Network panel where the user scrolled it, although a panel's
+    ///    height went from above it and came back; the process pane keeps the table where it was,
+    ///    with its selection and keyboard focus.
+    ///  - Resized from 1617 x 942 to 760 x 560, the process pane still shows table rows.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardLayoutChangesKeepTheWindowAndWhatEachPaneShows() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await client.waitUntilReady(
+                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.diskSeriesID, NodeId(84)
+            )
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 560))
+            let number = window.windowNumber
+            let frame = window.frame
+            let panes = split.panes
+            #expect(panes.count == 2)
+            let paneScrolls = try panes.map { try #require(registry.view(for: $0.nodeID) as? NSScrollView) }
+            let (panelScroll, processScroll) = (paneScrolls[0], paneScrolls[1])
+            let tableScroll = try #require(registry.view(for: NodeId(5)) as? NSScrollView)
+            let table = try #require(tableScroll.documentView as? NSTableView)
+
+            @MainActor func layout() { window.contentView?.layoutSubtreeIfNeeded() }
+            /// How far below the top of what `scroll` shows the top of `view` is.
+            @MainActor func offset(of view: NSView, in scroll: NSScrollView) -> CGFloat {
+                scroll.contentView.convert(scroll.contentView.bounds, to: nil).maxY - view.convert(view.bounds, to: nil).maxY
+            }
+            /// A user's scroll, as it lands on the clip view.
+            @MainActor func scroll(_ scroll: NSScrollView, placing view: NSView, at wanted: CGFloat) {
+                let clip = scroll.contentView
+                var bounds = clip.bounds
+                let delta = offset(of: view, in: scroll) - wanted
+                bounds.origin.y += clip.isFlipped ? delta : -delta
+                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                scroll.reflectScrolledClipView(clip)
+            }
+            @MainActor func rowsInView() -> Int {
+                let visible = table.visibleRect
+                let range = table.rows(in: visible)
+                guard range.length > 0 else { return 0 }
+                return (range.location..<(range.location + range.length))
+                    .filter { visible.insetBy(dx: 0, dy: -0.5).contains(table.rect(ofRow: $0)) }.count
+            }
+
+            // The user's place: the Network panel at the top of the panels pane, the process
+            // table at the top of the process pane, a row selected, keyboard focus in the table.
+            let networkToggle = try #require(registry.view(for: Self.panelToggleIDs[3]))
+            #expect(table.numberOfRows >= 2)
+            // A user's click on a row: AppKit delivers the selection change to the table's delegate.
+            table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
+                (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
+            }
+            layout()
+            scroll(panelScroll, placing: networkToggle, at: 14)
+            scroll(processScroll, placing: tableScroll, at: 8)
+            layout()
+            #expect(window.makeFirstResponder(table))
+            let selection = table.selectedRowIndexes
+            #expect(selection.count == 1)
+            #expect(abs(offset(of: networkToggle, in: panelScroll) - 14) < 1.5 && abs(offset(of: tableScroll, in: processScroll) - 8) < 1.5)
+            let panelTop = panelScroll.contentView.bounds.origin.y
+            var report: [String] = []
+
+            @MainActor func expectKept(_ step: String) throws {
+                layout()
+                let current = try #require(registry.allHandles.compactMap(\.window).first)
+                #expect(current === window, "\(step): the same NSWindow")
+                #expect(registry.surfaceHandles.count == 1)
+                #expect(current.windowNumber == number, "\(step): window number \(current.windowNumber), was \(number)")
+                #expect(current.frame == frame, "\(step): frame \(current.frame), was \(frame)")
+                #expect(registry.view(for: Self.dashboardSplitID) === split, "\(step): the same split view")
+                #expect(split.panes.elementsEqual(panes, by: ===), "\(step): the same panes")
+                for (pane, scrollView) in zip(panes, paneScrolls) {
+                    #expect(registry.view(for: pane.nodeID) === scrollView, "\(step): pane #\(pane.nodeID.value) is the same scroll view")
+                }
+                #expect(registry.view(for: NodeId(5)) === tableScroll, "\(step): the same process table")
+                let network = offset(of: networkToggle, in: panelScroll), list = offset(of: tableScroll, in: processScroll)
+                #expect(registry.view(for: Self.panelToggleIDs[3]) === networkToggle)
+                #expect(abs(network - 14) < 1.5, "\(step): the Network panel is \(network) pt below the panels pane's top, was 14")
+                #expect(abs(list - 8) < 1.5, "\(step): the table is \(list) pt below the process pane's top, was 8")
+                #expect(table.selectedRowIndexes == selection, "\(step): the selection")
+                #expect(window.firstResponder === table, "\(step): keyboard focus stays in the table")
+                let line = "\(step): window number \(current.windowNumber) frame \(current.frame); Network panel \(network) pt and table \(list) pt "
+                    + "below their panes' tops; panels pane origin \(panelScroll.contentView.bounds.origin.y) (was \(panelTop))"
+                report.append(line)
+                print("PX-073-G11 native evidence: \(line)")
+            }
+            try expectKept("placed")
+
+            // Item 11: hide the Memory and swap panel. One panel per line at this width, so a
+            // panel's height leaves the content above the Network panel.
+            var sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden natively") {
+                client.tap.events.count == sent + 1
+                    && inspector.snapshot().node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
+                    && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == true
+            }
+            try expectKept("hidden")
+            #expect(abs(panelScroll.contentView.bounds.origin.y - panelTop) > 100,
+                    "the content above the Network panel is a panel shorter: origin \(panelScroll.contentView.bounds.origin.y), was \(panelTop)")
+            // Samples keep arriving; the panes stay put.
+            try await Task.sleep(for: .milliseconds(700))
+            try expectKept("hidden, three samples later")
+
+            sent = client.tap.events.count
+            _ = try await client.locate(role: .button, label: "Restore default panels").activate()
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default panels natively") {
+                client.tap.events.count == sent + 1
+                    && inspector.snapshot().node(Self.hiddenPanelsID)?.childIDs.isEmpty == true
+                    && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
+            }
+            try expectKept("restored")
+            #expect(abs(panelScroll.contentView.bounds.origin.y - panelTop) < 1.5, "the panel's height is back above the Network panel")
+
+            // Item 16: from 1617 x 942 to 760 x 560 with the table in view.
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1617, height: 942))
+            layout()
+            scroll(processScroll, placing: tableScroll, at: 8)
+            layout()
+            let wideRows = rowsInView()
+            #expect(wideRows >= 1, "wide: the table's rows are in view")
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 560))
+            layout()
+            let compactRows = rowsInView()
+            #expect(compactRows >= 1, "compact: \(compactRows) table rows in view; the table is \(offset(of: tableScroll, in: processScroll)) pt below the pane's top")
+            #expect(registry.allHandles.compactMap(\.window).first === window && window.windowNumber == number)
+            let line = "resized \(window.frame.size): \(compactRows) table rows in view (\(wideRows) at 1617 x 942); the table is "
+                + "\(offset(of: tableScroll, in: processScroll)) pt below the process pane's top; pane \(processScroll.contentView.bounds.size)"
+            report.append(line)
+            print("PX-073-G11 native evidence: \(line)")
+            try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px073g11-layout-change-continuity")
+        }
+    }
+
     /// PX-073-G04: the dashboard's accessibility names, by which VoiceOver announces each panel.
     fileprivate static let panelGroupNames = ["CPU panel", "Memory and swap panel", "Disk panel", "Network panel"]
 

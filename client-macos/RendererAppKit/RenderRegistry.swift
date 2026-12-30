@@ -9,6 +9,8 @@ public enum RenderRegistryError: Error, Equatable, Sendable {
 @MainActor
 public final class RenderRegistry {
     private var handles: [NodeId: RenderHandle] = [:]
+    /// The Surface nodes among `handles`, so reading the windows does not scan every handle.
+    private var surfaceIDs: Set<NodeId> = []
 
     public init() {}
 
@@ -24,8 +26,13 @@ public final class RenderRegistry {
         handles.values.sorted { $0.nodeID < $1.nodeID }
     }
 
+    /// The nodes that have a handle.
+    public var nodeIDs: Set<NodeId> {
+        Set(handles.keys)
+    }
+
     public var surfaceHandles: [RenderHandle] {
-        allHandles.filter { $0.nodeType == .surface }
+        surfaceIDs.sorted().compactMap { handles[$0] }
     }
 
     public func register(_ handle: RenderHandle) throws {
@@ -33,6 +40,9 @@ public final class RenderRegistry {
             throw RenderRegistryError.duplicateNodeID(handle.nodeID)
         }
         handles[handle.nodeID] = handle
+        if handle.nodeType == .surface {
+            surfaceIDs.insert(handle.nodeID)
+        }
     }
 
     public func handle(for nodeID: NodeId) -> RenderHandle? {
@@ -45,7 +55,8 @@ public final class RenderRegistry {
 
     @discardableResult
     public func remove(_ nodeID: NodeId) -> RenderHandle? {
-        handles.removeValue(forKey: nodeID)
+        surfaceIDs.remove(nodeID)
+        return handles.removeValue(forKey: nodeID)
     }
 
     /// Removes a retained subtree using the child identity metadata already held by render handles.
@@ -66,6 +77,7 @@ public final class RenderRegistry {
         var removed: [RenderHandle] = []
         for nodeID in orderedIDs.reversed() {
             if let handle = handles.removeValue(forKey: nodeID) {
+                surfaceIDs.remove(nodeID)
                 removed.append(handle)
             }
         }
@@ -76,6 +88,7 @@ public final class RenderRegistry {
     public func removeAll() -> [RenderHandle] {
         let removed = allHandles
         handles.removeAll(keepingCapacity: true)
+        surfaceIDs.removeAll()
         return removed
     }
 }

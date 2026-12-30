@@ -247,6 +247,17 @@ public final class ShortcutRouter {
 final class SurfaceContentView: NSView {
     var keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?
 
+    /// The window's Scrolls, each keeping what it shows across layout changes (PX-073-G11;
+    /// `ScrollAnchorRendering.swift`).
+    let scrollAnchors = ScrollAnchorHost()
+
+    /// Once the views under this one are laid out, each Scroll that noted what it showed puts
+    /// it back.
+    override func layout() {
+        super.layout()
+        scrollAnchors.restore(in: self)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let window, keyEquivalentHandler?(event, window) == true {
             return true

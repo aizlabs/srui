@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G11",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic renderer defects found by the PX-073-G06 checklist run 2 (items 11 and 16): a structural commit is applied in place instead of rebuilding every Surface window, and a standard Scroll keeps what it shows across a layout change and a resize; no protocol, registry, server or per-application change, nothing sent and nothing persisted",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md",
+      "WC": "docs/process-explorer/design/window-chrome.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G11-001",
+      "feature": "A structural commit (CREATE_NODE, DELETE_NODE, MOVE_NODE, REORDER_CHILDREN, a Split's split_axis, CREATE_MODEL) is applied to the mounted tree in place (D1 section 23's structure-affecting class): LayoutRenderer tears down only the subtree of a node that was deleted, moved under another parent or whose split_axis changed, reconciles each changed parent with its committed child order (children that kept their place are untouched, a child that changed place among the same siblings is attached again as the same view, a missing child is mounted), and treats a created model as new content for the mounted nodes that name it. No Surface window is closed, recreated, shown again or made key by a commit that does not create or delete that Surface, so the NSWindow, its window number and frame, the Split, its panes and every view outside the changed subtree keep their identity, and a table keeps its own scroll position, its selection and keyboard focus. Keyboard focus in a view the commit takes out of the window returns to the same view (re-attached) or to its node's new view (rebuilt), with a field editor's selection; local text is preserved as across a remount only when an editor is rebuilt or loses focus by being re-attached, so a commit elsewhere no longer ends an IME composition. The result equals a mount of the committed store (same native class per node, same child order). A full remount remains the attach, resume and replacement path",
+      "scope": "PX-073-G11/client-macos RendererAppKit/LayoutRenderer.swift apply, applyStructure, reconcileChildren, tearDownSubtree, detach, focusedViews, restore; RendererAppKit/SplitRendering.swift SemanticSplitView.removePane, SplitPaneView.releaseContent; RendererAppKit/RenderRegistry.swift surfaceHandles, nodeIDs; Tests/RendererAppKitTests/LayoutChangeContinuityTests.swift; Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardLayoutChangesKeepTheWindowAndWhatEachPaneShows",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G11",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G11.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G11-002",
+      "feature": "A standard Scroll keeps what it shows when its content or its size changes (local interaction state, D1 section 22.5): before a commit changes any view and before a resize of the Scroll itself (a window resize, a divider, a collapsed sibling pane) reaches its clip view, each Scroll of the window notes its largest visible leaf views (an anchor and up to three alternates) and their distance from the top of the visible part; after the window's next layout pass it puts the first surviving one back at that distance, clamped to the document. A Scroll at its top stays at its top; a scroll made between the capture and the layout pass replaces the capture; a layout pass or a resize that moves nothing in the document changes no offset; without a surviving anchor the offset from the top is kept, clamped. A commit only captures: nothing is laid out until AppKit's own layout pass (D1 section 12.2)",
+      "scope": "PX-073-G11/client-macos RendererAppKit/ScrollAnchorRendering.swift SemanticScrollView, ScrollAnchorHost; RendererAppKit/ShortcutRouting.swift SurfaceContentView.scrollAnchors, layout; RendererAppKit/ControlFactory.swift makeHandle (.scroll); RendererAppKit/LayoutRenderer.swift captureScrollAnchors; Tests/RendererAppKitTests/LayoutChangeContinuityTests.swift eachPaneShowsTheSameContentAcrossAPanelLayoutChange, aPaneAtItsTopStaysAtItsTopAndAShorterDocumentIsClamped, aScrollMadeAfterACommitAndBeforeItsLayoutIsKept, collapsingAndExpandingALargeBandKeepsTheWindowTheTableAndFocus, collapsingAPaneKeepsTheOtherPanesTableAndItsContent, aResizeThatMovesNothingInAPaneChangesNoOffset",
+      "source_refs": ["D1", "DB", "WC"],
+      "owner": "PX-073-G11",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G11.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G11-003",
+      "feature": "A resize that re-wraps the content above the anchor keeps the part of the anchor that was visible in view: all of that part, or half the visible height when it is taller. A window resized from 1617 x 942 to 760 x 560, where the control rows above a process table wrap onto more lines than the pane is tall, still shows the table's rows in the process pane, from the pane's top position and from a scrolled one",
+      "scope": "PX-073-G11/client-macos RendererAppKit/ScrollAnchorRendering.swift SemanticScrollView.restoreAnchor, keptAnchorShare; Tests/RendererAppKitTests/LayoutChangeContinuityTests.swift resizingFromWideToCompactLeavesTableRowsInView; Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardLayoutChangesKeepTheWindowAndWhatEachPaneShows",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G11",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G11.md"]
+    }
+  ]
+}

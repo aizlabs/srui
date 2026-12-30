@@ -109,7 +109,7 @@ struct SessionWindowStatusTests {
         let original = try #require(renderer.registry.handle(for: 1)?.window)
         renderer.setSessionWindowStatus(stale)
 
-        // A structural commit remounts: every window is closed and rebuilt.
+        // A structural commit adds a window in place: the open one is kept (PX-073-G11).
         let addSurface = SemanticModel.Operation.createNode(
             id: 3,
             nodeType: .surface,
@@ -120,11 +120,11 @@ struct SessionWindowStatusTests {
             transaction: Transaction(baseRevision: store.revision, operations: [addSurface]),
             newStore: grownStore
         )
-        let remounted = classifications.contains { $0.isStructureAffecting }
-        #expect(remounted)
+        let structural = classifications.contains { $0.isStructureAffecting }
+        #expect(structural)
         let rebuilt = try #require(renderer.registry.handle(for: 1)?.window)
         let added = try #require(renderer.registry.handle(for: 3)?.window)
-        #expect(rebuilt !== original, "a structural commit must rebuild the window")
+        #expect(rebuilt === original, "a structural commit must not rebuild an open window")
         #expect(rebuilt.title == "Main" && rebuilt.subtitle == stale)
         #expect(added.title == "Second" && added.subtitle == stale)
         #expect(added.accessibilityHelp() == stale)

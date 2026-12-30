@@ -341,7 +341,8 @@ public final class ControlFactory {
             result = (imageView, nil, nil, nil)
 
         case .scroll:
-            let scrollView = NSScrollView(frame: .zero)
+            // Keeps what it shows across layout changes (PX-073-G11, `ScrollAnchorRendering.swift`).
+            let scrollView = SemanticScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.hasHorizontalScroller = false
             scrollView.drawsBackground = false

@@ -469,7 +469,8 @@ struct HierarchicalTreeTests {
         let (before, beforeView) = try outline()
         #expect(before.setExpanded(false, itemID: Self.f, outlineView: beforeView))
 
-        // A structural commit elsewhere remounts every view.
+        // A structural commit elsewhere leaves the Tree alone (PX-073-G11); a remount (a
+        // resume's snapshot, §18) rebuilds every view.
         let operations: [SemanticModel.Operation] = [
             .createNode(id: NodeId(9), nodeType: .text, parentID: NodeId(1)),
         ]
@@ -477,8 +478,10 @@ struct HierarchicalTreeTests {
         try next.apply(operations)
         try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: operations), newStore: next)
         store = next
+        #expect(try outline().0 === before, "a commit elsewhere keeps the Tree")
+        try renderer.mount(store: store)
         let (after, afterView) = try outline()
-        #expect(after !== before, "the commit remounted the Tree")
+        #expect(after !== before, "the remount rebuilt the Tree")
         #expect(after.collapsedItemIDs == [Self.f])
         #expect(Self.rowIndices(after, afterView) == [0, 1, 2, 3, 4, 5])
     }

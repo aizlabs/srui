@@ -207,11 +207,16 @@ struct SplitRenderingTests {
         let proportion = h.proportion(Self.paneA)
         #expect(proportion < 0.35, "the drag shrank pane A: \(proportion)")
         let old = h.split
-        // A structural commit elsewhere remounts every view.
+        // A structural commit elsewhere leaves the split view alone (PX-073-G11).
         let classifications = try h.commit([
             .createNode(id: 40, nodeType: .text, parentID: Self.surfaceID, properties: [(.text, .string("status"))]),
         ])
         #expect(classifications.contains { $0.isStructureAffecting })
+        #expect(h.split === old, "a commit elsewhere keeps the split view")
+        #expect(abs(h.proportion(Self.paneA) - proportion) < 0.01, "\(h.proportion(Self.paneA)) vs \(proportion)")
+        // A remount (a resume's snapshot, §18) rebuilds every view.
+        try h.renderer.mount(store: h.store)
+        h.place()
         #expect(h.split !== old, "the remount rebuilt the split view")
         #expect(abs(h.proportion(Self.paneA) - proportion) < 0.01, "\(h.proportion(Self.paneA)) vs \(proportion)")
         #expect(h.sent == 0)

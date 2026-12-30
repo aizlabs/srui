@@ -6,9 +6,10 @@
 // real srtop `--dashboard` over a real localhost SSH subsystem, through the production
 // `ConnectionManager` attempt path (D1 §11.1, §15; dashboard.md §11.3). Declined, the client's
 // CLIENT_HELLO and CLIENT_RESUME do not offer the profile, WELCOME's negotiation leaves it out, and
-// every graph (the four panels and the drill-down) is rendered as its Standard Widget fallback
-// table: a native `NSTableView`, never a `MetricsGraphView`. Without the option the same path
-// offers the profile and draws every graph natively with no fallback table mounted.
+// every graph (the four cards', the process history's two, and the Disks and Network inspectors':
+// PX-073-G16's window) is rendered as its Standard Widget fallback table: a native `NSTableView`,
+// never a `MetricsGraphView`. Without the option the same path offers the profile and draws every
+// graph natively with no fallback table mounted.
 //
 
 import AppKit
@@ -23,18 +24,47 @@ import Testing
 import TransportSSH
 
 extension ProcessExplorerShellTests {
-    /// The dashboard's graphs (apps/srtop/src/dashboard.rs): CPU, Memory and swap, Disk, Network,
-    /// then the drill-down. Each one's fallback table is the next node.
-    fileprivate static let declinedProfileGraphIDs: [NodeId] = [160, 166, 172, 178, 180].map { NodeId($0) }
-    fileprivate static let declinedProfilePanelGraphIDs = Array(declinedProfileGraphIDs.prefix(4))
-    /// The Disk and Network panels' presentation buttons (compact by default).
-    fileprivate static let declinedProfileToggleIDs = [NodeId(170), NodeId(176)]
+    /// The dashboard's graphs (apps/srtop/src/dashboard.rs, window.rs): the cards' (CPU, Memory
+    /// and swap, Disk, Network), which record from the start; the inspector's CPU and resident
+    /// memory history, which record the selected process; and the Disks and Network inspectors'
+    /// activity, which record the device selected in the page's table. Each one's fallback table
+    /// is the next node.
+    fileprivate static let declinedProfilePanelGraphIDs: [NodeId] = [160, 166, 172, 178].map { NodeId($0) }
+    fileprivate static let declinedProfileHistoryGraphIDs = [NodeId(180), NodeId(329)]
+    /// The Disks and Network pages: the tab page, its device table and its inspector's graph.
+    fileprivate static let declinedProfileDevicePages: [(page: NodeId, table: NodeId, graph: NodeId)] = [
+        (NodeId(262), NodeId(143), NodeId(295)), (NodeId(263), NodeId(148), NodeId(309)),
+    ]
+    fileprivate static let declinedProfileGraphIDs =
+        declinedProfilePanelGraphIDs + declinedProfileHistoryGraphIDs + declinedProfileDevicePages.map(\.graph)
+    /// The pages (`Tabs`) and the Processes page, which is shown first.
+    fileprivate static let declinedProfilePagesID = NodeId(260)
+    fileprivate static let declinedProfileProcessesPageID = NodeId(261)
+
+    /// Shows `page` as a click on its tab does (the strip's segment selected, its action sent).
+    @MainActor
+    fileprivate static func declinedProfileShow(_ registry: RenderRegistry, _ page: NodeId) async throws {
+        let tabs = try #require(registry.view(for: declinedProfilePagesID) as? SemanticTabsView, "the pages are native tabs")
+        guard tabs.shownPageID != page else { return }
+        tabs.strip.selectedSegment = try #require(tabs.tabPageIDs.firstIndex(of: page), "page #\(page.value) has a tab")
+        _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") {
+            (registry.view(for: declinedProfilePagesID) as? SemanticTabsView)?.shownPageID == page
+        }
+    }
+
+    /// The tab page a graph is on, or `nil` for a card's (the graph band is above the pages).
+    fileprivate static func declinedProfilePage(of graph: NodeId) -> NodeId? {
+        if declinedProfileHistoryGraphIDs.contains(graph) { return declinedProfileProcessesPageID }
+        return declinedProfileDevicePages.first { $0.graph == graph }?.page
+    }
 
     @Test(.timeLimit(.minutes(3)), arguments: [true, false])
     @MainActor
     func declinedMetricsProfileRendersEveryDashboardGraphAsItsFallbackTable(declined: Bool) async throws {
         let harness = try await Self.launch(
-            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"])
+            // The host fixture: the only fake source that states disks and interfaces.
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"])
         defer { Self.shutDown(harness) }
         _ = NSApplication.shared
         let temp = try TestFixtureDirectory.make(prefix: "px073g05")
@@ -64,17 +94,26 @@ extension ProcessExplorerShellTests {
         do {
             let context = try #require(attempts.contexts.first)
             let registry = context.renderer.registry
-            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "the dashboard's panel toggles") {
-                manager.status(for: id) == .connected
-                    && Self.declinedProfileToggleIDs.allSatisfy { registry.view(for: $0) is NSButton }
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "the dashboard's pages") {
+                manager.status(for: id) == .connected && registry.view(for: Self.declinedProfilePagesID) is SemanticTabsView
             }
-            // Expand the Disk and Network panels (two ordinary clicks), so all four sample.
-            for toggle in Self.declinedProfileToggleIDs {
-                NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
-            }
+            // A window that holds the four cards side by side, each with its fallback table.
+            let window = try #require(registry.handle(for: NodeId(1))?.window)
+            window.setFrame(NSRect(x: 0, y: 0, width: 1500, height: 1100), display: true)
+            // Every card samples from the start: no button expands one (PX-073-G16).
             try await Self.expectDashboard(manager, id, context, declined: declined, graphs: Self.declinedProfilePanelGraphIDs,
                                            when: "after CLIENT_HELLO")
-            // Select a process through T35, so the drill-down samples it too.
+            // Select a device on each device page natively (what a click does), so its inspector's
+            // graph samples it, and a process through T35, so the history graphs sample it too.
+            for page in Self.declinedProfileDevicePages {
+                try await Self.declinedProfileShow(registry, page.page)
+                let devices = try #require((registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "#\(page.table.value) lists devices") {
+                    devices.numberOfRows > 0
+                }
+                devices.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            }
+            try await Self.declinedProfileShow(registry, Self.declinedProfileProcessesPageID)
             let inspector = try #require(attempts.controllers.first).makeSemanticInspector()
             let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
             let model = try #require(context.applier.currentSnapshot.store.getModelForNode(table.id))
@@ -121,8 +160,8 @@ extension ProcessExplorerShellTests {
     }
 
     /// Connected, every graph mounted, and each one rendered as `declined` says: its fallback
-    /// table, or a native graph with no fallback table. Each of `graphs` (the drill-down's only
-    /// after a selection) holds data: fallback rows, or samples.
+    /// table, or a native graph with no fallback table. Each of `graphs` (the history's and the
+    /// device inspectors' only after a selection) holds data: fallback rows, or samples.
     @MainActor
     fileprivate static func expectDashboard(
         _ manager: ConnectionManager, _ id: SavedConnection.ID, _ context: ConnectionSessionContext,
@@ -169,9 +208,9 @@ extension ProcessExplorerShellTests {
     /// PX-073-G08 (PX-073-G06 checklist run 1, item 17): each fallback table of `graphs` is at
     /// least as tall as the server's `minimum_size` hint, shows the newest row of its first series
     /// (the server's `keep_visible`; the profile fixes the rows oldest first), and its
-    /// accessibility label names the zone of its Time cells, UTC. The CPU and Memory panels, which
-    /// record every 250 ms read (the fake source's disk and network figures repeat, so their
-    /// tables stay short), must hold eight rows and keep eight in view.
+    /// accessibility label names the zone of its Time cells, UTC. The CPU and Memory cards, which
+    /// record every 250 ms read, must hold eight rows and keep eight in view. A fallback on a tab
+    /// page is read with that page shown, as a user reads it; Processes is shown again afterwards.
     @MainActor
     fileprivate static func expectReadableFallbacks(
         _ context: ConnectionSessionContext, graphs: [NodeId], when: String
@@ -216,24 +255,34 @@ extension ProcessExplorerShellTests {
             guard label.contains("UTC") else { return "label \"\(label)\" names no time zone" }
             return nil
         }
-        do {
-            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "readable fallbacks \(when)") {
-                problems = graphs.compactMap { graph in problem(graph).map { "#\(graph.value + 1): \($0)" } }
-                return problems.isEmpty
+        var evidence: [String] = []
+        // The cards' (on no page) first, then each page's, with that page shown.
+        let pages: [NodeId?] = [nil, declinedProfileProcessesPageID] + declinedProfileDevicePages.map(\.page)
+        for page in pages {
+            let shown = graphs.filter { declinedProfilePage(of: $0) == page }
+            guard !shown.isEmpty else { continue }
+            if let page { try await declinedProfileShow(registry, page) }
+            do {
+                try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "readable fallbacks \(when)") {
+                    problems = shown.compactMap { graph in problem(graph).map { "#\(graph.value + 1): \($0)" } }
+                    return problems.isEmpty
+                }
+            } catch {
+                Issue.record("\(error): \(problems.joined(separator: "; "))")
+                throw error
             }
-        } catch {
-            Issue.record("\(error): \(problems.joined(separator: "; "))")
-            throw error
+            evidence += shown.map { graph -> String in
+                let fallback = NodeId(graph.value + 1)
+                let scroll = registry.view(for: fallback) as? NSScrollView
+                let visible = fallbackTable(registry, graph).flatMap { table in
+                    scroll.map { table.rows(in: $0.contentView.documentVisibleRect) }
+                }
+                return "#\(fallback.value) \(scroll?.frame.height ?? 0) pt, rows in view "
+                    + "\(visible.map(NSStringFromRange) ?? "none"), label \"\(scroll?.accessibilityLabel() ?? "")\""
+            }
         }
-        print("PX-073-G08 evidence \(when): " + graphs.map { graph -> String in
-            let fallback = NodeId(graph.value + 1)
-            let scroll = registry.view(for: fallback) as? NSScrollView
-            let visible = fallbackTable(registry, graph).flatMap { table in
-                scroll.map { table.rows(in: $0.contentView.documentVisibleRect) }
-            }
-            return "#\(fallback.value) \(scroll?.frame.height ?? 0) pt, rows in view "
-                + "\(visible.map(NSStringFromRange) ?? "none"), label \"\(scroll?.accessibilityLabel() ?? "")\""
-        }.joined(separator: "; "))
+        try await declinedProfileShow(registry, declinedProfileProcessesPageID)
+        print("PX-073-G08 evidence \(when): " + evidence.joined(separator: "; "))
     }
 
     @MainActor

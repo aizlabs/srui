@@ -1,43 +1,48 @@
-//! PX-073-G03 acceptance in process: the dashboard's panel configuration,
-//! its device series controls and its saved layout (dashboard.md §§4, 7;
-//! D1 §§6.2–6.3, 7.4, 12.1, 22.5, 26).
+//! PX-073-G03 acceptance in process, as PX-073-G16 left it: the dashboard's
+//! panel configuration, its device series and its saved layout
+//! (dashboard.md §§4, 7; window-chrome.md §4, decision D3; D1 §§6.2–6.3,
+//! 7.4, 12.1, 22.5, 26).
 //!
-//! * Every panel control (Show/Hide, Move earlier, Move later, Compact or
-//!   Expand, Restore default panels) and the device panels' Show series and
-//!   Hide series buttons are standard `ACTIVATE` buttons whose clicks travel
-//!   the runtime's event path (`Session::process_event`); a control that
-//!   would change nothing is published disabled and event validation refuses
-//!   a forged click on it.
+//! * Every panel control (Show/Hide, Move earlier, Move later, Restore
+//!   default panels) is a standard `ACTIVATE` button whose clicks travel the
+//!   runtime's event path (`Session::process_event`); a control that would
+//!   change nothing is published disabled and event validation refuses a
+//!   forged click on it. There is no Compact/Expand button and no Show
+//!   series button: every card records its history.
 //! * Each change is one transaction of moves and property sets (and series
 //!   added or removed), never a node created or deleted, and keeps the
-//!   selection, the filter, the collections and every series of a panel
-//!   whose presentation it does not change.
-//! * Device series are bounded at eight per panel through the controls; the
-//!   ninth is refused in words.
-//! * The layout is saved in a saved view (settings version 4): applying it
+//!   selection, the filter, the collections and every card's series; at
+//!   most one transaction of the window's own texts follows it.
+//! * A device's own series are driven by its table's selection: the
+//!   selected row's device is the one its page's inspector graph shows, and
+//!   another row replaces it. A layout may still name eight devices per
+//!   panel (the settings format's bound); the window shows the first.
+//! * The layout is saved in a saved view (settings version 5): applying it
 //!   takes the controls' path, a device is restored only when the same
-//!   instance is listed again, a version 3 file opens as the default layout.
+//!   instance is listed again, a version 3 file opens as the default layout,
+//!   and a version 4 file that says `compact` or names several devices is
+//!   shown expanded with one.
 //! * The fully expanded layout, reached through the controls, stays within
 //!   dashboard.md §7's steady-state bound.
 //!
 //! Every settings file lives in a fresh temporary directory.
 
 use srui_process_explorer::dashboard::{
-    DeviceRef, Panel, Presentation, DEVICE_TABLE_SHORTCUTS, DISK_SERIES, FIRST_MODEL, GRAPHS,
-    MAX_EXPANDED_DEVICES, MODELS_PER_GRAPH, NETWORK_SERIES, NODE_COUNT, PANELS, PANELS_HIDDEN,
-    PANELS_RESTORE, PANEL_BUTTONS, PANEL_GROUP_1, PANEL_GROUP_2, PANEL_LAYOUT, PANEL_TOGGLE_DISK,
-    PANEL_TOGGLE_NETWORK, SPLIT,
+    is_dashboard_node, DeviceRef, Panel, Presentation, DEVICE_TABLE_SHORTCUTS, FIRST_MODEL, GRAPHS,
+    MAX_EXPANDED_DEVICES, MODELS_PER_GRAPH, PANELS_HIDDEN, PANELS_RESTORE, PANEL_BUTTONS,
+    PANEL_LAYOUT,
 };
 use srui_process_explorer::disks::{DISKS, DISK_MODEL, DISK_TABLE};
 use srui_process_explorer::history::{History, HistoryConfig, Recording, RecordingId};
 use srui_process_explorer::network::{NETWORK, NETWORK_MODEL, NETWORK_TABLE};
-use srui_process_explorer::panel_layout::{AddRefusal, PanelAction, PanelLayout};
+use srui_process_explorer::panel_layout::{device_slot, AddRefusal, PanelAction, PanelLayout};
 use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView};
 use srui_process_explorer::saved_views::{lock_saved_views, SavedViews, SharedSavedViews};
 use srui_process_explorer::settings::fnv1a64;
 use srui_process_explorer::settings_file::SettingsStore;
 use srui_process_explorer::source::*;
+use srui_process_explorer::window;
 use srui_process_explorer::{
     install_dashboard, install_inspector, install_saved_views, FILTER_INPUT, MODEL,
     SAVED_VIEW_CREATE, SAVED_VIEW_NAME_INPUT, SAVED_VIEW_SLOTS, TABLE, TREE, TREE_MODEL,
@@ -476,18 +481,69 @@ impl Explorer {
     }
 
     fn operations_since(&self, revision: u64) -> Vec<Operation> {
+        self.transactions_since(revision)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// The transactions committed after `revision`, each as its operations.
+    fn transactions_since(&self, revision: u64) -> Vec<Vec<Operation>> {
         self.session
             .collect_replayed_transactions(revision)
             .unwrap()
             .into_iter()
-            .flat_map(|transaction| transaction.operations)
-            .map(|op| Operation::try_from(op).unwrap())
+            .map(|transaction| {
+                transaction
+                    .operations
+                    .into_iter()
+                    .map(|op| Operation::try_from(op).unwrap())
+                    .collect()
+            })
             .collect()
     }
 
-    /// Every series of `panel`'s graph, as `(series label, items)`.
+    /// A layout change committed after `revision`: the layout's one
+    /// transaction, then at most one more of the window's own texts (the
+    /// device inspectors' lines follow the devices now shown; PX-073-G16).
+    /// Returns the layout transaction's operations.
+    fn layout_transaction(&self, revision: u64, what: &str) -> Vec<Operation> {
+        let mut transactions = self.transactions_since(revision);
+        assert!(
+            (1..=2).contains(&transactions.len()),
+            "{what}: {} transactions",
+            transactions.len()
+        );
+        for op in transactions.get(1).into_iter().flatten() {
+            assert!(
+                matches!(
+                    op,
+                    Operation::SetProperty { id, property, .. }
+                        if is_window_node(*id) && *property == srui_sdk::TEXT
+                ),
+                "{what}: only the window's texts follow the layout's transaction: {op:?}"
+            );
+        }
+        transactions.swap_remove(0)
+    }
+
+    /// Every series of `panel`'s card graph (its aggregates), as `(series
+    /// label, items)`.
     fn series(&self, panel: Panel) -> Vec<(String, Vec<(u64, Reading)>)> {
-        let first = FIRST_MODEL + panel.index() as u64 * MODELS_PER_GRAPH;
+        self.graph_series(FIRST_MODEL + panel.index() as u64 * MODELS_PER_GRAPH)
+    }
+
+    /// Every series of the Disks or the Network page's inspector graph: the
+    /// own two series of each device `panel` shows. Its graph slot follows
+    /// the four cards' and the two history graphs'.
+    fn device_series(&self, panel: Panel) -> Vec<(String, Vec<(u64, Reading)>)> {
+        let slot = device_slot(panel).expect("a device panel") as u64;
+        self.graph_series(FIRST_MODEL + (6 + slot) * MODELS_PER_GRAPH)
+    }
+
+    /// Every series of the graph whose `SeriesSet` model is `first`.
+    fn graph_series(&self, first: u64) -> Vec<(String, Vec<(u64, Reading)>)> {
+        assert!(is_dashboard_model(ModelId::new(first)));
         self.session.with_store(|store| {
             let set = store.get_model(ModelId::new(first)).expect("a series set");
             (0..set.item_count())
@@ -528,11 +584,19 @@ impl Explorer {
         })
     }
 
-    fn series_labels(&self, panel: Panel) -> Vec<String> {
-        self.series(panel)
+    /// The labels of the device series `panel`'s inspector graph shows.
+    fn device_labels(&self, panel: Panel) -> Vec<String> {
+        self.device_series(panel)
             .into_iter()
             .map(|(label, _)| label)
             .collect()
+    }
+
+    fn text(&self, node: NodeId) -> String {
+        match self.property(node, srui_sdk::TEXT) {
+            Some(Value::String(text)) => text,
+            other => panic!("no text on {node:?}: {other:?}"),
+        }
     }
 
     fn type_view_name(&mut self, text: &str) {
@@ -570,11 +634,16 @@ fn columns(panels: &[Panel]) -> Vec<NodeId> {
     panels.iter().map(|panel| panel.ids().column).collect()
 }
 
-/// The structure, labels and enablement `layout` calls for, as published.
+fn collapsed() -> Option<Value> {
+    Some(Value::from(EnumToken::from(Visibility::Collapsed)))
+}
+
+/// The structure, labels and enablement `layout` calls for, as published:
+/// the shown panels' cards in the graph band in order, the hidden ones in
+/// the collapsed container, the control rows in panel order, and every
+/// card recording its history (there is no compact presentation).
 fn assert_published(e: &Explorer, layout: &PanelLayout) {
-    let [first, second] = layout.groups();
-    assert_eq!(e.children(PANEL_GROUP_1), columns(&first));
-    assert_eq!(e.children(PANEL_GROUP_2), columns(&second));
+    assert_eq!(e.children(window::GRAPH_BAND), columns(&layout.shown()));
     assert_eq!(e.children(PANELS_HIDDEN), columns(&layout.hidden()));
     assert_eq!(
         e.children(PANEL_LAYOUT)[..4],
@@ -587,30 +656,33 @@ fn assert_published(e: &Explorer, layout: &PanelLayout) {
     }
     for panel in Panel::ALL {
         assert_eq!(
-            e.property(panel.ids().body, PropertyRef::VISIBILITY),
-            Some(Value::from(EnumToken::from(
-                match layout.presentation(panel) {
-                    Presentation::Expanded => Visibility::Visible,
-                    Presentation::Compact => Visibility::Collapsed,
-                }
-            ))),
+            layout.presentation(panel),
+            Presentation::Expanded,
             "{panel:?}"
         );
-    }
-    for (group, panels) in [(PANEL_GROUP_1, &first), (PANEL_GROUP_2, &second)] {
-        let collapsed = Some(Value::from(EnumToken::from(Visibility::Collapsed)));
+        assert_ne!(
+            e.property(panel.ids().body, PropertyRef::VISIBILITY),
+            collapsed(),
+            "{panel:?}: the card's graph is shown"
+        );
         assert_eq!(
-            e.property(group, PropertyRef::VISIBILITY) == collapsed,
-            panels.is_empty(),
-            "{group:?}"
+            e.children(panel.ids().body),
+            [panel.ids().graph],
+            "{panel:?}: a card's body holds its graph and no button"
         );
     }
+    // The band's own visibility is the Graphs toggle's, never the layout's.
+    assert_ne!(
+        e.property(window::GRAPH_BAND, PropertyRef::VISIBILITY),
+        collapsed()
+    );
 }
 
 /// The published layout description says what is shown (verification
 /// round 1, B1): it is the dashboard's [`description`], every device key of
-/// the shown layout is a device whose two series the graph holds, and with
-/// nothing waiting it is exactly the shown layout's words.
+/// the shown layout is a device whose two series its page's inspector graph
+/// holds, each card's graph holds its aggregates only, and with nothing
+/// waiting it is exactly the shown layout's words.
 fn assert_described(e: &Explorer) {
     let (description, shown, waiting) = {
         let view = lock_view(&e.view);
@@ -628,11 +700,14 @@ fn assert_described(e: &Explorer) {
         "the published description is the shown layout's"
     );
     for panel in [Panel::Disk, Panel::Network] {
-        let series = e.series(panel).len();
-        let devices = if series == 0 { 0 } else { (series - 2) / 2 };
         assert_eq!(
-            shown.devices(panel).len(),
-            devices,
+            e.series(panel).len(),
+            2,
+            "{panel:?}: the card holds its two aggregates only"
+        );
+        assert_eq!(
+            2 * shown.devices(panel).len(),
+            e.device_series(panel).len(),
             "{panel:?}: {description}"
         );
     }
@@ -651,39 +726,42 @@ fn assert_described(e: &Explorer) {
     }
 }
 
-fn is_dashboard_node(id: NodeId) -> bool {
-    (SPLIT.get()..SPLIT.get() + NODE_COUNT as u64).contains(&id.get())
+/// Whether `id` is one of the window's own nodes ([`window`]).
+fn is_window_node(id: NodeId) -> bool {
+    (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id.get())
 }
 
 fn is_dashboard_model(id: ModelId) -> bool {
     (FIRST_MODEL..FIRST_MODEL + GRAPHS * MODELS_PER_GRAPH).contains(&id.get())
 }
 
-/// The controls are standard buttons in panel order, beside PX-073-G01's
-/// presentation buttons; the device tables take a single selection and a
-/// focus shortcut; a control whose action would change nothing is disabled,
-/// and a forged click on it is refused by event validation.
+/// The controls are standard buttons in panel order on the temporary
+/// Commands page; no card has a presentation or a device button; the device
+/// tables take a single selection and a focus shortcut; a control whose
+/// action would change nothing is disabled, and a forged click on it is
+/// refused by event validation.
 #[test]
 fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_nothing() {
     let mut e = Explorer::start(|n| host(n, 2), None, false);
     e.refresh_at(SECOND);
     let layout = PanelLayout::default();
     assert_eq!(e.layout(), layout);
-    assert_eq!(
-        e.children(PANELS)[4..],
-        [
-            PANEL_LAYOUT,
-            PANEL_GROUP_1,
-            PANEL_GROUP_2,
-            PANELS_HIDDEN,
-            DISKS,
-            NETWORK
-        ]
-    );
+    // The controls are on the Commands page until PX-073-G14; the hidden
+    // panels' container is parked, collapsed; the disk and network
+    // sections' paragraphs are their cards' About dialogs'.
+    assert!(e.children(window::COMMANDS).contains(&PANEL_LAYOUT));
+    assert!(e.children(window::PARKED).contains(&PANELS_HIDDEN));
     assert_eq!(
         e.property(PANELS_HIDDEN, PropertyRef::VISIBILITY),
-        Some(Value::from(EnumToken::from(Visibility::Collapsed)))
+        collapsed()
     );
+    assert_eq!(e.children(window::GRAPH_BAND), columns(&Panel::ALL));
+    for (panel, section) in [(Panel::Disk, DISKS), (Panel::Network, NETWORK)] {
+        assert!(
+            e.children(window::about(panel).dialog).contains(&section),
+            "{panel:?}"
+        );
+    }
     for panel in Panel::ALL {
         let controls = panel.controls();
         assert_eq!(
@@ -695,6 +773,7 @@ fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_not
             format!("{} panel layout", panel.name())
         );
     }
+    assert_eq!(PANEL_BUTTONS.len(), 13, "three per panel and Restore");
     for (node, action) in PANEL_BUTTONS {
         e.session.with_store(|store| {
             let node = store.get_node(node).unwrap();
@@ -714,27 +793,17 @@ fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_not
         e.label(button(PanelAction::Visibility(Panel::Disk))),
         "Hide Disk panel"
     );
-    // The device buttons sit in their panels' bodies, above the graphs, and
-    // say why they cannot act yet.
-    for (panel, node, label) in [
-        (
-            Panel::Disk,
-            DISK_SERIES,
-            "Expand the Disk panel to show a disk's own series",
-        ),
-        (
-            Panel::Network,
-            NETWORK_SERIES,
-            "Expand the Network panel to show an interface's own series",
-        ),
-    ] {
-        assert_eq!(
-            e.children(panel.ids().body),
-            [node, panel.ids().graph],
-            "{panel:?}"
-        );
-        assert_eq!(e.label(node), label);
-        assert!(!e.enabled(node));
+    // Decision D3: no Compact/Expand button and no Show series button. Their
+    // nodes (each panel's third, and 202–203) are never created, so no ID is
+    // reused, and a card's body holds its graph alone.
+    e.session.with_store(|store| {
+        for retired in [158, 164, 170, 176, 202, 203] {
+            assert!(store.get_node(NodeId::new(retired)).is_none(), "{retired}");
+        }
+    });
+    for panel in [Panel::Disk, Panel::Network] {
+        assert_eq!(e.children(panel.ids().body), [panel.ids().graph]);
+        assert!(e.device_series(panel).is_empty(), "{panel:?}");
     }
     for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
         assert_eq!(
@@ -751,23 +820,25 @@ fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_not
         button(PanelAction::Earlier(Panel::Cpu)),
         button(PanelAction::Later(Panel::Network)),
         PANELS_RESTORE,
-        DISK_SERIES,
-        NETWORK_SERIES,
     ] {
         e.refused(node);
     }
-    // The client may select a device row while the panel is compact: the
-    // button stays disabled and says why.
+    // A device row is selected in its table: that device's own series are
+    // its page's inspector graph's, with no button in between.
     e.select_disk("sda");
+    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sda", "write sda"]);
     assert_eq!(
-        e.label(DISK_SERIES),
-        "Expand the Disk panel to show a disk's own series"
+        e.text(window::device_page(Panel::Disk).unwrap().name),
+        "sda"
     );
-    e.refused(DISK_SERIES);
+    assert_published(&e, &e.layout());
+    assert_described(&e);
 }
 
 /// Without `--dashboard` srtop publishes none of this: no layout control, no
-/// selection mode or shortcut on the device tables (the R1 shell).
+/// window region, no selection mode or shortcut on the device tables (the R1
+/// shell).
 #[test]
 fn without_the_dashboard_the_shell_is_unchanged() {
     let session = Session::mint();
@@ -777,7 +848,14 @@ fn without_the_dashboard_the_shell_is_unchanged() {
     };
     ProcessView::start(&session, &mut source).unwrap();
     session.with_store(|store| {
-        for node in [PANEL_LAYOUT, PANELS_HIDDEN, DISK_SERIES, NETWORK_SERIES] {
+        for node in [
+            PANEL_LAYOUT,
+            PANELS_HIDDEN,
+            window::GRAPH_BAND,
+            window::PAGES,
+            window::device_page(Panel::Disk).unwrap().graph,
+            window::device_page(Panel::Network).unwrap().graph,
+        ] {
             assert!(store.get_node(node).is_none(), "{node:?}");
         }
         for (table, _) in DEVICE_TABLE_SHORTCUTS {
@@ -788,33 +866,108 @@ fn without_the_dashboard_the_shell_is_unchanged() {
     });
 }
 
+/// Every one of the thirteen panel layout buttons has its own handler, bound
+/// to its own action: from a layout in which it is enabled, a click through
+/// the event path leads to exactly the layout its action names.
+#[test]
+fn every_panel_button_takes_its_own_action_through_the_event_path() {
+    let mut e = Explorer::start(|n| host(n, 2), None, false);
+    e.refresh_at(SECOND);
+    let default = PanelLayout::default();
+    // The layouts to start from: the default, and each panel moved later or
+    // earlier in it.
+    let mut starts = vec![default.clone()];
+    for panel in Panel::ALL {
+        starts.push(default.moving_later(panel));
+        starts.push(default.moving_earlier(panel));
+    }
+    assert_eq!(PANEL_BUTTONS.len(), 13);
+    for (node, action) in PANEL_BUTTONS {
+        let start = starts
+            .iter()
+            .find(|layout| action.enabled(layout))
+            .unwrap_or_else(|| panic!("a layout in which {action:?} is enabled"));
+        lock_view(&e.view)
+            .set_panel_layout(&e.session, start.clone())
+            .unwrap();
+        assert_eq!(e.layout(), *start, "{action:?}");
+        assert!(e.enabled(node), "{action:?}");
+        e.processed(node);
+        assert_eq!(e.layout(), action.apply(start), "{action:?}");
+        assert_published(&e, &e.layout());
+    }
+}
+
+/// Every card's info button and its About dialog's Done button has its own
+/// handler (PX-073-G16): the info button presents that card's dialog and no
+/// other, a second is not presented over it, and Done dismisses it. Each is
+/// one scalar visibility commit.
+#[test]
+fn every_info_button_presents_its_own_about_dialog_and_done_dismisses_it() {
+    let mut e = Explorer::start(|n| host(n, 2), None, false);
+    e.refresh_at(SECOND);
+    let visible = Some(Value::from(EnumToken::from(Visibility::Visible)));
+    let presented = |e: &Explorer| -> Vec<Panel> {
+        Panel::ALL
+            .into_iter()
+            .filter(|panel| {
+                e.property(window::about(*panel).dialog, PropertyRef::VISIBILITY) == visible
+            })
+            .collect()
+    };
+    for panel in Panel::ALL {
+        assert!(presented(&e).is_empty(), "{panel:?}");
+        let revision = e.session.current_revision();
+        e.processed(window::card(panel).info);
+        assert_eq!(presented(&e), [panel]);
+        let operations = e.operations_since(revision);
+        assert!(
+            matches!(
+                operations.as_slice(),
+                [Operation::SetProperty { id, property, .. }]
+                    if *id == window::about(panel).dialog && *property == PropertyRef::VISIBILITY
+            ),
+            "{panel:?}: {operations:?}"
+        );
+        // Another card's info button presents nothing over it.
+        let other = Panel::ALL[(panel.index() + 1) % Panel::ALL.len()];
+        e.processed(window::card(other).info);
+        assert_eq!(presented(&e), [panel]);
+        e.processed(window::about(panel).done);
+        assert!(presented(&e).is_empty(), "{panel:?}: Done dismisses it");
+        assert_eq!(
+            lock_view(&e.view).dashboard().unwrap().about(),
+            None,
+            "{panel:?}"
+        );
+    }
+}
+
 /// Every control through the event path: one transaction per change, of
-/// moves and property sets and the series a presentation change adds or
-/// removes, never a node created or deleted; the inspector's selection, the
-/// filter, the process collections and every series of a panel whose
-/// presentation the change keeps are untouched. A control at its bound is
-/// disabled and its forged click refused.
+/// moves and property sets, never a node created or deleted; the
+/// inspector's selection, the filter, the process collections and every
+/// card's series are untouched, and so are the device series of a panel
+/// whose device the change keeps. A control at its bound is disabled and
+/// its forged click refused.
 #[test]
 fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_series() {
     let mut e = Explorer::start(|n| host(n, 3), None, false);
     e.refresh_at(SECOND);
     e.select_process(300);
     lock_view(&e.view).set_filter(&e.session, "worker").unwrap();
-    e.processed(PANEL_TOGGLE_DISK);
-    e.processed(PANEL_TOGGLE_NETWORK);
     e.refresh_at(2 * SECOND);
     e.select_disk("sdb");
-    e.processed(DISK_SERIES);
     e.select_interface("eth1");
-    e.processed(NETWORK_SERIES);
     for second in 3..=5 {
         e.refresh_at(second * SECOND);
     }
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
+    assert_eq!(e.device_labels(Panel::Network), ["rx eth1", "tx eth1"]);
     let nodes = e.session.node_count();
     let inspector = lock_view(&e.view).inspector_view().process.clone();
     assert!(!inspector.is_empty());
     use Panel::{Cpu, Disk, Memory, Network};
-    use PanelAction::{Earlier, Later, Presentation, RestoreDefaults};
+    use PanelAction::{Earlier, Later, RestoreDefaults};
     let shown = PanelAction::Visibility;
     let script = [
         Later(Cpu),
@@ -825,7 +978,6 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         shown(Network),
         Earlier(Network),
         Later(Network),
-        Presentation(Network),
         shown(Disk),
         shown(Cpu),
         Earlier(Cpu),
@@ -833,8 +985,6 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         shown(Network),
         shown(Disk),
         shown(Cpu),
-        Presentation(Cpu),
-        Presentation(Cpu),
         Later(Memory),
         RestoreDefaults,
         RestoreDefaults,
@@ -843,11 +993,15 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
     for (step, action) in script.into_iter().enumerate() {
         let before = e.layout();
         let expected = action.apply(&before);
-        let series: Vec<_> = Panel::ALL.iter().map(|panel| e.series(*panel)).collect();
+        let cards: Vec<_> = Panel::ALL.iter().map(|panel| e.series(*panel)).collect();
+        let devices: Vec<_> = [Disk, Network]
+            .iter()
+            .map(|panel| e.device_series(*panel))
+            .collect();
         // The containers the panels and their control rows live in, as held
         // before the change: every move of the change is replayed on them.
         let mut held: Vec<(NodeId, Vec<NodeId>)> =
-            [PANEL_GROUP_1, PANEL_GROUP_2, PANELS_HIDDEN, PANEL_LAYOUT]
+            [window::GRAPH_BAND, PANELS_HIDDEN, PANEL_LAYOUT]
                 .into_iter()
                 .map(|container| (container, e.children(container)))
                 .collect();
@@ -858,11 +1012,8 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
             continue;
         }
         e.processed(button(action));
-        assert_eq!(
-            e.session.current_revision(),
-            revision + 1,
-            "step {step} {action:?}: one transaction"
-        );
+        // One layout transaction; only the window's texts may follow it.
+        let layout_operations = e.layout_transaction(revision, &format!("step {step} {action:?}"));
         assert_eq!(e.layout(), expected, "step {step} {action:?}");
         assert_published(&e, &expected);
         assert_described(&e);
@@ -909,11 +1060,10 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
             assert_eq!(&e.children(*container), children, "step {step}: the replay");
         }
         if step == 0 {
-            // Move CPU panel later from the default: one move in the first
-            // group and one among the control rows, nothing else.
-            let moves = e
-                .operations_since(revision)
-                .into_iter()
+            // Move CPU panel later from the default: one move in the graph
+            // band and one among the control rows, nothing else.
+            let moves = layout_operations
+                .iter()
                 .filter(|op| matches!(op, Operation::MoveNode { .. }))
                 .count();
             assert_eq!(moves, 2, "step 0: only the panels whose position changes");
@@ -948,13 +1098,25 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
                 "{op:?}"
             );
         }
-        for (panel, held) in Panel::ALL.iter().zip(&series) {
-            if before.presentation(*panel) == expected.presentation(*panel) {
+        // Every card keeps its series, shown or hidden, at every change.
+        for (panel, held) in Panel::ALL.iter().zip(&cards) {
+            assert_eq!(
+                &e.series(*panel),
+                held,
+                "step {step} {action:?}: {panel:?}'s series are kept"
+            );
+        }
+        // A device's series are kept by every change that keeps the device.
+        for (panel, held) in [Disk, Network].iter().zip(&devices) {
+            if before.devices(*panel) == expected.devices(*panel) {
                 assert_eq!(
-                    &e.series(*panel),
+                    &e.device_series(*panel),
                     held,
-                    "step {step} {action:?}: {panel:?}'s series are kept"
+                    "step {step} {action:?}: {panel:?}'s device series are kept"
                 );
+            } else {
+                assert!(expected.devices(*panel).is_empty());
+                assert!(e.device_series(*panel).is_empty(), "step {step}");
             }
         }
         assert_eq!(e.session.node_count(), nodes, "step {step}");
@@ -966,92 +1128,111 @@ fn every_layout_change_is_one_transaction_that_keeps_the_selection_filter_and_se
         assert_described(&e);
     }
     assert!(refused >= 5, "controls at their bounds were exercised");
-    // Restore default panels dropped the device series with the expansion.
-    assert_eq!(e.layout(), PanelLayout::default());
-    assert!(e.series(Disk).is_empty() && e.series(Network).is_empty());
+    // Restore default panels brought the cards back in order and kept the
+    // device each page's inspector shows: that is the tables' selection,
+    // not an arrangement. Every card kept its aggregates and their history.
+    let restored = e.layout();
+    assert_eq!(restored.order(), PanelLayout::default().order());
+    assert!(Panel::ALL.iter().all(|panel| restored.is_shown(*panel)));
+    assert_eq!(e.device_labels(Disk), ["read sdb", "write sdb"]);
+    assert_eq!(e.device_labels(Network), ["rx eth1", "tx eth1"]);
+    for panel in Panel::ALL {
+        assert!(
+            e.series(panel).iter().all(|(_, items)| items.len() > 5),
+            "{panel:?}"
+        );
+    }
 }
 
-/// Device series through the controls: the device selected in a table, at
-/// most eight per panel; the ninth is refused in words, and its forged click
-/// by event validation. A row that leaves deselects; a row of the other
-/// table is no selection.
+/// A device's own series through its table's selection (PX-073-G16): the
+/// selected row's device is the one its page's inspector shows, its two
+/// series in that graph and never in the card's; another row replaces it in
+/// one transaction that adds series data and never nodes. A layout may
+/// still name eight devices per panel (a view saved before PX-073-G16); the
+/// ninth is refused by the layout, and the window shows the first. A
+/// selection the table does not hold shows no device.
 #[test]
-fn device_series_through_the_controls_are_bounded_and_the_ninth_is_refused_in_words() {
+fn a_device_selection_shows_that_one_device_in_its_inspector_and_another_row_replaces_it() {
     let mut e = Explorer::start(|n| host(n, 10), None, false);
     e.refresh_at(SECOND);
-    e.processed(PANEL_TOGGLE_DISK);
-    assert_eq!(
-        e.label(DISK_SERIES),
-        "Select a disk in Block devices to show its own series"
-    );
-    e.refused(DISK_SERIES);
+    let page = window::device_page(Panel::Disk).unwrap();
+    assert_eq!(e.text(page.name), "No disk selected");
+    assert!(e.device_series(Panel::Disk).is_empty());
     let names: Vec<String> = (0..10)
         .map(|index| format!("sd{}", char::from(b'a' + index as u8)))
         .collect();
-    for (index, name) in names.iter().take(MAX_EXPANDED_DEVICES).enumerate() {
-        e.select_disk(name);
-        assert_eq!(e.label(DISK_SERIES), format!("Show series of disk {name}"));
+    for (index, name) in names.iter().enumerate() {
         let revision = e.session.current_revision();
-        e.processed(DISK_SERIES);
-        assert_eq!(e.session.current_revision(), revision + 1, "{name}");
-        assert_eq!(e.label(DISK_SERIES), format!("Hide series of disk {name}"));
-        assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * (index + 1));
+        e.select_disk(name);
+        let operations = e.layout_transaction(revision, name);
+        assert!(
+            operations.iter().all(|op| !matches!(
+                op,
+                Operation::CreateNode { .. }
+                    | Operation::DeleteNode { .. }
+                    | Operation::MoveNode { .. }
+            )),
+            "{name}: series data, never nodes"
+        );
+        assert_eq!(
+            e.layout().devices(Panel::Disk),
+            [format!("disk:8:{}:{}", index * 16, index + 1)],
+            "{name} replaced the device shown before"
+        );
+        assert_eq!(
+            e.device_labels(Panel::Disk),
+            [format!("read {name}"), format!("write {name}")]
+        );
+        assert_eq!(
+            e.series(Panel::Disk).len(),
+            2,
+            "the card keeps its aggregates only"
+        );
+        assert_eq!(e.text(page.name), *name);
         assert_described(&e);
     }
-    // The ninth: refused in words, disabled, its forged click refused, and
-    // the layout refuses it too.
-    e.select_disk(&names[8]);
+    // The device is read from the next sample.
+    e.refresh_at(2 * SECOND);
+    let read_sdj = e
+        .device_series(Panel::Disk)
+        .into_iter()
+        .find(|(label, _)| label == "read sdj")
+        .unwrap();
+    assert_eq!(read_sdj.1.len(), 1, "sdj is read from the next sample");
+    // A layout may still name eight devices; the ninth is refused by the
+    // layout, and the window shows the first of them.
+    let mut request = PanelLayout::default();
+    for index in 0..MAX_EXPANDED_DEVICES {
+        request = request
+            .with_device(Panel::Disk, &format!("disk:8:{}:{}", index * 16, index + 1))
+            .unwrap();
+    }
+    assert_eq!(request.devices(Panel::Disk).len(), MAX_EXPANDED_DEVICES);
     assert_eq!(
-        e.label(DISK_SERIES),
-        "Series of sdi not shown: 8 disks already show theirs; hide one first"
-    );
-    assert!(!e.enabled(DISK_SERIES));
-    e.refused(DISK_SERIES);
-    assert_eq!(
-        e.layout().with_device(Panel::Disk, "disk:8:128:9"),
+        request.with_device(Panel::Disk, "disk:8:128:9"),
         Err(AddRefusal::Limit)
     );
-    assert_eq!(e.series(Panel::Disk).len(), 18);
-    // Hiding one frees a place.
-    e.select_disk("sdc");
-    e.processed(DISK_SERIES);
-    assert_eq!(e.series(Panel::Disk).len(), 16);
-    assert!(!e
-        .series_labels(Panel::Disk)
-        .contains(&"read sdc".to_string()));
-    e.select_disk(&names[8]);
-    assert!(e.enabled(DISK_SERIES));
-    e.processed(DISK_SERIES);
-    assert_eq!(e.series(Panel::Disk).len(), 18);
-    e.refresh_at(2 * SECOND);
-    let read_sdi = e
-        .series(Panel::Disk)
-        .into_iter()
-        .find(|(label, _)| label == "read sdi")
-        .unwrap();
-    assert_eq!(read_sdi.1.len(), 1, "sdi is read from the next sample");
-    // An item the disk table does not hold is no selection.
+    assert!(lock_view(&e.view)
+        .set_panel_layout(&e.session, request)
+        .unwrap());
+    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sda", "write sda"]);
+    assert_eq!(e.text(page.name), "sda");
+    assert_described(&e);
+    // An item the disk table does not hold is no selection: no device.
     e.select_item(DISK_TABLE, ItemId::new(9_999));
-    assert_eq!(
-        e.label(DISK_SERIES),
-        "Select a disk in Block devices to show its own series"
-    );
-    // Compacting drops every device; a hidden panel says so.
-    e.processed(PANEL_TOGGLE_DISK);
     assert!(e.layout().devices(Panel::Disk).is_empty());
-    assert!(e.series(Panel::Disk).is_empty());
-    e.processed(button(PanelAction::Visibility(Panel::Disk)));
-    assert_eq!(
-        e.label(DISK_SERIES),
-        "Show the Disk panel to show a disk's own series"
-    );
-    e.refused(DISK_SERIES);
+    assert!(e.device_series(Panel::Disk).is_empty());
+    assert_eq!(e.text(page.name), "No disk selected");
+    assert_eq!(e.series(Panel::Disk).len(), 2);
+    assert_described(&e);
 }
 
-/// An interface known by name only has no identity to bind a series to;
-/// the button says so. A selected row that leaves selects nothing.
+/// An interface known by name only has no identity to bind a series to:
+/// selecting its row shows no series. A selected row that leaves selects
+/// nothing, and its device's series leave with it.
 #[test]
-fn an_interface_without_a_stable_identity_is_refused_in_words() {
+fn an_interface_without_a_stable_identity_shows_no_series_and_a_row_that_leaves_selects_nothing() {
     let mut e = Explorer::start(
         |n| {
             let mut system = host(n, 2);
@@ -1067,28 +1248,40 @@ fn an_interface_without_a_stable_identity_is_refused_in_words() {
         false,
     );
     e.refresh_at(SECOND);
-    e.processed(PANEL_TOGGLE_NETWORK);
+    let page = window::device_page(Panel::Network).unwrap();
     e.select_interface("eth0");
-    assert_eq!(
-        e.label(NETWORK_SERIES),
-        "Interface eth0 has no stable identity: its series cannot be shown"
-    );
-    e.refused(NETWORK_SERIES);
+    assert!(lock_view(&e.view).selected_devices()[1]
+        .as_ref()
+        .is_some_and(|device| device.series_key().is_none()));
+    assert!(e.layout().devices(Panel::Network).is_empty());
+    assert!(e.device_series(Panel::Network).is_empty());
+    // Its inspector still states the selected row's figures: only the
+    // series need a stable identity.
+    assert_eq!(e.text(page.name), "eth0");
+    assert!(e.text(page.identity).starts_with("Identity: "));
+    assert!(e.text(page.figures).starts_with("In "));
+    assert_described(&e);
     e.select_interface("eth1");
-    assert_eq!(e.label(NETWORK_SERIES), "Show series of interface eth1");
+    assert_eq!(e.layout().devices(Panel::Network), ["net:if3:101"]);
+    assert_eq!(e.device_labels(Panel::Network), ["rx eth1", "tx eth1"]);
+    assert_eq!(e.text(page.name), "eth1");
     e.refresh_at(2 * SECOND);
     assert_eq!(
-        e.label(NETWORK_SERIES),
-        "Select an interface in Network interfaces to show its own series",
+        lock_view(&e.view).selected_devices()[1],
+        None,
         "the selected row left"
     );
+    assert!(e.layout().devices(Panel::Network).is_empty());
+    assert!(e.device_series(Panel::Network).is_empty());
+    assert_eq!(e.text(page.name), "No interface selected");
+    assert_described(&e);
 }
 
-/// The layout is saved in a saved view (settings version 4) and applied
+/// The layout is saved in a saved view (settings version 5) and applied
 /// through the controls' path; after a restart a device is restored only
-/// when the same instance is listed again: a disk recreated under a new
-/// sequence number is gone, a renamed interface is the same one, and a
-/// device whose listing failed waits for the next sample.
+/// when the same instance is listed again: a renamed interface is the same
+/// one, a disk recreated under a new sequence number is gone, and a device
+/// whose listing failed waits for the next sample.
 #[test]
 fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances() {
     let dir = TempDir::new("layout");
@@ -1098,29 +1291,25 @@ fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances
     for action in [
         PanelAction::Later(Panel::Cpu),
         PanelAction::Visibility(Panel::Memory),
-        PanelAction::Presentation(Panel::Disk),
-        PanelAction::Presentation(Panel::Network),
     ] {
         e.processed(button(action));
     }
+    // The last row selected in each table is the device its page shows.
     e.select_disk("sda");
-    e.processed(DISK_SERIES);
     e.select_disk("sdb");
-    e.processed(DISK_SERIES);
     e.select_interface("eth1");
-    e.processed(NETWORK_SERIES);
     let saved = e.layout();
-    assert_eq!(saved.devices(Panel::Disk), ["disk:8:0:1", "disk:8:16:2"]);
+    assert_eq!(saved.devices(Panel::Disk), ["disk:8:16:2"]);
     assert_eq!(saved.devices(Panel::Network), ["net:if3:101"]);
     e.type_view_name("Layout");
     e.processed(SAVED_VIEW_CREATE);
     let text = std::fs::read_to_string(store.path()).unwrap();
-    assert!(text.starts_with("srtop-settings 4\n"), "{text}");
+    assert!(text.starts_with("srtop-settings 5\n"), "{text}");
     assert!(
         text.contains(
             "\npanels memory:expanded:hidden,cpu:expanded:shown,disk:expanded:shown,\
-             network:expanded:shown\ndisk-series disk:8:0:1,disk:8:16:2\n\
-             network-series net:if3:101\nend-view -\n"
+             network:expanded:shown\ndisk-series disk:8:16:2\n\
+             network-series net:if3:101\ngraphs on\ninspector on\nend-view -\n"
         ),
         "{text}"
     );
@@ -1138,22 +1327,19 @@ fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances
         e.processed(SAVED_VIEW_SLOTS[slot]);
         assert_eq!(e.layout(), expected, "slot {slot}");
         assert_published(&e, &expected);
+        assert_described(&e);
         let layouts = e
-            .session
-            .collect_replayed_transactions(revision)
-            .unwrap()
+            .transactions_since(revision)
             .into_iter()
-            .filter(|transaction| {
-                transaction.operations.iter().any(|op| {
-                    matches!(
-                        Operation::try_from(op.clone()).unwrap(),
-                        Operation::MoveNode { .. }
-                    )
-                })
+            .filter(|operations| {
+                operations
+                    .iter()
+                    .any(|op| matches!(op, Operation::MoveNode { .. }))
             })
             .count();
         assert_eq!(layouts, 1, "slot {slot}: one layout transaction");
     }
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
     // Applying the view already shown changes no panel, and the layout path
     // commits nothing for the layout it already shows.
     let revision = e.session.current_revision();
@@ -1169,77 +1355,46 @@ fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances
     assert_eq!(e.session.current_revision(), revision);
     drop(e);
 
-    // Restart: sda is the same instance, sdb was recreated (another
-    // sequence number: another device), eth1 was renamed lan1 (the same
-    // index and instance: the same interface).
-    let changed = |n: u64| {
+    // Restart: sdb is the same instance, and eth1 was renamed lan1 (the
+    // same index and instance: the same interface).
+    let renamed = |n: u64| {
         let mut system = host(n, 3);
-        if let Ok(disks) = &mut system.disks {
-            if let Ok(topology) = &mut disks.devices[1].topology {
-                topology.diskseq = Some(77);
-            }
-        }
         if let Ok(network) = &mut system.network {
             network.interfaces[1].counters.name = "lan1".into();
         }
         system
     };
-    let mut e = Explorer::start(changed, Some(store.clone()), false);
+    let mut e = Explorer::start(renamed, Some(store.clone()), false);
     let restored = e.layout();
-    assert_eq!(restored.devices(Panel::Disk), ["disk:8:0:1"], "sdb is gone");
+    assert_eq!(restored.devices(Panel::Disk), ["disk:8:16:2"]);
     assert_eq!(restored.devices(Panel::Network), ["net:if3:101"]);
     assert_eq!(restored.order(), saved.order());
     assert!(!restored.is_shown(Panel::Memory));
     e.refresh_at(SECOND);
-    let disks = e.series_labels(Panel::Disk);
-    assert_eq!(disks[2..], ["read sda", "write sda"], "{disks:?}");
-    let network = e.series_labels(Panel::Network);
-    assert_eq!(network[2..], ["rx lan1", "tx lan1"], "{network:?}");
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
+    assert_eq!(e.device_labels(Panel::Network), ["rx lan1", "tx lan1"]);
+    assert_described(&e);
     drop(e);
 
-    // Restart while the disk listing fails: the disks wait for a sample that
-    // lists them; sda is shown then, sdb (now another instance) never.
-    let failing = move |n: u64| {
-        let mut system = changed(n);
-        if n == 0 {
-            system.disks = Err(FigureGap::Unread(MissingReason::Denied).into());
+    // Restart after sdb was recreated (another sequence number: another
+    // device): it is gone, and the interface is restored all the same.
+    let recreated = move |n: u64| {
+        let mut system = renamed(n);
+        if let Ok(disks) = &mut system.disks {
+            if let Ok(topology) = &mut disks.devices[1].topology {
+                topology.diskseq = Some(77);
+            }
         }
         system
     };
-    // Compacting the panel forgets the devices it waits for: a later sample
-    // that lists them shows nothing.
-    let mut compacted = Explorer::start(failing, Some(store.clone()), false);
-    assert_eq!(
-        compacted.layout().devices(Panel::Disk),
-        ["disk:8:0:1", "disk:8:16:2"]
-    );
-    compacted.processed(PANEL_TOGGLE_DISK);
-    assert!(compacted.layout().devices(Panel::Disk).is_empty());
-    compacted.refresh_at(SECOND);
-    assert!(compacted.series(Panel::Disk).is_empty());
-    assert!(compacted.layout().devices(Panel::Disk).is_empty());
-    drop(compacted);
-    let mut e = Explorer::start(failing, Some(store), false);
-    let waiting = lock_view(&e.view)
-        .dashboard()
-        .unwrap()
-        .pending_devices(Panel::Disk)
-        .to_vec();
-    assert_eq!(waiting, ["disk:8:0:1", "disk:8:16:2"]);
-    assert_eq!(e.series(Panel::Disk).len(), 2, "only the aggregates yet");
-    // The description says the disks wait, never that they are shown.
-    assert_described(&e);
-    assert!(e.label(PANEL_LAYOUT).eq("Panel layout"));
+    let mut e = Explorer::start(recreated, Some(store.clone()), false);
+    assert!(e.layout().devices(Panel::Disk).is_empty(), "sdb is gone");
+    assert_eq!(e.layout().devices(Panel::Network), ["net:if3:101"]);
     e.refresh_at(SECOND);
-    assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sda", "write sda"]);
-    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
+    assert!(e.device_series(Panel::Disk).is_empty());
+    assert_eq!(e.device_labels(Panel::Network), ["rx lan1", "tx lan1"]);
     assert_described(&e);
     assert_published(&e, &e.layout());
-    assert!(lock_view(&e.view)
-        .dashboard()
-        .unwrap()
-        .pending_devices(Panel::Disk)
-        .is_empty());
     // The saved view still names the recreated sdb: applying it again
     // changes no dashboard node and no series.
     let revision = e.session.current_revision();
@@ -1257,6 +1412,57 @@ fn a_saved_layout_survives_a_restart_and_restores_only_the_same_device_instances
         }
     }
     assert_described(&e);
+    drop(e);
+
+    // Restart while the disk listing fails: the disk waits for a sample
+    // that lists it.
+    let failing = move |n: u64| {
+        let mut system = renamed(n);
+        if n == 0 {
+            system.disks = Err(FigureGap::Unread(MissingReason::Denied).into());
+        }
+        system
+    };
+    // A selection of nothing forgets the device it waits for: a later
+    // sample that lists it shows nothing.
+    let mut cleared = Explorer::start(failing, Some(store.clone()), false);
+    assert_eq!(cleared.layout().devices(Panel::Disk), ["disk:8:16:2"]);
+    cleared.select_item(DISK_TABLE, ItemId::new(9_999));
+    assert!(cleared.layout().devices(Panel::Disk).is_empty());
+    cleared.refresh_at(SECOND);
+    assert!(cleared.device_series(Panel::Disk).is_empty());
+    assert!(cleared.layout().devices(Panel::Disk).is_empty());
+    drop(cleared);
+    let mut e = Explorer::start(failing, Some(store), false);
+    let waiting = lock_view(&e.view)
+        .dashboard()
+        .unwrap()
+        .pending_devices(Panel::Disk)
+        .to_vec();
+    assert_eq!(waiting, ["disk:8:16:2"]);
+    assert!(e.device_series(Panel::Disk).is_empty(), "nothing shown yet");
+    // The description and the inspector say the disk waits, never that it
+    // is shown.
+    assert_described(&e);
+    assert_eq!(
+        e.text(window::device_page(Panel::Disk).unwrap().name),
+        "Waiting for disk disk:8:16:2"
+    );
+    assert!(e.label(PANEL_LAYOUT).eq("Panel layout"));
+    e.refresh_at(SECOND);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
+    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:16:2"]);
+    assert_eq!(
+        e.text(window::device_page(Panel::Disk).unwrap().name),
+        "sdb"
+    );
+    assert_described(&e);
+    assert_published(&e, &e.layout());
+    assert!(lock_view(&e.view)
+        .dashboard()
+        .unwrap()
+        .pending_devices(Panel::Disk)
+        .is_empty());
 }
 
 /// Verification round 1, B1: the layout description and the no-op check
@@ -1279,8 +1485,9 @@ fn the_description_and_the_no_op_follow_the_devices_shown() {
         false,
     );
     e.refresh_at(SECOND);
-    e.processed(PANEL_TOGGLE_DISK);
     assert_described(&e);
+    // A request naming sda and a device no listing holds, as a view saved
+    // before PX-073-G16 may: the window shows the first, sda.
     let request = e
         .layout()
         .with_device(Panel::Disk, "disk:8:0:1")
@@ -1290,9 +1497,9 @@ fn the_description_and_the_no_op_follow_the_devices_shown() {
     assert!(lock_view(&e.view)
         .set_panel_layout(&e.session, request.clone())
         .unwrap());
-    assert_eq!(e.session.current_revision(), revision + 1);
+    e.layout_transaction(revision, "the request");
     assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
-    assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sda", "write sda"]);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sda", "write sda"]);
     assert!(
         e.layout()
             .describe()
@@ -1303,24 +1510,42 @@ fn the_description_and_the_no_op_follow_the_devices_shown() {
     assert_described(&e);
     // The same request again, three times: the layout it leads to is the one
     // held, so nothing is committed.
+    let revision = e.session.current_revision();
     for _ in 0..3 {
         assert!(!lock_view(&e.view)
             .set_panel_layout(&e.session, request.clone())
             .unwrap());
     }
-    assert_eq!(e.session.current_revision(), revision + 1);
-    // sdb shown through its button, then dropped from a complete listing:
-    // its series leave and the description follows in that sample.
+    assert_eq!(e.session.current_revision(), revision);
+    // A request naming only a device no listing holds leads to the layout
+    // without it: once committed, again a no-op.
+    let gone = e
+        .layout()
+        .selecting_device(Panel::Disk, Some("disk:8:999:42"));
+    assert_eq!(gone.devices(Panel::Disk), ["disk:8:999:42"]);
+    assert!(lock_view(&e.view)
+        .set_panel_layout(&e.session, gone.clone())
+        .unwrap());
+    assert!(e.layout().devices(Panel::Disk).is_empty());
+    assert_described(&e);
+    let revision = e.session.current_revision();
+    assert!(!lock_view(&e.view)
+        .set_panel_layout(&e.session, gone)
+        .unwrap());
+    assert_eq!(e.session.current_revision(), revision);
+    // sdb selected in its table, then dropped from a complete listing: its
+    // series leave and the description follows in that sample.
     e.select_disk("sdb");
-    e.processed(DISK_SERIES);
-    assert!(e.layout().describe().contains("2 device series"));
+    assert!(e.layout().describe().contains("1 device series"));
     assert_described(&e);
     e.refresh_at(2 * SECOND);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
     assert_described(&e);
     let revision = e.session.current_revision();
     e.refresh_at(3 * SECOND);
-    assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:0:1"]);
-    assert_eq!(e.series(Panel::Disk).len(), 4);
+    assert!(e.layout().devices(Panel::Disk).is_empty());
+    assert!(e.device_series(Panel::Disk).is_empty());
+    assert_eq!(e.series(Panel::Disk).len(), 2);
     assert_described(&e);
     assert_published(&e, &e.layout());
     assert!(
@@ -1334,10 +1559,11 @@ fn the_description_and_the_no_op_follow_the_devices_shown() {
 }
 
 /// A version 3 settings file (PX-070) opens with the default panel layout,
-/// says it was upgraded, and the next save writes version 4, which reads
-/// back to the same layout; the version 3 file is kept as the backup.
+/// says it was upgraded, and the next save writes the current version (5),
+/// which reads back to the same layout; the version 3 file is kept as the
+/// backup.
 #[test]
-fn a_version_3_settings_file_opens_as_the_default_layout_and_round_trips_as_version_4() {
+fn a_version_3_settings_file_opens_as_the_default_layout_and_round_trips_as_the_current_version() {
     let dir = TempDir::new("v3");
     let store = SettingsStore::new(dir.settings());
     std::fs::create_dir_all(dir.settings().parent().unwrap()).unwrap();
@@ -1357,22 +1583,96 @@ fn a_version_3_settings_file_opens_as_the_default_layout_and_round_trips_as_vers
         e.views_status()
     );
     e.processed(button(PanelAction::Later(Panel::Memory)));
-    e.processed(PANEL_TOGGLE_NETWORK);
     e.refresh_at(SECOND);
     e.select_interface("eth0");
-    e.processed(NETWORK_SERIES);
     let layout = e.layout();
+    assert_eq!(layout.devices(Panel::Network), ["net:if2:100"]);
     e.type_view_name("New");
     e.processed(SAVED_VIEW_CREATE);
     assert!(std::fs::read_to_string(store.path())
         .unwrap()
-        .starts_with("srtop-settings 4\n"));
+        .starts_with("srtop-settings 5\n"));
     assert_eq!(std::fs::read_to_string(store.backup_path()).unwrap(), v3);
     drop(e);
     let e = Explorer::start(|n| host(n, 2), Some(store), false);
     assert_eq!(e.layout(), layout);
     assert_published(&e, &layout);
-    assert_eq!(e.series_labels(Panel::Network)[2..], ["rx eth0", "tx eth0"]);
+    assert_eq!(e.device_labels(Panel::Network), ["rx eth0", "tx eth0"]);
+}
+
+/// A view saved before PX-073-G16 (settings version 4) may say `compact`
+/// and name several devices per panel. The window has no compact
+/// presentation and shows one device per panel, so through the one layout
+/// path every panel is shown expanded with the first device it names
+/// (`PanelLayout::as_shown`); the view itself is kept as the file holds it,
+/// and a view saved now holds what is shown.
+#[test]
+fn a_version_4_layout_that_says_compact_and_names_several_devices_is_shown_expanded_with_one() {
+    let dir = TempDir::new("v4");
+    let store = SettingsStore::new(dir.settings());
+    std::fs::create_dir_all(dir.settings().parent().unwrap()).unwrap();
+    let body = format!(
+        "srtop-settings 4\napp srtop\nsource {SOURCE}\nactive 0\nview Old\n\
+         columns process.pid,process.name\nsort none\nfilter -\nowner all\ntree off\n\
+         user-threads off\nkernel-threads on\nmeters on\nmeter-group system.cpu_busy:bar\n\
+         meter-group -\npanels network:expanded:shown,cpu:compact:shown,\
+         memory:compact:hidden,disk:expanded:shown\ndisk-series disk:8:16:2,disk:8:0:1\n\
+         network-series net:if2:100,net:if3:101\nend-view -\n"
+    );
+    let v4 = format!("{body}checksum {:016x}\n", fnv1a64(body.as_bytes()));
+    std::fs::write(store.path(), &v4).unwrap();
+    let mut e = Explorer::start(|n| host(n, 3), Some(store.clone()), false);
+    let layout = e.layout();
+    assert_eq!(
+        layout.order(),
+        [Panel::Network, Panel::Cpu, Panel::Memory, Panel::Disk]
+    );
+    assert!(!layout.is_shown(Panel::Memory));
+    for panel in Panel::ALL {
+        assert_eq!(
+            layout.presentation(panel),
+            Presentation::Expanded,
+            "{panel:?}: a file's `compact` is shown expanded"
+        );
+    }
+    assert_eq!(layout.devices(Panel::Disk), ["disk:8:0:1"], "the first");
+    assert_eq!(layout.devices(Panel::Network), ["net:if2:100"]);
+    assert_eq!(layout, layout.as_shown());
+    assert_published(&e, &layout);
+    assert_described(&e);
+    e.refresh_at(SECOND);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sda", "write sda"]);
+    assert_eq!(e.device_labels(Panel::Network), ["rx eth0", "tx eth0"]);
+    // Every card records, the one the file calls compact and the hidden one
+    // included.
+    for (panel, series) in [(Panel::Cpu, 1), (Panel::Memory, 2)] {
+        let held = e.series(panel);
+        assert_eq!(held.len(), series, "{panel:?}");
+        assert!(held.iter().all(|(_, items)| items.len() == 1), "{panel:?}");
+    }
+    // A view saved now holds the layout shown; the old view is written as
+    // the file held it; the version 4 file is the backup.
+    e.type_view_name("New");
+    e.processed(SAVED_VIEW_CREATE);
+    let text = std::fs::read_to_string(store.path()).unwrap();
+    assert!(text.starts_with("srtop-settings 5\n"), "{text}");
+    assert!(
+        text.contains(
+            "\npanels network:expanded:shown,cpu:compact:shown,memory:compact:hidden,\
+             disk:expanded:shown\ndisk-series disk:8:0:1,disk:8:16:2\n\
+             network-series net:if2:100,net:if3:101\ngraphs on\ninspector on\nend-view -\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\npanels network:expanded:shown,cpu:expanded:shown,memory:expanded:hidden,\
+             disk:expanded:shown\ndisk-series disk:8:0:1\nnetwork-series net:if2:100\n\
+             graphs on\ninspector on\nend-view -\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(std::fs::read_to_string(store.backup_path()).unwrap(), v4);
 }
 
 fn traffic_since(session: &Session, revision: u64) -> (usize, usize) {
@@ -1404,26 +1704,22 @@ fn traffic_since(session: &Session, revision: u64) -> (usize, usize) {
 }
 
 /// dashboard.md §7: the steady-state payload of the dashboard's own
-/// per-sample transaction (decision A12) at the 1 s default, every panel
-/// expanded and eight disks and eight interfaces showing series, here
-/// reached through the controls: the presentation buttons, a selection in
-/// each device table and the Show series buttons.
+/// per-sample transactions (decision A12) at the 1 s default in the fully
+/// expanded window (PX-073-G16): every card, the process history, and one
+/// disk and one interface showing their own series, here reached through
+/// the controls: a selection in the process table and in each device table.
 #[test]
 fn the_fully_expanded_layout_reached_through_the_controls_stays_within_the_bound() {
     const BOUND: usize = 8 * 1024;
     let mut e = Explorer::start(|n| host(n, 10), None, true);
     e.refresh_at(SECOND);
     e.select_process(300);
-    e.processed(PANEL_TOGGLE_DISK);
-    e.processed(PANEL_TOGGLE_NETWORK);
-    for index in 0..MAX_EXPANDED_DEVICES as u32 {
-        e.select_disk(&format!("sd{}", char::from(b'a' + index as u8)));
-        e.processed(DISK_SERIES);
-        e.select_interface(&format!("eth{index}"));
-        e.processed(NETWORK_SERIES);
-    }
-    let dashboard_series: usize = Panel::ALL.iter().map(|panel| e.series(*panel).len()).sum();
-    assert_eq!(dashboard_series, 1 + 2 + 18 + 18, "39 host series");
+    e.select_disk("sda");
+    e.select_interface("eth0");
+    let card_series: usize = Panel::ALL.iter().map(|panel| e.series(*panel).len()).sum();
+    assert_eq!(card_series, 1 + 2 + 2 + 2, "7 aggregates");
+    let device_series = e.device_series(Panel::Disk).len() + e.device_series(Panel::Network).len();
+    assert_eq!(device_series, 2 + 2, "4 device series");
     // Past the 900-sample retention, so every append also evicts.
     let warm = 905;
     for second in 2..=warm {
@@ -1435,14 +1731,17 @@ fn the_fully_expanded_layout_reached_through_the_controls_stays_within_the_bound
         e.refresh_at(second * SECOND);
     }
     let (bytes, transactions) = traffic_since(&e.session, revision);
+    // The dashboard's own transactions: the sample's, and the window's
+    // texts that follow it (PX-073-G16).
     assert_eq!(
-        transactions, measured as usize,
-        "one dashboard transaction per sample"
+        transactions,
+        2 * measured as usize,
+        "the sample's transaction and the window's texts, per sample"
     );
     let per_second = bytes / measured as usize;
     println!(
-        "PX-073-G03 steady-state traffic, fully expanded through the controls (39 host series \
-         + drill-down 2), 1 s, over {measured} samples: dashboard={per_second} B/s, \
+        "PX-073-G16 steady-state traffic, fully expanded through the controls (11 host series \
+         + process history 2), 1 s, over {measured} samples: dashboard={per_second} B/s, \
          bound={BOUND} B/s"
     );
     assert!(per_second <= BOUND, "{per_second}");
@@ -1452,6 +1751,10 @@ fn the_fully_expanded_layout_reached_through_the_controls_stays_within_the_bound
         .devices(Panel::Network)
         .iter()
         .all(|device| matches!(device, DeviceRef::Interface(_))));
+    assert!(e
+        .device_series(Panel::Network)
+        .iter()
+        .all(|(_, items)| items.len() == 900));
 }
 
 /// The disk `index` of [`host`] as a device the server API takes.
@@ -1464,18 +1767,18 @@ fn disk_ref(index: u32) -> DeviceRef {
     })
 }
 
-/// Verification round 2, W2a: the bound counts the devices that wait. Six
-/// disks shown and two waiting (an incomplete listing does not hold them)
-/// leave no room: the server API, the layout and the button all refuse a
-/// seventh listed disk, and the button says how many wait.
+/// Verification round 2, W2a: the bound counts the device that waits. Seven
+/// disks shown through the server API and one waiting (an incomplete
+/// listing does not hold it) leave no room: the server API and the layout
+/// both refuse an eighth listed disk.
 #[test]
-fn the_bound_counts_waiting_devices_on_every_path() {
+fn the_bound_counts_a_waiting_device_on_every_path() {
     let mut e = Explorer::start(
         |n| {
             let mut system = host(n, 10);
             if let Ok(disks) = &mut system.disks {
-                // sda..sdg listed, the rest left out of a truncated read.
-                disks.devices.truncate(7);
+                // sda..sdh listed, the rest left out of a truncated read.
+                disks.devices.truncate(8);
                 disks.truncated = true;
             }
             system
@@ -1484,15 +1787,9 @@ fn the_bound_counts_waiting_devices_on_every_path() {
         false,
     );
     e.refresh_at(SECOND);
-    e.processed(PANEL_TOGGLE_DISK);
-    let keys =
-        [0, 1, 2, 3, 4, 5, 7, 8].map(|index: u32| format!("disk:8:{}:{}", index * 16, index + 1));
-    let request = keys
-        .iter()
-        .try_fold(e.layout(), |layout, key| {
-            layout.with_device(Panel::Disk, key)
-        })
-        .unwrap();
+    // sdi is asked for through the layout path: the listing is incomplete,
+    // so it waits.
+    let request = e.layout().with_device(Panel::Disk, "disk:8:128:9").unwrap();
     assert!(lock_view(&e.view)
         .set_panel_layout(&e.session, request)
         .unwrap());
@@ -1501,34 +1798,40 @@ fn the_bound_counts_waiting_devices_on_every_path() {
         .unwrap()
         .pending_devices(Panel::Disk)
         .to_vec();
-    assert_eq!(waiting, ["disk:8:112:8", "disk:8:128:9"]);
-    assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * 6, "six shown");
+    assert_eq!(waiting, ["disk:8:128:9"]);
+    assert!(e.device_series(Panel::Disk).is_empty(), "none shown yet");
+    assert_described(&e);
+    for index in 0..7 {
+        assert_eq!(
+            lock_view(&e.view)
+                .show_device_series(&e.session, disk_ref(index))
+                .unwrap(),
+            Ok(()),
+            "disk {index}"
+        );
+    }
+    assert_eq!(e.device_series(Panel::Disk).len(), 2 * 7, "seven shown");
     assert_described(&e);
     let revision = e.session.current_revision();
     assert_eq!(
         lock_view(&e.view)
-            .show_device_series(&e.session, disk_ref(6))
+            .show_device_series(&e.session, disk_ref(7))
             .unwrap(),
         Err(srui_process_explorer::dashboard::DeviceRefusal::Limit),
-        "the server API counts the waiting devices"
+        "the server API counts the waiting device"
     );
     assert_eq!(
         e.session.current_revision(),
         revision,
         "a refusal commits nothing"
     );
+    assert_eq!(e.layout().devices(Panel::Disk).len(), MAX_EXPANDED_DEVICES);
     assert_eq!(
-        e.layout().with_device(Panel::Disk, "disk:8:96:7"),
+        e.layout().with_device(Panel::Disk, "disk:8:112:8"),
         Err(AddRefusal::Limit)
     );
-    e.select_disk("sdg");
-    assert_eq!(
-        e.label(DISK_SERIES),
-        "Series of sdg not shown: 8 disks already show theirs or wait to be listed \
-         (2 waiting); hide one or compact the panel first"
-    );
-    e.refused(DISK_SERIES);
-    assert_eq!(e.series(Panel::Disk).len(), 2 + 2 * 6);
+    assert_eq!(e.device_series(Panel::Disk).len(), 2 * 7);
+    assert_eq!(e.series(Panel::Disk).len(), 2);
 }
 
 /// Verification round 2, W2b: a waiting device waits until the same
@@ -1555,7 +1858,6 @@ fn a_waiting_device_survives_failed_and_incomplete_listings() {
         false,
     );
     e.refresh_at(SECOND);
-    e.processed(PANEL_TOGGLE_DISK);
     let request = e.layout().with_device(Panel::Disk, "disk:8:16:2").unwrap();
     assert!(lock_view(&e.view)
         .set_panel_layout(&e.session, request)
@@ -1576,23 +1878,34 @@ fn a_waiting_device_survives_failed_and_incomplete_listings() {
         e.refresh_at(second * SECOND);
         assert_eq!(waiting(&e), ["disk:8:16:2"], "{what}: it still waits");
         assert_eq!(e.layout().devices(Panel::Disk), ["disk:8:16:2"], "{what}");
-        assert_eq!(e.series(Panel::Disk).len(), 2, "{what}: nothing shown yet");
+        assert!(
+            e.device_series(Panel::Disk).is_empty(),
+            "{what}: nothing shown yet"
+        );
+        assert_eq!(e.series(Panel::Disk).len(), 2, "{what}: the aggregates");
         assert_described(&e);
     }
     e.refresh_at(4 * SECOND);
     assert!(waiting(&e).is_empty());
-    assert_eq!(e.series_labels(Panel::Disk)[2..], ["read sdb", "write sdb"]);
+    assert_eq!(e.device_labels(Panel::Disk), ["read sdb", "write sdb"]);
     assert_described(&e);
 }
 
 /// Verification round 2, W3: a sample re-sends no control whose value did
 /// not change. Over idle samples, in the default layout and fully expanded
-/// with devices shown and selected, the samples' transactions set no
-/// layout or presentation button, no device button and no description.
+/// with a device selected in each table, the samples' transactions set no
+/// layout button, no window control and no description.
 #[test]
 fn idle_samples_resend_no_unchanged_control() {
     let mut controls: Vec<NodeId> = PANEL_BUTTONS.iter().map(|(node, _)| *node).collect();
-    controls.extend([PANEL_LAYOUT, DISK_SERIES, NETWORK_SERIES]);
+    controls.extend([
+        PANEL_LAYOUT,
+        window::GRAPHS_TOGGLE,
+        window::INSPECTOR_TOGGLE,
+        window::FILTER_BAR_TOGGLE,
+        window::FILTER_BAR_DONE,
+    ]);
+    controls.extend(Panel::ALL.map(|panel| window::card(panel).info));
     let assert_idle = |e: &mut Explorer, from: u64, layout: &str| {
         let revision = e.session.current_revision();
         for second in from..from + 5 {
@@ -1615,14 +1928,9 @@ fn idle_samples_resend_no_unchanged_control() {
     let mut e = Explorer::start(|n| host(n, 10), None, false);
     e.refresh_at(SECOND);
     assert_idle(&mut e, 2, "default");
-    e.processed(PANEL_TOGGLE_DISK);
-    e.processed(PANEL_TOGGLE_NETWORK);
-    for index in 0..2 {
-        e.select_disk(&format!("sd{}", char::from(b'a' + index as u8)));
-        e.processed(DISK_SERIES);
-        e.select_interface(&format!("eth{index}"));
-        e.processed(NETWORK_SERIES);
-    }
-    e.select_disk("sdc");
+    e.select_disk("sda");
+    e.select_interface("eth0");
+    assert_eq!(e.device_series(Panel::Disk).len(), 2);
+    assert_eq!(e.device_series(Panel::Network).len(), 2);
     assert_idle(&mut e, 10, "fully expanded");
 }

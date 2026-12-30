@@ -8,8 +8,8 @@
 //! metrics-profile.md §5.6), never by a name alone. It holds no geometry,
 //! divider position, colour or theme: those are the client's (§22.5).
 //!
-//! Every user control ([`PanelAction`], and the per-device Show series and
-//! Hide series buttons) and every saved-view apply turns the layout the
+//! Every user control ([`PanelAction`], and since PX-073-G16 a device
+//! table's selection) and every saved-view apply turns the layout the
 //! server holds into another one and hands it to one path,
 //! `Dashboard::set_layout`, which commits the difference as one
 //! transaction of `MOVE_NODE`s, visibility, label and enablement sets and
@@ -233,23 +233,31 @@ impl PanelLayout {
         next
     }
 
-    /// `panel` switched between compact and expanded; compacting drops its
-    /// devices. A hidden panel's presentation does not change: its button is
-    /// in the collapsed container and published disabled.
-    pub fn presenting(&self, panel: Panel) -> Self {
+    /// The layout as the window shows it since PX-073-G16: every panel
+    /// records its history (the Compact/Expanded control is gone,
+    /// window-chrome.md decision D3, so a file that says `compact` is shown
+    /// expanded), and each device panel names at most one device, the one
+    /// its page's inspector shows (the first of a file that names several).
+    pub fn as_shown(&self) -> Self {
         let mut next = self.clone();
-        if !self.is_shown(panel) {
-            return next;
+        next.presentation = [Presentation::Expanded; 4];
+        for keys in &mut next.devices {
+            keys.truncate(1);
         }
-        next.presentation[panel.index()] = match self.presentation(panel) {
-            Presentation::Compact => Presentation::Expanded,
-            Presentation::Expanded => {
-                if let Some(slot) = device_slot(panel) {
-                    next.devices[slot].clear();
-                }
-                Presentation::Compact
-            }
-        };
+        next
+    }
+
+    /// The layout with `key` as the one device `panel`'s inspector shows,
+    /// or with none for `None`: what selecting a row in its table asks for.
+    pub fn selecting_device(&self, panel: Panel, key: Option<&str>) -> Self {
+        let mut next = self.clone();
+        if let Some(slot) = device_slot(panel) {
+            next.devices[slot] = key
+                .filter(|key| is_series_key(panel, key))
+                .map(str::to_string)
+                .into_iter()
+                .collect();
+        }
         next
     }
 
@@ -366,8 +374,6 @@ pub enum PanelAction {
     Earlier(Panel),
     /// Swap the panel with the shown panel after it.
     Later(Panel),
-    /// Switch the panel between compact and expanded (PX-073-G01's button).
-    Presentation(Panel),
     /// Bring back the default layout (dashboard.md §4).
     RestoreDefaults,
 }
@@ -379,8 +385,13 @@ impl PanelAction {
             Self::Visibility(panel) => layout.toggling_shown(panel),
             Self::Earlier(panel) => layout.moving_earlier(panel),
             Self::Later(panel) => layout.moving_later(panel),
-            Self::Presentation(panel) => layout.presenting(panel),
-            Self::RestoreDefaults => PanelLayout::default(),
+            // The cards' default arrangement. The device each page's
+            // inspector shows is its table's selection, not an arrangement:
+            // it is kept (PX-073-G16).
+            Self::RestoreDefaults => PanelLayout {
+                devices: layout.devices.clone(),
+                ..PanelLayout::default()
+            },
         }
     }
 
@@ -399,10 +410,6 @@ impl PanelAction {
             Self::Visibility(panel) => format!("Show {} panel", panel.name()),
             Self::Earlier(panel) => format!("Move {} panel earlier", panel.name()),
             Self::Later(panel) => format!("Move {} panel later", panel.name()),
-            Self::Presentation(panel) => match layout.presentation(panel) {
-                Presentation::Compact => format!("Expand {} panel", panel.name()),
-                Presentation::Expanded => format!("Compact {} panel", panel.name()),
-            },
             Self::RestoreDefaults => "Restore default panels".to_string(),
         }
     }
@@ -420,10 +427,9 @@ impl PanelAction {
             Self::Later(_) => {
                 "Swaps the panel with the shown panel after it. Changes nothing on the host."
             }
-            Self::Presentation(_) => crate::dashboard::TOGGLE_DESCRIPTION,
             Self::RestoreDefaults => {
-                "Shows every panel in the default order, CPU and memory expanded, disk and \
-                 network compact, with no device's own series. Changes nothing on the host."
+                "Shows every panel in the default order: CPU, Memory and swap, Disk, Network. \
+                 The device each inspector shows is kept. Changes nothing on the host."
             }
         }
     }
@@ -449,15 +455,18 @@ mod tests {
             ]
         );
         assert!(layout.hidden().is_empty());
-        assert_eq!(layout.presentation(Panel::Cpu), Presentation::Expanded);
-        assert_eq!(layout.presentation(Panel::Disk), Presentation::Compact);
+        // Every card records its history since PX-073-G16 (decision D3).
+        for panel in Panel::ALL {
+            assert_eq!(layout.presentation(panel), Presentation::Expanded);
+        }
+        assert_eq!(layout.as_shown(), layout);
         assert!(layout.devices(Panel::Disk).is_empty());
         assert!(!PanelAction::RestoreDefaults.enabled(&layout));
     }
 
     /// Every control at and past its bound: the first panel cannot move
-    /// earlier nor the last later, a hidden panel neither moves nor changes
-    /// presentation, and the moves skip hidden panels.
+    /// earlier nor the last later, a hidden panel does not move, and the
+    /// moves skip hidden panels.
     #[test]
     fn controls_at_their_bounds_change_nothing() {
         let layout = PanelLayout::default();
@@ -472,7 +481,6 @@ mod tests {
         for action in [
             PanelAction::Earlier(Panel::Memory),
             PanelAction::Later(Panel::Memory),
-            PanelAction::Presentation(Panel::Memory),
         ] {
             assert!(!action.enabled(&hidden), "{action:?}");
         }
@@ -499,15 +507,37 @@ mod tests {
     #[test]
     fn device_series_are_bounded_and_only_on_an_expanded_panel() {
         let layout = PanelLayout::default();
+        // A layout only a settings file still holds: the disk panel compact.
+        let compact = |devices: [Vec<String>; 2]| {
+            PanelLayout::new(
+                Panel::ALL,
+                [false; 4],
+                [
+                    Presentation::Expanded,
+                    Presentation::Expanded,
+                    Presentation::Compact,
+                    Presentation::Expanded,
+                ],
+                devices,
+            )
+        };
         assert_eq!(
-            layout.with_device(Panel::Disk, "disk:8:0"),
+            compact([Vec::new(), Vec::new()])
+                .unwrap()
+                .with_device(Panel::Disk, "disk:8:0"),
+            Err(AddRefusal::NotExpanded)
+        );
+        assert_eq!(
+            layout
+                .toggling_shown(Panel::Disk)
+                .with_device(Panel::Disk, "disk:8:0"),
             Err(AddRefusal::NotExpanded)
         );
         assert_eq!(
             layout.with_device(Panel::Cpu, "disk:8:0"),
             Err(AddRefusal::NotExpanded)
         );
-        let mut expanded = layout.presenting(Panel::Disk);
+        let mut expanded = layout.clone();
         for key in keys(MAX_EXPANDED_DEVICES) {
             expanded = expanded.with_device(Panel::Disk, &key).unwrap();
         }
@@ -525,7 +555,7 @@ mod tests {
             expanded.with_device(Panel::Disk, "net:if2"),
             Err(AddRefusal::SeriesKey)
         );
-        // Hiding keeps the devices; compacting drops them.
+        // Hiding keeps the devices.
         assert_eq!(
             expanded
                 .toggling_shown(Panel::Disk)
@@ -533,18 +563,18 @@ mod tests {
                 .len(),
             MAX_EXPANDED_DEVICES
         );
-        assert!(expanded
-            .presenting(Panel::Disk)
-            .devices(Panel::Disk)
-            .is_empty());
+        assert_eq!(
+            compact([keys(1), Vec::new()]),
+            Err(LayoutError::CompactDevices)
+        );
         assert_eq!(
             PanelLayout::new(
                 Panel::ALL,
                 [false; 4],
-                Panel::ALL.map(Panel::default_presentation),
-                [keys(1), Vec::new()],
+                [Presentation::Expanded; 4],
+                [keys(MAX_EXPANDED_DEVICES + 1), Vec::new()],
             ),
-            Err(LayoutError::CompactDevices)
+            Err(LayoutError::TooManyDevices)
         );
         assert_eq!(
             PanelLayout::new(
@@ -554,6 +584,65 @@ mod tests {
                 [Vec::new(), Vec::new()],
             ),
             Err(LayoutError::Order)
+        );
+    }
+
+    /// PX-073-G16: the window shows every panel expanded and one device per
+    /// panel, whatever a saved layout holds; a table's selection names that
+    /// one device or none.
+    #[test]
+    fn the_shown_layout_is_expanded_with_at_most_one_device_per_panel() {
+        let mut saved = PanelLayout::new(
+            [Panel::Network, Panel::Cpu, Panel::Disk, Panel::Memory],
+            [false, true, false, false],
+            [
+                Presentation::Compact,
+                Presentation::Compact,
+                Presentation::Expanded,
+                Presentation::Expanded,
+            ],
+            [Vec::new(), Vec::new()],
+        )
+        .unwrap();
+        for key in keys(MAX_EXPANDED_DEVICES) {
+            saved = saved.with_device(Panel::Disk, &key).unwrap();
+        }
+        saved = saved.with_device(Panel::Network, "net:if3").unwrap();
+        saved = saved.with_device(Panel::Network, "net:if2:7").unwrap();
+        let shown = saved.as_shown();
+        for panel in Panel::ALL {
+            assert_eq!(shown.presentation(panel), Presentation::Expanded);
+            assert_eq!(shown.is_shown(panel), saved.is_shown(panel));
+        }
+        assert_eq!(shown.order(), saved.order());
+        // The first of the sorted keys a file names.
+        assert_eq!(shown.devices(Panel::Disk), ["disk:8:0"]);
+        assert_eq!(shown.devices(Panel::Network), ["net:if2:7"]);
+        assert_eq!(shown.as_shown(), shown, "idempotent");
+
+        // Selecting replaces the one device; `None` and a key that is not
+        // the panel's leave none; CPU and memory have no device.
+        let selected = shown.selecting_device(Panel::Disk, Some("disk:259:0:4"));
+        assert_eq!(selected.devices(Panel::Disk), ["disk:259:0:4"]);
+        assert_eq!(selected.devices(Panel::Network), ["net:if2:7"]);
+        assert_eq!(
+            saved
+                .selecting_device(Panel::Disk, Some("disk:8:5"))
+                .devices(Panel::Disk),
+            ["disk:8:5"],
+            "one device, even over a layout that held eight"
+        );
+        assert!(selected
+            .selecting_device(Panel::Disk, None)
+            .devices(Panel::Disk)
+            .is_empty());
+        assert!(selected
+            .selecting_device(Panel::Disk, Some("net:if2"))
+            .devices(Panel::Disk)
+            .is_empty());
+        assert_eq!(
+            selected.selecting_device(Panel::Cpu, Some("disk:8:0")),
+            selected
         );
     }
 

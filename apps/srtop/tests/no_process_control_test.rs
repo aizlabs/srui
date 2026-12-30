@@ -50,7 +50,13 @@
 //!   `METER_EARLIER_*`, `METER_LATER_*`, `METER_MODE_*`, `METERS_HEADER`,
 //!   `METERS_RESTORE`) with `ACTIVATE` (PX-070), or a Live/History view button
 //!   (`HISTORY_LIVE`, `HISTORY_SHOW`, `HISTORY_OLDEST`, `HISTORY_EARLIER`,
-//!   `HISTORY_LATER`, `HISTORY_NEWEST`) with `ACTIVATE` (PX-091), or, in `src/lib.rs` only, exactly `panel_confirm` with
+//!   `HISTORY_LATER`, `HISTORY_NEWEST`) with `ACTIVATE` (PX-091), or a panel
+//!   layout button (`PANEL_VISIBILITY_*`, `PANEL_EARLIER_*`, `PANEL_LATER_*`,
+//!   `PANELS_RESTORE`; PX-073-G03) or one of the window's own buttons
+//!   (`GRAPHS_TOGGLE`, `INSPECTOR_TOGGLE`, `FILTER_BAR_DONE`, `CARD_INFO_*`,
+//!   `ABOUT_DONE_*`) with `ACTIVATE`, or exactly `FILTER_BAR_TOGGLE` with
+//!   `VALUE_CHANGED` or `PAGES`, `DISK_TABLE` or `NETWORK_TABLE` with
+//!   `SELECTION_CHANGED` (PX-073-G16), or, in `src/lib.rs` only, exactly `panel_confirm` with
 //!   `ACTIVATE`, the confirmation panels' Confirm handlers (PX-030), whose
 //!   gate reaches one of the two production executors pinned below;
 //!   `on_result`, `on_text_edit`, `on_expansion_changed`
@@ -1635,19 +1641,14 @@ const METER_BUTTON_CONSTANTS: &[&str] = &[
     "METERS_RESTORE",
 ];
 
-/// The dashboard panels' presentation buttons (PX-073-G01), whose `ACTIVATE`
-/// handlers switch a panel between compact and expanded: a body's visibility,
-/// a button's label and the panel's metrics-profile series. Like the meter
-/// layout buttons', they touch no row and no process. The panel layout
-/// buttons (PX-073-G03) hide, show, move or restore the panels, and the
-/// device panels' Show series/Hide series buttons add or remove the series
-/// of the device the server resolved as selected in its table: structure,
-/// labels and series only, through the same layout path.
+/// The dashboard's panel layout buttons (PX-073-G03), whose `ACTIVATE`
+/// handlers hide, show, move or restore the panels: structure, labels and
+/// series only, through the one layout path. Like the meter layout
+/// buttons', they touch no row and no process. PX-073-G01's presentation
+/// buttons (`PANEL_TOGGLE_*`) and the device panels' Show series/Hide
+/// series buttons (`DISK_SERIES`, `NETWORK_SERIES`) are gone with
+/// PX-073-G16, and so are their allowances.
 const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
-    "PANEL_TOGGLE_CPU",
-    "PANEL_TOGGLE_MEMORY",
-    "PANEL_TOGGLE_DISK",
-    "PANEL_TOGGLE_NETWORK",
     "PANEL_VISIBILITY_CPU",
     "PANEL_EARLIER_CPU",
     "PANEL_LATER_CPU",
@@ -1661,8 +1662,27 @@ const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
     "PANEL_EARLIER_NETWORK",
     "PANEL_LATER_NETWORK",
     "PANELS_RESTORE",
-    "DISK_SERIES",
-    "NETWORK_SERIES",
+];
+
+/// The window's own buttons (PX-073-G16), whose `ACTIVATE` handlers change
+/// only what the window shows: the graph band (`GRAPHS_TOGGLE`), the pages'
+/// inspectors (`INSPECTOR_TOGGLE`), the filter bar (`FILTER_BAR_DONE`), and
+/// which card's About dialog is presented (`CARD_INFO_*`, `ABOUT_DONE_*`).
+/// Each is a visibility, a label or an icon of the window's nodes, resolved
+/// against the state the server holds; none reads an event argument, and
+/// none touches a row, a selection, a filter or a process.
+const WINDOW_BUTTON_CONSTANTS: &[&str] = &[
+    "GRAPHS_TOGGLE",
+    "INSPECTOR_TOGGLE",
+    "FILTER_BAR_DONE",
+    "CARD_INFO_CPU",
+    "CARD_INFO_MEMORY",
+    "CARD_INFO_DISK",
+    "CARD_INFO_NETWORK",
+    "ABOUT_DONE_CPU",
+    "ABOUT_DONE_MEMORY",
+    "ABOUT_DONE_DISK",
+    "ABOUT_DONE_NETWORK",
 ];
 
 /// The Live/History view's buttons (PX-091), whose `ACTIVATE` handlers choose
@@ -1737,6 +1757,7 @@ fn is_sort_button_activation(tokens: &[Tok]) -> bool {
             || SAVED_VIEW_BUTTON_CONSTANTS.contains(&name)
             || METER_BUTTON_CONSTANTS.contains(&name)
             || DASHBOARD_BUTTON_CONSTANTS.contains(&name)
+            || WINDOW_BUTTON_CONSTANTS.contains(&name)
             || HISTORY_VIEW_BUTTON_CONSTANTS.contains(&name)
     ) && event.as_deref() == Some("ACTIVATE")
 }
@@ -1837,8 +1858,13 @@ fn is_follow_toggle(tokens: &[Tok]) -> bool {
 /// (PX-019), whose boolean chooses which tasks the collection holds and
 /// whether the next sample reads threads. None signals, opens for control or
 /// reconfigures a process. The disk and network tables' `SELECTION_CHANGED`
-/// (PX-073-G03) resolve one published device row for its panel's Show
-/// series/Hide series button, and touch no process either.
+/// (PX-073-G03) resolve one published device row, whose device its page's
+/// inspector then shows (PX-073-G16), and touch no process either. The
+/// window's two inputs (PX-073-G16) are the filter bar's toggle, whose
+/// `VALUE_CHANGED` boolean shows or hides the bar, and the pages'
+/// `SELECTION_CHANGED`, whose `ItemId` must be one of the four page nodes
+/// and only says which page the status bar describes: neither touches a
+/// row, a filter or a process.
 const VIEW_AND_TREE_INPUTS: &[(&str, &str)] = &[
     ("VIEW_TOGGLE", "VALUE_CHANGED"),
     ("TREE", "SELECTION_CHANGED"),
@@ -1847,6 +1873,8 @@ const VIEW_AND_TREE_INPUTS: &[(&str, &str)] = &[
     ("KERNEL_THREADS_TOGGLE", "VALUE_CHANGED"),
     ("DISK_TABLE", "SELECTION_CHANGED"),
     ("NETWORK_TABLE", "SELECTION_CHANGED"),
+    ("FILTER_BAR_TOGGLE", "VALUE_CHANGED"),
+    ("PAGES", "SELECTION_CHANGED"),
 ];
 
 /// Whether an `on(..)` argument list is exactly one of
@@ -2775,6 +2803,64 @@ fn the_source_audit_reports_every_known_bypass() {
             "session.on(TAGS_CLEAR, events[i], |_, _| {});",
             "handler",
         ),
+        // PX-073-G16: the panel layout buttons and the window's own controls
+        // are allowed only in their exact shapes; the retired presentation
+        // and Show series buttons are allowed in none.
+        (
+            "a retired presentation button",
+            "session.on(PANEL_TOGGLE_CPU, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a retired Show series button",
+            "session.on(DISK_SERIES, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a panel button from a loop",
+            "for (button, action) in PANEL_BUTTONS { session.on(button, ACTIVATE, |_, _| {}); }",
+            "handler",
+        ),
+        (
+            "the graphs button by path",
+            "session.on(window::GRAPHS_TOGGLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a computed info button",
+            "session.on(window::card(panel).info, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the graphs button under a value change",
+            "session.on(GRAPHS_TOGGLE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the graph band as a button",
+            "session.on(GRAPH_BAND, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the filter bar toggle under ACTIVATE",
+            "session.on(FILTER_BAR_TOGGLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the pages under a value change",
+            "session.on(PAGES, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a page as the pages",
+            "session.on(PAGE_PROCESSES, SELECTION_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a device table under ACTIVATE",
+            "session.on(DISK_TABLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
         (
             "the SDK's disclosure handler",
             "tree.on_expansion_changed(&session, |_, _| {});",
@@ -2855,6 +2941,16 @@ fn the_source_audit_reports_every_known_bypass() {
         "session.on(TAG_TOGGLE, ACTIVATE, move |session, _| { refresh::tag_requested(&toggle, session, refresh::TagRequest::Toggle); });",
         "session.on(TAG_DESCENDANTS, ACTIVATE, move |session, _| { refresh::tag_requested(&descendants, session, refresh::TagRequest::Descendants); });",
         "session.on(TAGS_CLEAR, ACTIVATE, move |session, _| { refresh::tag_requested(&clear, session, refresh::TagRequest::Clear); });",
+        // the panel layout buttons' and the window's registrations, as
+        // PX-073-G03 and PX-073-G16 install them
+        "session.on(PANEL_EARLIER_CPU, ACTIVATE, handler(Earlier(Panel::Cpu)));",
+        "session.on(PANELS_RESTORE, ACTIVATE, handler(RestoreDefaults));",
+        "session.on(GRAPHS_TOGGLE, ACTIVATE, window(|dashboard| WindowChange::Graphs(!dashboard.graphs_shown())));",
+        "session.on(CARD_INFO_DISK, ACTIVATE, window(|_| WindowChange::About(Some(Panel::Disk))));",
+        "session.on(ABOUT_DONE_DISK, ACTIVATE, window(|_| WindowChange::About(None)));",
+        "session.on(FILTER_BAR_TOGGLE, VALUE_CHANGED, move |session, event| { let _ = (session, event); });",
+        "session.on(PAGES, SELECTION_CHANGED, move |session, event| { let _ = (session, event); });",
+        "session.on(DISK_TABLE, SELECTION_CHANGED, move |session, event| { refresh::device_selected(&disk_selection, session, event); });",
         "let kind = std::fs::symlink_metadata(&path)?;",
         "use std::fs::File;",
         "use std::os::unix::fs::MetadataExt;",

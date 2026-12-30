@@ -178,6 +178,12 @@ pub type Target = devtable::Target<InterfaceKey>;
 /// IDs.
 pub type NetworkView = devtable::SectionView<InterfaceKey>;
 
+/// The operations that take `Rate baseline` and `Identity` off the table
+/// (PX-073-G16): the Network page's inspector states them.
+pub fn window_columns() -> Vec<srui_sdk::Operation> {
+    devtable::window_columns::<InterfaceKey>()
+}
+
 /// The section before any sample: no row.
 pub fn unsampled() -> Target {
     Target {

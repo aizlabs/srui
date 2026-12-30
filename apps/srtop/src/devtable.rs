@@ -80,6 +80,36 @@ pub struct Target<K> {
     pub rows: Vec<(K, Value)>,
 }
 
+/// The columns a device table loses once the dashboard's window is installed
+/// (PX-073-G16, window-chrome.md §4): the last two of both tables, `Rate
+/// baseline` and `Identity`, which the page's inspector states for the
+/// selected device.
+pub const INSPECTOR_COLUMNS: usize = 2;
+
+/// `target` without each row's last [`INSPECTOR_COLUMNS`] cells.
+pub fn without_inspector_columns<K>(mut target: Target<K>) -> Target<K> {
+    for (_, value) in &mut target.rows {
+        if let Value::List(cells) = value {
+            cells.truncate(cells.len().saturating_sub(INSPECTOR_COLUMNS));
+        }
+    }
+    target
+}
+
+/// The `SET_PROPERTY`s that take the last [`INSPECTOR_COLUMNS`] columns off
+/// `K`'s table: its headings and their sensitivities.
+pub fn window_columns<K: RowKey>() -> Vec<Operation> {
+    let section = K::SECTION;
+    let mut headings = (section.headings)();
+    headings.truncate(headings.len().saturating_sub(INSPECTOR_COLUMNS));
+    let mut sensitivities = (section.sensitivities)();
+    sensitivities.truncate(sensitivities.len().saturating_sub(INSPECTOR_COLUMNS));
+    vec![
+        Table::new(section.table).op_set_columns(headings),
+        Table::new(section.table).op_set_column_sensitivities(sensitivities),
+    ]
+}
+
 /// A `ModelItem`'s framing and item ID, and its list value's framing.
 pub const ROW_FRAMING_BYTES: usize = 17 + 7;
 /// A cell's value framing.

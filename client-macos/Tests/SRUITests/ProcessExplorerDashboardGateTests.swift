@@ -517,8 +517,15 @@ final class GateTap: Transport, @unchecked Sendable {
         let sections: Bool
     }
 
-    static let dashboardNodes: ClosedRange<UInt64> = 150...203
-    static let dashboardModels: ClosedRange<UInt64> = 16...115
+    /// The nodes the dashboard adds to the shell (`is_dashboard_node` in
+    /// `apps/srtop/src/dashboard.rs`): the cards, the CPU history graph, the panel layout controls
+    /// and the collapsed container (156...201), and the window's regions (230...331, PX-073-G16).
+    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...331]
+    static func isDashboardNode(_ node: UInt64) -> Bool { dashboardNodeRanges.contains { $0.contains(node) } }
+    /// The dashboard's models: eight graphs of twenty models each from model 16 (`FIRST_MODEL`,
+    /// `GRAPHS`, `MODELS_PER_GRAPH`): the four cards', the process history's two, and the Disks and
+    /// Network inspectors'.
+    static let dashboardModels: ClosedRange<UInt64> = 16...175
     /// The disk and network sections' device tables (PX-055, PX-056), reported beside the bound.
     static let sectionModels: Set<UInt64> = [3, 4]
 
@@ -607,8 +614,8 @@ final class GateTap: Transport, @unchecked Sendable {
             var dashboard = false, structural = false, sections = false
             for operation in transaction.operations {
                 switch operation.op {
-                case .setProperty(let op): dashboard = dashboard || Self.dashboardNodes.contains(op.nodeID)
-                case .batchPropertySet(let op): dashboard = dashboard || Self.dashboardNodes.contains(op.nodeID)
+                case .setProperty(let op): dashboard = dashboard || Self.isDashboardNode(op.nodeID)
+                case .batchPropertySet(let op): dashboard = dashboard || Self.isDashboardNode(op.nodeID)
                 case .modelInsert(let op):
                     dashboard = dashboard || Self.dashboardModels.contains(op.modelID)
                     sections = sections || Self.sectionModels.contains(op.modelID)
@@ -787,6 +794,21 @@ final class GateSession {
         _ = try await handle.select(item)
     }
 
+    /// Shows a page of the window's pages (PX-073-G16) as a click on its tab does: the strip's
+    /// segment is selected and its action sent. Returns once the page is shown and the server has
+    /// recorded it.
+    func showPage(_ page: UInt64) async throws {
+        let pages = NodeId(ProcessExplorerDashboardGateTests.pages)
+        let tabs = try #require(renderer?.registry.view(for: pages) as? SemanticTabsView, "the pages are native tabs")
+        guard tabs.shownPageID != NodeId(page) else { return }
+        tabs.strip.selectedSegment = try #require(tabs.tabPageIDs.firstIndex(of: NodeId(page)), "page #\(page) has a tab")
+        _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+        try await waitFor("page #\(page) shown", timeout: 20) {
+            (self.renderer?.registry.view(for: pages) as? SemanticTabsView)?.shownPageID == NodeId(page)
+                && self.node(ProcessExplorerDashboardGateTests.pages)?.value == .itemID(ItemId(page))
+        }
+    }
+
     func shutdown() async {
         recorder.closeWindows()
         await manager.shutdown()
@@ -811,6 +833,10 @@ struct GatePoint: Sendable, Hashable {
 enum GateSeries {
     static let cpuGraph: UInt64 = 160, memoryGraph: UInt64 = 166, diskGraph: UInt64 = 172
     static let networkGraph: UInt64 = 178, drillGraph: UInt64 = 180
+    /// PX-073-G16: the inspector's resident memory history (`drillGraph` is its CPU history), and
+    /// the Disks and Network inspectors' graphs, which show the series of the device selected in
+    /// the page's table (`window::device_page`).
+    static let residentGraph: UInt64 = 329, diskDeviceGraph: UInt64 = 295, networkDeviceGraph: UInt64 = 309
     static func fallback(of graph: UInt64) -> UInt64 { graph + 1 }
 
     /// Every series of a graph node from the native graph's snapshot.
@@ -888,9 +914,15 @@ struct ProcessExplorerDashboardGateTests {
     static let filterInput: UInt64 = 26, filterStatus: UInt64 = 27, sortCPU: UInt64 = 24
     static let inspectorProcess: UInt64 = 56, inspectorDetails: UInt64 = 58, historyLine: UInt64 = 149
     static let pause: UInt64 = 62, samplingStatus: UInt64 = 66, prepare: UInt64 = 84, actionsStatus: UInt64 = 87
-    static let diskToggle: UInt64 = 170, networkToggle: UInt64 = 176
-    static let diskTable: UInt64 = 143, networkTable: UInt64 = 148, diskSeries: UInt64 = 202, networkSeries: UInt64 = 203
-    static let splitID: UInt64 = 150
+    static let diskTable: UInt64 = 143, networkTable: UInt64 = 148
+    /// PX-073-G16's window (`apps/srtop/src/window.rs`): the pages (`Tabs`) and their page nodes,
+    /// the Processes page's Split of the table and the inspector, the inspector's History caption,
+    /// the status bar's left text (the row count, the selection and the committed filter), and the
+    /// device inspectors' columns with their Activity groups.
+    static let pages: UInt64 = 260, processesPage: UInt64 = 261, disksPage: UInt64 = 262, networkPage: UInt64 = 263
+    static let splitID: UInt64 = 274, historyCaption: UInt64 = 281, statusLeft: UInt64 = 312
+    static let diskInspector: UInt64 = 286, diskActivity: UInt64 = 292
+    static let networkInspector: UInt64 = 300, networkActivity: UInt64 = 306
     /// D1 section 31.4 / dashboard.md E1(d).
     static let localBudgetMs = 50.0, localDriftMs = 20.0
 
@@ -940,7 +972,7 @@ struct ProcessExplorerDashboardGateTests {
             }
             if config.tasks.contains("E3") {
                 try await Self.e3(session, box: box, ledger: ledger)
-                try await Self.clippingCheck(session, ledger: ledger, when: "expanded")
+                try await Self.clippingCheck(session, ledger: ledger, when: "devices selected")
             }
             if config.tasks.contains("E4") {
                 try await Self.e4(session, box: box, clock: clock, rtt: effectiveRTT, long: config.tasks.contains("E4long"), ledger: ledger)
@@ -1105,19 +1137,20 @@ struct ProcessExplorerDashboardGateTests {
 
     // MARK: Split-pane clipping (PX-073-G01's generic SplitRendering limitation, PX-070-G03)
 
-    /// For the nodes the tasks read, whether their content is wider than what their pane shows
-    /// (`SplitPaneReach`: a wrapped line, or one inside a document that scrolls sideways, is shown).
+    /// For the nodes the tasks read on the Processes page, whether their content is wider than what
+    /// their pane of the page's Split shows (`SplitPaneReach`: a wrapped line, or one inside a
+    /// document that scrolls sideways, is shown). Since PX-073-G16 the cards' graphs are in no
+    /// Split, the filter and sampling status lines are on the temporary Commands page, and the
+    /// History caption is shown where the long history line was.
     @MainActor
     static func clippingCheck(_ session: GateSession, ledger: GateLedger, when: String) async throws {
         guard let registry = session.renderer?.registry, let window = session.window,
               let split = registry.view(for: NodeId(splitID)) as? NSSplitView else { return }
         let nodes: [(String, UInt64)] = [
             ("inspector process line", inspectorProcess), ("inspector details", inspectorDetails),
-            ("inspector metrics", 59), ("history line", historyLine), ("filter status", filterStatus),
-            ("actions status", actionsStatus), ("sampling status", samplingStatus),
-            ("CPU graph", GateSeries.cpuGraph), ("memory graph", GateSeries.memoryGraph),
-            ("disk graph", GateSeries.diskGraph), ("network graph", GateSeries.networkGraph),
-            ("drill-down graph", GateSeries.drillGraph), ("process table", 5),
+            ("inspector metrics", 59), ("history caption", historyCaption), ("actions status", actionsStatus),
+            ("CPU history graph", GateSeries.drillGraph), ("resident memory history graph", GateSeries.residentGraph),
+            ("process table", 5),
         ]
         let (checked, clipped) = SplitPaneReach.check(
             split: split, nodes: nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
@@ -1230,7 +1263,9 @@ struct ProcessExplorerDashboardGateTests {
     }
 
     /// Types `text` into the filter field through the field editor's key handling: each local echo
-    /// and each committed filter result (the server's status line naming the text).
+    /// and each committed filter result (the server's status line naming the text: since
+    /// PX-073-G16 the status bar's left text, `... · filter "text"`, which is what the window shows;
+    /// the shell's own filter status line is on the temporary Commands page).
     @MainActor
     static func typeFilter(_ session: GateSession, _ text: String, ledger: GateLedger) async throws -> (local: [Double], remote: [Double]) {
         let window = try #require(session.window)
@@ -1421,7 +1456,8 @@ struct ProcessExplorerDashboardGateTests {
         // (e) retained samples within section 7's caps.
         var counts: [String] = []
         var retained: [(graph: UInt64, count: Int, cap: Int)] = []
-        for graph in [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph, GateSeries.drillGraph] {
+        for graph in [GateSeries.cpuGraph, GateSeries.memoryGraph, GateSeries.diskGraph, GateSeries.networkGraph, GateSeries.drillGraph,
+                      GateSeries.residentGraph, GateSeries.diskDeviceGraph, GateSeries.networkDeviceGraph] {
             let fallbackRows = GateSeries.fallbackRows(session, graph, day: GateSeries.utcDay())
             for (label, rows) in fallbackRows {
                 counts.append("#\(graph) \(label) fallback \(rows.count)")
@@ -1483,36 +1519,33 @@ struct ProcessExplorerDashboardGateTests {
             structureChanges.append("\(what): \(count)")
             changeCounts.append(count)
         }
-        // Expand the two device panels, with the harness reading /proc meanwhile.
+        // The Disk and Network cards record their aggregates from the start (PX-073-G16: no panel
+        // is expanded, so nothing changes structure here), with the harness reading /proc meanwhile.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-first.jsonl", "60", "100"], detached: true)
         try await Task.sleep(for: .seconds(2))
         var firstItems: [String] = []
-        for (toggle, graph, panel) in [(diskToggle, GateSeries.diskGraph, "Disk"), (networkToggle, GateSeries.networkGraph, "Network")] {
-            if session.node(toggle)?.label == "Expand \(panel) panel" {
-                try await structural("Expand \(panel)") {
-                    try await session.activate(toggle)
-                    try await session.waitFor("\(panel) expanded", timeout: 20) { session.node(toggle)?.label == "Compact \(panel) panel" }
-                }
-            }
+        for (graph, panel) in [(GateSeries.diskGraph, "Disk"), (GateSeries.networkGraph, "Network")] {
             try await session.waitFor("\(panel) samples", timeout: 20) { GateSeries.read(session, graph).values.contains { $0.count >= 2 } }
             for (label, points) in GateSeries.read(session, graph) {
                 firstItems.append("\(panel) \(label) first item \(points.first?.text ?? "none")")
             }
         }
-        // Select the box's disk and interface in their tables and show their own series.
+        // Show the Disks and the Network page and select the box's disk and interface in the page's
+        // table: the page's inspector graph then shows that device's own series (PX-073-G16; the
+        // Show series buttons are gone). Showing the page and selecting the device, the whole of
+        // what a user does to see a device's series, changes structure exactly once.
         let disk = "nvme0n1"
         let interface = try await Self.primaryInterface(box)
-        for (table, button, noun, device, graph) in [(diskTable, diskSeries, "disk", disk, GateSeries.diskGraph),
-                                                     (networkTable, networkSeries, "interface", interface, GateSeries.networkGraph)] {
+        for (page, table, device, graph) in [(disksPage, diskTable, disk, GateSeries.diskDeviceGraph),
+                                             (networkPage, networkTable, interface, GateSeries.networkDeviceGraph)] {
             try await session.waitFor("\(device) listed", timeout: 20) { session.rows(table).contains { $0.cells.first == device } }
             let row = try #require(session.rows(table).first { $0.cells.first == device })
-            try await session.select(table: table, item: row.itemID)
-            try await session.waitFor("Show series of \(noun) \(device)", timeout: 20) {
-                session.node(button)?.label == "Show series of \(noun) \(device)" && session.node(button)?.state.enabled == true
-            }
-            try await structural("Show series of \(device)") {
-                try await session.activate(button)
-                try await session.waitFor("Hide series of \(noun) \(device)", timeout: 20) { session.node(button)?.label == "Hide series of \(noun) \(device)" }
+            try await structural("Select \(device) and show its series") {
+                try await session.showPage(page)
+                try await session.select(table: table, item: row.itemID)
+                try await session.waitFor("the series of \(device)", timeout: 20) {
+                    GateSeries.read(session, graph).contains { $0.key.hasSuffix(" \(device)") }
+                }
             }
             try await session.waitFor("\(device) series samples", timeout: 20) {
                 GateSeries.read(session, graph).contains { $0.key.hasSuffix(" \(device)") && $0.value.count >= 2 }
@@ -1521,13 +1554,22 @@ struct ProcessExplorerDashboardGateTests {
                 firstItems.append("\(label) first item \(points.first?.text ?? "none")")
             }
         }
+        // The card's aggregate series and the page inspector's device series, by label (the labels
+        // of the two graphs never coincide: `Disk read` and `read nvme0n1`).
+        func diskSeries() -> [String: [GatePoint]] {
+            GateSeries.read(session, GateSeries.diskGraph).merging(GateSeries.read(session, GateSeries.diskDeviceGraph)) { card, _ in card }
+        }
+        func networkSeries() -> [String: [GatePoint]] {
+            GateSeries.read(session, GateSeries.networkGraph).merging(GateSeries.read(session, GateSeries.networkDeviceGraph)) { card, _ in card }
+        }
         ledger.measure("E3_first_items", firstItems.joined(separator: "; "))
         // A series shown after collection started begins with the collector's current rate, so a
         // first 0 B/s is a false zero only if the box itself moved bytes then (checked against the
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
         let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
         var falseZeros: [String] = [], unsettled: [String] = []
-        for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.networkGraph, "network")] {
+        for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.diskDeviceGraph, "disk"),
+                               (GateSeries.networkGraph, "network"), (GateSeries.networkDeviceGraph, "network")] {
             for (label, points) in GateSeries.read(session, graph) {
                 guard let first = points.first, first.value == 0 else { continue }
                 let words = label.split(separator: " ").map(String.init)
@@ -1549,7 +1591,7 @@ struct ProcessExplorerDashboardGateTests {
             }
         }
         ledger.check("E3c", falseZeros.isEmpty && unsettled.isEmpty,
-                     "first items of the series shown after expansion: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
+                     "first items of the cards' series and of the selected devices' series: \(firstItems.joined(separator: "; ")); false zeros: \(falseZeros.isEmpty ? "none" : falseZeros.joined(separator: "; ")); unsettled: \(unsettled.isEmpty ? "none" : unsettled.joined(separator: "; ")) (no check observes a published warming-up item; PX-073-G06)")
 
         // The transfers, with the harness's own /proc reads.
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e3-sampler.jsonl", "150", "100"], detached: true)
@@ -1585,10 +1627,10 @@ struct ProcessExplorerDashboardGateTests {
         _ = try await box.helper(["disk", String(Int(diskMiB)), String(Int(diskChunkMiB)), String(Int(diskSeconds))], detached: true, run: diskRun)
         let diskStart = try await box.waitForLog("disk", "start", timeout: 30, run: diskRun)
         let diskEnd = try await waitForTransfer("disk", run: diskRun, seconds: diskSeconds + 30) {
-            diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
+            diskAccumulator.add(diskSeries())
         }
         try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
-        diskAccumulator.add(GateSeries.read(session, GateSeries.diskGraph))
+        diskAccumulator.add(diskSeries())
 
         var netStart = 0.0, netEnd: Double?
         if let peer = config.peer, let target = config.privateIP {
@@ -1600,7 +1642,7 @@ struct ProcessExplorerDashboardGateTests {
             _ = try await box.helper(["net-send", target, "47300", String(Int(sendMiB)), String(Int(sendKiB))], on: peer, detached: true, run: sendRun)
             netStart = try await box.waitForLog("net-recv", "start", timeout: 30, run: receiveRun)
             netEnd = try await waitForTransfer("net-recv", run: receiveRun, seconds: min(receiveSeconds, sendMiB * 1024 / sendKiB + 30), accumulate: {
-                netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
+                netAccumulator.add(networkSeries())
             }, alsoFailed: {
                 // This sender's own failure, on the peer box, ends the wait as well; an earlier
                 // sender's lines there carry another token.
@@ -1608,7 +1650,7 @@ struct ProcessExplorerDashboardGateTests {
                 return .pending
             })
             try await Task.sleep(for: .milliseconds(Int(2 * interval * 1000) + 500))
-            netAccumulator.add(GateSeries.read(session, GateSeries.networkGraph))
+            netAccumulator.add(networkSeries())
         }
         let trafficSeconds = Date().timeIntervalSince1970 - trafficStart
         let reference = try await box.samples("/home/srui/rdash/log/e3-sampler.jsonl")
@@ -1651,8 +1693,10 @@ struct ProcessExplorerDashboardGateTests {
 
         // (b) each figure states unit, scope, interval and sample time; (d) names no process.
         let summaries = [GateSeries.diskGraph, GateSeries.networkGraph].map { session.node($0)?.valueDescription ?? "" }
-        let deviceLines = [139, 144].flatMap { section in
-            (session.node(UInt64(section))?.childIDs ?? []).compactMap { session.node($0.value)?.text }
+        // The sections' lines (now read in the cards' About dialogs) and, since PX-073-G16, the
+        // lines of the Disks and Network inspectors for the selected device.
+        let deviceLines = [139, 144, diskInspector, diskActivity, networkInspector, networkActivity].flatMap { section in
+            (session.node(section)?.childIDs ?? []).compactMap { session.node($0.value)?.text }
         }
         let stated = summaries.allSatisfy { $0.contains("/s") && $0.contains("every ") && $0.contains(" UTC") }
         let scoped = [GateSeries.diskGraph, GateSeries.networkGraph].allSatisfy { graph in
@@ -1674,8 +1718,10 @@ struct ProcessExplorerDashboardGateTests {
         let sectionsRate = Double(window.filter(\.sections).reduce(0) { $0 + $1.bytes }) / trafficSeconds
         let allRate = Double(window.reduce(0) { $0 + $1.bytes }) / trafficSeconds
         ledger.check("E3e", DashboardGatePredicates.structureAndTraffic(changes: changeCounts, dashboardRate: dashboardRate, bound: 8192),
-                     String(format: "structural transactions per change: %@; during the transfers (%.0f s, Disk and Network expanded, one device series each) the dashboard's own transactions %.0f B/s (bound 8,192 B/s); the disk and network sections %.0f B/s and all transactions %.0f B/s, reported beside it (A12)",
+                     String(format: "structural transactions per change: %@; during the transfers (%.0f s, every card recording, one device's series in each of the Disks and Network inspectors) the dashboard's own transactions %.0f B/s (bound 8,192 B/s); the disk and network sections %.0f B/s and all transactions %.0f B/s, reported beside it (A12)",
                             structureChanges.joined(separator: ", "), trafficSeconds, dashboardRate, sectionsRate, allRate))
+        // The tasks that follow read the Processes page: its table's viewport and its inspector.
+        try await session.showPage(processesPage)
     }
 
     static func primaryInterface(_ box: GateBox) async throws -> String {
@@ -1849,8 +1895,13 @@ struct ProcessExplorerDashboardGateTests {
         let summariesBefore = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
         // (c)'s panels: every one that showed series before the cut, with each of its series
         // (PR #151 review), recorded so the run can be re-judged.
+        // Since PX-073-G16 a selected device's series are in its page's inspector graph, no longer
+        // in the Disk or Network panel's: those two graphs are waited for like the panels', so the
+        // series (c) requires are the ones it required before.
         let panelGraphs: [(String, UInt64)] = [("CPU", GateSeries.cpuGraph), ("Memory", GateSeries.memoryGraph),
-                                               ("Disk", GateSeries.diskGraph), ("Network", GateSeries.networkGraph)]
+                                               ("Disk", GateSeries.diskGraph), ("Network", GateSeries.networkGraph),
+                                               ("Disk device", GateSeries.diskDeviceGraph),
+                                               ("Network device", GateSeries.networkDeviceGraph)]
         func observePanels() -> [String: [String: [GatePoint]]] {
             Dictionary(uniqueKeysWithValues: panelGraphs.map { ($0.0, GateSeries.read(session, $0.1)) })
         }

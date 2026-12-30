@@ -806,6 +806,10 @@ pub struct ProcessView {
     /// is installed (PX-073-G03): what a view saved then keeps, so a run
     /// without `--dashboard` never resets a saved layout to the default.
     carried_panels: crate::panel_layout::PanelLayout,
+    /// Whether the graph band and the inspectors are shown, as the saved
+    /// view applied last asked, while no dashboard is installed
+    /// (PX-073-G16): kept so a view saved next keeps it.
+    carried_window: (bool, bool),
     /// The Live/History view (PX-091), once installed: its mode, chosen
     /// time and published controls and rows, bounded by
     /// [`crate::history_view::MAX_ROWS`].
@@ -1135,6 +1139,7 @@ impl ProcessView {
                 dashboard_quiet: None,
                 device_selection: [None, None],
                 carried_panels: crate::panel_layout::PanelLayout::default(),
+                carried_window: (true, true),
                 history_view: None,
                 alerts: None,
                 alerts_view: None,
@@ -1459,6 +1464,12 @@ impl ProcessView {
             Err(error) => Err(error),
         };
         self.debug_check_tag_accounting();
+        // The window's texts follow the same sample, in their own
+        // transaction, and only when what they say changed (PX-073-G16).
+        let applied = applied.map(|mut refreshed| {
+            refreshed.transactions += usize::from(self.sync_window(session));
+            refreshed
+        });
         // The first sample after Resume view ends the resume: the action
         // controls are republished for the rows it confirmed (PX-028).
         self.sync_actions(session);
@@ -2234,10 +2245,10 @@ impl ProcessView {
     /// says how many transactions that committed: none when the client
     /// already holds them.
     fn publish_disks(&mut self, session: &Session) -> Result<usize, SessionError> {
-        let Some(sample) = &self.sample else {
+        if self.sample.is_none() {
             return Ok(0);
-        };
-        let target = crate::disks::target(&sample.system.disks);
+        }
+        let target = self.disk_target();
         self.disks.publish(session, target)
     }
 
@@ -2250,10 +2261,10 @@ impl ProcessView {
     /// says how many transactions that committed: none when the client
     /// already holds them.
     fn publish_network(&mut self, session: &Session) -> Result<usize, SessionError> {
-        let Some(sample) = &self.sample else {
+        if self.sample.is_none() {
             return Ok(0);
-        };
-        let target = crate::network::target(&sample.system.network);
+        }
+        let target = self.network_target();
         self.network.publish(session, target)
     }
 
@@ -2309,6 +2320,8 @@ impl ProcessView {
         })?;
         self.summary = published;
         self.meters = layout;
+        // The meter line shows the layout's meters in its order (PX-073-G16).
+        self.sync_window(session);
         Ok(true)
     }
 
@@ -2734,6 +2747,7 @@ impl ProcessView {
         // drill-down follows the inspector (PX-073-G01).
         self.sync_actions(session);
         self.sync_drill_target(session);
+        self.sync_window(session);
         published
     }
 
@@ -3245,6 +3259,7 @@ impl ProcessView {
         // once the promotion committed or was put back (PX-073-G01, Codex
         // review of PR #139).
         self.sync_drill_target(session);
+        self.sync_window(session);
         published
     }
 
@@ -3259,6 +3274,7 @@ impl ProcessView {
     ) -> Result<Refreshed, SessionError> {
         let published = self.publish_controls_reaching(session, plan).0;
         self.sync_drill_target(session);
+        self.sync_window(session);
         published
     }
 
@@ -4618,9 +4634,54 @@ impl ProcessView {
             self.history.as_ref(),
         )?;
         self.dashboard = Some(dashboard);
+        // The device tables lose `Rate baseline` and `Identity`, which the
+        // pages' inspectors state (PX-073-G16, window-chrome.md §4): their
+        // headings first, then the rows this view republishes without them.
+        session.transaction(|ui| {
+            for operation in crate::disks::window_columns()
+                .into_iter()
+                .chain(crate::network::window_columns())
+            {
+                ui.apply_op(&operation)?;
+            }
+            Ok(())
+        })?;
+        let disks = self.disk_target();
+        self.disks.publish(session, disks)?;
+        let network = self.network_target();
+        self.network.publish(session, network)?;
         // The drill-down starts with the inspector's current target.
         self.publish_drill(session);
+        self.sync_window(session);
         Ok(())
+    }
+
+    /// The disk section's target for the last accepted sample: without the
+    /// two columns the Disks page's inspector states once the dashboard is
+    /// installed (PX-073-G16).
+    fn disk_target(&self) -> crate::disks::Target {
+        let target = match &self.sample {
+            Some(sample) => crate::disks::target(&sample.system.disks),
+            None => crate::disks::unsampled(),
+        };
+        if self.dashboard.is_some() {
+            crate::devtable::without_inspector_columns(target)
+        } else {
+            target
+        }
+    }
+
+    /// The network section's target, likewise.
+    fn network_target(&self) -> crate::network::Target {
+        let target = match &self.sample {
+            Some(sample) => crate::network::target(&sample.system.network),
+            None => crate::network::unsampled(),
+        };
+        if self.dashboard.is_some() {
+            crate::devtable::without_inspector_columns(target)
+        } else {
+            target
+        }
     }
 
     /// What the dashboard and its drill-down are charged in the row ceiling
@@ -4662,28 +4723,6 @@ impl ProcessView {
         self.dashboard.as_ref()
     }
 
-    /// One click on a panel's presentation button (PX-073-G01): the panel
-    /// switches between compact and expanded, through the layout path every
-    /// panel control takes ([`Self::click_panel`]). Touches no row,
-    /// selection, filter or process. `None` without the dashboard.
-    pub fn toggle_panel(
-        &mut self,
-        session: &Session,
-        panel: crate::dashboard::Panel,
-    ) -> Result<Option<crate::dashboard::Presentation>, SessionError> {
-        if self.dashboard.is_none() {
-            return Ok(None);
-        }
-        self.click_panel(
-            session,
-            crate::panel_layout::PanelAction::Presentation(panel),
-        )?;
-        Ok(self
-            .dashboard
-            .as_ref()
-            .map(|dashboard| dashboard.presentation(panel)))
-    }
-
     /// The panel layout (PX-073-G03): the dashboard's, or without one the
     /// layout of the saved view applied last.
     pub fn panel_layout(&self) -> crate::panel_layout::PanelLayout {
@@ -4703,15 +4742,17 @@ impl ProcessView {
         session: &Session,
         layout: crate::panel_layout::PanelLayout,
     ) -> Result<bool, SessionError> {
-        let selected = self.selected_devices();
         let system = self.sample.as_ref().map(|sample| &sample.system);
-        match &mut self.dashboard {
-            Some(dashboard) => dashboard.set_layout(session, &layout, system, &selected),
+        let committed = match &mut self.dashboard {
+            Some(dashboard) => dashboard.set_layout(session, &layout, system)?,
             None => {
                 self.carried_panels = layout;
-                Ok(false)
+                false
             }
-        }
+        };
+        // The device inspectors' lines follow the devices now shown.
+        self.sync_window(session);
+        Ok(committed)
     }
 
     /// Applies one click on a panel layout button (PX-073-G03), resolved
@@ -4746,69 +4787,36 @@ impl ProcessView {
 
     /// Records the row a client reported selected in a device table
     /// (PX-073-G03): an item ID this view published in that table, or
-    /// nothing (`None`: cleared, or an item it does not hold). Moves the
-    /// device panel's Show series/Hide series button to it. Touches no row,
-    /// process or series.
+    /// nothing (`None`: cleared, or an item it does not hold), and makes
+    /// that device the one its page's inspector shows (PX-073-G16): its
+    /// identity and totals, and its own two series in the page's graph, in
+    /// one transaction through [`Self::set_panel_layout`], replacing the
+    /// device shown before. A device with no stable identity shows its
+    /// figures and no series. Touches no row or process.
     pub fn select_device(
         &mut self,
         session: &Session,
         table: NodeId,
         item: Option<ItemId>,
     ) -> Result<(), SessionError> {
-        if table == crate::disks::DISK_TABLE {
+        let panel = if table == crate::disks::DISK_TABLE {
             self.device_selection[0] = item.filter(|item| self.disks.key_of(*item).is_some());
+            crate::dashboard::Panel::Disk
         } else if table == crate::network::NETWORK_TABLE {
             self.device_selection[1] = item.filter(|item| self.network.key_of(*item).is_some());
+            crate::dashboard::Panel::Network
         } else {
             return Ok(());
+        };
+        if self.dashboard.is_none() {
+            return Ok(());
         }
-        let selected = self.selected_devices();
-        match &mut self.dashboard {
-            Some(dashboard) => dashboard
-                .publish_device_controls(session, &selected)
-                .map(|_| ()),
-            None => Ok(()),
-        }
-    }
-
-    /// What `panel`'s Show series/Hide series button shows now (PX-073-G03).
-    pub fn device_control(
-        &self,
-        panel: crate::dashboard::Panel,
-    ) -> Option<crate::dashboard::DeviceControl> {
-        let slot = crate::panel_layout::device_slot(panel)?;
-        let selected = self.selected_devices();
-        self.dashboard
+        let slot = crate::panel_layout::device_slot(panel).expect("a device panel");
+        let key = self.selected_devices()[slot]
             .as_ref()
-            .map(|dashboard| dashboard.device_control(panel, selected[slot].as_ref()))
-    }
-
-    /// One click on a device panel's Show series/Hide series button
-    /// (PX-073-G03): the selected device's series key added to or removed
-    /// from the panel's layout, through [`Self::set_panel_layout`]. A button
-    /// that would change nothing (nothing selected, compact or hidden, at
-    /// the bound) is published disabled; a click that arrives all the same
-    /// commits nothing. Returns whether anything was committed.
-    pub fn click_device_series(
-        &mut self,
-        session: &Session,
-        panel: crate::dashboard::Panel,
-    ) -> Result<bool, SessionError> {
-        let Some(control) = self.device_control(panel) else {
-            return Ok(false);
-        };
-        let layout = self.panel_layout();
-        let target = match control.change {
-            Some(crate::dashboard::DeviceChange::Show(key)) => {
-                match layout.with_device(panel, &key) {
-                    Ok(target) => target,
-                    Err(_) => return Ok(false),
-                }
-            }
-            Some(crate::dashboard::DeviceChange::Hide(key)) => layout.without_device(panel, &key),
-            None => return Ok(false),
-        };
-        self.set_panel_layout(session, target)
+            .and_then(crate::dashboard::DeviceRef::series_key);
+        let layout = self.panel_layout().selecting_device(panel, key.as_deref());
+        self.set_panel_layout(session, layout).map(|_| ())
     }
 
     /// Shows a disk's or an interface's own series in its expanded panel,
@@ -4819,10 +4827,9 @@ impl ProcessView {
         session: &Session,
         device: crate::dashboard::DeviceRef,
     ) -> Result<Result<(), crate::dashboard::DeviceRefusal>, SessionError> {
-        let selected = self.selected_devices();
         let system = self.sample.as_ref().map(|sample| &sample.system);
         match &mut self.dashboard {
-            Some(dashboard) => dashboard.show_device(session, device, system, &selected),
+            Some(dashboard) => dashboard.show_device(session, device, system),
             None => Ok(Err(crate::dashboard::DeviceRefusal::PanelCompact)),
         }
     }
@@ -4833,9 +4840,8 @@ impl ProcessView {
         session: &Session,
         device: &crate::dashboard::DeviceRef,
     ) -> Result<bool, SessionError> {
-        let selected = self.selected_devices();
         match &mut self.dashboard {
-            Some(dashboard) => dashboard.hide_device(session, device, &selected),
+            Some(dashboard) => dashboard.hide_device(session, device),
             None => Ok(false),
         }
     }
@@ -4910,7 +4916,6 @@ impl ProcessView {
         let target = self.drill_subject();
         let now = self.clock.now();
         let interval = self.sampling.interval();
-        let selected = self.selected_devices();
         let system = if success {
             self.sample.as_ref().map(|sample| &sample.system)
         } else {
@@ -4928,7 +4933,6 @@ impl ProcessView {
             target
                 .as_ref()
                 .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
-            &selected,
         )
     }
 
@@ -5001,6 +5005,204 @@ impl ProcessView {
         }
     }
 
+    /// What this view states for the window's regions (PX-073-G16): the
+    /// meter layout, the process count, the match count, the status bar's
+    /// two sides, the history caption and the device pages' status lines,
+    /// all from what the view holds and already publishes elsewhere. Every
+    /// time is UTC, the server's clock, and says so.
+    fn window_chrome(&self) -> crate::window::Chrome {
+        use crate::owner::OwnerChoice;
+        let meters = if self.meters.header() {
+            self.meters
+                .groups()
+                .iter()
+                .flatten()
+                .map(|placed| {
+                    (
+                        placed.meter,
+                        placed.presentation == crate::meters::Presentation::Bar,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let processes = match &self.sample {
+            Some(sample) if sample.processes.complete => {
+                format!("Processes {}", sample.processes.listed)
+            }
+            Some(sample) => format!("Processes {} · incomplete scan", sample.processes.listed),
+            None => "Processes not sampled".to_string(),
+        };
+        let (shown, total) = (self.rows.len(), self.unfiltered_rows.len());
+        let mut left = if shown == total {
+            format!(
+                "{shown} {}",
+                if shown == 1 { "process" } else { "processes" }
+            )
+        } else {
+            format!("{shown} of {total} processes")
+        };
+        left.push_str(if self.inspector.selected_row().is_some() {
+            " · 1 selected"
+        } else {
+            " · none selected"
+        });
+        // The filters in force are named here whether or not the filter bar
+        // is shown, so a hidden bar never hides why rows are missing.
+        if !self.committed_filter().is_empty() {
+            left.push_str(&format!(
+                " · filter \"{}\"",
+                self.committed_filter().raw_bounded()
+            ));
+        }
+        match self.owner.choice() {
+            OwnerChoice::AllVisible => {}
+            OwnerChoice::Current => left.push_str(" · user: only mine"),
+            OwnerChoice::Uid(uid) => left.push_str(&format!(" · user: UID {uid}")),
+            OwnerChoice::Name(name) => left.push_str(&format!(" · user: {name}")),
+            OwnerChoice::NotAUid(_) | OwnerChoice::TooLong => {
+                left.push_str(" · user: no such user")
+            }
+        }
+        if self.owner.pid_set().is_active() {
+            left.push_str(&format!(" · PIDs: {}", self.owner.pid_set().text()));
+        }
+        if self.inspecting_history() {
+            left.push_str(" · showing recorded history");
+        }
+        let interval = self.sampling.interval().as_millis();
+        let every = if interval.is_multiple_of(1000) {
+            format!("every {} s", interval / 1000)
+        } else {
+            format!("every {interval} ms")
+        };
+        let warning = self
+            .summary
+            .get(&(summary::FRESHNESS_TEXT, PropertyRef::ROLE))
+            == Some(&Value::from(EnumToken::from(srui_sdk::TextRole::Warning)));
+        let mut sampled = Vec::new();
+        if warning {
+            sampled.push("Collector error".to_string());
+        }
+        if self.sampling.frozen().is_some() {
+            sampled.push("Paused".to_string());
+        }
+        // `format_utc` names the zone itself.
+        sampled.push(
+            match self
+                .sample
+                .as_ref()
+                .and_then(|sample| crate::metric::format_utc(sample.sampled_at.0))
+            {
+                Some(time) => format!("Sampled {time}"),
+                None => "No sample yet".to_string(),
+            },
+        );
+        sampled.push(every);
+        if let Some(sample) = &self.sample {
+            sampled.push(crate::bounded(&sample.source.0, 48));
+        }
+        let history_caption = match &self.history {
+            Some(history) => {
+                let kept = match history.window_ms() {
+                    window if window >= 60_000 => format!("{} min", window / 60_000),
+                    window => format!("{} s", window / 1000),
+                };
+                match history.recording().epoch_unix_ms() {
+                    Some(epoch) => format!(
+                        "Recording since {} UTC · kept {kept}",
+                        srui_sdk::metrics::format_clock(epoch, 0)
+                    ),
+                    None => format!("Recording · kept {kept}"),
+                }
+            }
+            None => "Process history is off".to_string(),
+        };
+        crate::window::Chrome {
+            meters,
+            processes,
+            find_count: self.search.count_text(&self.rows),
+            processes_status: left,
+            sampled: sampled.join(" · "),
+            sampled_warning: warning,
+            history_caption,
+            history_help: self.history_line(),
+            device_status: [
+                self.disks.lines().devices.text.clone(),
+                self.network.lines().devices.text.clone(),
+            ],
+            device_rows: [self.disks.rows().len(), self.network.rows().len()],
+            device_selected: [
+                self.device_selection[0].is_some(),
+                self.device_selection[1].is_some(),
+            ],
+            selected_devices: self.selected_devices(),
+        }
+    }
+
+    /// Applies `change` to the window's own state (PX-073-G16) and brings
+    /// its texts to what this view holds, in one transaction
+    /// ([`crate::dashboard::Dashboard::update_window`]). Touches no row,
+    /// selection, filter, series or process. Returns whether anything was
+    /// committed; nothing is without the dashboard.
+    pub fn set_window(
+        &mut self,
+        session: &Session,
+        change: crate::dashboard::WindowChange,
+    ) -> Result<bool, SessionError> {
+        if self.dashboard.is_none() {
+            return Ok(false);
+        }
+        let chrome = self.window_chrome();
+        let system = self.sample.as_ref().map(|sample| &sample.system);
+        match &mut self.dashboard {
+            Some(dashboard) => dashboard.update_window(session, change, system, &chrome),
+            None => Ok(false),
+        }
+    }
+
+    /// Brings the window's texts to what this view holds now, after any
+    /// publication that can change them. A failure is logged; the next
+    /// publication brings them forward. Returns whether it committed.
+    fn sync_window(&mut self, session: &Session) -> bool {
+        match self.set_window(session, crate::dashboard::WindowChange::Refresh) {
+            Ok(committed) => committed,
+            Err(error) => {
+                eprintln!("srtop: window not published: {error}");
+                false
+            }
+        }
+    }
+
+    /// Whether the graph band and the inspectors are shown (PX-073-G16):
+    /// the dashboard's, or without one what the saved view applied last
+    /// asked for, so a view saved next keeps it.
+    pub fn window_shown(&self) -> (bool, bool) {
+        match &self.dashboard {
+            Some(dashboard) => (dashboard.graphs_shown(), dashboard.inspector_shown()),
+            None => self.carried_window,
+        }
+    }
+
+    /// Shows or hides the graph band and the inspectors, as a saved view
+    /// asks (PX-073-G16).
+    pub fn set_window_shown(
+        &mut self,
+        session: &Session,
+        graphs: bool,
+        inspector: bool,
+    ) -> Result<(), SessionError> {
+        use crate::dashboard::WindowChange;
+        if self.dashboard.is_none() {
+            self.carried_window = (graphs, inspector);
+            return Ok(());
+        }
+        self.set_window(session, WindowChange::Graphs(graphs))?;
+        self.set_window(session, WindowChange::Inspector(inspector))?;
+        Ok(())
+    }
+
     /// The process history, while it is on (PX-090).
     pub fn history(&self) -> Option<&History> {
         self.history.as_ref()
@@ -5025,6 +5227,18 @@ impl ProcessView {
         self.history_view = Some(crate::history_view::HistoryView::create(
             session, parent, history, now_ms,
         )?);
+        // In the dashboard's window the long "Showing: Live · …" line is not
+        // shown (PX-073-G16, window-chrome.md §6.3): the Live and History
+        // buttons and the status bar say it.
+        if self.dashboard.is_some() {
+            session.transaction(|ui| {
+                ui.apply_op(&Operation::move_node(
+                    crate::history_view::HISTORY_STATUS,
+                    Some(crate::window::PARKED),
+                    None,
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -5455,8 +5669,8 @@ pub fn selection_changed(
 }
 
 /// Dispatches one `SELECTION_CHANGED` on the disk or the network table to
-/// the shared view (PX-073-G03): the row a client selected for its panel's
-/// Show series/Hide series button. Only the event's `ItemId` is read, and
+/// the shared view (PX-073-G03): the row a client selected, whose device its
+/// page's inspector shows (PX-073-G16). Only the event's `ItemId` is read, and
 /// only a row this view published in that table is kept; a report whose
 /// arguments do not decode changes nothing.
 pub fn device_selected(

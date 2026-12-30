@@ -120,6 +120,9 @@ enum Collection {
     Sequence,
     Live,
     Scale(usize),
+    /// The PX-073-G16 fixture: a deterministic host with disks and
+    /// interfaces, for looking at the dashboard's window.
+    Host,
 }
 
 /// How this instance's action controls are set up, when it has them.
@@ -275,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
         return Err("usage: srtop --socket PATH [--smoke-fixture] \
              [--fake-source | --fake-repeated-names | --fake-follow | --fake-tree | --fake-threads \
-             | --fake-sequence \
+             | --fake-sequence | --fake-host \
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
              [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
@@ -300,7 +303,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(value) = args.next() {
         let select = |current: &mut Collection, chosen| {
             if *current != Collection::None {
-                return Err("choose one of --fake-source, --fake-repeated-names, --fake-follow, --fake-tree, --fake-threads, --fake-sequence, --live-source (or --procfs) or --scale-source");
+                return Err("choose one of --fake-source, --fake-repeated-names, --fake-follow, --fake-tree, --fake-threads, --fake-sequence, --fake-host, --live-source (or --procfs) or --scale-source");
             }
             *current = chosen;
             Ok(())
@@ -313,6 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--fake-tree") => select(&mut collection, Collection::Tree)?,
             Some("--fake-threads") => select(&mut collection, Collection::Threads)?,
             Some("--fake-sequence") => select(&mut collection, Collection::Sequence)?,
+            Some("--fake-host") => select(&mut collection, Collection::Host)?,
             Some("--live-source") | Some("--procfs") => select(&mut collection, Collection::Live)?,
             Some("--scale-source") => {
                 let count: usize = args
@@ -553,6 +557,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Collection::Sequence => collect(
             &session,
             ScriptedFakeSource::default(),
+            interval,
+            &features,
+            &shutdown,
+            &mut connections,
+        ),
+        // PX-073-G16: a deterministic host with disks and interfaces.
+        Collection::Host => collect(
+            &session,
+            srui_process_explorer::hostfixture::HostFixtureSource::default(),
             interval,
             &features,
             &shutdown,

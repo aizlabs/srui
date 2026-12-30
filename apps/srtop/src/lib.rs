@@ -39,6 +39,7 @@ pub mod handle;
 pub mod history;
 pub mod history_compare;
 pub mod history_view;
+pub mod hostfixture;
 pub mod hostmem;
 pub mod inspector;
 pub mod lastseen;
@@ -65,6 +66,7 @@ pub mod tags;
 pub mod terminate;
 pub mod threads;
 pub mod tree;
+pub mod window;
 
 use srui_sdk::*;
 use srui_sessiond::{Session, SessionError};
@@ -676,33 +678,43 @@ pub fn install_meter_handlers(session: &Session, view: &refresh::SharedView) {
     session.on(METERS_RESTORE, ACTIVATE, handler(RestoreDefaults));
 }
 
-/// Installs the host dashboard and its drill-down (PX-073-G01) and the
-/// panels' presentation buttons' `ACTIVATE` handlers.
+/// Installs the host dashboard, its window (PX-073-G16) and its drill-down
+/// (PX-073-G01), and the `ACTIVATE` handlers of the panel layout buttons and
+/// of the window's own controls.
 ///
 /// Registers the metrics profile and its commit validator before writing any
 /// profile content, so call it before the socket is served (§15,
 /// PX-072-G01), after the process history is turned on (if it is) and before
-/// the saved views and action controls, which it places in the process pane.
-/// A click names only its panel, fixed here; nothing the client sent is
-/// read, and no row, selection, filter or process is touched.
+/// the saved views and action controls, which it places on the temporary
+/// Commands page and in the inspector. A click names only its control, fixed
+/// here; nothing the client sent is read but a tab report's page and the
+/// filter-bar toggle's boolean, and no row, selection, filter or process is
+/// touched.
 pub fn install_dashboard(
     session: &Session,
     view: &refresh::SharedView,
 ) -> Result<(), SessionError> {
     use dashboard::{
-        Panel, DISK_SERIES, NETWORK_SERIES, PANELS_RESTORE, PANEL_EARLIER_CPU, PANEL_EARLIER_DISK,
+        Panel, WindowChange, PANELS_RESTORE, PANEL_EARLIER_CPU, PANEL_EARLIER_DISK,
         PANEL_EARLIER_MEMORY, PANEL_EARLIER_NETWORK, PANEL_LATER_CPU, PANEL_LATER_DISK,
-        PANEL_LATER_MEMORY, PANEL_LATER_NETWORK, PANEL_TOGGLE_CPU, PANEL_TOGGLE_DISK,
-        PANEL_TOGGLE_MEMORY, PANEL_TOGGLE_NETWORK, PANEL_VISIBILITY_CPU, PANEL_VISIBILITY_DISK,
+        PANEL_LATER_MEMORY, PANEL_LATER_NETWORK, PANEL_VISIBILITY_CPU, PANEL_VISIBILITY_DISK,
         PANEL_VISIBILITY_MEMORY, PANEL_VISIBILITY_NETWORK,
     };
     use disks::DISK_TABLE;
     use network::NETWORK_TABLE;
-    use panel_layout::PanelAction::{self, Earlier, Later, Presentation, RestoreDefaults};
+    use panel_layout::PanelAction::{self, Earlier, Later, RestoreDefaults};
+    use window::{
+        ABOUT_DONE_CPU, ABOUT_DONE_DISK, ABOUT_DONE_MEMORY, ABOUT_DONE_NETWORK, CARD_INFO_CPU,
+        CARD_INFO_DISK, CARD_INFO_MEMORY, CARD_INFO_NETWORK, FILTER_BAR_DONE, FILTER_BAR_TOGGLE,
+        GRAPHS_TOGGLE, INSPECTOR_TOGGLE, PAGES,
+    };
     refresh::lock_view(view).install_dashboard(session)?;
-    // PX-073-G01's presentation buttons and PX-073-G03's layout buttons:
-    // each click names only its action, fixed here, and goes through the
-    // one layout path (`ProcessView::click_panel`).
+    // PX-073-G03's layout buttons: each click names only its action, fixed
+    // here, and goes through the one layout path
+    // (`ProcessView::click_panel`). Every registration names its node by a
+    // constant and its event type, which is the shape the no-process-control
+    // audit reads (`tests/no_process_control_test.rs`): one line per button
+    // of `dashboard::PANEL_BUTTONS`.
     let handler = |action: PanelAction| {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, _: &srui_protocol::Event| {
@@ -711,26 +723,6 @@ pub fn install_dashboard(
             }
         }
     };
-    session.on(
-        PANEL_TOGGLE_CPU,
-        ACTIVATE,
-        handler(Presentation(Panel::Cpu)),
-    );
-    session.on(
-        PANEL_TOGGLE_MEMORY,
-        ACTIVATE,
-        handler(Presentation(Panel::Memory)),
-    );
-    session.on(
-        PANEL_TOGGLE_DISK,
-        ACTIVATE,
-        handler(Presentation(Panel::Disk)),
-    );
-    session.on(
-        PANEL_TOGGLE_NETWORK,
-        ACTIVATE,
-        handler(Presentation(Panel::Network)),
-    );
     session.on(
         PANEL_VISIBILITY_CPU,
         ACTIVATE,
@@ -772,19 +764,120 @@ pub fn install_dashboard(
         handler(Later(Panel::Network)),
     );
     session.on(PANELS_RESTORE, ACTIVATE, handler(RestoreDefaults));
-    // The device panels' Show series/Hide series buttons act on the device
-    // the server resolved as selected in their table, never on anything the
-    // click carries.
-    let series = |panel: Panel| {
+    // The window's own controls (PX-073-G16): the Graphs disclosure button,
+    // each card's info button and its About dialog's Done, the filter bar's
+    // toggle and Done, and the temporary inspector button. Each change is
+    // resolved against the state the server holds when the click is applied.
+    let window = |change: fn(&dashboard::Dashboard) -> WindowChange| {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, _: &srui_protocol::Event| {
-            if let Err(error) = refresh::lock_view(&view).click_device_series(session, panel) {
-                eprintln!("srtop: device series not published: {error}");
+            let mut view = refresh::lock_view(&view);
+            let Some(change) = view.dashboard().map(change) else {
+                return;
+            };
+            if let Err(error) = view.set_window(session, change) {
+                eprintln!("srtop: window not published: {error}");
             }
         }
     };
-    session.on(DISK_SERIES, ACTIVATE, series(Panel::Disk));
-    session.on(NETWORK_SERIES, ACTIVATE, series(Panel::Network));
+    session.on(
+        GRAPHS_TOGGLE,
+        ACTIVATE,
+        window(|dashboard| WindowChange::Graphs(!dashboard.graphs_shown())),
+    );
+    session.on(
+        INSPECTOR_TOGGLE,
+        ACTIVATE,
+        window(|dashboard| WindowChange::Inspector(!dashboard.inspector_shown())),
+    );
+    session.on(
+        FILTER_BAR_DONE,
+        ACTIVATE,
+        window(|_| WindowChange::FilterBar(false)),
+    );
+    // Each card's info button presents its About dialog; each dialog's Done
+    // dismisses the one presented.
+    session.on(
+        CARD_INFO_CPU,
+        ACTIVATE,
+        window(|_| WindowChange::About(Some(Panel::Cpu))),
+    );
+    session.on(
+        CARD_INFO_MEMORY,
+        ACTIVATE,
+        window(|_| WindowChange::About(Some(Panel::Memory))),
+    );
+    session.on(
+        CARD_INFO_DISK,
+        ACTIVATE,
+        window(|_| WindowChange::About(Some(Panel::Disk))),
+    );
+    session.on(
+        CARD_INFO_NETWORK,
+        ACTIVATE,
+        window(|_| WindowChange::About(Some(Panel::Network))),
+    );
+    session.on(
+        ABOUT_DONE_CPU,
+        ACTIVATE,
+        window(|_| WindowChange::About(None)),
+    );
+    session.on(
+        ABOUT_DONE_MEMORY,
+        ACTIVATE,
+        window(|_| WindowChange::About(None)),
+    );
+    session.on(
+        ABOUT_DONE_DISK,
+        ACTIVATE,
+        window(|_| WindowChange::About(None)),
+    );
+    session.on(
+        ABOUT_DONE_NETWORK,
+        ACTIVATE,
+        window(|_| WindowChange::About(None)),
+    );
+    // The toggle reports the state the client flipped it to; the server
+    // always publishes the state it holds, so a refused or repeated report
+    // puts the control back (§6.3).
+    let filter_bar = std::sync::Arc::clone(view);
+    session.on(FILTER_BAR_TOGGLE, VALUE_CHANGED, move |session, event| {
+        let shown = srui_semantic_tree::Event::try_from(event.clone())
+            .ok()
+            .and_then(|event| event.bool_arg());
+        let mut view = refresh::lock_view(&filter_bar);
+        let shown = shown.unwrap_or_else(|| {
+            !view
+                .dashboard()
+                .is_some_and(dashboard::Dashboard::filter_bar_shown)
+        });
+        if let Err(error) = view.set_window(session, WindowChange::FilterBar(shown)) {
+            eprintln!("srtop: filter bar not published: {error}");
+        }
+    });
+    // The shown page is local presentation state the client reports
+    // (§22.5): the server records a page of this `Tabs` (the SDK refuses
+    // any other node) so the status bar names what that page lists.
+    let pages = std::sync::Arc::clone(view);
+    session.on(PAGES, SELECTION_CHANGED, move |session, event| {
+        let page = srui_semantic_tree::Event::try_from(event.clone())
+            .ok()
+            .and_then(|event| event.selection_change())
+            .and_then(|change| match change {
+                SelectionChange::Item(item) => window::Page::of_node(NodeId::new(item.get())),
+                SelectionChange::Cleared => None,
+            });
+        let Some(page) = page else {
+            return;
+        };
+        if let Err(error) = refresh::lock_view(&pages).set_window(session, WindowChange::Page(page))
+        {
+            eprintln!("srtop: page not published: {error}");
+        }
+    });
+    // The device selected in a page's table is the one its inspector shows:
+    // only the report's `ItemId` is read, and only a row the server
+    // published in that table is kept.
     let disk_selection = std::sync::Arc::clone(view);
     session.on(DISK_TABLE, SELECTION_CHANGED, move |session, event| {
         refresh::device_selected(&disk_selection, session, event);
@@ -1137,8 +1230,28 @@ pub fn install_actions(
     // its node in that range, which no other run of srtop uses.
     let (slots, base) = {
         let mut gate = actions::lock_actions(gate);
-        // Under the process pane once the dashboard is installed (PX-073-G01).
-        gate.create_controls(session, dashboard::process_parent(session))?;
+        // In the inspector once the dashboard's window is installed
+        // (PX-073-G16): Terminate… beside Tag, the two action status lines
+        // and a prepared intent's confirmation under them. Cancel has no
+        // place there until PX-073-G14's sheet, so it is on the temporary
+        // Commands page; each keeps its node, handler and enabled rule.
+        let window = dashboard::is_installed(session);
+        let parent = if window { INSPECTOR } else { COLUMN };
+        gate.create_controls(session, parent)?;
+        if window {
+            session.transaction(|ui| {
+                ui.apply_op(&Operation::move_node(
+                    ACTION_PREPARE,
+                    Some(window::INSPECTOR_ACTIONS),
+                    None,
+                ))?;
+                ui.apply_op(&Operation::move_node(
+                    ACTION_CANCEL,
+                    Some(window::COMMANDS),
+                    None,
+                ))
+            })?;
+        }
         (gate.panel_slots(), gate.panel_base())
     };
     let (prepare_gate, prepare_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
@@ -1178,7 +1291,8 @@ pub fn install_saved_views(
 ) -> Result<(), SessionError> {
     {
         let mut views = saved_views::lock_saved_views(saved);
-        // Under the process pane once the dashboard is installed (PX-073-G01).
+        // On the temporary Commands page once the dashboard's window is
+        // installed (PX-073-G16), until PX-073-G14's pop-up and menu.
         views.create_controls(session, dashboard::process_parent(session))?;
         views.apply_active(session, &mut refresh::lock_view(view))?;
     }

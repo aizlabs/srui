@@ -172,6 +172,12 @@ pub type Target = devtable::Target<DeviceKey>;
 /// IDs.
 pub type DiskView = devtable::SectionView<DeviceKey>;
 
+/// The operations that take `Rate baseline` and `Identity` off the table
+/// (PX-073-G16): the Disks page's inspector states them.
+pub fn window_columns() -> Vec<srui_sdk::Operation> {
+    devtable::window_columns::<DeviceKey>()
+}
+
 /// The section before any sample: no row.
 pub fn unsampled() -> Target {
     Target {

@@ -3822,7 +3822,8 @@ struct ProcessExplorerShellTests {
     }
 
     /// PX-073-G07 (PX-073-G06 checklist items 12, 14, 15): the dashboard explorer's window keeps
-    /// the frame and the Split divider the user gave it through a resume that rebuilds it from a
+    /// the frame and the Split divider (the Processes page's, between the table and the inspector:
+    /// PX-073-G16) the user gave it through a resume that rebuilds it from a
     /// snapshot and through a replaced incarnation; a lost transport raises no alert (the stale
     /// window says it), a Connect that fails still does, and the Session Replaced alert is shown on
     /// the replacement's window, naming both sessions.
@@ -3853,7 +3854,8 @@ struct ProcessExplorerShellTests {
             for window in presenter.presentations.map(\.window) { window.orderOut(nil); window.close() }
             if !managerShutDown { Task { @MainActor in await manager.shutdown() } }
         }
-        let splitID = NodeId(150)
+        // The Processes page's Split (`window::PROCESS_SPLIT`): the page shown first.
+        let splitID = NodeId(274)
         func window() -> NSWindow? { recorder.renderer?.registry.handle(for: NodeId(1))?.window }
         func split() -> SemanticSplitView? { recorder.renderer?.registry.view(for: splitID) as? SemanticSplitView }
         func status() -> ConnectionStatus? { manager.entries.first.map { manager.status(for: $0.id) } }

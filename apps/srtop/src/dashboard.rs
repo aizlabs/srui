@@ -11,19 +11,20 @@
 //!   (PX-071/PX-072) with its Standard Widget fallback `Table`. Samples come
 //!   from the one refresh loop's scan ([`crate::summary::Sample`]): no second
 //!   sampler, timer for collection, or transport. The drill-down shows the
-//!   PX-090 [`History`] of the inspector's target through one more graph; the
-//!   history keeps no host summary while the dashboard is installed, so the
-//!   host CPU and memory series are kept once, here (PX-090 hand-off (b)).
-//! * **Layout.** One standard `Split` (stacked) under the shell's column: the
-//!   panel pane (a `Scroll` holding the meters, the memory detail, the meter
-//!   controls and the panels in two groups) and the process pane (the filter,
-//!   search, sort, column, follow, view, thread and tag controls, the table,
-//!   the tree, the inspector, and the action and saved-view controls). The
-//!   divider, window size and graph geometry are the client's (§22.5): nothing
-//!   about them is sent, stored or read, so resizing cannot change sample
-//!   traffic. The structure is created once ([`install`]); a sample is scalar
-//!   `SET_PROPERTY`s and series appends only; a presentation change is one
-//!   transaction of visibility and label sets and series added or removed.
+//!   PX-090 [`History`] of the inspector's target through two more graphs;
+//!   the history keeps no host summary while the dashboard is installed, so
+//!   the host CPU and memory series are kept once, here (PX-090 hand-off (b)).
+//! * **Layout (PX-073-G16, window-chrome.md §4).** Under the shell's column,
+//!   from the top: the meter line, the graph band (one card per shown panel:
+//!   its name, current figures, graph and an info button), the `Tabs` pages
+//!   Processes, Disks and Network (each a `Split` of its table and its
+//!   inspector) and the status bar; [`crate::window`] names the nodes. The
+//!   dividers, window size and graph geometry are the client's (§22.5):
+//!   nothing about them is sent, stored or read, so resizing cannot change
+//!   sample traffic. The structure is created once ([`install`]); a sample is
+//!   scalar `SET_PROPERTY`s and series appends only; showing or hiding the
+//!   graphs is one `visibility` set on the band; a layout change is one
+//!   transaction of moves, visibility and label sets.
 //! * **Never zero.** Every read a collector could not state is a gap with its
 //!   reason (warming up, unavailable, denied, not provided, none configured,
 //!   collector error, stale, paused), in the graph, its fallback rows and the
@@ -32,28 +33,31 @@
 //!   three intervals), marked by the refresh loop's own deadline timer
 //!   ([`Dashboard::stale_due`]) and, failing that, by the next read.
 //! * **Bounds.** At most [`MAX_EXPANDED_DEVICES`] disks or interfaces per panel
-//!   show their own series (two each), so a panel's graph never passes the
-//!   profile's 18 series; at most 900 samples and 15 minutes per series and 60
-//!   fallback rows per series (the profile's, enforced by the SDK); every
-//!   summary is at most [`MAX_PANEL_SUMMARY_BYTES`]; five graphs per session
-//!   of the profile's sixteen. A device that disappears releases its series.
+//!   show their own series (two each) in their page's inspector graph, so no
+//!   graph ever passes the profile's 18 series; at most 900 samples and 15
+//!   minutes per series and 60 fallback rows per series (the profile's,
+//!   enforced by the SDK); every summary is at most
+//!   [`MAX_PANEL_SUMMARY_BYTES`]; eight graphs per session ([`GRAPHS`]) of
+//!   the profile's sixteen. A device that disappears releases its series.
 //! * **Authority.** Nothing here is an action target or reads an event's
-//!   arguments: a presentation button names only its panel, fixed when its
+//!   arguments: a panel layout button names only its action, fixed when its
 //!   handler is installed, and the drill-down binds to the inspector's
 //!   server-resolved `ProcessKey`. Host disk and network figures never name a
 //!   process.
-//! * **Configuration (PX-073-G03).** Per panel Show/Hide, Move earlier and
-//!   Move later, Restore default panels, and per device panel a Show
-//!   series/Hide series button for the device selected in its table. Every
-//!   control and every saved-view apply goes through one path,
-//!   [`Dashboard::set_layout`]: one transaction of `MOVE_NODE`s into the two
-//!   panel groups and a collapsed container ([`PANELS_HIDDEN`]), visibility,
+//! * **Configuration (PX-073-G03, as PX-073-G16 left it).** Per panel
+//!   Show/Hide, Move earlier and Move later, and Restore default panels.
+//!   Every control and every saved-view apply goes through one path,
+//!   [`Dashboard::set_layout`]: one transaction of `MOVE_NODE`s into the
+//!   graph band and a collapsed container ([`PANELS_HIDDEN`]), visibility,
 //!   label and enablement sets and series added or removed, never a node
 //!   created or deleted after the shell. A control that would change
-//!   nothing is published disabled, so event validation refuses it. A saved
-//!   device is named by its series key and shown again only when a sample
-//!   lists that same instance ([`crate::panel_layout`]).
-
+//!   nothing is published disabled, so event validation refuses it. The
+//!   per-panel Compact/Expanded buttons and the per-device Show series
+//!   buttons are gone (window-chrome.md decision D3): every shown card
+//!   records its history, and the device selected in the Disks or Network
+//!   table shows its own series in that page's inspector, named by its
+//!   series key and shown again only when a sample lists that same instance
+//!   ([`crate::panel_layout`]).
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -68,9 +72,9 @@ use srui_sdk::metrics::{
     STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
-    Button, Column, EnumToken, ItemId, ModelId, ModelItem, NodeId, Operation, PropertyRef, Row,
-    Scroll, SelectionMode, SpacingRole, Split, SplitAxis, Text, TextRole, TypeRef, UiTransaction,
-    Value, Visibility, LABEL,
+    Column, EnumToken, Icon, ItemId, ModelId, ModelItem, NodeId, Operation, PropertyRef,
+    SelectionMode, SpacingRole, SplitAxis, Tabs, TextRole, Toggle, TypeRef, UiTransaction, Value,
+    Visibility,
 };
 use srui_semantic_tree::{SemanticStore, StoreError};
 use srui_sessiond::{Session, SessionError};
@@ -82,47 +86,32 @@ use crate::panel_layout::{device_slot, PanelAction, PanelLayout};
 use crate::source::{
     DiskFigure, DiskRate, NetFigure, NetRate, ProcessKey, SwapFigures, SystemSample,
 };
+use crate::window::{self, Chrome, Page};
 
-/// The `Split` dividing the panel pane from the process pane, right under
-/// the sampling controls in the shell's column.
-pub const SPLIT: NodeId = NodeId::new(150);
-/// The panel pane: a `Scroll`, so a short pane never clips a panel.
-pub const PANEL_PANE: NodeId = NodeId::new(151);
-/// The panel pane's content column.
-pub const PANELS: NodeId = NodeId::new(152);
-/// The process pane: a `Scroll`, so at any divider position every control,
-/// the process table, the inspector and the drill-down stay reachable.
-pub const PROCESS_PANE: NodeId = NodeId::new(153);
-/// The first panel group: CPU and memory.
-pub const PANEL_GROUP_1: NodeId = NodeId::new(154);
-/// The second panel group: disk and network.
-pub const PANEL_GROUP_2: NodeId = NodeId::new(155);
+// Node IDs 150–155 (PX-073-G01's `Split`, its two panes, their columns and the
+// two panel groups), 182 (the process pane's column), each panel's third
+// node (its Compact/Expanded button) and 202–203 (the device panels' Show
+// series buttons) belonged to the two-pane layout. PX-073-G16 creates none
+// of them and never reuses their IDs (§6.2).
 /// The first panel's first node; each panel takes [`NODES_PER_PANEL`].
 const PANEL_BASE: u64 = 156;
-/// A panel's column, heading, presentation button, body, graph and
-/// fallback table.
+/// A panel's card column, name, (retired) presentation button, body, graph
+/// and fallback table.
 pub const NODES_PER_PANEL: u64 = 6;
-/// The panels' presentation buttons, each `ACTIVATE` handler bound to its
-/// panel when it is installed ([`crate::install_dashboard`]).
-pub const PANEL_TOGGLE_CPU: NodeId = Panel::Cpu.ids().toggle;
-pub const PANEL_TOGGLE_MEMORY: NodeId = Panel::Memory.ids().toggle;
-pub const PANEL_TOGGLE_DISK: NodeId = Panel::Disk.ids().toggle;
-pub const PANEL_TOGGLE_NETWORK: NodeId = Panel::Network.ids().toggle;
-/// The drill-down graph, under the inspector's history line.
+/// The inspector's CPU history graph (the first of its two; the second is
+/// [`window::DRILL_RESIDENT_GRAPH`]).
 pub const DRILL_GRAPH: NodeId = NodeId::new(180);
-/// The drill-down graph's fallback table.
+/// The CPU history graph's fallback table.
 pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
-/// Every node the dashboard adds, numbered consecutively from [`SPLIT`]:
-/// PX-073-G01's 33 and PX-073-G03's 21 panel layout controls.
-pub const NODE_COUNT: usize = 54;
-/// The process pane's content column: the process controls, the table (at
-/// least [`PROCESS_TABLE_MIN_HEIGHT`] tall), the tree, the inspector and the
-/// action and saved-view controls, each as wide as the column.
-pub const PROCESS_COLUMN: NodeId = NodeId::new(182);
-/// The panel layout controls (PX-073-G03): a `Column` in the panel pane right
-/// before the panel groups, of one `Row` per panel (its Show/Hide, Move
-/// earlier and Move later buttons), in panel order, then Restore default
-/// panels.
+/// Every node the dashboard adds to the shell (PX-073-G16): 20 of the four
+/// cards, 2 of the CPU history graph, 19 panel layout controls and the
+/// collapsed container (all in 156–201), and [`window::NODE_COUNT`] of
+/// [`crate::window`] (230–331). `the_dashboard_adds_exactly_its_node_count`
+/// measures it on the store.
+pub const NODE_COUNT: usize = 20 + 2 + 19 + window::NODE_COUNT;
+/// The panel layout controls (PX-073-G03): a `Column` on the temporary
+/// Commands page, of one `Row` per panel (its Show/Hide, Move earlier and
+/// Move later buttons), in panel order, then Restore default panels.
 pub const PANEL_LAYOUT: NodeId = NodeId::new(183);
 /// The first panel's controls `Row`; each panel has one ([`Panel::controls`]).
 const PANEL_CONTROL_ROW_BASE: u64 = 184;
@@ -145,27 +134,33 @@ pub const PANELS_RESTORE: NodeId = NodeId::new(200);
 /// The collapsed container hidden panels are moved into (the PX-070
 /// `METER_HIDDEN` pattern): no node is created or deleted to hide one.
 pub const PANELS_HIDDEN: NodeId = NodeId::new(201);
-/// The Disk panel's Show series/Hide series button, in its body.
-pub const DISK_SERIES: NodeId = NodeId::new(202);
-/// The Network panel's Show series/Hide series button, in its body.
-pub const NETWORK_SERIES: NodeId = NodeId::new(203);
 const _: () = assert!(
     PANEL_BASE + 4 * NODES_PER_PANEL == DRILL_GRAPH.get()
-        && PROCESS_COLUMN.get() == DRILL_FALLBACK.get() + 1
-        && PANEL_LAYOUT.get() == PROCESS_COLUMN.get() + 1
+        && PANEL_LAYOUT.get() == DRILL_FALLBACK.get() + 2
         && PANEL_CONTROL_ROW_BASE == PANEL_LAYOUT.get() + 1
         && PANEL_CONTROL_BUTTON_BASE == PANEL_CONTROL_ROW_BASE + 4
         && PANELS_RESTORE.get() == PANEL_CONTROL_BUTTON_BASE + 12
-        && NETWORK_SERIES.get() - SPLIT.get() + 1 == NODE_COUNT as u64
-        && SPLIT.get() == crate::INSPECTOR_HISTORY.get() + 1
-        && NETWORK_SERIES.get() < crate::actions::PANEL_RANGE_START
+        && PANEL_BASE > crate::INSPECTOR_HISTORY.get()
+        && PANELS_HIDDEN.get() < crate::history_view::HISTORY_VIEW.get()
 );
 
-/// Every panel layout button and the action it takes (PX-073-G03), with
-/// PX-073-G01's presentation buttons: each `ACTIVATE` handler is bound to
-/// its action when it is installed ([`crate::install_dashboard`]), and each
-/// button's label and enablement follow the layout the server holds.
-pub const PANEL_BUTTONS: [(NodeId, PanelAction); 17] = [
+/// Whether `node` is one the dashboard creates ([`NODE_COUNT`] of them): a
+/// card's, the CPU history graph's, a panel layout control's, or one of
+/// [`crate::window`]'s.
+pub fn is_dashboard_node(node: NodeId) -> bool {
+    let id = node.get();
+    let retired_toggle =
+        (PANEL_BASE..DRILL_GRAPH.get()).contains(&id) && (id - PANEL_BASE) % NODES_PER_PANEL == 2;
+    ((PANEL_BASE..=DRILL_FALLBACK.get()).contains(&id) && !retired_toggle)
+        || (PANEL_LAYOUT.get()..=PANELS_HIDDEN.get()).contains(&id)
+        || (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id)
+}
+
+/// Every panel layout button and the action it takes (PX-073-G03): each
+/// `ACTIVATE` handler is bound to its action when it is installed
+/// ([`crate::install_dashboard`]), and each button's label and enablement
+/// follow the layout the server holds.
+pub const PANEL_BUTTONS: [(NodeId, PanelAction); 13] = [
     (PANEL_VISIBILITY_CPU, PanelAction::Visibility(Panel::Cpu)),
     (PANEL_EARLIER_CPU, PanelAction::Earlier(Panel::Cpu)),
     (PANEL_LATER_CPU, PanelAction::Later(Panel::Cpu)),
@@ -185,49 +180,40 @@ pub const PANEL_BUTTONS: [(NodeId, PanelAction); 17] = [
     (PANEL_EARLIER_NETWORK, PanelAction::Earlier(Panel::Network)),
     (PANEL_LATER_NETWORK, PanelAction::Later(Panel::Network)),
     (PANELS_RESTORE, PanelAction::RestoreDefaults),
-    (PANEL_TOGGLE_CPU, PanelAction::Presentation(Panel::Cpu)),
-    (
-        PANEL_TOGGLE_MEMORY,
-        PanelAction::Presentation(Panel::Memory),
-    ),
-    (PANEL_TOGGLE_DISK, PanelAction::Presentation(Panel::Disk)),
-    (
-        PANEL_TOGGLE_NETWORK,
-        PanelAction::Presentation(Panel::Network),
-    ),
 ];
 
 /// The focus shortcuts of the device tables (PX-073-G03; PX-016-G01's
 /// grammar, `primary` required for a printable key): each only moves local
-/// focus to its table and sends nothing (§22.5). Set while the dashboard is
-/// installed, so srtop without `--dashboard` publishes the shortcuts it
-/// always did.
+/// focus to its table and sends nothing (§22.5), so it does something only
+/// while its page is shown. Set while the dashboard is installed, so srtop
+/// without `--dashboard` publishes the shortcuts it always did. One node
+/// carries one shortcut, so Command-L ([`crate::LIST_SHORTCUT`]) stays on
+/// the process table or tree; PX-073-G14 turns all three into menu commands
+/// that select the page.
 pub const DEVICE_TABLE_SHORTCUTS: [(NodeId, &str); 2] = [
     (crate::disks::DISK_TABLE, "primary+alt+i"),
     (crate::network::NETWORK_TABLE, "primary+alt+n"),
 ];
-
-/// What a device panel's Show series/Hide series button says to assistive
-/// technology.
-pub const DEVICE_SERIES_DESCRIPTION: &str = "Shows the own series of the device selected in \
-     the device table (read and write for a disk, receive and transmit for an interface) in \
-     this panel's graph from the next sample, or hides them; at most 8 devices per panel. \
-     Changes nothing on the host.";
-/// The most bytes of a device name a Show series/Hide series label quotes.
-const MAX_LABEL_DEVICE_NAME_BYTES: usize = 64;
 
 /// The first model the dashboard's graphs use; each graph takes
 /// [`MODELS_PER_GRAPH`] (its `SeriesSet`, 18 slots and fallback model).
 pub const FIRST_MODEL: u64 = 16;
 /// Models per graph.
 pub const MODELS_PER_GRAPH: u64 = 20;
-/// Graphs this dashboard creates in a session: the four panels and the
-/// drill-down, of the profile's sixteen. None is ever removed.
-pub const GRAPHS: u64 = 5;
+/// Graphs this dashboard creates in a session, of the profile's sixteen:
+/// the four cards, the inspector's CPU and resident-memory history, and the
+/// Disks and Network inspectors' activity. None is ever removed.
+pub const GRAPHS: u64 = 8;
+/// The graph slots (each [`MODELS_PER_GRAPH`] models from [`FIRST_MODEL`])
+/// after the four cards'.
+const DRILL_SLOT: u64 = 4;
+const DRILL_RESIDENT_SLOT: u64 = 5;
+const DEVICE_SLOT_BASE: u64 = 6;
 
-/// The most disks or interfaces of one panel that show their own series:
-/// two each, beside the panel's two aggregate series, so a graph carries at
-/// most 18 series (dashboard.md §6.3, §6.4).
+/// The most disks or interfaces a saved panel layout may name per panel
+/// (the settings format's bound, PX-073-G03). The window shows one at a
+/// time: the device selected in its page's table, in that page's inspector
+/// ([`PanelLayout::as_shown`]).
 pub const MAX_EXPANDED_DEVICES: usize = 8;
 const _: () = assert!(2 + 2 * MAX_EXPANDED_DEVICES <= MAX_SERIES_PER_GRAPH);
 /// The longest panel summary (`value_description`): the panel's aggregate
@@ -235,26 +221,32 @@ const _: () = assert!(2 + 2 * MAX_EXPANDED_DEVICES <= MAX_SERIES_PER_GRAPH);
 /// 512 so the summaries' share of the steady-state traffic is a constant
 /// (dashboard.md §7, issue #128).
 pub const MAX_PANEL_SUMMARY_BYTES: usize = 192;
-/// What the dashboard's nodes and its four host graphs (every series, sample
-/// and fallback row at its bound) are charged in every catch-up snapshot,
-/// whether the panels are expanded or not (dashboard.md §7): 1,152 KiB.
+/// What the dashboard's nodes and its host graphs (every series, sample
+/// and fallback row at its bound) are charged in every catch-up snapshot
+/// (dashboard.md §7): 1,152 KiB.
 /// The device tables are the disk and network sections' own, charged their
 /// own reserves ([`crate::disks::DISKS_RESERVE_BYTES`],
 /// [`crate::network::NETWORK_RESERVE_BYTES`]). Measured on the protocol's
 /// encoder by `the_dashboard_reserves_cover_the_widest_dashboard`.
 pub const DASHBOARD_RESERVE_BYTES: usize = 1_179_648;
-/// What the drill-down's graph is charged in every catch-up snapshot: the
-/// specification's allowance for four process histories of four series
-/// (dashboard.md §7), 448 KiB, above the one graph of two series published
-/// today.
+/// What the process history's graphs are charged in every catch-up
+/// snapshot: the specification's allowance for four process histories of
+/// four series (dashboard.md §7), 448 KiB, above the two graphs of one
+/// series each published today.
 pub const HISTORY_RESERVE_BYTES: usize = 458_752;
-/// The narrowest a panel asks to be, in points: a layout hint (§10).
-const PANEL_MIN_WIDTH: f64 = 440.0;
-/// The height a device table keeps in the panel pane, in points: a hint.
-const DEVICE_TABLE_HEIGHT: f64 = 150.0;
-/// The height the process table and tree keep in the scrolling process
-/// pane, at least, in points: a layout hint (§10).
-const PROCESS_TABLE_MIN_HEIGHT: f64 = 280.0;
+/// The narrowest a card asks to be, in points: a layout hint (§10). Four
+/// cards and their spacing fit a 760-point window.
+const CARD_MIN_WIDTH: f64 = 150.0;
+/// The least width an inspector keeps, in points: a layout hint (§10) the
+/// `Split` holds its pane to. The divider is the client's.
+const INSPECTOR_MIN_WIDTH: f64 = 240.0;
+/// A table's `grow` beside its inspector's 1: the table takes four fifths
+/// of the page (the inspector about 340 points of a 1728-point window).
+const TABLE_SHARE: f64 = 4.0;
+/// The height a page's table keeps, at least, in points: a layout hint
+/// (§10) for a header of up to 28 points and ten rows of 24 (the AppKit
+/// table's 22-point row and its 2-point spacing), and the 2-point bezel.
+const PROCESS_TABLE_MIN_HEIGHT: f64 = 28.0 + 10.0 * 24.0 + 2.0;
 /// The rows a graph's Standard Widget fallback table keeps in view, at
 /// least, for a client without the metrics profile (PX-073-G08): enough to
 /// read a busy/idle phase. Checklist run 1 found three.
@@ -270,19 +262,8 @@ pub const FALLBACK_TABLE_MIN_HEIGHT: f64 = 28.0 + FALLBACK_TABLE_MIN_ROWS as f64
 /// UTC, and the fallback's label says so, since its 8-byte Time cell cannot
 /// (metrics-profile.md §8.2 F3; PX-073-G08).
 pub const FALLBACK_TIME_ZONE_NOTE: &str = "times in UTC";
-/// The lowest the process pane goes when the divider is dragged, in
-/// points: the split keeps it on the pane (PX-070-G02's generic `Split`
-/// child `minimum_size`), so a drag or a short window never collapses the
-/// process list to nothing; it scrolls instead (§10, §22.4).
-const PROCESS_PANE_MIN_HEIGHT: f64 = 160.0;
 /// The host panels' window: the profile's 15 minutes.
 pub const HOST_WINDOW_MS: u64 = MAX_WINDOW_MS;
-
-/// What every presentation button says to assistive technology.
-pub const TOGGLE_DESCRIPTION: &str = "Switches the panel between compact and expanded. \
-     Expanded adds the panel's history graph and its samples table, recorded from when the \
-     panel is expanded; compact keeps only the current figures and discards that history. \
-     Changes nothing on the host.";
 
 /// One of the four core panels, in default order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -293,13 +274,16 @@ pub enum Panel {
     Network,
 }
 
-/// A panel's presentation: the saved semantic choice, never geometry.
+/// Whether a panel's graph records its series. Since PX-073-G16 every card
+/// is [`Presentation::Expanded`]: the Compact/Expanded control is gone
+/// (window-chrome.md decision D3), a settings file that says `compact` is
+/// shown expanded ([`PanelLayout::as_shown`]), and `Compact` remains only as
+/// the state a graph is created in and as that file's word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Presentation {
-    /// The current figures only: the meters, the memory detail or the
-    /// device section.
+    /// No series: the graph records nothing.
     Compact,
-    /// The current figures and the panel's history graph.
+    /// The panel's aggregate series are recorded and shown.
     Expanded,
 }
 
@@ -308,7 +292,6 @@ pub enum Presentation {
 pub struct PanelIds {
     pub column: NodeId,
     pub heading: NodeId,
-    pub toggle: NodeId,
     pub body: NodeId,
     pub graph: NodeId,
     pub fallback: NodeId,
@@ -337,7 +320,6 @@ impl Panel {
         PanelIds {
             column: NodeId::new(base),
             heading: NodeId::new(base + 1),
-            toggle: NodeId::new(base + 2),
             body: NodeId::new(base + 3),
             graph: NodeId::new(base + 4),
             fallback: NodeId::new(base + 5),
@@ -345,27 +327,10 @@ impl Panel {
         }
     }
 
-    /// The panel a presentation button belongs to.
-    pub fn of_toggle(node: NodeId) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|panel| panel.ids().toggle == node)
-    }
-
-    const fn group(self) -> NodeId {
-        match self {
-            Self::Cpu | Self::Memory => PANEL_GROUP_1,
-            Self::Disk | Self::Network => PANEL_GROUP_2,
-        }
-    }
-
-    /// The default layout (dashboard.md §4): CPU and memory expanded, disk
-    /// and network compact, no device expanded.
+    /// The default layout (window-chrome.md §4): every card records its
+    /// history; no device selected.
     pub const fn default_presentation(self) -> Presentation {
-        match self {
-            Self::Cpu | Self::Memory => Presentation::Expanded,
-            Self::Disk | Self::Network => Presentation::Compact,
-        }
+        Presentation::Expanded
     }
 
     fn graph_label(self) -> &'static str {
@@ -395,22 +360,15 @@ impl Panel {
         }
     }
 
-    /// The section that holds the panel's compact figures, if it has one: the
-    /// PX-055 disk section and the PX-056 network section (their lines and
-    /// device tables), which the panel pane holds right under the panel
-    /// groups, full width, so their long lines never widen a panel's graph.
+    /// The PX-055 disk section and the PX-056 network section: the column
+    /// of the three explanation lines that were visible paragraphs, which
+    /// the panel's About dialog now holds (window-chrome.md §6.3). Their
+    /// device tables are the Disks and Network pages'.
     const fn section(self) -> Option<NodeId> {
         match self {
             Self::Disk => Some(crate::disks::DISKS),
             Self::Network => Some(crate::network::NETWORK),
             Self::Cpu | Self::Memory => None,
-        }
-    }
-
-    fn toggle_label(self, presentation: Presentation) -> String {
-        match presentation {
-            Presentation::Compact => format!("Expand {} panel", self.name()),
-            Presentation::Expanded => format!("Compact {} panel", self.name()),
         }
     }
 
@@ -439,42 +397,6 @@ impl Panel {
             later: NodeId::new(button + 2),
         }
     }
-
-    /// The panel's Show series/Hide series button: the Disk and Network
-    /// panels' only (PX-073-G03).
-    pub const fn device_button(self) -> Option<NodeId> {
-        match self {
-            Self::Disk => Some(DISK_SERIES),
-            Self::Network => Some(NETWORK_SERIES),
-            Self::Cpu | Self::Memory => None,
-        }
-    }
-
-    /// The panel's word in a group's label.
-    fn group_word(self) -> &'static str {
-        match self {
-            Self::Cpu => "CPU",
-            Self::Memory => "memory",
-            Self::Disk => "disk",
-            Self::Network => "network",
-        }
-    }
-
-    /// What one of the panel's devices is called.
-    fn device_noun(self) -> &'static str {
-        match self {
-            Self::Network => "interface",
-            Self::Cpu | Self::Memory | Self::Disk => "disk",
-        }
-    }
-
-    /// The label of the table the panel's devices are selected in.
-    fn device_table_label(self) -> &'static str {
-        match self {
-            Self::Network => crate::network::TABLE_LABEL,
-            Self::Cpu | Self::Memory | Self::Disk => crate::disks::TABLE_LABEL,
-        }
-    }
 }
 
 /// A panel's layout controls (PX-073-G03): its `Row` in [`PANEL_LAYOUT`] and
@@ -485,120 +407,6 @@ pub struct PanelControlIds {
     pub visibility: NodeId,
     pub earlier: NodeId,
     pub later: NodeId,
-}
-
-/// A panel group's label: the panels it holds, in order.
-fn group_label(panels: &[Panel]) -> String {
-    let text = match panels {
-        [] => "No panels".to_string(),
-        [one] => format!("{} panel", one.group_word()),
-        many => format!(
-            "{} panels",
-            many.iter()
-                .map(|panel| panel.group_word())
-                .collect::<Vec<_>>()
-                .join(" and ")
-        ),
-    };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => text,
-    }
-}
-
-/// What a device panel's Show series/Hide series button shows and does
-/// (PX-073-G03): a refusal is worded in its label and the button is
-/// disabled, so event validation refuses a click on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceControl {
-    pub label: String,
-    pub enabled: bool,
-    pub change: Option<DeviceChange>,
-}
-
-/// The change an enabled Show series/Hide series button makes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeviceChange {
-    /// Show the series of the device with this series key.
-    Show(String),
-    /// Hide them.
-    Hide(String),
-}
-
-/// The device control of `panel` for its layout state and the device
-/// selected in its table: hidden or compact, nothing selected, no stable
-/// identity, at the bound, or Show/Hide for the selected device. `keys` are
-/// the series keys the panel shows or waits for, `waiting` how many of them
-/// wait for their device to be listed (verification round 1, B1: a refusal
-/// never says a waiting device is shown).
-fn device_control_of(
-    panel: Panel,
-    shown: bool,
-    presentation: Presentation,
-    keys: &[String],
-    waiting: usize,
-    selected: Option<&DeviceRef>,
-) -> DeviceControl {
-    let noun = panel.device_noun();
-    let a_noun = match noun {
-        "interface" => "an interface",
-        _ => "a disk",
-    };
-    let disabled = |label: String| DeviceControl {
-        label,
-        enabled: false,
-        change: None,
-    };
-    if !shown {
-        return disabled(format!(
-            "Show the {} panel to show {a_noun}'s own series",
-            panel.name()
-        ));
-    }
-    if presentation == Presentation::Compact {
-        return disabled(format!(
-            "Expand the {} panel to show {a_noun}'s own series",
-            panel.name()
-        ));
-    }
-    let Some(device) = selected.filter(|device| device.panel() == panel) else {
-        return disabled(format!(
-            "Select {a_noun} in {} to show its own series",
-            panel.device_table_label()
-        ));
-    };
-    let name = crate::bounded(device.name(), MAX_LABEL_DEVICE_NAME_BYTES);
-    let Some(key) = device.subject_key() else {
-        return disabled(format!(
-            "Interface {name} has no stable identity: its series cannot be shown"
-        ));
-    };
-    if keys.contains(&key) {
-        return DeviceControl {
-            label: format!("Hide series of {noun} {name}"),
-            enabled: true,
-            change: Some(DeviceChange::Hide(key)),
-        };
-    }
-    if keys.len() >= MAX_EXPANDED_DEVICES {
-        return disabled(if waiting == 0 {
-            format!(
-                "Series of {name} not shown: {MAX_EXPANDED_DEVICES} {noun}s already show theirs; \
-                 hide one first"
-            )
-        } else {
-            format!(
-                "Series of {name} not shown: {MAX_EXPANDED_DEVICES} {noun}s already show theirs \
-                 or wait to be listed ({waiting} waiting); hide one or compact the panel first"
-            )
-        });
-    }
-    DeviceControl {
-        label: format!("Show series of {noun} {name}"),
-        enabled: true,
-        change: Some(DeviceChange::Show(key)),
-    }
 }
 
 /// Where a saved device's series key stands in one sample (PX-073-G03).
@@ -767,6 +575,10 @@ impl DeviceRef {
     /// `major:minor` and sequence number, or the interface's index and sysfs
     /// instance; never a name alone. `None` for an interface known by name
     /// only, which cannot be told apart from a later one of the same name.
+    pub fn series_key(&self) -> Option<String> {
+        self.subject_key()
+    }
+
     fn subject_key(&self) -> Option<String> {
         match self {
             Self::Disk(key) => Some(match key.diskseq {
@@ -1026,6 +838,22 @@ struct PanelState {
     series: Vec<Tracked>,
     devices: Vec<DeviceRef>,
     summary: String,
+    /// The Disks or the Network inspector's graph, which carries the series
+    /// of this panel's devices ([`Source::Device`]); `None` for CPU and
+    /// memory. The panel's own graph carries its aggregates only.
+    device_graph: Option<SeriesGraph>,
+    /// The device graph's summary (`value_description`) as published.
+    device_summary: String,
+}
+
+impl PanelState {
+    /// The graph that carries `source`'s series.
+    fn graph_of(&self, source: &Source) -> &SeriesGraph {
+        match (source, &self.device_graph) {
+            (Source::Device(..), Some(graph)) => graph,
+            _ => &self.graph,
+        }
+    }
 }
 
 /// The process the drill-down shows.
@@ -1039,7 +867,12 @@ struct Shown {
 
 #[derive(Debug, Clone)]
 struct Drill {
+    /// The CPU history graph.
     graph: SeriesGraph,
+    /// The resident-memory history graph: the second graph on the same
+    /// timeline and window, so the two share one time axis and neither
+    /// plot has two value axes (window-chrome.md decision D6).
+    resident_graph: SeriesGraph,
     shown: Option<Shown>,
     summary: String,
     /// The `(series, offset)` of each `stale` gap the timer wrote in the
@@ -1082,8 +915,6 @@ pub struct Dashboard {
     /// listing does not hold it; with the shown devices, at most
     /// [`MAX_EXPANDED_DEVICES`].
     pending: [Vec<String>; 2],
-    /// The device panels' Show series/Hide series buttons as published.
-    controls: [DeviceControl; 2],
     /// The label and enablement of every [`PANEL_BUTTONS`] button as
     /// published, in that order: brought to the layout the dashboard holds
     /// on every path that changes it, a sample included.
@@ -1091,30 +922,84 @@ pub struct Dashboard {
     /// [`PANEL_LAYOUT`]'s accessible description as published: the layout
     /// shown ([`Self::description`]), never the one requested.
     description: String,
+    /// Whether the graph band is shown: one `visibility` on
+    /// [`window::GRAPH_BAND`], part of a saved view.
+    graphs_shown: bool,
+    /// Whether the three pages' inspectors are shown, part of a saved view.
+    inspector_shown: bool,
+    /// Whether the filter bar is shown. Never saved: it starts hidden.
+    filter_bar_shown: bool,
+    /// The page a client last reported shown, which the status bar follows.
+    page: Page,
+    /// Which About dialog is presented, if any.
+    about: Option<Panel>,
+    /// The window texts and states as published ([`Self::publish_window`]).
+    window: std::collections::BTreeMap<(NodeId, PropertyRef), Value>,
 }
 
-/// The node the process region's controls are created under: the process
-/// pane once the dashboard is installed, the shell's column otherwise.
+impl Drill {
+    /// The graph that carries `series`.
+    fn graph_of(&self, series: ProcessSeries) -> &SeriesGraph {
+        match series {
+            ProcessSeries::CpuShare => &self.graph,
+            ProcessSeries::Resident => &self.resident_graph,
+        }
+    }
+
+    /// The graph that carries the series `id` of `shown`.
+    fn graph_of_id(&self, shown: &Shown, id: SeriesId) -> &SeriesGraph {
+        if id == shown.resident {
+            &self.resident_graph
+        } else {
+            &self.graph
+        }
+    }
+}
+
+/// The node controls installed after the dashboard are created under: the
+/// temporary Commands page once the dashboard is installed (PX-073-G16; the
+/// saved views, the Live/History view, the alerts and the explanations have
+/// no place in the approved regions until PX-073-G14), the shell's column
+/// otherwise.
 pub fn process_parent(session: &Session) -> NodeId {
-    if session.with_store(|store| store.get_node(PROCESS_COLUMN).is_some()) {
-        PROCESS_COLUMN
+    if is_installed(session) {
+        window::COMMANDS
     } else {
         crate::COLUMN
     }
 }
 
-/// The nodes of the shell's column that move into the panel pane, in order.
-/// The sampling controls lead it: they state the panels' interval and pause.
-const PANEL_PANE_NODES: [NodeId; 4] = [
+/// Whether the dashboard's window is installed in `session`.
+pub fn is_installed(session: &Session) -> bool {
+    session.with_store(|store| store.get_node(window::PAGES).is_some())
+}
+
+/// The shell nodes the approved window does not show, moved into
+/// [`window::PARKED`]: the title text (the window's title is the
+/// application's), the PX-070 summary's sentences (the meter line is the
+/// list), its layout status and the process history's long line (the
+/// History group's help says it).
+const PARKED_NODES: [NodeId; 4] = [
+    crate::HEADING,
     crate::summary::SUMMARY,
-    crate::summary::MEMORY_DETAIL,
-    crate::METER_CONTROLS_ROW,
-    crate::SAMPLING_ROW,
+    crate::METERS_STATUS,
+    crate::INSPECTOR_HISTORY,
 ];
-/// The nodes that stay in the shell's column above the `Split`: the title and
-/// the status line, which hug their text, so the split takes the window's
-/// remaining height.
-const ABOVE_SPLIT: [NodeId; 2] = [crate::HEADING, crate::STATUS];
+
+fn enum_value<T>(token: T) -> Value
+where
+    EnumToken: From<T>,
+{
+    Value::from(EnumToken::from(token))
+}
+
+fn collapsed(shown: bool) -> Value {
+    enum_value(if shown {
+        Visibility::Visible
+    } else {
+        Visibility::Collapsed
+    })
+}
 
 impl Dashboard {
     /// Registers the metrics profile and its commit validator, then creates
@@ -1149,9 +1034,6 @@ impl Dashboard {
             order: Panel::ALL,
             hidden: [false; 4],
             pending: [Vec::new(), Vec::new()],
-            controls: [Panel::Disk, Panel::Network].map(|panel| {
-                device_control_of(panel, true, panel.default_presentation(), &[], 0, None)
-            }),
             buttons: PANEL_BUTTONS
                 .iter()
                 .map(|(_, action)| {
@@ -1160,6 +1042,12 @@ impl Dashboard {
                 })
                 .collect(),
             description: PanelLayout::default().describe(),
+            graphs_shown: true,
+            inspector_shown: true,
+            filter_bar_shown: false,
+            page: Page::Processes,
+            about: None,
+            window: std::collections::BTreeMap::new(),
         };
         let mut staged = dashboard.clone();
         session.transaction(|ui| staged.create(ui, history))?;
@@ -1236,209 +1124,735 @@ impl Dashboard {
         }
     }
 
-    /// Creates the split, the panes, the panels and the graphs, moving the
-    /// shell's host figures into the panel pane and its process controls
-    /// into the process pane.
+    /// The Disks or the Network inspector's graph: the selected device's
+    /// two rates on the host panels' timeline.
+    fn device_graph_spec(&self, panel: Panel) -> Option<GraphSpec> {
+        let page = window::device_page(panel)?;
+        let slot = device_slot(panel)? as u64;
+        let label = device_graph_label(panel);
+        Some(GraphSpec {
+            parent: page.activity,
+            child_index: None,
+            ids: GraphIds::sequential(
+                page.graph,
+                page.fallback,
+                FIRST_MODEL + (DEVICE_SLOT_BASE + slot) * MODELS_PER_GRAPH,
+            ),
+            label: label.to_string(),
+            value_description: device_idle_summary(panel),
+            fallback_label: format!("{label} samples, {FALLBACK_TIME_ZONE_NOTE}"),
+            epoch_unix_ms: self.epoch_unix_ms,
+            window_ms: HOST_WINDOW_MS,
+            primary_axis: AxisSpec::zero_based(Unit::BytesPerSecond),
+            secondary_axis: None,
+            utc_offset_seconds: 0,
+        })
+    }
+
+    /// Creates the window's regions (PX-073-G16; window-chrome.md §4) and
+    /// the graphs, and moves the shell's nodes into them: the meter line,
+    /// the graph band, the pages and the status bar, in that order, under
+    /// the shell's column. Every node the approved window does not show is
+    /// moved, never deleted (§6.2).
     fn create(
         &mut self,
         ui: &mut UiTransaction,
         history: Option<&History>,
     ) -> Result<(), StoreError> {
+        use srui_sdk::HorizontalAlignment::Fill;
         let shell: Vec<NodeId> = ui
             .children_of(crate::COLUMN)
             .map(<[NodeId]>::to_vec)
             .unwrap_or_default();
-        // The split fills the window: the shell's column fills the surface and the split fills
-        // the column (the process table used to set the column's width; it is now in a pane).
-        ui.apply_op(&Column::op_set_horizontal_alignment_for(
-            crate::SURFACE,
-            srui_sdk::HorizontalAlignment::Fill,
-        ))?;
-        ui.apply_op(&Column::op_set_horizontal_alignment_for(
-            crate::COLUMN,
-            srui_sdk::HorizontalAlignment::Fill,
-        ))?;
-        Split::builder(SPLIT)
-            .parent(crate::COLUMN)
-            .axis(SplitAxis::Stacked)
-            .label("Host activity and processes")
-            .accessible_description(
-                "Host activity panels above, processes below. Drag the divider to trade one \
-                 for the other; its position stays on this computer.",
+        let node =
+            |id: NodeId, kind: TypeRef, parent: NodeId, properties: Vec<(PropertyRef, Value)>| {
+                Operation::create_node(id, kind, Some(parent), None, properties)
+            };
+        let label = |text: &str| (PropertyRef::LABEL, Value::from(text));
+        let help = |text: &str| (PropertyRef::ACCESSIBLE_DESCRIPTION, Value::from(text));
+        let spacing = |role: SpacingRole| (PropertyRef::SPACING_ROLE, enum_value(role));
+        let grow = (PropertyRef::GROW, Value::Float64(1.0));
+        // A table takes four fifths of its page's `Split`, its inspector one.
+        let table_share = (PropertyRef::GROW, Value::Float64(TABLE_SHARE));
+        let fill = (PropertyRef::HORIZONTAL_ALIGNMENT, enum_value(Fill));
+        let hidden = (PropertyRef::VISIBILITY, collapsed(false));
+        let text = |id: NodeId, parent: NodeId, role: TextRole| {
+            node(
+                id,
+                TypeRef::TEXT,
+                parent,
+                vec![
+                    (PropertyRef::TEXT, Value::from("")),
+                    (PropertyRef::ROLE, enum_value(role)),
+                ],
             )
-            .grow(1.0)
-            .create(ui)?;
-        Scroll::builder(PANEL_PANE).parent(SPLIT).create(ui)?;
-        ui.set(PANEL_PANE, LABEL, "Host activity")?;
-        Column::builder(PANELS)
-            .parent(PANEL_PANE)
-            .spacing_role(SpacingRole::Normal)
-            .create(ui)?;
-        ui.set(PANELS, LABEL, "Host activity panels")?;
-        Scroll::builder(PROCESS_PANE)
-            .parent(SPLIT)
-            .grow(1.0)
-            .create(ui)?;
-        ui.set(PROCESS_PANE, LABEL, "Processes")?;
-        Column::builder(PROCESS_COLUMN)
-            .parent(PROCESS_PANE)
-            .spacing_role(SpacingRole::Normal)
-            .horizontal_alignment(srui_sdk::HorizontalAlignment::Fill)
-            .create(ui)?;
-        ui.set(PROCESS_COLUMN, LABEL, "Process list and inspector")?;
-        ui.apply_op(&Operation::move_node(
-            crate::SAMPLING_ROW,
-            Some(PANELS),
-            None,
-        ))?;
-        for node in shell
-            .iter()
-            .filter(|node| PANEL_PANE_NODES.contains(node) && **node != crate::SAMPLING_ROW)
-        {
-            ui.apply_op(&Operation::move_node(*node, Some(PANELS), None))?;
+        };
+        let move_to = |node: NodeId, parent: NodeId| Operation::move_node(node, Some(parent), None);
+        // The regions fill the window, edge to edge, with the tight spacing a
+        // 560-point window needs to keep ten table rows under the graphs.
+        let mut operations = vec![
+            Column::op_set_horizontal_alignment_for(crate::SURFACE, Fill),
+            Column::op_set_horizontal_alignment_for(crate::COLUMN, Fill),
+            Operation::set_property(
+                crate::COLUMN,
+                PropertyRef::SPACING_ROLE,
+                enum_value(SpacingRole::Tight),
+            ),
+            Operation::set_property(
+                crate::COLUMN,
+                PropertyRef::PADDING_ROLE,
+                enum_value(srui_sdk::PaddingRole::None),
+            ),
+            Operation::set_property(
+                crate::SURFACE,
+                PropertyRef::PADDING_ROLE,
+                enum_value(srui_sdk::PaddingRole::Tight),
+            ),
+            Operation::set_property(
+                crate::SURFACE,
+                PropertyRef::SPACING_ROLE,
+                enum_value(SpacingRole::Tight),
+            ),
+        ];
+
+        // 1. The meter line.
+        operations.push(node(
+            window::METER_LINE,
+            TypeRef::ROW,
+            crate::COLUMN,
+            vec![
+                label("Host summary"),
+                help(window::METER_LINE_DESCRIPTION),
+                spacing(SpacingRole::Normal),
+            ],
+        ));
+        operations.push(node(
+            window::GRAPHS_TOGGLE,
+            TypeRef::BUTTON,
+            window::METER_LINE,
+            vec![
+                label(graphs_toggle_label(true)),
+                help(window::GRAPHS_DESCRIPTION),
+                (PropertyRef::ICON, enum_value(Icon::DisclosureOpen)),
+            ],
+        ));
+        operations.push(node(
+            window::GRAPHS_LABEL,
+            TypeRef::TEXT,
+            window::METER_LINE,
+            vec![
+                (PropertyRef::TEXT, Value::from("Graphs")),
+                (PropertyRef::ROLE, enum_value(TextRole::Body)),
+            ],
+        ));
+        for (line, bar, name) in [
+            (
+                window::METER_CPU_TEXT,
+                window::METER_CPU_BAR,
+                "CPU busy share",
+            ),
+            (
+                window::METER_MEMORY_TEXT,
+                window::METER_MEMORY_BAR,
+                "Memory used share",
+            ),
+        ] {
+            operations.push(text(line, window::METER_LINE, TextRole::Body));
+            operations.push(node(
+                bar,
+                TypeRef::PROGRESS,
+                window::METER_LINE,
+                vec![label(name), hidden.clone()],
+            ));
+            // A small bar beside its figure: a layout hint (§10).
+            operations.push(Column::op_set_minimum_size_for(
+                bar,
+                srui_sdk::Size::new(METER_BAR_WIDTH, 0.0),
+            ));
+            operations.push(Column::op_set_maximum_size_for(
+                bar,
+                srui_sdk::Size::new(METER_BAR_WIDTH, f64::from(u16::MAX)),
+            ));
         }
-        // The panel layout controls (PX-073-G03), right before the panels.
+        for line in [
+            window::METER_SWAP,
+            window::METER_LOAD,
+            window::METER_UPTIME,
+            window::METER_PROCESSES,
+            window::METER_DISK,
+            window::METER_NETWORK,
+        ] {
+            operations.push(text(line, window::METER_LINE, TextRole::Body));
+        }
+
+        // 2. The graph band: one labelled group of the shown panels' cards.
+        operations.push(node(
+            window::GRAPH_BAND,
+            TypeRef::ROW,
+            crate::COLUMN,
+            vec![
+                label("Graphs"),
+                help(window::GRAPH_BAND_DESCRIPTION),
+                spacing(SpacingRole::Normal),
+            ],
+        ));
+        for panel in Panel::ALL {
+            let ids = panel.ids();
+            let card = window::card(panel);
+            operations.push(node(
+                ids.column,
+                TypeRef::COLUMN,
+                window::GRAPH_BAND,
+                vec![
+                    label(window::card_name(panel)),
+                    help(window::card_description(panel)),
+                    spacing(SpacingRole::Tight),
+                    grow.clone(),
+                    fill.clone(),
+                ],
+            ));
+            operations.push(Column::op_set_minimum_size_for(
+                ids.column,
+                srui_sdk::Size::new(CARD_MIN_WIDTH, 0.0),
+            ));
+            operations.push(node(
+                card.header,
+                TypeRef::ROW,
+                ids.column,
+                vec![spacing(SpacingRole::Tight)],
+            ));
+            operations.push(node(
+                ids.heading,
+                TypeRef::TEXT,
+                card.header,
+                vec![
+                    (PropertyRef::TEXT, Value::from(window::card_name(panel))),
+                    (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                ],
+            ));
+            operations.push(node(
+                card.header_spacer,
+                TypeRef::SPACER,
+                card.header,
+                vec![grow.clone()],
+            ));
+            operations.push(node(
+                card.info,
+                TypeRef::BUTTON,
+                card.header,
+                vec![
+                    (
+                        PropertyRef::LABEL,
+                        Value::String(window::about_label(panel)),
+                    ),
+                    help("Opens what this card's figures mean and how they are measured."),
+                    (PropertyRef::ICON, enum_value(Icon::Info)),
+                ],
+            ));
+            operations.push(text(card.figures, ids.column, TextRole::Body));
+            // The graph and its fallback table are created under the body.
+            operations.push(node(
+                ids.body,
+                TypeRef::COLUMN,
+                ids.column,
+                vec![spacing(SpacingRole::Tight), fill.clone()],
+            ));
+        }
+
+        // 3. The pages.
+        operations.push(node(
+            window::PAGES,
+            TypeRef::TABS,
+            crate::COLUMN,
+            vec![
+                label("Views"),
+                help(window::PAGES_DESCRIPTION),
+                grow.clone(),
+            ],
+        ));
+        // Processes: the Find row, the filter bar, and the table beside the
+        // inspector.
+        operations.push(node(
+            window::PAGE_PROCESSES,
+            TypeRef::COLUMN,
+            window::PAGES,
+            vec![
+                label(Page::Processes.title()),
+                spacing(SpacingRole::Tight),
+                fill.clone(),
+            ],
+        ));
+        operations.push(node(
+            window::FIND_ROW,
+            TypeRef::ROW,
+            window::PAGE_PROCESSES,
+            vec![spacing(SpacingRole::Normal)],
+        ));
+        operations.push(move_to(crate::FILTER_INPUT, window::FIND_ROW));
+        operations.push(node(
+            window::FIND_SPACER,
+            TypeRef::SPACER,
+            window::FIND_ROW,
+            vec![grow.clone()],
+        ));
+        operations.push(text(window::FIND_COUNT, window::FIND_ROW, TextRole::Status));
+        for control in [
+            crate::SEARCH_INPUT,
+            crate::SEARCH_PREVIOUS,
+            crate::SEARCH_NEXT,
+        ] {
+            operations.push(move_to(control, window::FIND_ROW));
+        }
+        operations.push(Operation::set_property(
+            crate::SEARCH_PREVIOUS,
+            PropertyRef::ICON,
+            enum_value(Icon::Previous),
+        ));
+        operations.push(Operation::set_property(
+            crate::SEARCH_NEXT,
+            PropertyRef::ICON,
+            enum_value(Icon::Next),
+        ));
+        operations.push(
+            Toggle::checkbox(window::FILTER_BAR_TOGGLE)
+                .parent(window::FIND_ROW)
+                .label(window::FILTER_BAR_TOGGLE_LABEL)
+                .value(false)
+                .accessible_description(window::FILTER_BAR_TOGGLE_DESCRIPTION)
+                .into_operation(),
+        );
+        operations.push(Operation::set_property(
+            window::FILTER_BAR_TOGGLE,
+            PropertyRef::ICON,
+            enum_value(Icon::Filter),
+        ));
+        operations.push(node(
+            window::FILTER_BAR,
+            TypeRef::ROW,
+            window::PAGE_PROCESSES,
+            vec![
+                label("Filter bar"),
+                help(window::FILTER_BAR_DESCRIPTION),
+                spacing(SpacingRole::Normal),
+                hidden.clone(),
+            ],
+        ));
+        for control in [
+            crate::PID_INPUT,
+            crate::PID_GO,
+            crate::OWNER_INPUT,
+            crate::PID_SET_INPUT,
+        ] {
+            operations.push(move_to(control, window::FILTER_BAR));
+        }
+        operations.push(node(
+            window::FILTER_BAR_SPACER,
+            TypeRef::SPACER,
+            window::FILTER_BAR,
+            vec![grow.clone()],
+        ));
+        operations.push(node(
+            window::FILTER_BAR_DONE,
+            TypeRef::BUTTON,
+            window::FILTER_BAR,
+            vec![
+                label(window::FILTER_BAR_DONE_LABEL),
+                help("Hides the filter bar. The filters it set stay in force."),
+            ],
+        ));
+        operations.push(node(
+            window::PROCESS_SPLIT,
+            TypeRef::SPLIT,
+            window::PAGE_PROCESSES,
+            vec![
+                label("Processes and inspector"),
+                help(SPLIT_DESCRIPTION),
+                (PropertyRef::SPLIT_AXIS, enum_value(SplitAxis::SideBySide)),
+                grow.clone(),
+            ],
+        ));
+        operations.push(node(
+            window::PROCESS_LIST,
+            TypeRef::COLUMN,
+            window::PROCESS_SPLIT,
+            vec![fill.clone(), table_share.clone()],
+        ));
+        for collection in [crate::TABLE, crate::TREE] {
+            operations.push(move_to(collection, window::PROCESS_LIST));
+        }
+        // The list keeps a header and ten rows to show (§10): the hint is
+        // on the pane's own node, which the `Split` holds its pane to.
+        operations.push(Column::op_set_minimum_size_for(
+            window::PROCESS_LIST,
+            srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
+        ));
+        operations.push(node(
+            window::PROCESS_INSPECTOR,
+            TypeRef::SCROLL,
+            window::PROCESS_SPLIT,
+            vec![label("Inspector"), grow.clone()],
+        ));
+        operations.push(Column::op_set_minimum_size_for(
+            window::PROCESS_INSPECTOR,
+            srui_sdk::Size::new(INSPECTOR_MIN_WIDTH, 0.0),
+        ));
+        operations.push(move_to(crate::INSPECTOR, window::PROCESS_INSPECTOR));
+        operations.push(Operation::set_property(
+            crate::INSPECTOR,
+            PropertyRef::LABEL,
+            "Selected process",
+        ));
+        // The inspector, top to bottom: the four lines, the command line,
+        // History (two graphs on one time axis), then Tag (and, with
+        // `--actions`, Terminate…).
+        operations.push(node(
+            window::HISTORY_GROUP,
+            TypeRef::COLUMN,
+            crate::INSPECTOR,
+            vec![
+                label(window::HISTORY_HEADING_TEXT),
+                spacing(SpacingRole::Tight),
+                fill.clone(),
+            ],
+        ));
+        for (line, words, role) in [
+            (
+                window::HISTORY_HEADING,
+                window::HISTORY_HEADING_TEXT,
+                TextRole::Heading,
+            ),
+            (
+                window::HISTORY_CPU_LABEL,
+                window::HISTORY_CPU_TEXT,
+                TextRole::Caption,
+            ),
+            (
+                window::HISTORY_RESIDENT_LABEL,
+                window::HISTORY_RESIDENT_TEXT,
+                TextRole::Caption,
+            ),
+        ] {
+            operations.push(node(
+                line,
+                TypeRef::TEXT,
+                window::HISTORY_GROUP,
+                vec![
+                    (PropertyRef::TEXT, Value::from(words)),
+                    (PropertyRef::ROLE, enum_value(role)),
+                ],
+            ));
+        }
+        operations.push(text(
+            window::HISTORY_CAPTION,
+            window::HISTORY_GROUP,
+            TextRole::Caption,
+        ));
+        operations.push(node(
+            window::INSPECTOR_ACTIONS,
+            TypeRef::ROW,
+            crate::INSPECTOR,
+            vec![spacing(SpacingRole::Normal)],
+        ));
+        operations.push(move_to(crate::TAG_TOGGLE, window::INSPECTOR_ACTIONS));
+
+        // Disks and Network: one status line, and the table beside the
+        // inspector of the selected device.
+        for panel in [Panel::Disk, Panel::Network] {
+            let page = window::device_page(panel).expect("a device panel");
+            let (title, table, noun) = match panel {
+                Panel::Network => (
+                    Page::Network.title(),
+                    crate::network::NETWORK_TABLE,
+                    "interface",
+                ),
+                _ => (Page::Disks.title(), crate::disks::DISK_TABLE, "disk"),
+            };
+            operations.push(node(
+                page.page,
+                TypeRef::COLUMN,
+                window::PAGES,
+                vec![label(title), spacing(SpacingRole::Tight), fill.clone()],
+            ));
+            operations.push(text(page.status, page.page, TextRole::Status));
+            operations.push(node(
+                page.split,
+                TypeRef::SPLIT,
+                page.page,
+                vec![
+                    (
+                        PropertyRef::LABEL,
+                        Value::String(format!("{title} and inspector")),
+                    ),
+                    help(SPLIT_DESCRIPTION),
+                    (PropertyRef::SPLIT_AXIS, enum_value(SplitAxis::SideBySide)),
+                    grow.clone(),
+                ],
+            ));
+            operations.push(move_to(table, page.split));
+            operations.push(node(
+                page.inspector,
+                TypeRef::SCROLL,
+                page.split,
+                vec![
+                    (
+                        PropertyRef::LABEL,
+                        Value::String(format!("{} inspector", window::capitalized(noun))),
+                    ),
+                    grow.clone(),
+                ],
+            ));
+            operations.push(Column::op_set_minimum_size_for(
+                page.inspector,
+                srui_sdk::Size::new(INSPECTOR_MIN_WIDTH, 0.0),
+            ));
+            operations.push(node(
+                page.column,
+                TypeRef::COLUMN,
+                page.inspector,
+                vec![
+                    (
+                        PropertyRef::LABEL,
+                        Value::String(format!("Selected {noun}")),
+                    ),
+                    help(device_inspector_description(panel)),
+                    spacing(SpacingRole::Tight),
+                    fill.clone(),
+                ],
+            ));
+            operations.push(text(page.name, page.column, TextRole::Heading));
+            for line in [page.kind, page.identity, page.totals, page.baseline] {
+                operations.push(text(line, page.column, TextRole::Caption));
+            }
+            operations.push(node(
+                page.activity,
+                TypeRef::COLUMN,
+                page.column,
+                vec![label("Activity"), spacing(SpacingRole::Tight), fill.clone()],
+            ));
+            operations.push(node(
+                page.heading,
+                TypeRef::TEXT,
+                page.activity,
+                vec![
+                    (PropertyRef::TEXT, Value::from("Activity")),
+                    (PropertyRef::ROLE, enum_value(TextRole::Heading)),
+                ],
+            ));
+            operations.push(text(page.figures, page.activity, TextRole::Body));
+            // A device is selected in its table for its page's inspector,
+            // and each table has a focus shortcut (PX-073-G03). The
+            // selection is local presentation state the client reports
+            // (§22.5); the server resolves it against the rows it published.
+            operations.push(Operation::set_property(
+                table,
+                PropertyRef::SELECTION_MODE,
+                enum_value(SelectionMode::Single),
+            ));
+            operations.push(Operation::set_property(
+                table,
+                PropertyRef::GROW,
+                TABLE_SHARE,
+            ));
+            operations.push(Column::op_set_minimum_size_for(
+                table,
+                srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
+            ));
+        }
+        for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
+            operations.push(Operation::set_property(
+                table,
+                PropertyRef::SHORTCUT,
+                shortcut,
+            ));
+        }
+
+        // The temporary Commands page: every command the approved regions
+        // have no place for, in the order the shell had them.
+        operations.push(node(
+            window::PAGE_COMMANDS,
+            TypeRef::SPLIT,
+            window::PAGES,
+            vec![
+                label(Page::Commands.title()),
+                (PropertyRef::SPLIT_AXIS, enum_value(SplitAxis::SideBySide)),
+            ],
+        ));
+        operations.push(node(
+            window::COMMANDS_PANE,
+            TypeRef::SCROLL,
+            window::PAGE_COMMANDS,
+            vec![grow.clone()],
+        ));
+        operations.push(node(
+            window::COMMANDS,
+            TypeRef::COLUMN,
+            window::COMMANDS_PANE,
+            vec![
+                label(window::COMMANDS_TITLE),
+                spacing(SpacingRole::Normal),
+                fill.clone(),
+            ],
+        ));
+        operations.push(node(
+            window::COMMANDS_HEADING,
+            TypeRef::TEXT,
+            window::COMMANDS,
+            vec![
+                (PropertyRef::TEXT, Value::from(window::COMMANDS_TITLE)),
+                (PropertyRef::ROLE, enum_value(TextRole::Heading)),
+            ],
+        ));
+
+        // 4. The status bar.
+        operations.push(node(
+            window::STATUS_BAR,
+            TypeRef::ROW,
+            crate::COLUMN,
+            vec![
+                label("Status"),
+                help(window::STATUS_BAR_DESCRIPTION),
+                spacing(SpacingRole::Normal),
+            ],
+        ));
+        operations.push(text(
+            window::STATUS_LEFT,
+            window::STATUS_BAR,
+            TextRole::Status,
+        ));
+        operations.push(node(
+            window::STATUS_SPACER,
+            TypeRef::SPACER,
+            window::STATUS_BAR,
+            vec![grow.clone()],
+        ));
+        operations.push(text(
+            window::STATUS_RIGHT,
+            window::STATUS_BAR,
+            TextRole::Status,
+        ));
+
+        // What the window does not show, and the hidden panels' container:
+        // collapsed, at the foot of the Commands page's column. Not under
+        // the shell's column: a client holds a filled column to the width of
+        // every child, a collapsed one's long lines included.
+        operations.push(node(
+            window::PARKED,
+            TypeRef::COLUMN,
+            window::COMMANDS,
+            vec![label("Not shown in this window"), hidden.clone()],
+        ));
+        for parked in PARKED_NODES {
+            operations.push(move_to(parked, window::PARKED));
+        }
+        operations.push(node(
+            PANELS_HIDDEN,
+            TypeRef::COLUMN,
+            window::PARKED,
+            vec![label("Hidden panels"), hidden.clone()],
+        ));
+
+        // The About dialogs: each card's explanation, and under it the
+        // paragraphs that were visible text (window-chrome.md §6.3). In the
+        // tree from the start and not presented, so opening one is a scalar
+        // visibility commit.
+        for panel in Panel::ALL {
+            let about = window::about(panel);
+            operations.push(node(
+                about.dialog,
+                TypeRef::DIALOG,
+                crate::COLUMN,
+                vec![
+                    (
+                        PropertyRef::LABEL,
+                        Value::String(window::about_label(panel)),
+                    ),
+                    (PropertyRef::VISIBILITY, enum_value(Visibility::Hidden)),
+                ],
+            ));
+            operations.push(node(
+                about.text,
+                TypeRef::TEXT,
+                about.dialog,
+                vec![
+                    (
+                        PropertyRef::TEXT,
+                        Value::from(window::card_description(panel)),
+                    ),
+                    (PropertyRef::ROLE, enum_value(TextRole::Body)),
+                ],
+            ));
+            let paragraphs = match panel {
+                Panel::Memory => Some(crate::summary::MEMORY_DETAIL),
+                other => other.section(),
+            };
+            if let Some(paragraphs) = paragraphs {
+                operations.push(move_to(paragraphs, about.dialog));
+            }
+            operations.push(node(
+                about.done,
+                TypeRef::BUTTON,
+                about.dialog,
+                vec![
+                    label("Done"),
+                    (PropertyRef::SHORTCUT, Value::from("return")),
+                ],
+            ));
+        }
+
+        for operation in &operations {
+            ui.apply_op(operation)?;
+        }
+        // The panel layout controls (PX-073-G03) and the inspector toggle,
+        // then everything else the shell's column still holds, on the
+        // Commands page in the order it was.
+        let placed = |node: &NodeId| {
+            PARKED_NODES.contains(node)
+                || [
+                    crate::summary::MEMORY_DETAIL,
+                    crate::disks::DISKS,
+                    crate::network::NETWORK,
+                    crate::TABLE,
+                    crate::TREE,
+                    crate::INSPECTOR,
+                ]
+                .contains(node)
+        };
+        for node in shell.iter().filter(|node| !placed(node)) {
+            ui.apply_op(&move_to(*node, window::COMMANDS))?;
+        }
         let layout = PanelLayout::default();
         for operation in create_layout_controls(&layout) {
             ui.apply_op(&operation)?;
         }
-        for (group, panels) in [PANEL_GROUP_1, PANEL_GROUP_2]
-            .into_iter()
-            .zip(layout.groups())
-        {
-            Row::builder(group)
-                .parent(PANELS)
-                .spacing_role(SpacingRole::Normal)
-                .create(ui)?;
-            ui.set(group, LABEL, group_label(&panels))?;
-        }
-        // Hidden panels are moved here, never deleted (§6.2).
-        ui.apply_op(&Operation::create_node(
-            PANELS_HIDDEN,
-            TypeRef::COLUMN,
-            Some(PANELS),
-            None,
-            [
-                (PropertyRef::LABEL, Value::from("Hidden panels")),
-                (
-                    PropertyRef::VISIBILITY,
-                    Value::from(EnumToken::from(Visibility::Collapsed)),
+        ui.apply_op(&node(
+            window::INSPECTOR_TOGGLE,
+            TypeRef::BUTTON,
+            window::COMMANDS,
+            vec![
+                label(inspector_toggle_label(true)),
+                help(
+                    "Hides the inspector beside the table of every page, or shows it again. \
+                     Changes nothing on the host.",
                 ),
             ],
         ))?;
-        for panel in Panel::ALL {
-            let ids = panel.ids();
-            let presentation = panel.default_presentation();
-            Column::builder(ids.column)
-                .parent(panel.group())
-                .spacing_role(SpacingRole::Tight)
-                .grow(1.0)
-                .create(ui)?;
-            ui.set(ids.column, LABEL, format!("{} panel", panel.name()))?;
-            Text::builder(ids.heading)
-                .parent(ids.column)
-                .text(panel.name())
-                .role(TextRole::Heading)
-                .create(ui)?;
-            Button::builder(ids.toggle)
-                .parent(ids.column)
-                .label(panel.toggle_label(presentation))
-                .accessible_description(TOGGLE_DESCRIPTION)
-                .create(ui)?;
-            Column::builder(ids.body)
-                .parent(ids.column)
-                .spacing_role(SpacingRole::Tight)
-                .visibility(visibility(presentation))
-                .horizontal_alignment(srui_sdk::HorizontalAlignment::Fill)
-                .create(ui)?;
-            ui.set(ids.body, LABEL, panel.graph_label())?;
-            // A device panel's Show series/Hide series button (PX-073-G03),
-            // in the body above the graph: shown only while expanded.
-            if let Some(button) = panel.device_button() {
-                let slot = device_slot(panel).expect("a device panel");
-                let control = &self.controls[slot];
-                ui.apply_op(&Operation::create_node(
-                    button,
-                    TypeRef::BUTTON,
-                    Some(ids.body),
-                    None,
-                    [
-                        (PropertyRef::LABEL, Value::String(control.label.clone())),
-                        (PropertyRef::ENABLED, Value::Bool(control.enabled)),
-                        (
-                            PropertyRef::ACCESSIBLE_DESCRIPTION,
-                            Value::from(DEVICE_SERIES_DESCRIPTION),
-                        ),
-                    ],
-                ))?;
-            }
-            // Layout hints only (§10): a graph has no natural width, so its body asks
-            // for one; the client may give it more or clip it.
-            ui.apply_op(&Column::op_set_minimum_size_for(
-                ids.body,
-                srui_sdk::Size::new(PANEL_MIN_WIDTH, 0.0),
-            ))?;
-            ui.apply_op(&Column::op_set_minimum_size_for(
-                ids.column,
-                srui_sdk::Size::new(PANEL_MIN_WIDTH, 0.0),
-            ))?;
-        }
-        for section in Panel::ALL.iter().filter_map(|panel| panel.section()) {
-            ui.apply_op(&Operation::move_node(section, Some(PANELS), None))?;
-        }
-        // The process table and tree keep rows to show inside the scrolling
-        // process pane.
-        for collection in [crate::TABLE, crate::TREE] {
-            ui.apply_op(&Column::op_set_minimum_size_for(
-                collection,
-                srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
-            ))?;
-        }
-        ui.apply_op(&Column::op_set_minimum_size_for(
-            PROCESS_PANE,
-            srui_sdk::Size::new(0.0, PROCESS_PANE_MIN_HEIGHT),
-        ))?;
-        // A device is selected in its table for its panel's Show series
-        // button, and each table has a focus shortcut (PX-073-G03). The
-        // selection is local presentation state the client reports (§22.5);
-        // the server resolves it against the rows it published.
-        for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
-            ui.set(
-                table,
-                PropertyRef::SELECTION_MODE,
-                Value::from(EnumToken::from(SelectionMode::Single)),
-            )?;
-            ui.set(table, PropertyRef::SHORTCUT, shortcut)?;
-        }
-        // The device tables keep a bounded height inside the scrolling panel pane.
-        for table in [crate::disks::DISK_TABLE, crate::network::NETWORK_TABLE] {
-            ui.apply_op(&Column::op_set_minimum_size_for(
-                table,
-                srui_sdk::Size::new(PANEL_MIN_WIDTH, DEVICE_TABLE_HEIGHT),
-            ))?;
-            ui.apply_op(&Column::op_set_maximum_size_for(
-                table,
-                srui_sdk::Size::new(f64::from(u16::MAX), DEVICE_TABLE_HEIGHT),
-            ))?;
-        }
-        // Everything else under the column, below the sampling controls, is
-        // the process region, in the order it was.
-        for node in shell
-            .iter()
-            .filter(|node| !ABOVE_SPLIT.contains(node) && !PANEL_PANE_NODES.contains(node))
-            .filter(|node| {
-                Panel::ALL
-                    .iter()
-                    .all(|panel| panel.section() != Some(**node))
-            })
-        {
-            ui.apply_op(&Operation::move_node(*node, Some(PROCESS_COLUMN), None))?;
-        }
+        // The Processes page is shown first.
+        Tabs::new(window::PAGES).select_page(ui, window::PAGE_PROCESSES)?;
+
         let profile = Arc::clone(&self.profile);
         profile.transaction(ui, |m| {
             for panel in Panel::ALL {
                 let graph = m.create_graph(self.graph_spec(panel))?;
                 hint_fallback_height(m, panel.ids().fallback)?;
+                let device_graph = match self.device_graph_spec(panel) {
+                    Some(spec) => {
+                        let fallback = spec.ids.fallback_node;
+                        let graph = m.create_graph(spec)?;
+                        hint_fallback_height(m, fallback)?;
+                        Some(graph)
+                    }
+                    None => None,
+                };
                 self.panels.push(PanelState {
                     panel,
                     graph,
@@ -1446,10 +1860,13 @@ impl Dashboard {
                     series: Vec::new(),
                     devices: Vec::new(),
                     summary: compact_summary(panel),
+                    device_graph,
+                    device_summary: device_idle_summary(panel),
                 });
-                if panel.default_presentation() == Presentation::Expanded {
-                    self.expand(m, panel)?;
-                }
+                self.expand(m, panel)?;
+                // Expanded from the start: the summary says its figures are
+                // not sampled yet, never the compact text, in this commit.
+                self.refresh_summary(m, panel)?;
             }
             if let Some(history) = history {
                 self.create_drill(m, history)?;
@@ -1458,8 +1875,9 @@ impl Dashboard {
         })
     }
 
-    /// Creates the drill-down graph under the inspector's history line, on
-    /// the history recording's own timeline and window.
+    /// Creates the two history graphs in the inspector's History group,
+    /// each under its label, on the history recording's own timeline and
+    /// window: CPU share, then resident memory.
     fn create_drill(
         &mut self,
         m: &mut MetricsTxn<'_>,
@@ -1469,36 +1887,53 @@ impl Dashboard {
             // A recording that began before 1970 has no profile epoch.
             return Ok(());
         };
-        let index = m
-            .store()
-            .children_of(crate::INSPECTOR)
-            .and_then(|children| {
-                children
-                    .iter()
-                    .position(|node| *node == crate::INSPECTOR_HISTORY)
-            })
-            .map(|index| index + 1);
+        let after = |m: &MetricsTxn<'_>, line: NodeId| {
+            m.store()
+                .children_of(window::HISTORY_GROUP)
+                .and_then(|children| children.iter().position(|node| *node == line))
+                .map(|index| index + 1)
+        };
         let summary = drill_idle_summary(history);
-        let graph = m.create_graph(GraphSpec {
-            parent: crate::INSPECTOR,
-            child_index: index,
-            ids: GraphIds::sequential(
-                DRILL_GRAPH,
-                DRILL_FALLBACK,
-                FIRST_MODEL + 4 * MODELS_PER_GRAPH,
-            ),
-            label: "Selected process history".to_string(),
+        let spec = |label: &str, ids: GraphIds, child_index: Option<usize>, unit: Unit| GraphSpec {
+            parent: window::HISTORY_GROUP,
+            child_index,
+            ids,
+            label: label.to_string(),
             value_description: summary.clone(),
-            fallback_label: format!("Selected process history samples, {FALLBACK_TIME_ZONE_NOTE}"),
+            fallback_label: format!("{label} samples, {FALLBACK_TIME_ZONE_NOTE}"),
             epoch_unix_ms,
             window_ms: history.window_ms(),
-            primary_axis: AxisSpec::zero_based(Unit::Percent),
-            secondary_axis: Some(AxisSpec::zero_based(Unit::Bytes)),
+            primary_axis: AxisSpec::zero_based(unit),
+            secondary_axis: None,
             utc_offset_seconds: 0,
-        })?;
+        };
+        let index = after(m, window::HISTORY_CPU_LABEL);
+        let graph = m.create_graph(spec(
+            "Selected process CPU history",
+            GraphIds::sequential(
+                DRILL_GRAPH,
+                DRILL_FALLBACK,
+                FIRST_MODEL + DRILL_SLOT * MODELS_PER_GRAPH,
+            ),
+            index,
+            Unit::Percent,
+        ))?;
         hint_fallback_height(m, DRILL_FALLBACK)?;
+        let index = after(m, window::HISTORY_RESIDENT_LABEL);
+        let resident_graph = m.create_graph(spec(
+            "Selected process resident memory history",
+            GraphIds::sequential(
+                window::DRILL_RESIDENT_GRAPH,
+                window::DRILL_RESIDENT_FALLBACK,
+                FIRST_MODEL + DRILL_RESIDENT_SLOT * MODELS_PER_GRAPH,
+            ),
+            index,
+            Unit::Bytes,
+        ))?;
+        hint_fallback_height(m, window::DRILL_RESIDENT_FALLBACK)?;
         self.drill = Some(Drill {
             graph,
+            resident_graph,
             shown: None,
             summary,
             marked: Vec::new(),
@@ -1568,8 +2003,12 @@ impl Dashboard {
             self.pending[slot].clear();
         }
         let state = &mut self.panels[panel.index()];
+        let (graph, device_graph) = (&state.graph, &state.device_graph);
         for tracked in state.series.drain(..) {
-            m.remove_series(&state.graph, tracked.id)?;
+            m.remove_series(
+                series_graph(graph, device_graph, &tracked.source),
+                tracked.id,
+            )?;
         }
         state.devices.clear();
         state.presentation = Presentation::Compact;
@@ -1676,11 +2115,12 @@ impl Dashboard {
     }
 
     /// Makes `target` the layout (PX-073-G03): the one path every panel
-    /// control, every device control and every saved-view apply takes. One
+    /// control, every device table's selection and every saved-view apply
+    /// takes, as the window shows it ([`PanelLayout::as_shown`]). One
     /// transaction of the panels' and their control rows' `MOVE_NODE`s into
-    /// the two groups and the collapsed container, the groups', bodies' and
-    /// buttons' visibility, label and enablement, and the series a
-    /// presentation or device change adds or removes; never a node created
+    /// the graph band and the collapsed container, the bodies' and buttons'
+    /// visibility, label and enablement, and the series a device change
+    /// adds or removes; never a node created
     /// or deleted, and nothing about the selection, the filter, the rows or
     /// any series another panel shows. A device `target` names is shown when
     /// `system` (the latest accepted sample) lists that instance, waits for
@@ -1693,10 +2133,12 @@ impl Dashboard {
         session: &Session,
         target: &PanelLayout,
         system: Option<&SystemSample>,
-        selected: &[Option<DeviceRef>; 2],
     ) -> Result<bool, SessionError> {
         let from = self.layout();
-        let target = self.reachable(target, system);
+        // A device a complete listing no longer holds is dropped before the
+        // one shown is chosen, so a saved second device is not lost to a
+        // gone first one.
+        let target = self.reachable(target, system).as_shown();
         if target == from {
             return Ok(false);
         }
@@ -1724,10 +2166,10 @@ impl Dashboard {
                 }
                 // The buttons and the description follow the layout now
                 // held and shown, after the devices were adopted.
-                for operation in staged.control_operations(selected) {
+                for operation in staged.control_operations() {
                     m.apply(operation)?;
                 }
-                Ok(())
+                staged.refresh_device_summaries(m)
             })
         })?;
         *self = staged;
@@ -1829,38 +2271,21 @@ impl Dashboard {
                 unit: Unit::BytesPerSecond,
                 denominator: None,
             };
-            let id = m.add_series(&state.graph, spec.clone())?;
-            state.series.push(Tracked::new(
-                id,
-                Source::Device(device.clone(), direction),
-                spec,
-            ));
+            let source = Source::Device(device.clone(), direction);
+            let id = m.add_series(state.graph_of(&source), spec.clone())?;
+            state.series.push(Tracked::new(id, source, spec));
         }
         state.devices.push(device);
         Ok(())
     }
 
-    /// What `panel`'s Show series/Hide series button shows and does for the
-    /// device `selected` in its table (PX-073-G03).
-    pub fn device_control(&self, panel: Panel, selected: Option<&DeviceRef>) -> DeviceControl {
-        device_control_of(
-            panel,
-            self.is_shown(panel),
-            self.presentation(panel),
-            &self.device_keys(panel),
-            self.pending_devices(panel).len(),
-            selected,
-        )
-    }
-
     /// The label, enablement and description sets that bring every control
-    /// to the layout the dashboard holds and shows now, and both device
-    /// buttons to the devices `selected` (by [`device_slot`]); nothing when
-    /// they already say it. Every path that changes the layout held or shown
+    /// to the layout the dashboard holds and shows now; nothing when they
+    /// already say it. Every path that changes the layout held or shown
     /// (a control, a saved view, a sample that shows a waiting device or
     /// releases one, the safety net, the server API) ends with these, in its
     /// own transaction (verification round 1, B1).
-    fn control_operations(&mut self, selected: &[Option<DeviceRef>; 2]) -> Vec<Operation> {
+    fn control_operations(&mut self) -> Vec<Operation> {
         let mut operations = Vec::new();
         let layout = self.layout();
         for ((node, action), published) in PANEL_BUTTONS.iter().zip(self.buttons.iter_mut()) {
@@ -1891,64 +2316,30 @@ impl Dashboard {
             ));
             self.description = description;
         }
-        for panel in [Panel::Disk, Panel::Network] {
-            let slot = device_slot(panel).expect("a device panel");
-            let node = panel.device_button().expect("a device panel");
-            let control = self.device_control(panel, selected[slot].as_ref());
-            let published = &self.controls[slot];
-            if control.label != published.label {
-                operations.push(Operation::set_property(
-                    node,
-                    PropertyRef::LABEL,
-                    control.label.clone(),
-                ));
-            }
-            if control.enabled != published.enabled {
-                operations.push(Operation::set_property(
-                    node,
-                    PropertyRef::ENABLED,
-                    control.enabled,
-                ));
-            }
-            self.controls[slot] = control;
-        }
         operations
     }
 
-    /// Brings both device buttons to the device now `selected` in each
-    /// table, in their own transaction (after a selection report); commits
-    /// nothing when they already show it.
-    pub fn publish_device_controls(
-        &mut self,
-        session: &Session,
-        selected: &[Option<DeviceRef>; 2],
-    ) -> Result<bool, SessionError> {
-        let mut staged = self.clone();
-        let operations = staged.control_operations(selected);
-        if operations.is_empty() {
-            return Ok(false);
+    /// Republishes each device graph's summary when it changed: after its
+    /// device was replaced it names the new one, never the last.
+    fn refresh_device_summaries(&mut self, m: &mut MetricsTxn<'_>) -> Result<(), StoreError> {
+        let (epoch, interval_ms) = (self.epoch_unix_ms, self.interval_ms);
+        for state in &mut self.panels {
+            refresh_device_summary(m, state, epoch, interval_ms)?;
         }
-        session.transaction(|ui| {
-            for operation in &operations {
-                ui.apply_op(operation)?;
-            }
-            Ok(())
-        })?;
-        *self = staged;
-        Ok(true)
+        Ok(())
     }
 
-    /// Shows `device`'s own two series in its panel, from the next sample,
-    /// bounded by [`MAX_EXPANDED_DEVICES`]; `system` is the latest accepted
-    /// sample, which must list the device. A refusal changes nothing and
-    /// commits nothing. The user's control is the device button, through
-    /// [`Self::set_layout`]; this names the refusal for a server caller.
+    /// Shows `device`'s own two series in its page's inspector, from the
+    /// next sample, bounded by [`MAX_EXPANDED_DEVICES`]; `system` is the
+    /// latest accepted sample, which must list the device. A refusal changes
+    /// nothing and commits nothing. The user's control is the table's
+    /// selection, through [`Self::set_layout`]; this names the refusal for a
+    /// server caller.
     pub fn show_device(
         &mut self,
         session: &Session,
         device: DeviceRef,
         system: Option<&SystemSample>,
-        selected: &[Option<DeviceRef>; 2],
     ) -> Result<Result<(), DeviceRefusal>, SessionError> {
         let panel = device.panel();
         let slot = device_slot(panel).expect("a device panel");
@@ -1986,10 +2377,10 @@ impl Dashboard {
             profile.transaction(ui, |m| {
                 staged.pending[slot].retain(|key| *key != subject_key);
                 staged.add_device(m, device.clone(), &name)?;
-                for operation in staged.control_operations(selected) {
+                for operation in staged.control_operations() {
                     m.apply(operation)?;
                 }
-                Ok(())
+                staged.refresh_device_summaries(m)
             })
         })?;
         *self = staged;
@@ -2002,7 +2393,6 @@ impl Dashboard {
         &mut self,
         session: &Session,
         device: &DeviceRef,
-        selected: &[Option<DeviceRef>; 2],
     ) -> Result<bool, SessionError> {
         let panel = device.panel();
         if !self.panels[panel.index()].devices.contains(device) {
@@ -2013,10 +2403,10 @@ impl Dashboard {
         session.transaction(|ui| {
             profile.transaction(ui, |m| {
                 staged.release(m, panel, device)?;
-                for operation in staged.control_operations(selected) {
+                for operation in staged.control_operations() {
                     m.apply(operation)?;
                 }
-                Ok(())
+                staged.refresh_device_summaries(m)
             })
         })?;
         *self = staged;
@@ -2030,10 +2420,14 @@ impl Dashboard {
     ) -> Result<(), StoreError> {
         let state = &mut self.panels[panel.index()];
         let mut kept = Vec::with_capacity(state.series.len());
+        let (graph, device_graph) = (&state.graph, &state.device_graph);
         for tracked in state.series.drain(..) {
             match &tracked.source {
                 Source::Device(shown, _) if shown == device => {
-                    m.remove_series(&state.graph, tracked.id)?;
+                    m.remove_series(
+                        series_graph(graph, device_graph, &tracked.source),
+                        tracked.id,
+                    )?;
                 }
                 _ => kept.push(tracked),
             }
@@ -2045,9 +2439,7 @@ impl Dashboard {
 
     /// Applies one read of the host taken at `now` (`system` is `None` for a
     /// scan that produced no sample: a collector error for every series) in
-    /// one transaction, with the drill-down brought up to `history` and the
-    /// device buttons to the devices `selected` in their tables.
-    #[allow(clippy::too_many_arguments)]
+    /// one transaction, with the drill-down brought up to `history`.
     pub fn publish_sample(
         &mut self,
         session: &Session,
@@ -2056,7 +2448,6 @@ impl Dashboard {
         system: Option<&SystemSample>,
         history: Option<&History>,
         target: Option<DrillTarget<'_>>,
-        selected: &[Option<DeviceRef>; 2],
     ) -> Result<(), SessionError> {
         let profile = Arc::clone(&self.profile);
         let attempt = |staged: &mut Self, release_devices: bool| {
@@ -2072,9 +2463,9 @@ impl Dashboard {
                     }
                     staged.record(m, now, interval, system)?;
                     staged.sync_drill(m, interval, history, target)?;
-                    // The device buttons follow the devices the sample
-                    // listed, showed or released (PX-073-G03).
-                    for operation in staged.control_operations(selected) {
+                    // The layout description follows the devices the
+                    // sample listed, showed or released (PX-073-G03).
+                    for operation in staged.control_operations() {
                         m.apply(operation)?;
                     }
                     Ok(())
@@ -2155,8 +2546,9 @@ impl Dashboard {
                         })
                         .map(|tracked| tracked.id)
                         .collect();
+                    let gone_graph = state.device_graph.as_ref().unwrap_or(&state.graph);
                     for id in &ids {
-                        m.remove_series(&state.graph, *id)?;
+                        m.remove_series(gone_graph, *id)?;
                     }
                     state.series.retain(|tracked| !ids.contains(&tracked.id));
                     state.devices.retain(|shown| *shown != device);
@@ -2166,7 +2558,9 @@ impl Dashboard {
             // follow the name, told apart from every other series' fallback
             // cell (D1) as `show_device` tells them apart.
             let labels = system.map_or_else(Vec::new, |system| device_labels(state, system));
+            let (graph, device_graph) = (&state.graph, &state.device_graph);
             for (index, tracked) in state.series.iter_mut().enumerate() {
+                let graph = series_graph(graph, device_graph, &tracked.source);
                 if tracked.read_offset(offset).is_none() {
                     continue;
                 }
@@ -2192,14 +2586,14 @@ impl Dashboard {
                     {
                         tracked.spec.label = label.clone();
                         tracked.spec.subject_label = subject_label.clone();
-                        update_descriptor(m, &state.graph, tracked.id, &tracked.spec)?;
+                        update_descriptor(m, graph, tracked.id, &tracked.spec)?;
                     }
                 }
-                mark_due_stale(m, &state.graph, tracked, offset)?;
+                mark_due_stale(m, graph, tracked, offset)?;
                 let Some(at) = tracked.read_offset(offset) else {
                     continue;
                 };
-                m.record(&state.graph, tracked.id, at, reading)?;
+                m.record(graph, tracked.id, at, reading)?;
                 tracked.wrote(at, reading);
                 tracked.last_read = Some(at);
             }
@@ -2208,6 +2602,7 @@ impl Dashboard {
                 m.set_value_description(&state.graph, summary.clone())?;
                 state.summary = summary;
             }
+            refresh_device_summary(m, state, epoch, interval_ms)?;
         }
         if system.is_some() {
             self.rebaseline = false;
@@ -2223,20 +2618,21 @@ impl Dashboard {
         }
         self.interval_ms = interval_ms;
         for state in &mut self.panels {
+            let (graph, device_graph) = (&state.graph, &state.device_graph);
             for tracked in &mut state.series {
                 tracked.spec.interval_ms = interval_ms;
-                update_descriptor(m, &state.graph, tracked.id, &tracked.spec)?;
+                let graph = series_graph(graph, device_graph, &tracked.source);
+                update_descriptor(m, graph, tracked.id, &tracked.spec)?;
             }
         }
         if let Some(drill) = &self.drill {
-            for id in drill
-                .shown
-                .iter()
-                .flat_map(|shown| [shown.cpu, shown.resident])
-            {
-                let mut spec = drill_spec_of(m.store(), &drill.graph, id)?;
-                spec.interval_ms = interval_ms;
-                update_descriptor(m, &drill.graph, id, &spec)?;
+            if let Some(shown) = &drill.shown {
+                for id in [shown.cpu, shown.resident] {
+                    let graph = drill.graph_of_id(shown, id);
+                    let mut spec = drill_spec_of(m.store(), graph, id)?;
+                    spec.interval_ms = interval_ms;
+                    update_descriptor(m, graph, id, &spec)?;
+                }
             }
         }
         Ok(())
@@ -2269,6 +2665,7 @@ impl Dashboard {
                         m.set_value_description(&state.graph, summary.clone())?;
                         state.summary = summary;
                     }
+                    refresh_device_summary(m, state, epoch, interval_ms)?;
                 }
                 staged.sync_drill(m, interval, history, target)
             })?;
@@ -2296,7 +2693,9 @@ impl Dashboard {
                 let offset = staged.offset(now);
                 let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
                 for state in &mut staged.panels {
+                    let (graph, device_graph) = (&state.graph, &state.device_graph);
                     for tracked in &mut state.series {
+                        let graph = series_graph(graph, device_graph, &tracked.source);
                         // Strictly after the newest item, as the history's
                         // pause is: a pause in the millisecond of a sample
                         // goes 1 ms after it, never dropped (Codex review of
@@ -2307,7 +2706,7 @@ impl Dashboard {
                             None => offset,
                         };
                         let paused = Reading::Gap(GapReason::Paused);
-                        m.record(&state.graph, tracked.id, at, paused)?;
+                        m.record(graph, tracked.id, at, paused)?;
                         tracked.wrote(at, paused);
                     }
                     let summary = panel_summary(state, epoch, interval_ms);
@@ -2315,6 +2714,7 @@ impl Dashboard {
                         m.set_value_description(&state.graph, summary.clone())?;
                         state.summary = summary;
                     }
+                    refresh_device_summary(m, state, epoch, interval_ms)?;
                 }
                 staged.rebaseline = true;
                 staged.sync_drill(m, interval, history, target)
@@ -2372,7 +2772,7 @@ impl Dashboard {
         if !same {
             if let Some(shown) = drill.shown.take() {
                 m.remove_series(&drill.graph, shown.cpu)?;
-                m.remove_series(&drill.graph, shown.resident)?;
+                m.remove_series(&drill.resident_graph, shown.resident)?;
             }
             if let Some((target, _)) = recorded {
                 let subject_key = format!("process:{:016x}", key_digest(target.key));
@@ -2384,10 +2784,8 @@ impl Dashboard {
                             ProcessSeries::Resident => "process/resident".to_string(),
                         },
                         label: series.label().to_string(),
-                        axis: match series {
-                            ProcessSeries::CpuShare => SeriesAxis::Primary,
-                            ProcessSeries::Resident => SeriesAxis::Secondary,
-                        },
+                        // Each graph has one value axis (decision D6).
+                        axis: SeriesAxis::Primary,
                         kind: match series {
                             ProcessSeries::CpuShare => SampleKind::Interval,
                             ProcessSeries::Resident => SampleKind::Instant,
@@ -2402,7 +2800,7 @@ impl Dashboard {
                         },
                     });
                 let cpu = m.add_series(&drill.graph, cpu)?;
-                let resident = m.add_series(&drill.graph, resident)?;
+                let resident = m.add_series(&drill.resident_graph, resident)?;
                 drill.marked.clear();
                 drill.shown = Some(Shown {
                     key: target.key.clone(),
@@ -2412,14 +2810,15 @@ impl Dashboard {
                 });
             }
         }
+        let graphs = [drill.graph.clone(), drill.resident_graph.clone()];
         let carried = if let (Some(shown), Some((target, entry))) = (&mut drill.shown, recorded) {
             // The label is the current row's (PX-090 hand-off (a)).
             let subject_label = drill_subject(target.subject);
             if subject_label != shown.subject_label {
-                for id in [shown.cpu, shown.resident] {
-                    let mut spec = drill_spec_of(m.store(), &drill.graph, id)?;
+                for (id, graph) in [shown.cpu, shown.resident].into_iter().zip(&graphs) {
+                    let mut spec = drill_spec_of(m.store(), graph, id)?;
                     spec.subject_label = subject_label.clone();
-                    update_descriptor(m, &drill.graph, id, &spec)?;
+                    update_descriptor(m, graph, id, &spec)?;
                 }
                 shown.subject_label = subject_label;
             }
@@ -2457,7 +2856,7 @@ impl Dashboard {
                     }
                 }
                 figures[series.index()] = want.last().map(|(_, reading)| *reading);
-                mirror(m, &drill.graph, id, &want)?;
+                mirror(m, &graphs[series.index()], id, &want)?;
             }
             Some(figures)
         } else {
@@ -2470,7 +2869,9 @@ impl Dashboard {
             _ => drill_idle_summary(history),
         };
         if summary != drill.summary {
+            // Both graphs say the whole sentence: each is complete alone.
             m.set_value_description(&drill.graph, summary.clone())?;
+            m.set_value_description(&drill.resident_graph, summary.clone())?;
             drill.summary = summary;
         }
         Ok(())
@@ -2562,8 +2963,10 @@ impl Dashboard {
                 let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
                 for state in &mut staged.panels {
                     let before = marked;
+                    let (graph, device_graph) = (&state.graph, &state.device_graph);
                     for tracked in &mut state.series {
-                        if mark_due_stale(m, &state.graph, tracked, offset.saturating_add(1))? {
+                        let graph = series_graph(graph, device_graph, &tracked.source);
+                        if mark_due_stale(m, graph, tracked, offset.saturating_add(1))? {
                             marked += 1;
                         }
                     }
@@ -2573,6 +2976,7 @@ impl Dashboard {
                             m.set_value_description(&state.graph, summary.clone())?;
                             state.summary = summary;
                         }
+                        refresh_device_summary(m, state, epoch, interval_ms)?;
                     }
                 }
                 if let (Some(drill), Some(history)) = (&mut staged.drill, history) {
@@ -2590,13 +2994,17 @@ impl Dashboard {
                                 };
                                 entry.series(series).last_success()
                             });
-                        if m.mark_stale_if_due_after(&drill.graph, *id, *deadline, last_success)? {
+                        let graph = match &drill.shown {
+                            Some(shown) => drill.graph_of_id(shown, *id).clone(),
+                            None => drill.graph.clone(),
+                        };
+                        if m.mark_stale_if_due_after(&graph, *id, *deadline, last_success)? {
                             marked += 1;
                         }
                         // Marked now, or found already marked: not due again
                         // until the history reads past the gap.
                         if let Some((gap, Reading::Gap(GapReason::Stale))) =
-                            held(m.store(), &drill.graph, *id)?.last().copied()
+                            held(m.store(), &graph, *id)?.last().copied()
                         {
                             drill.marked.retain(|(series, _)| series != id);
                             drill.marked.push((*id, gap));
@@ -2610,11 +3018,14 @@ impl Dashboard {
                             .as_ref()
                             .and_then(|shown| history.get(&shown.key).map(|entry| (shown, entry)))
                         {
-                            let newest = |id| {
-                                held(m.store(), &drill.graph, id)
+                            let newest = |series: ProcessSeries, id| {
+                                held(m.store(), drill.graph_of(series), id)
                                     .map(|items| items.last().map(|(_, reading)| *reading))
                             };
-                            let figures = [newest(shown.cpu)?, newest(shown.resident)?];
+                            let figures = [
+                                newest(ProcessSeries::CpuShare, shown.cpu)?,
+                                newest(ProcessSeries::Resident, shown.resident)?,
+                            ];
                             let summary = drill_summary(
                                 history,
                                 &shown.subject_label,
@@ -2624,6 +3035,7 @@ impl Dashboard {
                             );
                             if summary != drill.summary {
                                 m.set_value_description(&drill.graph, summary.clone())?;
+                                m.set_value_description(&drill.resident_graph, summary.clone())?;
                                 drill.summary = summary;
                             }
                         }
@@ -2657,8 +3069,12 @@ impl Dashboard {
         let graphs = self
             .panels
             .iter()
-            .map(|state| &state.graph)
-            .chain(self.drill.as_ref().map(|drill| &drill.graph));
+            .flat_map(|state| std::iter::once(&state.graph).chain(&state.device_graph))
+            .chain(
+                self.drill
+                    .iter()
+                    .flat_map(|drill| [&drill.graph, &drill.resident_graph]),
+            );
         for graph in graphs {
             let ids = graph.ids();
             let Some(newest) = ui.get_model(ids.fallback_model).and_then(|model| {
@@ -3010,7 +3426,7 @@ fn net_total(network: &NetFigure, receive: bool) -> Reading {
 }
 
 /// The operations that create the panel layout controls (PX-073-G03) at the
-/// end of the panel pane's column: [`PANEL_LAYOUT`], one `Row` per panel in
+/// end of the temporary Commands page: [`PANEL_LAYOUT`], one `Row` per panel in
 /// `layout`'s order with its Show/Hide, Move earlier and Move later
 /// buttons, then Restore default panels; every label and enablement
 /// `layout`'s.
@@ -3034,7 +3450,7 @@ fn create_layout_controls(layout: &PanelLayout) -> Vec<Operation> {
     let mut operations = vec![Operation::create_node(
         PANEL_LAYOUT,
         TypeRef::COLUMN,
-        Some(PANELS),
+        Some(window::COMMANDS),
         None,
         [
             (PropertyRef::LABEL, Value::from("Panel layout")),
@@ -3083,46 +3499,21 @@ fn create_layout_controls(layout: &PanelLayout) -> Vec<Operation> {
 }
 
 /// The structure and control properties that turn `from` into `to`
-/// (PX-073-G03): the panel columns moved into their groups (the first two
-/// shown panels, then the rest) and the hidden ones into [`PANELS_HIDDEN`],
-/// the control rows into panel order, and every group label and
-/// visibility, body visibility, button label and enablement, and the layout
-/// description that changes. Nothing already in place is moved or set.
+/// (PX-073-G03): the shown panels' cards moved into the graph band in order
+/// and the hidden ones into [`PANELS_HIDDEN`], the control rows into panel
+/// order, and every body visibility that changes. Nothing already in place
+/// is moved or set.
 fn arrange(ui: &mut UiTransaction, from: &PanelLayout, to: &PanelLayout) -> Result<(), StoreError> {
     let columns = |panels: &[Panel]| -> Vec<NodeId> {
         panels.iter().map(|panel| panel.ids().column).collect()
     };
-    let [first, second] = to.groups();
-    place(ui, PANEL_GROUP_1, &columns(&first))?;
-    place(ui, PANEL_GROUP_2, &columns(&second))?;
+    place(ui, window::GRAPH_BAND, &columns(&to.shown()))?;
     place(ui, PANELS_HIDDEN, &columns(&to.hidden()))?;
     place(
         ui,
         PANEL_LAYOUT,
         &to.order().map(|panel| panel.controls().row),
     )?;
-    for ((group, now), before) in [PANEL_GROUP_1, PANEL_GROUP_2]
-        .into_iter()
-        .zip(to.groups())
-        .zip(from.groups())
-    {
-        let label = group_label(&now);
-        if label != group_label(&before) {
-            ui.set(group, LABEL, label)?;
-        }
-        if now.is_empty() != before.is_empty() {
-            let shown = if now.is_empty() {
-                Visibility::Collapsed
-            } else {
-                Visibility::Visible
-            };
-            ui.set(
-                group,
-                PropertyRef::VISIBILITY,
-                Value::from(EnumToken::from(shown)),
-            )?;
-        }
-    }
     for panel in Panel::ALL {
         if from.presentation(panel) != to.presentation(panel) {
             ui.apply_op(&Column::op_set_visibility_for(
@@ -3412,6 +3803,608 @@ fn drill_summary(
     )
 }
 
+/// The width of a compact meter's bar, in points: a layout hint (§10).
+const METER_BAR_WIDTH: f64 = 48.0;
+/// What a page's `Split` says to assistive technology.
+const SPLIT_DESCRIPTION: &str = "The table on the left, the inspector of its selected row on \
+     the right. Drag the divider to trade one for the other; its position stays on this \
+     computer.";
+
+/// The Graphs disclosure button's accessible name and tooltip: what a click
+/// does. Its icon says which state it is in.
+fn graphs_toggle_label(shown: bool) -> &'static str {
+    if shown {
+        "Hide graphs"
+    } else {
+        "Show graphs"
+    }
+}
+
+fn inspector_toggle_label(shown: bool) -> &'static str {
+    if shown {
+        "Hide inspector"
+    } else {
+        "Show inspector"
+    }
+}
+
+fn device_graph_label(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Network => "Selected interface activity",
+        _ => "Selected disk activity",
+    }
+}
+
+fn device_noun(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Network => "interface",
+        _ => "disk",
+    }
+}
+
+/// A device graph's summary while no device shows its series.
+fn device_idle_summary(panel: Panel) -> String {
+    match panel {
+        Panel::Network => {
+            "No interface selected: select a row in Network interfaces to see its received \
+             and sent rates"
+        }
+        _ => "No disk selected: select a row in Block devices to see its read and written rates",
+    }
+    .to_string()
+}
+
+fn device_inspector_description(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Network => {
+            "The interface selected in the table: its kind and whether the host total adds \
+             it, its identity (interface index and instance), the bytes received and sent \
+             since it appeared, what its rates were measured over, and its received and sent \
+             rates over the last 15 minutes, recorded from when it is selected."
+        }
+        _ => {
+            "The block device selected in the table: its kind and whether the host total \
+             adds it, its identity (device numbers, sequence number and stable identifier), \
+             the bytes read and written since boot, what its rates were measured over, and \
+             its read and written rates over the last 15 minutes, recorded from when it is \
+             selected."
+        }
+    }
+}
+
+/// The graph that carries `source`'s series: the panel's own for an
+/// aggregate, the page inspector's for a device.
+fn series_graph<'a>(
+    graph: &'a SeriesGraph,
+    device_graph: &'a Option<SeriesGraph>,
+    source: &Source,
+) -> &'a SeriesGraph {
+    match (source, device_graph) {
+        (Source::Device(..), Some(device_graph)) => device_graph,
+        _ => graph,
+    }
+}
+
+/// A device graph's summary (A1): each shown device series' newest item in
+/// words, the newest read's time, the interval and the window.
+fn device_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> String {
+    let mut figures = Vec::new();
+    let mut newest = None;
+    for tracked in &state.series {
+        if !matches!(tracked.source, Source::Device(..)) {
+            continue;
+        }
+        newest = newest.max(tracked.last_read);
+        figures.push(match tracked.last {
+            Some((_, reading)) => format!(
+                "{} {}",
+                tracked.spec.label,
+                reading_text(Unit::BytesPerSecond, reading)
+            ),
+            None => format!("{} not sampled yet", tracked.spec.label),
+        });
+    }
+    if figures.is_empty() {
+        return device_idle_summary(state.panel);
+    }
+    let time = newest.map_or_else(String::new, |offset| {
+        format!(
+            ", last read {} UTC",
+            format_clock(epoch_unix_ms.saturating_add(offset), 0)
+        )
+    });
+    cut(
+        &format!(
+            "{}{time}, every {}; last 15 min",
+            figures.join(", "),
+            interval_text(interval_ms)
+        ),
+        MAX_PANEL_SUMMARY_BYTES,
+    )
+}
+
+/// Republishes `state`'s device graph summary when it changed.
+fn refresh_device_summary(
+    m: &mut MetricsTxn<'_>,
+    state: &mut PanelState,
+    epoch_unix_ms: u64,
+    interval_ms: u64,
+) -> Result<(), StoreError> {
+    let Some(graph) = state.device_graph.clone() else {
+        return Ok(());
+    };
+    let summary = device_summary(state, epoch_unix_ms, interval_ms);
+    if summary != state.device_summary {
+        m.set_value_description(&graph, summary.clone())?;
+        state.device_summary = summary;
+    }
+    Ok(())
+}
+
+/// `text` as a visible line of the window: at most
+/// [`window::MAX_VISIBLE_TEXT_CHARS`] characters, cut with a mark, never
+/// dropped (window-chrome.md §10 check 4).
+fn visible(text: &str) -> String {
+    if text.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS {
+        return text.to_string();
+    }
+    let mut cut: String = text
+        .chars()
+        .take(window::MAX_VISIBLE_TEXT_CHARS - 1)
+        .collect();
+    cut.push('…');
+    cut
+}
+
+fn cell_text(cell: &Value) -> String {
+    match cell {
+        Value::String(text) => text.clone(),
+        Value::UnsignedInt(number) => number.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The meter line's children in order: the Graphs button and its word, the
+/// shown meters in the meter layout's order, the hidden ones, and the disk
+/// and network rates.
+fn meter_line_order(chrome: &Chrome) -> Vec<NodeId> {
+    let shown: Vec<NodeId> = chrome
+        .meters
+        .iter()
+        .flat_map(|(meter, _)| window::meter_nodes(*meter).iter().copied())
+        .collect();
+    let hidden = crate::meters::METERS
+        .into_iter()
+        .flat_map(|meter| window::meter_nodes(meter).iter().copied())
+        .filter(|node| !shown.contains(node));
+    [window::GRAPHS_TOGGLE, window::GRAPHS_LABEL]
+        .into_iter()
+        .chain(shown.iter().copied())
+        .chain(hidden)
+        .chain([window::METER_DISK, window::METER_NETWORK])
+        .collect()
+}
+
+/// A change to the window's own state ([`Dashboard::update_window`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowChange {
+    /// Nothing but what the texts say: after a sample or a publication.
+    Refresh,
+    /// Show or hide the graph band.
+    Graphs(bool),
+    /// Show or hide every page's inspector.
+    Inspector(bool),
+    /// Show or hide the filter bar.
+    FilterBar(bool),
+    /// The page a client reported shown.
+    Page(Page),
+    /// Present a card's About dialog, or dismiss the one presented.
+    About(Option<Panel>),
+}
+
+impl Dashboard {
+    /// Whether the graph band is shown (PX-073-G16): part of a saved view.
+    pub fn graphs_shown(&self) -> bool {
+        self.graphs_shown
+    }
+
+    /// Whether the pages' inspectors are shown: part of a saved view.
+    pub fn inspector_shown(&self) -> bool {
+        self.inspector_shown
+    }
+
+    pub fn filter_bar_shown(&self) -> bool {
+        self.filter_bar_shown
+    }
+
+    /// The page a client last reported shown.
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// The card whose About dialog is presented, if any.
+    pub fn about(&self) -> Option<Panel> {
+        self.about
+    }
+
+    /// Applies `change` to the window's state and brings every window text
+    /// and state to it, to `system` (the latest accepted sample's figures)
+    /// and to `chrome`, in one transaction of scalar `SET_PROPERTY`s and,
+    /// when the meter layout reordered the meter line, its `MOVE_NODE`s.
+    /// Showing or hiding the graphs is one `visibility` set on
+    /// [`window::GRAPH_BAND`] with the disclosure button's icon and label and
+    /// the meter line's two rate texts: nothing is created, deleted or
+    /// moved. Commits nothing when the window already says all of it.
+    /// Returns whether anything was committed.
+    pub fn update_window(
+        &mut self,
+        session: &Session,
+        change: WindowChange,
+        system: Option<&SystemSample>,
+        chrome: &Chrome,
+    ) -> Result<bool, SessionError> {
+        let mut staged = self.clone();
+        match change {
+            WindowChange::Refresh => {}
+            WindowChange::Graphs(shown) => staged.graphs_shown = shown,
+            WindowChange::Inspector(shown) => staged.inspector_shown = shown,
+            WindowChange::FilterBar(shown) => staged.filter_bar_shown = shown,
+            WindowChange::Page(page) => staged.page = page,
+            // One sheet at a time (the stores refuse a second presented
+            // Dialog): a card's is presented only while none is.
+            WindowChange::About(Some(_)) if staged.about.is_some() => return Ok(false),
+            WindowChange::About(panel) => staged.about = panel,
+        }
+        let operations = staged.window_operations(system, chrome);
+        let order = meter_line_order(chrome);
+        let ordered = session.with_store(|store| {
+            store
+                .children_of(window::METER_LINE)
+                .is_some_and(|children| children == order.as_slice())
+        });
+        if operations.is_empty() && ordered {
+            return Ok(false);
+        }
+        session.transaction(|ui| {
+            for operation in &operations {
+                ui.apply_op(operation)?;
+            }
+            place(ui, window::METER_LINE, &order)
+        })?;
+        *self = staged;
+        Ok(true)
+    }
+
+    /// The `SET_PROPERTY`s that bring the window from what it last published
+    /// to its targets now, recorded as published.
+    fn window_operations(
+        &mut self,
+        system: Option<&SystemSample>,
+        chrome: &Chrome,
+    ) -> Vec<Operation> {
+        let mut operations = Vec::new();
+        for (node, property, value) in self.window_targets(system, chrome) {
+            if self.window.get(&(node, property)) != Some(&value) {
+                operations.push(Operation::set_property(node, property, value.clone()));
+                self.window.insert((node, property), value);
+            }
+        }
+        operations
+    }
+
+    /// Every window property the server maintains, with the value it has
+    /// now: what [`Self::window_operations`] diffs against what it published.
+    fn window_targets(
+        &self,
+        system: Option<&SystemSample>,
+        chrome: &Chrome,
+    ) -> Vec<(NodeId, PropertyRef, Value)> {
+        use crate::meters::Meter;
+        let mut targets: Vec<(NodeId, PropertyRef, Value)> = Vec::new();
+        let text =
+            |node: NodeId, words: &str| (node, PropertyRef::TEXT, Value::String(visible(words)));
+        let shown = self.graphs_shown;
+        targets.push((
+            window::GRAPHS_TOGGLE,
+            PropertyRef::LABEL,
+            Value::from(graphs_toggle_label(shown)),
+        ));
+        targets.push((
+            window::GRAPHS_TOGGLE,
+            PropertyRef::ICON,
+            enum_value(if shown {
+                Icon::DisclosureOpen
+            } else {
+                Icon::DisclosureClosed
+            }),
+        ));
+        targets.push((
+            window::GRAPH_BAND,
+            PropertyRef::VISIBILITY,
+            collapsed(shown),
+        ));
+
+        // The compact meters: the meter layout's shown meters, each one phrase.
+        let cpu = window::cpu_figure(system);
+        let memory = window::memory_figure(system);
+        let swap = window::swap_figure(system);
+        for meter in crate::meters::METERS {
+            let placed = chrome.meters.iter().any(|(shown, _)| *shown == meter);
+            targets.push((
+                window::meter_nodes(meter)[0],
+                PropertyRef::VISIBILITY,
+                collapsed(placed),
+            ));
+        }
+        for (meter, line, bar, figure) in [
+            (
+                Meter::Cpu,
+                window::METER_CPU_TEXT,
+                window::METER_CPU_BAR,
+                &cpu,
+            ),
+            (
+                Meter::Memory,
+                window::METER_MEMORY_TEXT,
+                window::METER_MEMORY_BAR,
+                &memory,
+            ),
+        ] {
+            targets.push(text(line, &figure.text));
+            let as_bar = chrome
+                .meters
+                .iter()
+                .any(|(shown, bar)| *shown == meter && *bar);
+            // A figure that could not be stated has no bar: never an empty
+            // bar that reads as 0%.
+            match figure.fraction.filter(|_| as_bar) {
+                Some(fraction) => {
+                    targets.push((bar, PropertyRef::VALUE, Value::Float64(fraction)));
+                    targets.push((bar, PropertyRef::VISIBILITY, collapsed(true)));
+                }
+                None => targets.push((bar, PropertyRef::VISIBILITY, collapsed(false))),
+            }
+            targets.push((
+                bar,
+                PropertyRef::VALUE_DESCRIPTION,
+                Value::String(visible(&figure.figure)),
+            ));
+        }
+        targets.push(text(window::METER_SWAP, &swap.text));
+        targets.push(text(window::METER_LOAD, &window::load_text(system)));
+        targets.push(text(window::METER_UPTIME, &window::uptime_text(system)));
+        targets.push(text(window::METER_PROCESSES, &chrome.processes));
+
+        // The cards' current figures; the disk and network rates are on the
+        // meter line too while the band is collapsed.
+        let rate = |aggregate: Aggregate| match system {
+            Some(system) => {
+                reading_text(Unit::BytesPerSecond, publishable(aggregate.reading(system)))
+            }
+            None => "not sampled".to_string(),
+        };
+        let (read, written) = (rate(Aggregate::DiskRead), rate(Aggregate::DiskWrite));
+        let (received, sent) = (rate(Aggregate::NetReceive), rate(Aggregate::NetTransmit));
+        targets.push(text(window::card(Panel::Cpu).figures, &cpu.figure));
+        targets.push(text(
+            window::card(Panel::Memory).figures,
+            &format!("{} · {}", memory.figure, swap.figure),
+        ));
+        targets.push(text(
+            window::card(Panel::Disk).figures,
+            &format!("Read {read} · Written {written}"),
+        ));
+        targets.push(text(
+            window::card(Panel::Network).figures,
+            &format!("In {received} · Out {sent}"),
+        ));
+        let (disk_line, network_line) = if shown {
+            (String::new(), String::new())
+        } else {
+            (
+                format!("Disk {read} read · {written} written"),
+                format!("Network {received} in · {sent} out"),
+            )
+        };
+        targets.push(text(window::METER_DISK, &disk_line));
+        targets.push(text(window::METER_NETWORK, &network_line));
+
+        // The Find row, the filter bar and the inspectors.
+        targets.push(text(window::FIND_COUNT, &chrome.find_count));
+        targets.push((
+            window::FILTER_BAR,
+            PropertyRef::VISIBILITY,
+            collapsed(self.filter_bar_shown),
+        ));
+        targets.push((
+            window::FILTER_BAR_TOGGLE,
+            PropertyRef::VALUE,
+            Value::Bool(self.filter_bar_shown),
+        ));
+        let pages = [Panel::Disk, Panel::Network]
+            .map(|panel| window::device_page(panel).expect("a device panel"));
+        for inspector in [
+            window::PROCESS_INSPECTOR,
+            pages[0].inspector,
+            pages[1].inspector,
+        ] {
+            targets.push((
+                inspector,
+                PropertyRef::VISIBILITY,
+                collapsed(self.inspector_shown),
+            ));
+        }
+        targets.push((
+            window::INSPECTOR_TOGGLE,
+            PropertyRef::LABEL,
+            Value::from(inspector_toggle_label(self.inspector_shown)),
+        ));
+        targets.push((
+            window::PAGES,
+            PropertyRef::VALUE,
+            Value::ItemId(ItemId::new(self.page.node().get())),
+        ));
+        targets.push(text(window::HISTORY_CAPTION, &chrome.history_caption));
+        targets.push((
+            window::HISTORY_GROUP,
+            PropertyRef::ACCESSIBLE_DESCRIPTION,
+            Value::String(chrome.history_help.clone()),
+        ));
+
+        // The Disks and Network pages: the status line and the inspector of
+        // the device whose series the page's graph shows.
+        for (slot, panel) in [Panel::Disk, Panel::Network].into_iter().enumerate() {
+            let page = pages[slot];
+            targets.push(text(page.status, &chrome.device_status[slot]));
+            let lines = self.device_lines(panel, system, chrome.selected_devices[slot].as_ref());
+            for (node, line) in [
+                page.name,
+                page.kind,
+                page.identity,
+                page.totals,
+                page.baseline,
+                page.figures,
+            ]
+            .into_iter()
+            .zip(&lines)
+            {
+                targets.push(text(node, line));
+            }
+        }
+
+        // The status bar: the shown page's rows on the left, the sample on
+        // the right.
+        let listed = |slot: usize, one: &str, many: &str| {
+            let rows = chrome.device_rows[slot];
+            format!(
+                "{rows} {} · {}",
+                if rows == 1 { one } else { many },
+                if chrome.device_selected[slot] {
+                    "1 selected"
+                } else {
+                    "none selected"
+                }
+            )
+        };
+        let left = match self.page {
+            Page::Disks => listed(0, "device", "devices"),
+            Page::Network => listed(1, "interface", "interfaces"),
+            Page::Processes | Page::Commands => chrome.processes_status.clone(),
+        };
+        targets.push(text(window::STATUS_LEFT, &left));
+        targets.push(text(window::STATUS_RIGHT, &chrome.sampled));
+        targets.push((
+            window::STATUS_RIGHT,
+            PropertyRef::ROLE,
+            enum_value(if chrome.sampled_warning {
+                TextRole::Warning
+            } else {
+                TextRole::Status
+            }),
+        ));
+        for panel in Panel::ALL {
+            targets.push((
+                window::about(panel).dialog,
+                PropertyRef::VISIBILITY,
+                enum_value(if self.about == Some(panel) {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                }),
+            ));
+        }
+        targets
+    }
+
+    /// The Disks or Network inspector's lines for the device whose series
+    /// its graph shows: its name; its kind and whether the host total adds
+    /// it; its identity; its totals; its rate baseline; its current rates.
+    /// `Identity` and `Rate baseline` are the two columns the page's table no
+    /// longer carries (window-chrome.md §4).
+    ///
+    /// The device is the one whose series the graph shows; where none does
+    /// (an interface known by name only has no series key, and a layout
+    /// change may have dropped the series), it is the row `selected` in the
+    /// table, whose figures are shown without series.
+    fn device_lines(
+        &self,
+        panel: Panel,
+        system: Option<&SystemSample>,
+        selected: Option<&DeviceRef>,
+    ) -> [String; 6] {
+        let noun = device_noun(panel);
+        let blank = String::new;
+        let shown = self.panels[panel.index()].devices.first();
+        let Some(device) = shown.or(selected.filter(|device| device.panel() == panel)) else {
+            return match self.pending_devices(panel).first() {
+                Some(key) => [
+                    format!("Waiting for {noun} {key}"),
+                    format!("The saved {noun} is shown once a sample lists it again."),
+                    blank(),
+                    blank(),
+                    blank(),
+                    blank(),
+                ],
+                None => [
+                    format!("No {noun} selected"),
+                    "Select a row to see its identity, totals and activity.".to_string(),
+                    blank(),
+                    blank(),
+                    blank(),
+                    blank(),
+                ],
+            };
+        };
+        let cells = system.and_then(|system| match device {
+            DeviceRef::Disk(key) => system
+                .disks
+                .as_ref()
+                .ok()?
+                .devices
+                .iter()
+                .find(|listed| &crate::disks::device_key(listed) == key)
+                .map(crate::diskio::cells),
+            DeviceRef::Interface(key) => system
+                .network
+                .as_ref()
+                .ok()?
+                .interfaces
+                .iter()
+                .find(|listed| &crate::network::interface_key(listed) == key)
+                .map(crate::netio::cells),
+        });
+        let Some(cells) = cells else {
+            return [
+                device.name().to_string(),
+                "Not read by the latest sample: its figures are those last read.".to_string(),
+                blank(),
+                blank(),
+                blank(),
+                blank(),
+            ];
+        };
+        let cell = |index: usize| cells.get(index).map(cell_text).unwrap_or_default();
+        let (totals, baseline, identity, words) = match panel {
+            Panel::Network => ([7, 8], 9, 10, ["Received", "Sent", "In", "Out"]),
+            _ => ([11, 12], 13, 14, ["Read", "Written", "Read", "Written"]),
+        };
+        [
+            cell(0),
+            format!("{} · in host total: {}", cell(1), cell(2)),
+            format!("Identity: {}", cell(identity)),
+            format!(
+                "{} total {} · {} total {}",
+                words[0],
+                cell(totals[0]),
+                words[1],
+                cell(totals[1])
+            ),
+            format!("Rate baseline: {}", cell(baseline)),
+            format!("{} {} · {} {}", words[2], cell(3), words[3], cell(4)),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3586,11 +4579,10 @@ mod tests {
             }),
             ..SystemSample::not_provided()
         };
-        let none: [Option<DeviceRef>; 2] = [None, None];
-        let expanded = PanelAction::Presentation(Panel::Network).apply(&dashboard.layout());
-        assert!(dashboard
-            .set_layout(&session, &expanded, None, &none)
-            .unwrap());
+        assert_eq!(
+            dashboard.presentation(Panel::Network),
+            Presentation::Expanded
+        );
         let eth = DeviceRef::Interface(crate::network::InterfaceKey {
             identity: crate::network::Identity::Indexed {
                 ifindex: 2,
@@ -3600,11 +4592,10 @@ mod tests {
         });
         let first = system("eth0");
         assert_eq!(
-            dashboard
-                .show_device(&session, eth, Some(&first), &none)
-                .unwrap(),
+            dashboard.show_device(&session, eth, Some(&first)).unwrap(),
             Ok(())
         );
+        assert_eq!(dashboard.series_count(Panel::Network), 2 + 2);
         dashboard
             .publish_sample(
                 &session,
@@ -3613,7 +4604,6 @@ mod tests {
                 Some(&first),
                 None,
                 None,
-                &none,
             )
             .unwrap();
         // Corrupt the device's descriptor-to-be, then rename it so the
@@ -3634,7 +4624,6 @@ mod tests {
                 Some(&renamed),
                 None,
                 None,
-                &none,
             )
             .unwrap();
         assert!(
@@ -3649,41 +4638,6 @@ mod tests {
             Some(2000),
             "the CPU panel went on"
         );
-    }
-
-    /// Verification round 1, B1: a refusal at the bound never says that a
-    /// device waiting to be listed shows its series.
-    #[test]
-    fn the_refusal_at_the_bound_counts_waiting_devices_as_waiting() {
-        let keys: Vec<String> = (0..MAX_EXPANDED_DEVICES)
-            .map(|index| format!("disk:8:{index}"))
-            .collect();
-        let sdi = DeviceRef::Disk(DeviceKey {
-            name: "sdi".into(),
-            major: 8,
-            minor: 128,
-            diskseq: Some(9),
-        });
-        let at = |waiting| {
-            device_control_of(
-                Panel::Disk,
-                true,
-                Presentation::Expanded,
-                &keys,
-                waiting,
-                Some(&sdi),
-            )
-        };
-        assert_eq!(
-            at(0).label,
-            "Series of sdi not shown: 8 disks already show theirs; hide one first"
-        );
-        assert_eq!(
-            at(2).label,
-            "Series of sdi not shown: 8 disks already show theirs or wait to be listed \
-             (2 waiting); hide one or compact the panel first"
-        );
-        assert!(!at(2).enabled && at(2).change.is_none());
     }
 
     #[test]

@@ -94,6 +94,9 @@ pub fn capture(view: &ProcessView, name: ViewName) -> SavedView {
         // PX-073-G03: the dashboard's panel layout, or without one the
         // layout of the view applied last.
         panels: view.panel_layout(),
+        // PX-073-G16: whether the graph band and the inspectors are shown.
+        graphs: view.window_shown().0,
+        inspector: view.window_shown().1,
     }
 }
 
@@ -114,6 +117,9 @@ pub fn apply(
     // controls take: one transaction, nothing when it is already shown; a
     // saved device is shown once a sample lists the same instance.
     view.set_panel_layout(session, saved.panels.clone())?;
+    // The graph band and the inspectors (PX-073-G16): one visibility each,
+    // nothing when already as saved.
+    view.set_window_shown(session, saved.graphs, saved.inspector)?;
     if let Some(order) = saved.sort.filter(|order| view.sort() != Some(*order)) {
         view.set_sort(session, order)?;
     }

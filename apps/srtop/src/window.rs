@@ -1,0 +1,575 @@
+//! The Process Explorer window's regions (PX-073-G16; window-chrome.md §§3,
+//! 4, 6.2, 6.3, 7, 10; dashboard.md §§4–7; D1 §§7, 10, 12, 22, 23).
+//!
+//! With the dashboard installed the shell's column holds, from the top:
+//!
+//! 1. the **meter line** ([`METER_LINE`], a `Row` named Host summary): the
+//!    Graphs disclosure `Button` with its `Text`, one compact meter per shown
+//!    meter, and, while the graphs are collapsed, the disk and network rates;
+//! 2. the **graph band** ([`GRAPH_BAND`], a labelled `Row`): one card per
+//!    shown panel. Showing or hiding it is one `visibility` set on that one
+//!    node;
+//! 3. the **pages** ([`PAGES`], `Tabs`): Processes, Disks and Network, each a
+//!    `Split` of its table and its inspector under one row (the Find row or
+//!    the table's status line), and the temporary Commands page;
+//! 4. the **status bar** ([`STATUS_BAR`]).
+//!
+//! The server sends no geometry: every size here is a layout hint (§10).
+//! This module names the nodes and words the texts; [`crate::dashboard`]
+//! creates the nodes and publishes them, and [`crate::refresh`] says when.
+//!
+//! **Temporary.** [`PAGE_COMMANDS`] holds every command the approved layout
+//! has no content place for (sampling, Live/History, scope, sort, columns,
+//! meters, panels, saved views, tags, the checkboxes), each with the handler,
+//! enabled rule and shortcut it always had, until PX-073-G14 moves them to
+//! the toolbar, the menus and the dialogs. A page that is not shown is not
+//! semantically hidden, so its buttons' shortcuts keep working.
+
+use crate::dashboard::Panel;
+use crate::meters::Meter;
+use crate::metric::{format_cpu_tenths, format_hundredths, format_iec_bytes, format_uptime};
+use crate::source::{FigureGap, SwapFigures, SystemCpu, SystemSample};
+use srui_sdk::NodeId;
+
+/// The meter line: a `Row` named Host summary.
+pub const METER_LINE: NodeId = NodeId::new(230);
+/// The Graphs disclosure `Button`: an icon, so its label is its accessible
+/// name and tooltip, and [`GRAPHS_LABEL`] is the word beside it.
+pub const GRAPHS_TOGGLE: NodeId = NodeId::new(231);
+pub const GRAPHS_LABEL: NodeId = NodeId::new(232);
+/// The CPU and memory meters: a phrase and a small bar, both children of
+/// the meter line itself, so a client lays the bar right beside its phrase.
+pub const METER_CPU_TEXT: NodeId = NodeId::new(233);
+pub const METER_CPU_BAR: NodeId = NodeId::new(234);
+pub const METER_MEMORY_TEXT: NodeId = NodeId::new(235);
+pub const METER_MEMORY_BAR: NodeId = NodeId::new(236);
+pub const METER_SWAP: NodeId = NodeId::new(237);
+pub const METER_LOAD: NodeId = NodeId::new(238);
+pub const METER_UPTIME: NodeId = NodeId::new(239);
+pub const METER_PROCESSES: NodeId = NodeId::new(240);
+/// The disk and network rates on the meter line: shown only while the
+/// graph band is collapsed, so no current figure is lost with it.
+pub const METER_DISK: NodeId = NodeId::new(241);
+pub const METER_NETWORK: NodeId = NodeId::new(242);
+/// The graph band: one labelled `Row` holding the shown panels' cards.
+pub const GRAPH_BAND: NodeId = NodeId::new(243);
+const CARD_BASE: u64 = 244;
+const NODES_PER_CARD: u64 = 4;
+/// The pages.
+pub const PAGES: NodeId = NodeId::new(260);
+pub const PAGE_PROCESSES: NodeId = NodeId::new(261);
+pub const PAGE_DISKS: NodeId = NodeId::new(262);
+pub const PAGE_NETWORK: NodeId = NodeId::new(263);
+/// The temporary Commands page (a one-pane `Split`, see [`COMMANDS_PANE`])
+/// and its column.
+pub const PAGE_COMMANDS: NodeId = NodeId::new(264);
+pub const COMMANDS: NodeId = NodeId::new(265);
+pub const COMMANDS_HEADING: NodeId = NodeId::new(266);
+/// The row under the tab strip on Processes: the filter field (until
+/// PX-073-G14 moves it to the toolbar), the match count, the Find field,
+/// Previous, Next and the filter-bar toggle.
+pub const FIND_ROW: NodeId = NodeId::new(267);
+pub const FIND_SPACER: NodeId = NodeId::new(268);
+pub const FIND_COUNT: NodeId = NodeId::new(269);
+pub const FILTER_BAR_TOGGLE: NodeId = NodeId::new(270);
+/// The filter bar: Go to PID with its Go button, User, PIDs, Done.
+pub const FILTER_BAR: NodeId = NodeId::new(271);
+pub const FILTER_BAR_SPACER: NodeId = NodeId::new(272);
+pub const FILTER_BAR_DONE: NodeId = NodeId::new(273);
+/// The Processes page's `Split`: the table or tree, and the inspector.
+pub const PROCESS_SPLIT: NodeId = NodeId::new(274);
+pub const PROCESS_LIST: NodeId = NodeId::new(275);
+pub const PROCESS_INSPECTOR: NodeId = NodeId::new(276);
+/// The inspector's History group: two graphs on one time axis, each under
+/// its own label, and one caption (recording start, retention).
+pub const HISTORY_GROUP: NodeId = NodeId::new(277);
+pub const HISTORY_HEADING: NodeId = NodeId::new(278);
+pub const HISTORY_CPU_LABEL: NodeId = NodeId::new(279);
+pub const HISTORY_RESIDENT_LABEL: NodeId = NodeId::new(280);
+pub const HISTORY_CAPTION: NodeId = NodeId::new(281);
+/// The inspector's Tag and Terminate… row.
+pub const INSPECTOR_ACTIONS: NodeId = NodeId::new(282);
+const DEVICE_PAGE_BASE: u64 = 283;
+const NODES_PER_DEVICE_PAGE: u64 = 14;
+/// The status bar.
+pub const STATUS_BAR: NodeId = NodeId::new(311);
+pub const STATUS_LEFT: NodeId = NodeId::new(312);
+pub const STATUS_SPACER: NodeId = NodeId::new(313);
+pub const STATUS_RIGHT: NodeId = NodeId::new(314);
+/// Shell nodes the approved window does not show (the title text, the
+/// sentences of the PX-070 summary, the process history's long line): a
+/// collapsed `Column`. Nothing is deleted, so no node ID is ever reused.
+pub const PARKED: NodeId = NodeId::new(315);
+const ABOUT_BASE: u64 = 316;
+const NODES_PER_ABOUT: u64 = 3;
+/// The temporary Hide inspector/Show inspector `Button`, on the Commands
+/// page until PX-073-G14's toolbar toggle and menu item.
+pub const INSPECTOR_TOGGLE: NodeId = NodeId::new(328);
+/// The resident-memory history graph and its fallback: the second of the
+/// inspector's two graphs ([`crate::dashboard::DRILL_GRAPH`] is the CPU one).
+pub const DRILL_RESIDENT_GRAPH: NodeId = NodeId::new(329);
+pub const DRILL_RESIDENT_FALLBACK: NodeId = NodeId::new(330);
+/// The temporary Commands page's one pane: its `Scroll`. The page itself is
+/// a `Split` of this one pane, because the generic renderer wraps a
+/// `Scroll`'s lines to its width only where the `Scroll` is a `Split` pane
+/// (PX-070-G03); as a bare `Tabs` page its longest status line would set the
+/// window's least width.
+pub const COMMANDS_PANE: NodeId = NodeId::new(331);
+/// The first and last node of this module's range, and how many it holds.
+pub const FIRST_NODE: NodeId = METER_LINE;
+pub const LAST_NODE: NodeId = COMMANDS_PANE;
+pub const NODE_COUNT: usize = (LAST_NODE.get() - FIRST_NODE.get() + 1) as usize;
+const _: () = assert!(
+    CARD_BASE + 4 * NODES_PER_CARD == PAGES.get()
+        && DEVICE_PAGE_BASE + 2 * NODES_PER_DEVICE_PAGE == STATUS_BAR.get()
+        && ABOUT_BASE + 4 * NODES_PER_ABOUT == INSPECTOR_TOGGLE.get()
+        && FIRST_NODE.get() > crate::explain_view::GUIDE_TABLE.get()
+        && LAST_NODE.get() < crate::actions::PANEL_RANGE_START
+);
+
+/// The window nodes one graph card adds to its panel's column: the `Row` of
+/// its name and its info button, and its current figures. The time axis's
+/// ends are the graph's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardIds {
+    pub header: NodeId,
+    pub header_spacer: NodeId,
+    pub info: NodeId,
+    pub figures: NodeId,
+}
+
+/// The About dialog of one card: the explanation paragraphs that were
+/// visible text (window-chrome.md §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AboutIds {
+    pub dialog: NodeId,
+    pub text: NodeId,
+    pub done: NodeId,
+}
+
+pub const fn card(panel: Panel) -> CardIds {
+    let base = CARD_BASE + panel.index() as u64 * NODES_PER_CARD;
+    CardIds {
+        header: NodeId::new(base),
+        header_spacer: NodeId::new(base + 1),
+        info: NodeId::new(base + 2),
+        figures: NodeId::new(base + 3),
+    }
+}
+
+pub const fn about(panel: Panel) -> AboutIds {
+    let base = ABOUT_BASE + panel.index() as u64 * NODES_PER_ABOUT;
+    AboutIds {
+        dialog: NodeId::new(base),
+        text: NodeId::new(base + 1),
+        done: NodeId::new(base + 2),
+    }
+}
+
+/// Each card's info button ([`card`]) and its About dialog's Done button
+/// ([`about`]), by name: an `ACTIVATE` handler is registered on a named
+/// constant, which is the shape the no-process-control audit reads
+/// (`tests/no_process_control_test.rs`).
+pub const CARD_INFO_CPU: NodeId = card(Panel::Cpu).info;
+pub const CARD_INFO_MEMORY: NodeId = card(Panel::Memory).info;
+pub const CARD_INFO_DISK: NodeId = card(Panel::Disk).info;
+pub const CARD_INFO_NETWORK: NodeId = card(Panel::Network).info;
+pub const ABOUT_DONE_CPU: NodeId = about(Panel::Cpu).done;
+pub const ABOUT_DONE_MEMORY: NodeId = about(Panel::Memory).done;
+pub const ABOUT_DONE_DISK: NodeId = about(Panel::Disk).done;
+pub const ABOUT_DONE_NETWORK: NodeId = about(Panel::Network).done;
+
+/// The nodes of the Disks or the Network page beside its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicePageIds {
+    pub page: NodeId,
+    /// The page's one status line, under the tab strip.
+    pub status: NodeId,
+    pub split: NodeId,
+    /// The inspector: a `Scroll` and its `Column`.
+    pub inspector: NodeId,
+    pub column: NodeId,
+    /// The selected device's name, kind, identity, totals and rate baseline.
+    pub name: NodeId,
+    pub kind: NodeId,
+    pub identity: NodeId,
+    pub totals: NodeId,
+    pub baseline: NodeId,
+    /// The Activity group: its heading, the current rates and the graph
+    /// with its fallback.
+    pub activity: NodeId,
+    pub heading: NodeId,
+    pub figures: NodeId,
+    pub graph: NodeId,
+    pub fallback: NodeId,
+}
+
+/// The Disks page's nodes for [`Panel::Disk`], the Network page's for
+/// [`Panel::Network`]; `None` for a panel with no device table.
+pub const fn device_page(panel: Panel) -> Option<DevicePageIds> {
+    let (page, slot) = match panel {
+        Panel::Disk => (PAGE_DISKS, 0),
+        Panel::Network => (PAGE_NETWORK, 1),
+        Panel::Cpu | Panel::Memory => return None,
+    };
+    let base = DEVICE_PAGE_BASE + slot * NODES_PER_DEVICE_PAGE;
+    Some(DevicePageIds {
+        page,
+        status: NodeId::new(base),
+        split: NodeId::new(base + 1),
+        inspector: NodeId::new(base + 2),
+        column: NodeId::new(base + 3),
+        name: NodeId::new(base + 4),
+        kind: NodeId::new(base + 5),
+        identity: NodeId::new(base + 6),
+        totals: NodeId::new(base + 7),
+        baseline: NodeId::new(base + 8),
+        activity: NodeId::new(base + 9),
+        heading: NodeId::new(base + 10),
+        figures: NodeId::new(base + 11),
+        graph: NodeId::new(base + 12),
+        fallback: NodeId::new(base + 13),
+    })
+}
+
+/// A page of [`PAGES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Page {
+    Processes,
+    Disks,
+    Network,
+    /// The temporary Commands page (PX-073-G14 removes it).
+    Commands,
+}
+
+impl Page {
+    pub const ALL: [Self; 4] = [Self::Processes, Self::Disks, Self::Network, Self::Commands];
+
+    pub const fn node(self) -> NodeId {
+        match self {
+            Self::Processes => PAGE_PROCESSES,
+            Self::Disks => PAGE_DISKS,
+            Self::Network => PAGE_NETWORK,
+            Self::Commands => PAGE_COMMANDS,
+        }
+    }
+
+    /// The page's tab title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Processes => "Processes",
+            Self::Disks => "Disks",
+            Self::Network => "Network",
+            Self::Commands => "Commands",
+        }
+    }
+
+    pub fn of_node(node: NodeId) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| page.node() == node)
+    }
+}
+
+/// What the temporary Commands page says of itself, as its heading and its
+/// column's label.
+pub const COMMANDS_TITLE: &str = "Commands (moving to the toolbar and menus in PX-073-G14)";
+/// The longest visible text of the approved regions, in characters
+/// (window-chrome.md §10 check 4): a value, a label or a status line.
+pub const MAX_VISIBLE_TEXT_CHARS: usize = 120;
+
+pub const GRAPHS_DESCRIPTION: &str = "Shows or hides the graphs of CPU, memory, disk and \
+     network activity. While they are hidden the host summary also states the disk and network \
+     rates. Changes nothing on the host and keeps every graph's history.";
+pub const METER_LINE_DESCRIPTION: &str = "The host's current figures, one phrase per meter: \
+     CPU busy share of all logical CPUs, memory and swap used of their totals, the load \
+     averages over 1, 5 and 15 minutes, the time since boot, and the processes this reader \
+     lists. Which meters are shown, and their order, follow the meter layout.";
+pub const GRAPH_BAND_DESCRIPTION: &str = "One card per shown graph, in the panel layout's \
+     order: its name, its current figures, its graph of the last 15 minutes and an info \
+     button that opens what its figures mean. Times are UTC, the server's clock.";
+pub const PAGES_DESCRIPTION: &str = "Processes shows the process table or tree and the \
+     selected process; Disks the block devices and the selected device; Network the \
+     interfaces and the selected interface. Each page keeps its selection and scroll position \
+     while another is shown.";
+pub const FILTER_BAR_DESCRIPTION: &str = "Go to PID selects a shown process by its PID. User \
+     and PIDs filter the process list on the server; while either is set and this bar is \
+     hidden, the status bar names the filter.";
+pub const FILTER_BAR_TOGGLE_LABEL: &str = "Filter bar";
+pub const FILTER_BAR_TOGGLE_DESCRIPTION: &str = "Shows or hides the filter bar: Go to PID, User \
+     and PIDs.";
+pub const FILTER_BAR_DONE_LABEL: &str = "Done";
+pub const STATUS_BAR_DESCRIPTION: &str = "Left: what the shown page lists, what is selected \
+     and which filter is active. Right: when the figures were last sampled (UTC, the server's \
+     clock), how often, and from which source.";
+pub const HISTORY_HEADING_TEXT: &str = "History";
+pub const HISTORY_CPU_TEXT: &str = "CPU, % of one CPU";
+pub const HISTORY_RESIDENT_TEXT: &str = "Resident memory";
+
+/// What a card's info button and its About dialog are called.
+pub fn about_label(panel: Panel) -> String {
+    format!("About the {} figures", card_name(panel))
+}
+
+/// A card's name: the panel's, in the mock's one word where it has one.
+pub const fn card_name(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Cpu => "CPU",
+        Panel::Memory => "Memory",
+        Panel::Disk => "Disk",
+        Panel::Network => "Network",
+    }
+}
+
+/// What a card says to assistive technology, and the first paragraph of its
+/// About dialog: what its figures mean (window-chrome.md §6.3). The live
+/// detail lines that were visible paragraphs follow it in the dialog.
+pub const fn card_description(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Cpu => {
+            "CPU busy share of all logical CPUs over the last interval: user, nice, system, \
+             interrupt and steal time over busy plus idle time, from /proc/stat. 100% is every \
+             logical CPU busy; a process's own CPU column counts 100% as one CPU. The graph \
+             shows the last 15 minutes; a gap is a time nothing was sampled, never zero."
+        }
+        Panel::Memory => {
+            "Memory used is the host's total minus what the kernel reports as available, and \
+             swap used is total minus free, from /proc/meminfo, for the whole host: a container \
+             or cgroup limit is a separate limit and is not applied. About the Memory figures \
+             lists memory by kind, the swap detail and the huge pages."
+        }
+        Panel::Disk => {
+            "Bytes read and written per second between two reads of /proc/diskstats, for the \
+             host: each physical disk once, without partitions, stacked devices, loop, zram and \
+             RAM disks, so nothing is counted twice. No process is named: these are host \
+             figures. The Disks page lists every device; About the Disk figures says which \
+             are in the total."
+        }
+        Panel::Network => {
+            "Bytes received and sent per second between two reads of /proc/net/dev, for the \
+             host's hardware interfaces: loopback, stacked and virtual interfaces are not \
+             added, so nothing is counted twice. No process is named: these are host figures. \
+             The Network page lists every interface; About the Network figures says which are \
+             in the total."
+        }
+    }
+}
+
+/// A figure a sample could not state, in a word or two and never a number.
+fn gap_word(gap: FigureGap) -> &'static str {
+    match gap {
+        FigureGap::NotProvided => "not provided",
+        FigureGap::Unread(crate::source::MissingReason::Denied) => "denied",
+        FigureGap::Unread(_) | FigureGap::Unusable => "unavailable",
+    }
+}
+
+/// `text` capitalised, for a line that starts with a figure's state.
+pub fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The share a compact meter's bar fills and the words of its phrase.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterFigure {
+    /// The meter's phrase: its name and its value or state, `CPU 26.1%`.
+    pub text: String,
+    /// The bar's fraction in `0.0..=1.0`; `None` hides the bar, so a figure
+    /// that could not be stated is never an empty bar that reads as 0%.
+    pub fraction: Option<f64>,
+    /// The value alone, with its denominator, for a card: `26.1% of 4
+    /// logical CPUs`.
+    pub figure: String,
+}
+
+const NOT_SAMPLED: &str = "not sampled";
+
+/// The CPU meter of `system` (`None`: nothing sampled yet).
+pub fn cpu_figure(system: Option<&SystemSample>) -> MeterFigure {
+    let state = |word: &str| MeterFigure {
+        text: format!("CPU {word}"),
+        fraction: None,
+        figure: capitalized(word),
+    };
+    match system.map(|system| &system.cpu) {
+        None => state(NOT_SAMPLED),
+        Some(SystemCpu::Measured(interval)) => {
+            match crate::metric::share_tenths(interval.busy, interval.total) {
+                Some(tenths) => {
+                    let share = format_cpu_tenths(tenths);
+                    let of = match interval.cpus {
+                        Some(1) => "of 1 logical CPU".to_string(),
+                        Some(count) if count > 1 => format!("of {count} logical CPUs"),
+                        _ => "of all logical CPUs".to_string(),
+                    };
+                    MeterFigure {
+                        text: format!("CPU {share}"),
+                        fraction: Some(tenths as f64 / 1_000.0),
+                        figure: format!("{share} {of}"),
+                    }
+                }
+                None => state("unavailable"),
+            }
+        }
+        Some(SystemCpu::WarmingUp) => state("warming up"),
+        Some(SystemCpu::Interrupted) => state("unavailable"),
+        Some(SystemCpu::Missing(gap)) => state(gap_word(*gap)),
+    }
+}
+
+/// `used of total` in IEC bytes with its share, or `None` where that share
+/// is not defined (a part above its total, or a total of 0).
+fn usage(used: Option<u64>, total: u64) -> Option<(String, f64)> {
+    let used = used?;
+    let tenths = crate::metric::share_tenths(used, total)?;
+    Some((
+        format!("{} of {}", format_iec_bytes(used), format_iec_bytes(total)),
+        tenths as f64 / 1_000.0,
+    ))
+}
+
+/// The memory meter of `system`.
+pub fn memory_figure(system: Option<&SystemSample>) -> MeterFigure {
+    let state = |word: &str| MeterFigure {
+        text: format!("Memory {word}"),
+        fraction: None,
+        figure: capitalized(word),
+    };
+    match system.map(|system| &system.memory) {
+        None => state(NOT_SAMPLED),
+        Some(Ok(figures)) => {
+            match usage(figures.total.checked_sub(figures.available), figures.total) {
+                Some((text, fraction)) => MeterFigure {
+                    text: format!("Memory {text}"),
+                    fraction: Some(fraction),
+                    figure: text,
+                },
+                None => state("unavailable"),
+            }
+        }
+        Some(Err(gap)) => state(gap_word(*gap)),
+    }
+}
+
+/// The swap meter of `system`: `none` for a host with no swap, never 0% of 0.
+pub fn swap_figure(system: Option<&SystemSample>) -> MeterFigure {
+    let state = |word: &str| MeterFigure {
+        text: format!("Swap {word}"),
+        fraction: None,
+        figure: format!("swap {word}"),
+    };
+    match system.map(|system| &system.swap) {
+        None => state(NOT_SAMPLED),
+        Some(Ok(SwapFigures { total: 0, free: 0 })) => state("none"),
+        Some(Ok(figures)) => match usage(figures.total.checked_sub(figures.free), figures.total) {
+            Some((text, fraction)) => MeterFigure {
+                text: format!("Swap {text}"),
+                fraction: Some(fraction),
+                figure: format!("swap {text}"),
+            },
+            None => state("unavailable"),
+        },
+        Some(Err(gap)) => state(gap_word(*gap)),
+    }
+}
+
+/// The load meter's phrase.
+pub fn load_text(system: Option<&SystemSample>) -> String {
+    match system.map(|system| &system.load) {
+        None => format!("Load {NOT_SAMPLED}"),
+        Some(Ok(load)) => format!(
+            "Load {} {} {}",
+            format_hundredths(load.one),
+            format_hundredths(load.five),
+            format_hundredths(load.fifteen)
+        ),
+        Some(Err(gap)) => format!("Load {}", gap_word(*gap)),
+    }
+}
+
+/// The uptime meter's phrase.
+pub fn uptime_text(system: Option<&SystemSample>) -> String {
+    match system.map(|system| &system.uptime) {
+        None => format!("Uptime {NOT_SAMPLED}"),
+        Some(Ok(seconds)) => format!("Uptime {}", format_uptime(*seconds)),
+        Some(Err(gap)) => format!("Uptime {}", gap_word(*gap)),
+    }
+}
+
+/// The compact meter's nodes on the meter line, in order: what the meter
+/// layout shows, hides and orders. The first is its phrase.
+pub const fn meter_nodes(meter: Meter) -> &'static [NodeId] {
+    match meter {
+        Meter::Cpu => &[METER_CPU_TEXT, METER_CPU_BAR],
+        Meter::Memory => &[METER_MEMORY_TEXT, METER_MEMORY_BAR],
+        Meter::Swap => &[METER_SWAP],
+        Meter::Load => &[METER_LOAD],
+        Meter::Uptime => &[METER_UPTIME],
+        Meter::Processes => &[METER_PROCESSES],
+    }
+}
+
+/// What [`crate::refresh::ProcessView`] states for the window, beside the
+/// host figures the dashboard reads from the sample itself: everything is
+/// already resolved on the server, and nothing here is geometry.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Chrome {
+    /// The shown meters in the meter layout's order, each with whether it is
+    /// shown as a bar; empty while the meters are hidden.
+    pub meters: Vec<(Meter, bool)>,
+    /// The processes meter's phrase.
+    pub processes: String,
+    /// The match count beside the Find field; empty while nothing is searched.
+    pub find_count: String,
+    /// The Processes page's status bar text: row count, selection, filters.
+    pub processes_status: String,
+    /// The status bar's right side: sample time (UTC), interval, source.
+    pub sampled: String,
+    /// Whether the right side reports a collector error or a pause.
+    pub sampled_warning: bool,
+    /// The caption under the history graphs and the History group's help.
+    pub history_caption: String,
+    pub history_help: String,
+    /// The Disks and the Network page's status line: how many devices were
+    /// read and how many the host total adds.
+    pub device_status: [String; 2],
+    /// The rows of the disk and the interface table, and whether a row of
+    /// each is selected.
+    pub device_rows: [usize; 2],
+    pub device_selected: [bool; 2],
+    /// The device the server resolved as selected in each table, whose
+    /// figures an inspector states when no device shows series there.
+    pub selected_devices: [Option<crate::dashboard::DeviceRef>; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fixed_explanation_is_help_text_not_a_visible_line() {
+        for panel in Panel::ALL {
+            assert!(card_description(panel).chars().count() > MAX_VISIBLE_TEXT_CHARS);
+            assert!(about_label(panel).chars().count() <= MAX_VISIBLE_TEXT_CHARS);
+        }
+        assert!(COMMANDS_TITLE.chars().count() <= MAX_VISIBLE_TEXT_CHARS);
+    }
+
+    #[test]
+    fn a_figure_that_cannot_be_stated_is_a_word_and_never_a_zero_bar() {
+        for figure in [cpu_figure(None), memory_figure(None), swap_figure(None)] {
+            assert_eq!(figure.fraction, None);
+            assert!(figure.text.ends_with("not sampled"), "{}", figure.text);
+        }
+        let none = SystemSample::not_provided();
+        assert_eq!(cpu_figure(Some(&none)).text, "CPU not provided");
+        assert_eq!(load_text(Some(&none)), "Load not provided");
+        assert_eq!(uptime_text(Some(&none)), "Uptime not provided");
+        let mut no_swap = SystemSample::not_provided();
+        no_swap.swap = Ok(SwapFigures { total: 0, free: 0 });
+        let swap = swap_figure(Some(&no_swap));
+        assert_eq!((swap.text.as_str(), swap.fraction), ("Swap none", None));
+    }
+}

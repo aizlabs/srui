@@ -1268,7 +1268,7 @@ pub const STATE_NOT_COLLECTED: Observed<ProcessState> =
     Observed::Missing(MissingReason::Unavailable);
 
 /// A fixture's run state: the `/proc/<pid>/stat` code `code`.
-fn fixture_state(code: u8) -> Observed<ProcessState> {
+pub(crate) fn fixture_state(code: u8) -> Observed<ProcessState> {
     ProcessState::from_code(code).map_or(STATE_NOT_COLLECTED, Observed::Known)
 }
 

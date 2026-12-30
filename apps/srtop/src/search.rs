@@ -338,6 +338,34 @@ impl Search {
         }
     }
 
+    /// The match count beside the Find field (PX-073-G16): empty while
+    /// nothing is searched for, `No matches`, `5 matches`, or `2 of 5
+    /// matches` while the current match is one of them. Counts the rows the
+    /// client holds, as Previous and Next step through them.
+    pub(crate) fn count_text(&self, rows: &[Row]) -> String {
+        if self.query.is_empty() {
+            return String::new();
+        }
+        let matches = self.matches(rows);
+        if matches.is_empty() {
+            return "No matches".to_string();
+        }
+        let current = self
+            .target
+            .as_ref()
+            .and_then(|target| rows.iter().position(|row| row.item_id == target.item_id))
+            .and_then(|index| matches.iter().position(|shown| *shown == index));
+        let found = matches.len();
+        match current {
+            Some(nth) => format!(
+                "{} of {found} {}",
+                nth + 1,
+                plural(found, "match", "matches")
+            ),
+            None => format!("{found} {}", plural(found, "match", "matches")),
+        }
+    }
+
     fn is_idle(&self) -> bool {
         self.query.is_empty()
             && self.target.is_none()

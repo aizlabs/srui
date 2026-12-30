@@ -3,12 +3,14 @@
 #
 #   apps/srtop/run.sh fake               the fixed three-row fake snapshot, on this Mac
 #   apps/srtop/run.sh sequence [MS]      the scripted refresh sequence, every MS ms (default 1000)
+#   apps/srtop/run.sh dashboard [MS]     the dashboard's window over the fake host fixture (36
+#                                        processes, 12 block devices, 3 interfaces), every MS ms
 #   apps/srtop/run.sh devbox             live Linux /proc in the local Docker dev box
 #   apps/srtop/run.sh ssh HOST [PORT] [IDENTITY] [KNOWN_HOSTS]
 #                                        a Linux host that already serves srtop as the srui subsystem
 #
-# Stop: quit the client (Cmd-Q, or close its window). `fake` and `sequence` then stop the srtop
-# they started (SIGTERM, which removes its socket) and remove its private directory; Ctrl-C in
+# Stop: quit the client (Cmd-Q, or close its window). `fake`, `sequence` and `dashboard` then stop
+# the srtop they started (SIGTERM, which removes its socket) and remove its private directory; Ctrl-C in
 # this terminal does both. `devbox` leaves the box running: `apps/srtop/devbox/devbox.sh down`.
 # On a real host, stop srtop there with Ctrl-C or SIGTERM.
 set -euo pipefail
@@ -18,7 +20,7 @@ CLIENT="$ROOT/client-macos/.build/debug/RendererDemoApp"
 SRTOP="$ROOT/apps/srtop/target/debug/srtop"
 
 die() { echo "run.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required ($2)"; }
 
 [ "$(uname -s)" = Darwin ] || die "the client is the macOS AppKit client; run this on a Mac"
@@ -80,6 +82,13 @@ case "${1:-}" in
     ;;
   sequence)
     local_source --fake-sequence --refresh-interval-ms "${2:-1000}"
+    ;;
+  dashboard)
+    # PX-073-G16: the approved window (meter line, graph band, pages, status bar) with the process
+    # history its inspector graphs show and the dry-run action controls. Nothing is sent to a
+    # process, and the fixture reads nothing from this Mac.
+    local_source --fake-host --dashboard --process-history 900 --actions dry-run \
+      --refresh-interval-ms "${2:-1000}"
     ;;
   devbox)
     need docker "Docker Desktop, for the Linux dev box"

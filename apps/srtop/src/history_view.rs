@@ -114,7 +114,7 @@ pub const COMPARE_MODEL: ModelId = ModelId::new(6);
 // Numbered right after the dashboard's nodes, below the action panels'
 // range; the models sit between the shell's sections and the dashboard's.
 const _: () = assert!(
-    HISTORY_VIEW.get() == crate::dashboard::NETWORK_SERIES.get() + 1
+    HISTORY_VIEW.get() == crate::dashboard::PANELS_HIDDEN.get() + 3
         && COMPARE_ROW.get() == HISTORY_TABLE.get() + 1
         && COMPARE_TABLE.get() - HISTORY_VIEW.get() + 1 == NODE_COUNT as u64
         && COMPARE_TABLE.get() < crate::actions::PANEL_RANGE_START

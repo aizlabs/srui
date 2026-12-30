@@ -448,9 +448,9 @@ extension ProcessExplorerShellTests {
     }
 
     /// PX-091: a client that does not offer the metrics profile is a base client for it (§11.1):
-    /// with `--dashboard` the drill-down and the panels arrive as their standard fallback tables,
-    /// never as native graphs, and the Live/History view, which is standard controls and a
-    /// standard table, works exactly as for a capable client.
+    /// with `--dashboard` the process history's two graphs and the cards arrive as their standard
+    /// fallback tables, never as native graphs, and the Live/History view, which is standard
+    /// controls and a standard table, works exactly as for a capable client.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func historyViewWorksForAClientWithoutTheMetricsProfileThroughTables() async throws {
@@ -462,14 +462,19 @@ extension ProcessExplorerShellTests {
         ) { client in
             try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.dashboardDrillGraphID)
             let registry = client.renderer.registry
-            for graph in [Self.dashboardCPUGraphID, Self.dashboardDrillGraphID] {
+            let histories = [("CPU", Self.dashboardDrillGraphID), ("resident memory", Self.windowDriveResidentGraphID)]
+            for graph in [Self.dashboardCPUGraphID] + histories.map(\.1) {
                 #expect(!(registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not a native graph")
             }
-            #expect(registry.handle(for: NodeId(181)) != nil, "the drill-down's fallback table is mounted")
+            for (name, graph) in histories {
+                #expect(registry.handle(for: NodeId(graph.value + 1)) != nil, "the \(name) history's fallback table is mounted")
+            }
             try await Self.exerciseHistoryView(client, actions: false, evidence: "px091-history-view-base-client")
-            let fallback = try client.semanticRows(of: NodeId(181))
-            #expect(!fallback.isEmpty, "the drill-down's fallback table holds the recorded samples")
-            print("PX-091 base client drill-down fallback rows: \(fallback.count), first \(fallback.first?.cells ?? [])")
+            for (name, graph) in histories {
+                let fallback = try client.semanticRows(of: NodeId(graph.value + 1))
+                #expect(!fallback.isEmpty, "the \(name) history's fallback table holds the recorded samples")
+                print("PX-091 base client \(name) history fallback rows: \(fallback.count), first \(fallback.first?.cells ?? [])")
+            }
         }
     }
 
@@ -680,6 +685,11 @@ extension ProcessExplorerShellTests {
         }
         @MainActor func hidden(_ id: NodeId) -> Bool { registry.view(for: id)?.isHiddenOrHasHiddenAncestor ?? true }
 
+        // With `--dashboard` the Live/History controls are on the temporary Commands page
+        // (PX-073-G16): it is shown first, so the native clicks and the collapsed checks below are
+        // of views a user can see.
+        try await Self.showPage(client, Self.windowCommandsPageID)
+
         // Live: located semantically, the Live button disabled, History usable, nothing recorded shown.
         let live = try client.locate(role: .button, label: "Live")
         let history = try client.locate(role: .button, label: "History")
@@ -790,7 +800,8 @@ extension ProcessExplorerShellTests {
 
     /// PX-092: the comparison is standard controls and a standard table, so a client that does
     /// not offer the metrics profile (a base client for it, §11.1) gets exactly the same
-    /// comparison while the dashboard's panels arrive as their fallback tables.
+    /// comparison while the dashboard's cards and the process history's two graphs arrive as
+    /// their fallback tables.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func historyComparisonWorksForAClientWithoutTheMetricsProfile() async throws {
@@ -801,7 +812,9 @@ extension ProcessExplorerShellTests {
             clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
         ) { client in
             try await client.waitUntilReady(NodeId(5), Self.compareTableID, Self.dashboardDrillGraphID)
-            #expect(!(client.renderer.registry.view(for: Self.dashboardDrillGraphID) is MetricsGraphView))
+            for graph in [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID] {
+                #expect(!(client.renderer.registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not a native graph")
+            }
             try await Self.exerciseHistoryComparison(client, actions: false, evidence: "px092-comparison-base-client")
         }
     }
@@ -824,6 +837,10 @@ extension ProcessExplorerShellTests {
             (registry.view(for: Self.historyPrepareID) as? NSButton)?.isEnabled == false
                 && inspector.snapshot().node(Self.historyPrepareID)?.state.enabled == false
         }
+
+        // With `--dashboard` the comparison's controls are on the temporary Commands page
+        // (PX-073-G16): it is shown first, as in `exerciseHistoryView`.
+        try await Self.showPage(client, Self.windowCommandsPageID)
 
         // Live: both comparison buttons located semantically, disabled, their row collapsed.
         let mark = try client.locate(role: .button, label: "Compare from this time")
@@ -935,24 +952,104 @@ extension ProcessExplorerShellTests {
         print("PX-092 \(evidence): kept=\(kept) | status=\(status) | row=\(row) | rows=\(compared.count)")
     }
 
-    // PX-073-G01: the dashboard's node identities (apps/srtop/src/dashboard.rs).
-    fileprivate static let dashboardSplitID = NodeId(150)
+    // PX-073-G01: the dashboard's node identities (apps/srtop/src/dashboard.rs). The cards' graphs
+    // and the inspector's CPU history graph keep the ids PX-073-G01 gave them. PX-073-G16's window
+    // (apps/srtop/src/window.rs) retired the stacked Split (150), its two panes and the per-panel
+    // Compact/Expand buttons, and added the nodes named `window…` below.
     fileprivate static let dashboardCPUPanelID = NodeId(156)
     fileprivate static let dashboardCPUGraphID = NodeId(160)
     fileprivate static let dashboardMemoryGraphID = NodeId(166)
-    fileprivate static let dashboardDiskToggleID = NodeId(170)
     fileprivate static let dashboardDiskGraphID = NodeId(172)
-    fileprivate static let dashboardNetworkToggleID = NodeId(176)
     fileprivate static let dashboardNetworkGraphID = NodeId(178)
     fileprivate static let dashboardDrillGraphID = NodeId(180)
+    /// The four cards' graphs, in default order, each with the aggregate series it always records.
+    fileprivate static let dashboardCardGraphs: [(id: NodeId, series: [String])] = [
+        (NodeId(160), ["CPU busy"]), (NodeId(166), ["Memory used", "Swap used"]),
+        (NodeId(172), ["Disk read", "Disk write"]), (NodeId(178), ["Receive", "Transmit"]),
+    ]
+    fileprivate static let windowCommandsPageID = NodeId(264)
+    fileprivate static let windowHistoryCaptionID = NodeId(281)
 
-    /// PX-073-G01: the dashboard renders natively in the unchanged generic client (the client
-    /// offers the metrics profile, so every graph is a native `MetricsGraphView` inside one
-    /// stacked `NSSplitView`), its presentation buttons are ordinary `ACTIVATE` clicks, the
-    /// drill-down follows the selected process, and resizing the window or moving the divider
-    /// sends no event at all while the server's sample traffic goes on at the sampling cadence.
-    /// Also records whether a labelled `Column` (a panel) is exposed as a native accessibility
-    /// group (dashboard.md §5).
+    /// One device page (`window::device_page` in apps/srtop/src/window.rs): its tab page, its
+    /// side-by-side Split, its table, its inspector's lines, the graph that shows the selected
+    /// device's two series, the card that keeps the host's aggregates, and the table's focus
+    /// shortcut.
+    fileprivate struct DevicePage {
+        let name: String
+        let page: NodeId
+        let split: NodeId
+        let table: NodeId
+        /// The inspector's lines: name, kind, identity, totals, rate baseline, current rates.
+        let lines: [NodeId]
+        let graph: NodeId
+        let card: NodeId
+        let words: [String]
+        let key: String
+        let keyCode: UInt16
+        let shortcut: String
+
+        var nameLine: NodeId { lines[0] }
+        var identityLine: NodeId { lines[2] }
+    }
+
+    fileprivate static let devicePages = [
+        DevicePage(
+            name: "Disks", page: NodeId(262), split: NodeId(284), table: NodeId(143),
+            lines: [287, 288, 289, 290, 291, 294].map { NodeId($0) }, graph: NodeId(295), card: NodeId(172),
+            words: ["read", "write"], key: "i", keyCode: 34, shortcut: "⌥⌘I"),
+        DevicePage(
+            name: "Network", page: NodeId(263), split: NodeId(298), table: NodeId(148),
+            lines: [301, 302, 303, 304, 305, 308].map { NodeId($0) }, graph: NodeId(309), card: NodeId(178),
+            words: ["rx", "tx"], key: "n", keyCode: 45, shortcut: "⌥⌘N"),
+    ]
+
+    /// Shows `page` of the window's pages (PX-073-G16) as a click on its tab does: the strip's
+    /// segment is selected and its action sent. It returns once the page is shown and the server
+    /// has recorded it, so the one `SELECTION_CHANGED` the click sends is on the wire and a caller
+    /// may count the events that follow. Without `--dashboard` srtop publishes no pages and this
+    /// does nothing.
+    @MainActor
+    fileprivate static func showPage(_ client: AutomationClient, _ page: NodeId) async throws {
+        let registry = client.renderer.registry
+        guard let tabs = registry.view(for: Self.windowPagesID) as? SemanticTabsView, tabs.shownPageID != page else { return }
+        let index = try #require(tabs.tabPageIDs.firstIndex(of: page), "page #\(page.value) has a tab")
+        tabs.strip.selectedSegment = index
+        _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+        try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") {
+            (registry.view(for: Self.windowPagesID) as? SemanticTabsView)?.shownPageID == page
+                && client.applier.currentSnapshot.store.getNode(Self.windowPagesID)?.properties[.value] == .itemID(ItemId(page.value))
+        }
+    }
+
+    /// Selects row `row` of `page`'s table natively (`NSTableView.selectRowIndexes`, which is what a
+    /// click does: the semantic `select` does not move the native highlight) and waits until the
+    /// page's inspector names that device and states its identity. Returns the device's name.
+    @MainActor
+    fileprivate static func selectDevice(_ client: AutomationClient, _ page: DevicePage, row: Int) async throws -> String {
+        let inspector = try #require(client.inspector, "make the inspector first")
+        let native = try #require(
+            (client.renderer.registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView,
+            "\(page.name): a native table")
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): row \(row)") {
+            native.numberOfRows > row && ((try? client.semanticRows(of: page.table)) ?? []).count > row
+        }
+        let name = try #require(try client.semanticRows(of: page.table)[row].cells.first, "\(page.name): row \(row) names a device")
+        native.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the \(page.name) inspector names \(name)") {
+            let tree = inspector.snapshot()
+            return tree.node(page.nameLine)?.text == name && (tree.node(page.identityLine)?.text ?? "").hasPrefix("Identity: ")
+        }
+        return name
+    }
+
+    /// PX-073-G01, in PX-073-G16's window: the dashboard renders natively in the unchanged generic
+    /// client (the client offers the metrics profile, so every graph is a native
+    /// `MetricsGraphView`; the pages are one `Tabs` whose Processes, Disks and Network pages are
+    /// each one side-by-side `NSSplitView` of a table and its inspector), every card records its
+    /// aggregates with no button to expand it, the process history's two graphs follow the
+    /// selected process, and resizing the window or moving a page's divider sends no event at all
+    /// while the server's sample traffic goes on at the sampling cadence. Also records whether a
+    /// labelled `Column` (a card) is exposed as a native accessibility group (dashboard.md §5).
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func dashboardRendersNativelyAndResizingSendsNoEvent() async throws {
@@ -993,73 +1090,97 @@ extension ProcessExplorerShellTests {
         if let failure { throw failure }
     }
 
-    /// PX-070-G03: every line and graph PX-073-G02's tasks read is reachable inside its Split pane
-    /// (`SplitPaneReach`: inside the pane, wrapped to it, or in a document that scrolls sideways) in
-    /// a compact (760 x 560) and a wide (1500 x 1100) window, with the panels compact and expanded
-    /// and a process inspected. Before PX-070-G03 a pane's content kept its widest line's width and
-    /// the pane cut it off (PX-073-G02's `clippingCheck` measurement).
+    /// PX-070-G03, on PX-073-G16's pages: every line and graph a page's Split holds is reachable
+    /// inside its pane (`SplitPaneReach`: inside the pane, wrapped to it, or in a document that
+    /// scrolls sideways) in a compact (760 x 560), a wide (1500 x 1100) and a full (1728 x 1084)
+    /// window, on each page in turn: Processes (the table, and the inspector with a process
+    /// inspected), Disks and Network (the device table, and the inspector with a device selected)
+    /// and the temporary Commands page (one pane, whose status lines wrap to it). The cards are in
+    /// no Split; `windowRegionsMatchTheApprovedLayoutAtBothSizes` checks that nothing of them is
+    /// cut. Before PX-070-G03 a pane's content kept its widest line's width and the pane cut it
+    /// off (PX-073-G02's `clippingCheck` measurement).
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func dashboardPaneContentFollowsThePaneWidth() async throws {
         try await Self.withAutomationExplorer(
             arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
                 "--refresh-interval-ms", "250",
             ]
         ) { client in
-            try await client.waitUntilReady(NodeId(5), Self.dashboardSplitID, Self.dashboardCPUGraphID)
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.dashboardCPUGraphID)
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
             let registry = client.renderer.registry
             let window = try #require(registry.allHandles.compactMap(\.window).first)
-            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
             let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
             let row = try #require(try client.semanticRows(of: table.id).last)
             _ = try await table.select(row.itemID)
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the inspector and history line") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the inspector and the history caption") {
                 let tree = inspector.snapshot()
                 return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
-                    && !(tree.node(Self.automationHistoryID)?.text ?? "").isEmpty
+                    && (tree.node(Self.windowHistoryCaptionID)?.text ?? "").hasPrefix("Recording since ")
             }
-            // The nodes PX-073-G02's `clippingCheck` reads (ProcessExplorerDashboardGateTests).
-            let nodes: [(String, UInt64)] = [
-                ("inspector process line", 56), ("inspector details", 58), ("inspector metrics", 59),
-                ("history line", 149), ("filter status", 27), ("actions status", 87), ("sampling status", 66),
-                ("CPU graph", 160), ("memory graph", 166), ("disk graph", 172), ("network graph", 178),
-                ("drill-down graph", 180), ("process table", 5),
+            // A device selected on each device page, so its inspector holds its lines and series.
+            for page in Self.devicePages {
+                try await Self.showPage(client, page.page)
+                _ = try await Self.selectDevice(client, page, row: 0)
+            }
+            // Each page's Split, its panes, and the nodes a reader of that page reads (the
+            // Processes page's are the ones PX-073-G02's `clippingCheck` reads there).
+            var pages: [(name: String, page: NodeId, split: NodeId, panes: Int, nodes: [(String, UInt64)])] = [
+                ("processes", Self.windowProcessesPageID, Self.windowProcessSplitID, 2, [
+                    ("inspector process line", 56), ("inspector details", 58), ("inspector metrics", 59),
+                    ("history caption", 281), ("actions status", 87), ("CPU history graph", 180),
+                    ("resident memory history graph", 329), ("process table", 5),
+                ]),
             ]
+            for page in Self.devicePages {
+                let lines = zip(["name", "kind", "identity", "totals", "rate baseline", "rates"], page.lines)
+                pages.append((page.name.lowercased(), page.page, page.split, 2,
+                              [("\(page.name) table", page.table.value), ("\(page.name) activity graph", page.graph.value)]
+                                + lines.map { ("\(page.name) \($0.0)", $0.1.value) }))
+            }
+            pages.append(("commands", Self.windowCommandsPageID, Self.windowCommandsPageID, 1, [
+                ("filter status", 27), ("sampling status", 66), ("owner status", 54), ("thread status", 77),
+                ("tag status", 82), ("shell status", 4),
+            ]))
             var report: [String] = []
-            for layout in ["default", "expanded"] {
-                if layout == "expanded" {
-                    for (toggle, label) in [(Self.dashboardDiskToggleID, "Compact Disk panel"), (Self.dashboardNetworkToggleID, "Compact Network panel")] {
-                        NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
-                        try await client.waitForLabel(toggle, label)
-                    }
-                }
-                for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100)), ("full", NSSize(width: 1728, height: 1084))] {
+            for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100)), ("full", NSSize(width: 1728, height: 1084))] {
+                var mounted = 0
+                for page in pages {
+                    try await Self.showPage(client, page.page)
+                    let split = try #require(registry.view(for: page.split) as? SemanticSplitView, "#\(page.split.value) is a native split")
                     Self.resizeDashboardWindow(window, split: split, to: size)
                     try await Task.sleep(for: .milliseconds(300))
                     let (checked, clipped) = SplitPaneReach.check(
-                        split: split, nodes: nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
+                        split: split, nodes: page.nodes.map { (name: $0.0, view: registry.view(for: NodeId($0.1))) })
                     // PX-070-G04: no mounted node's view reaches past its pane sideways (a row, a
-                    // status line, a meter caption), and the panes do not overlap.
+                    // status line, a caption), and the panes do not overlap.
                     let past = Self.nodesPastTheirPane(registry: registry, split: split)
-                    let panes = split.arrangedSubviews.map { "\(Int($0.frame.width))x\(Int($0.frame.height))" }
-                    let line = "\(name) \(layout): window \(Int(window.frame.width))x\(Int(window.frame.height)), panes \(panes); "
+                    mounted += past.checked
+                    let paneFrames = split.arrangedSubviews.map(\.frame)
+                    let panes = paneFrames.map { "\(Int($0.width))x\(Int($0.height))" }
+                    let line = "\(name) \(page.name): window \(Int(window.frame.width))x\(Int(window.frame.height)), panes \(panes); "
                         + "checked \(checked) nodes; clipped: \(clipped.isEmpty ? "none" : clipped.joined(separator: "; ")); "
                         + "nodes past their pane: \(past.outside.isEmpty ? "none" : past.outside.joined(separator: "; ")) of \(past.checked)"
                     report.append(line)
                     print("PX-070-G03 split clipping: \(line)")
-                    // The disk and network graphs are shown only when their panels are expanded.
-                    #expect(checked == (layout == "default" ? 11 : 13), "\(line)")
+                    // Every node listed for the page is shown in one of its panes.
+                    #expect(checked == page.nodes.count, "\(line)")
                     #expect(clipped.isEmpty, "\(line)")
-                    #expect(past.outside.isEmpty && past.checked > 100, "\(line)")
-                    let paneFrames = split.arrangedSubviews.map(\.frame)
-                    #expect(paneFrames.count == 2 && paneFrames[0].intersection(paneFrames[1]).height < 0.5, "\(line)")
-                    if let note = try DashboardEvidence.capture(window, name: "px070g03-\(name)-\(layout)") {
-                        print("PX-070-G03 window image (\(name), \(layout)): \(note)")
+                    #expect(past.outside.isEmpty, "\(line)")
+                    #expect(paneFrames.count == page.panes, "\(line)")
+                    if paneFrames.count == 2 {
+                        // Side by side: the panes share no width.
+                        #expect(paneFrames[0].intersection(paneFrames[1]).width < 0.5, "\(line)")
+                    }
+                    if let note = try DashboardEvidence.capture(window, name: "px070g03-\(name)-\(page.name)") {
+                        print("PX-070-G03 window image (\(name), \(page.name)): \(note)")
                     }
                 }
+                // The pages together hold the mounted nodes the one stacked Split held.
+                #expect(mounted > 100, "\(name): \(mounted) mounted nodes checked against their panes")
             }
             try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px070g03-split-clipping")
         }
@@ -1067,52 +1188,71 @@ extension ProcessExplorerShellTests {
 
     @MainActor
     fileprivate static func exerciseDashboard(_ client: AutomationClient, evidence: String) async throws {
-        try await client.waitUntilReady(NodeId(5), Self.dashboardSplitID, Self.dashboardCPUGraphID)
+        try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.dashboardCPUGraphID)
         let inspector = client.controller.makeSemanticInspector()
         client.inspector = inspector
-        let window = try #require(client.renderer.registry.allHandles.compactMap(\.window).first)
-        // One stacked split; native graphs because the client offers the profile.
-        let split = try #require(client.renderer.registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+        let registry = client.renderer.registry
+        let window = try #require(registry.allHandles.compactMap(\.window).first)
+        // The pages are one Tabs; Processes, shown first, and Disks and Network are each one
+        // side-by-side split of a table and its inspector. Native graphs because the client offers
+        // the profile.
+        let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+        #expect(tabs.tabPageIDs == [Self.windowProcessesPageID, Self.windowDisksPageID, Self.windowNetworkPageID, Self.windowCommandsPageID])
+        #expect(tabs.shownPageID == Self.windowProcessesPageID, "Processes is shown first")
+        let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
         Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
-        #expect(split.isVertical == false, "stacked: one horizontal divider")
-        #expect(split.arrangedSubviews.count == 2)
-        for graph in [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID] {
-            #expect(client.renderer.registry.view(for: graph) is MetricsGraphView, "#\(graph.value) is drawn natively")
+        for id in [Self.windowProcessSplitID] + Self.devicePages.map(\.split) {
+            let pageSplit = try #require(registry.view(for: id) as? SemanticSplitView, "#\(id.value) is a native split")
+            #expect(pageSplit.isVertical, "#\(id.value) is side by side: one vertical divider")
+            #expect(pageSplit.arrangedSubviews.count == 2, "#\(id.value): a table and its inspector")
         }
-        // Accessibility grouping of a labelled panel column (dashboard.md §5).
-        let panel = try #require(client.renderer.registry.view(for: Self.dashboardCPUPanelID))
-        let grouping = "CPU panel column: isAccessibilityElement=\(panel.isAccessibilityElement()) "
+        let cardGraphs = Self.dashboardCardGraphs.map(\.id)
+        let historyGraphs = [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID]
+        for graph in cardGraphs + historyGraphs + Self.devicePages.map(\.graph) {
+            #expect(registry.view(for: graph) is MetricsGraphView, "#\(graph.value) is drawn natively")
+        }
+        // Accessibility grouping of a labelled card column (dashboard.md §5).
+        let panel = try #require(registry.view(for: Self.dashboardCPUPanelID))
+        let grouping = "CPU card column: isAccessibilityElement=\(panel.isAccessibilityElement()) "
             + "role=\(panel.accessibilityRole()?.rawValue ?? "nil") label=\(panel.accessibilityLabel() ?? "nil")"
         print("PX-073-G01 accessibility grouping: \(grouping)")
-        // PX-073-G04: the labelled panel column is a native accessibility group.
+        // PX-073-G04: the labelled card column is a native accessibility group.
         #expect(panel.isAccessibilityElement(), "\(grouping)")
         #expect(panel.accessibilityRole() == .group, "\(grouping)")
-        #expect(panel.accessibilityLabel() == "CPU panel", "\(grouping)")
+        #expect(panel.accessibilityLabel() == "CPU", "\(grouping)")
 
-        // Expand the disk and network panels: two ordinary clicks.
-        for (toggle, label) in [(Self.dashboardDiskToggleID, "Compact Disk panel"), (Self.dashboardNetworkToggleID, "Compact Network panel")] {
-            let button = try #require(client.renderer.registry.view(for: toggle) as? NSButton)
-            NativeActivation.click(button)
-            try await client.waitForLabel(toggle, label)
-        }
-        // Select a process: the drill-down follows the inspector's target.
+        // Select a process: the history graphs follow the inspector's target.
         let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
         let rows = try client.semanticRows(of: table.id)
         let wanted = ProcessInfo.processInfo.environment["PX073G01_SELECT_PID"] ?? "4102"
         let row = try #require(rows.first { $0.cells.first == wanted } ?? rows.last, "a row: \(rows.count)")
         _ = try await table.select(row.itemID)
-        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "drill-down samples") {
-            let graph = client.renderer.registry.view(for: Self.dashboardDrillGraphID) as? MetricsGraphView
-            return graph?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+        @MainActor func series(_ graph: NodeId) -> [(label: String, samples: Int)] {
+            ((registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []).map { ($0.label, $0.samples.count) }
         }
-        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "every panel graph holds samples") {
-            [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID].allSatisfy {
-                (client.renderer.registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "history samples in both graphs") {
+            historyGraphs.allSatisfy { graph in series(graph).contains { $0.samples > 0 } }
+        }
+        // PX-073-G16: the history is two graphs, CPU and resident memory, each of one series on
+        // one value axis, and both say the same of the process they show.
+        for graph in historyGraphs {
+            let snapshot = try #require((registry.view(for: graph) as? MetricsGraphView)?.snapshot)
+            #expect(snapshot.series.count == 1 && snapshot.secondaryAxis == nil, "#\(graph.value): one series, one value axis")
+        }
+        let historyTree = inspector.snapshot()
+        let historySummaries = historyGraphs.map { historyTree.node($0)?.valueDescription ?? "" }
+        #expect(!historySummaries[0].isEmpty && historySummaries[0] == historySummaries[1],
+                "both history graphs carry one value description: \(historySummaries)")
+        // Every card records its aggregates with no button to expand it (window-chrome.md D3).
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "every card's graph holds samples of its aggregate series") {
+            Self.dashboardCardGraphs.allSatisfy { card in
+                let shown = series(card.id)
+                return shown.map(\.label).sorted() == card.series.sorted() && shown.contains { $0.samples > 0 }
             }
         }
-        // At the split's default proportions, the process table, the inspector's history line and
-        // the drill-down are reachable in the process pane: inside its visible rect, or after
-        // scrolling the pane to them (verification round 1, B1).
+        // At the split's default proportions, the process table, the inspector's History caption
+        // and its two graphs are reachable in their panes: inside the visible rect, or after
+        // scrolling the inspector to them (verification round 1, B1).
         try Self.expectReachableInProcessPane(client, split: split, window: window, when: "default divider")
         let settledEvents = client.tap.events.count
         try await Task.sleep(for: .seconds(2))
@@ -1120,7 +1260,7 @@ extension ProcessExplorerShellTests {
         try await Task.sleep(for: .seconds(3))
         let quiet = client.tap.inboundTransactions.dropFirst(before.count)
 
-        // Resize the window and move the divider for three seconds.
+        // Resize the window and move the page's divider for three seconds.
         let resizingFrom = client.tap.inboundTransactions.count
         let start = Date()
         var step = 0
@@ -1128,9 +1268,9 @@ extension ProcessExplorerShellTests {
             step += 1
             let width = 900 + CGFloat(step % 5) * 120, height = 700 + CGFloat(step % 4) * 100
             window.setFrame(NSRect(x: 0, y: 0, width: width, height: height), display: true)
-            // Relative to the split's actual height: the screen may clamp the window.
+            // Relative to the split's actual width: the screen may clamp the window.
             split.layoutSubtreeIfNeeded()
-            split.setPosition(split.bounds.height * (0.25 + CGFloat(step % 6) * 0.1), ofDividerAt: 0)
+            split.setPosition(split.bounds.width * (0.25 + CGFloat(step % 6) * 0.1), ofDividerAt: 0)
             split.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(50))
         }
@@ -1143,21 +1283,22 @@ extension ProcessExplorerShellTests {
             + "\(client.tap.events.count - settledEvents); server transactions per second quiet=\(Double(quiet.count) / 3) "
             + "(\(Int(rate(quiet, 3))) B/s) resizing=\(Double(resizing.count) / 3) (\(Int(rate(resizing, 3))) B/s)")
 
-        // A dragged divider and a divider dragged to the very bottom, in a tall window (which a
+        // A dragged divider and a divider dragged to the far right, in a tall window (which a
         // small screen clamps; the CI runner's does) and in a short one (650 pt, what the CI
-        // runner's screen allowed): positions are relative to the split's actual height, never
-        // absolute, so the geometry checked always exists. The process pane never collapses:
-        // srtop gives it a minimum height (160 pt) that the split keeps.
+        // runner's screen allowed): positions are relative to the split's actual width, never
+        // absolute, so the geometry checked always exists. The inspector never collapses: srtop
+        // gives it a least width (240 pt, `INSPECTOR_MIN_WIDTH`) that the split keeps, as it gave
+        // the stacked layout's process pane a least height.
         for height in [CGFloat(650), 1250] {
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: height))
             let leaving: CGFloat = 260
-            let dragged = max(split.bounds.height * 0.3, split.bounds.height - leaving - split.dividerThickness)
-            split.setPosition(split.bounds.height, ofDividerAt: 0)
+            let dragged = max(split.bounds.width * 0.3, split.bounds.width - leaving - split.dividerThickness)
+            split.setPosition(split.bounds.width, ofDividerAt: 0)
             split.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(500))
-            let bottom = try #require(split.arrangedSubviews.last).frame.height
-            #expect(bottom >= 160 - 0.5, "window \(height) pt: a divider dragged to the bottom leaves the process pane \(bottom) pt")
-            try Self.expectReachableInProcessPane(client, split: split, window: window, when: "window \(Int(height)) pt, divider at the bottom")
+            let kept = try #require(split.arrangedSubviews.last).frame.width
+            #expect(kept >= 240 - 0.5, "window \(height) pt: a divider dragged to the far right leaves the inspector \(kept) pt")
+            try Self.expectReachableInProcessPane(client, split: split, window: window, when: "window \(Int(height)) pt, divider at the far right")
             split.setPosition(dragged, ofDividerAt: 0)
             split.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(500))
@@ -1169,72 +1310,59 @@ extension ProcessExplorerShellTests {
         if let note = try DashboardEvidence.capture(window, name: evidence) {
             print("PX-073-G01 window image (\(evidence)): \(note)")
         }
-        // The panel pane scrolled to its top: the sampling controls, meters and panels.
-        if let pane = client.renderer.registry.view(for: NodeId(151)) as? NSScrollView,
-           let document = pane.documentView {
-            let top = max(0, document.frame.height - pane.contentView.bounds.height)
-            pane.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? 0 : top))
-            pane.reflectScrolledClipView(pane.contentView)
-            try await Task.sleep(for: .milliseconds(500))
-            if let note = try DashboardEvidence.capture(window, name: "\(evidence)-top") {
-                print("PX-073-G01 window image (\(evidence), panel pane at its top): \(note)")
-            }
+        // Where the window's regions and the Processes page's panes are, for the evidence.
+        let regions: [(String, NodeId)] = [
+            ("meter line", Self.windowMeterLineID), ("graph band", Self.windowGraphBandID), ("pages", Self.windowPagesID),
+            ("process split", Self.windowProcessSplitID), ("process table", NodeId(5)),
+            ("inspector", Self.windowProcessInspectorID), ("status bar", Self.windowStatusBarID),
+        ]
+        let described = regions.map { name, id -> String in
+            guard let view = registry.view(for: id) else { return "\(name)=nil" }
+            return "\(name)=\(type(of: view)) inWindow=\(view.convert(view.bounds, to: nil)) hidden=\(view.isHiddenOrHasHiddenAncestor)"
         }
-        if let column = client.renderer.registry.view(for: NodeId(2)) as? NSStackView {
-            let frames = column.arrangedSubviews.map {
-                "\(type(of: $0)) \($0.frame) hug=\($0.contentHuggingPriority(for: .vertical).rawValue) "
-                    + "cr=\($0.contentCompressionResistancePriority(for: .vertical).rawValue) "
-                    + "hidden=\($0.isHidden) ambiguous=\($0.hasAmbiguousLayout)"
-            }
-            print("PX-073-G01 layout: column \(column.frame) dist=\(column.distribution.rawValue) "
-                + "\(frames.joined(separator: " | ")) split=\(split.frame) panes=\(split.arrangedSubviews.map(\.frame))")
-            let nodes: [(String, UInt64)] = [("group2", 155), ("diskColumn", 168), ("disks", 139), ("diskTable", 143), ("netColumn", 174), ("table", 5), ("processPane", 153), ("panels", 152)]
-            let described = nodes.map { name, id -> String in
-                guard let view = client.renderer.registry.view(for: NodeId(id)) else { return "\(name)=nil" }
-                return "\(name)=\(type(of: view)) \(view.frame) inWindow=\(view.convert(view.bounds, to: nil)) hidden=\(view.isHiddenOrHasHiddenAncestor)"
-            }
-            if let pane = client.renderer.registry.view(for: NodeId(151)) as? NSScrollView {
-                print("PX-073-G01 pane: clip=\(pane.contentView.bounds) doc=\(pane.documentView?.frame ?? .zero) flipped=\(pane.documentView?.isFlipped ?? false)")
-            }
-            print("PX-073-G01 nodes: " + described.joined(separator: " | "))
-        }
+        print("PX-073-G01 layout: " + described.joined(separator: " | ") + " panes=\(split.arrangedSubviews.map(\.frame))")
         let tree = inspector.snapshot()
-        let summaries = [Self.dashboardCPUGraphID, Self.dashboardMemoryGraphID, Self.dashboardDiskGraphID, Self.dashboardNetworkGraphID, Self.dashboardDrillGraphID]
+        let summaries = (cardGraphs + historyGraphs)
             .map { "#\($0.value) \(tree.node($0)?.label ?? "?"): \(tree.node($0)?.valueDescription ?? "?")" }
         try DashboardEvidence.write(summaries.joined(separator: "\n") + "\n\(grouping)\n", name: "\(evidence)-summaries")
         print("PX-073-G01 panel summaries (\(evidence)):\n" + summaries.joined(separator: "\n"))
     }
 
-    // PX-073-G03: the panel layout controls, the device panels' Show series buttons and the
-    // device tables' focus shortcuts.
+    // PX-073-G03: the panel layout controls and the device tables' focus shortcuts. The device
+    // panels' Show series buttons (nodes 202, 203), the per-panel Compact/Expand buttons and the
+    // two panel groups (154, 155) are gone (PX-073-G16; window-chrome.md decision D3): the cards
+    // are the children of the graph band.
     fileprivate static let panelLayoutID = NodeId(183)
     fileprivate static let panelRestoreID = NodeId(200)
     fileprivate static let hiddenPanelsID = NodeId(201)
-    fileprivate static let diskSeriesID = NodeId(202)
-    fileprivate static let networkSeriesID = NodeId(203)
     fileprivate static let diskTableID = NodeId(143)
     fileprivate static let networkTableID = NodeId(148)
-    /// The panels' columns and presentation buttons, in default order (CPU, Memory and swap,
-    /// Disk, Network).
+    /// The cards' columns, in default order (CPU, Memory and swap, Disk, Network).
     fileprivate static let panelColumnIDs: [NodeId] = [156, 162, 168, 174].map { NodeId($0) }
-    fileprivate static let panelToggleIDs: [NodeId] = [158, 164, 170, 176].map { NodeId($0) }
-    fileprivate static let panelGroupIDs = [NodeId(154), NodeId(155)]
+    /// The cards' info buttons, in default order.
+    fileprivate static let panelInfoIDs: [NodeId] = [246, 250, 254, 258].map { NodeId($0) }
     /// A panel's Show/Hide, Move earlier and Move later buttons.
     fileprivate static func layoutButtonIDs(_ panel: Int) -> [NodeId] {
         (0..<3).map { NodeId(UInt64(188 + 3 * panel + $0)) }
     }
 
-    /// PX-073-G03: the panel layout controls on a real window, keyboard-only and through the
-    /// accessibility API VoiceOver uses, in the unchanged generic client.
+    /// PX-073-G03, in PX-073-G16's window: the panel layout controls on a real window,
+    /// keyboard-only and through the accessibility API VoiceOver uses, in the unchanged generic
+    /// client. They act on the cards of the graph band and live on the temporary Commands page.
     ///
     ///  - Every control is a native button announcing its label and its enabled state; a control
     ///    that would change nothing is announced disabled, and pressing it sends nothing.
-    ///  - The device tables' focus shortcuts (⌥⌘I, ⌥⌘N) are bound, announced and move focus.
-    ///  - The key-view loop reaches, from the filter field: the search field, the process table,
-    ///    the inspector, the action controls, then the panel layout controls in panel order, the
-    ///    panels' presentation buttons in panel order, and the device tables (dashboard.md §4).
+    ///  - A control on a page that is not shown is mounted and hidden, not semantically hidden:
+    ///    its keyboard shortcut still dispatches and T35 still finds and activates it.
+    ///  - The device tables' focus shortcuts (⌥⌘I, ⌥⌘N) are bound, announced and, while their
+    ///    page is shown, move focus.
+    ///  - The key-view loop reaches, on the Processes page, the cards' info buttons, the tab strip,
+    ///    the filter and Find fields with Previous, Next and the filter-bar toggle, the process
+    ///    table, then the inspector's command line and action controls (window-chrome.md §7); on
+    ///    the Commands page the panel layout controls in panel order; on Disks and on Network the
+    ///    page's device table.
     ///  - A layout button pressed with the space bar, and others pressed through the accessibility
-    ///    API, each send one `ACTIVATE` and re-arrange the native panels: moved, hidden in the
+    ///    API, each send one `ACTIVATE` and re-arrange the native cards: moved, hidden in the
     ///    collapsed container, restored.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
@@ -1246,16 +1374,94 @@ extension ProcessExplorerShellTests {
             ]
         ) { client in
             try await client.waitUntilReady(
-                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.diskSeriesID, NodeId(84)
+                NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.panelRestoreID, NodeId(84)
             )
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
             let registry = client.renderer.registry
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
-            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
             client.renderer.layoutRenderer.shortcutRouter.isWindowKey = { $0 === window }
+
+            // A control on a page that is not shown (Pause view, on the Commands page): its view is
+            // mounted and hidden, its node is not hidden, so its shortcut (⌥⌘P) still dispatches,
+            // one ACTIVATE, and T35 still finds and activates it.
+            let pauseButton = try #require(registry.view(for: Self.automationPauseID) as? NSButton, "Pause view is mounted")
+            #expect(pauseButton.isHiddenOrHasHiddenAncestor, "the Commands page is not shown")
+            let pause = try client.locate(role: .button, label: Self.automationPauseLabel)
+            #expect(pause.id == Self.automationPauseID)
+            #expect(pause.node.state.visibility == nil || pause.node.state.visibility == .visibilityVisible,
+                    "a page that is not shown hides no node: \(String(describing: pause.node.state.visibility))")
+            var sent = client.tap.events.count
+            #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent("p", [.command, .option], keyCode: 35, in: window)))
+            try await client.waitForLabel(Self.automationPauseID, Self.automationResumeLabel)
+            #expect(client.tap.events.count == sent + 1, "the shortcut of a control on a hidden page sent one event")
+            #expect(client.tap.events.last?.wire.nodeID == Self.automationPauseID.value)
+            _ = try await client.locate(role: .button, label: Self.automationResumeLabel).activate()
+            try await client.waitForLabel(Self.automationPauseID, Self.automationPauseLabel)
+
+            // The key-view loop from the Graphs button around the window, of the views shown.
+            @MainActor func nodeID(of view: NSView) -> UInt64? {
+                if let tabs = registry.view(for: Self.windowPagesID) as? SemanticTabsView, view === tabs.strip {
+                    return Self.windowPagesID.value
+                }
+                return registry.allHandles.first {
+                    $0.view === view || ($0.view as? NSScrollView)?.documentView === view
+                }?.nodeID.value
+            }
+            @MainActor func keyViewLoop(_ page: String) throws -> [UInt64] {
+                window.recalculateKeyViewLoop()
+                let start = try #require(registry.view(for: Self.windowGraphsToggleID))
+                var loop: [UInt64] = []
+                var visited = Set<ObjectIdentifier>()
+                var current: NSView = start
+                while let next = current.nextKeyView, next !== start, visited.insert(ObjectIdentifier(next)).inserted {
+                    if !next.isHiddenOrHasHiddenAncestor, let id = nodeID(of: next), loop.last != id { loop.append(id) }
+                    current = next
+                }
+                print("PX-073-G03 key-view loop from the Graphs button, \(page) page "
+                    + "(\(NSApp.isFullKeyboardAccessEnabled ? "full" : "text and lists") keyboard access): \(loop)")
+                return loop
+            }
+            @MainActor func expectOrder(_ expected: [[UInt64]], in loop: [UInt64], _ page: String) throws {
+                var positions: [Int] = []
+                for id in expected.flatMap({ $0 }) {
+                    positions.append(try #require(loop.firstIndex(of: id), "\(page): #\(id) is in the key-view loop: \(loop)"))
+                }
+                #expect(positions == positions.sorted(), "\(page): key-view order \(positions) in \(loop)")
+            }
+            // The Processes page (window-chrome.md §7; the filter field stays in the Find row until
+            // PX-073-G14 moves it to the toolbar).
+            try expectOrder([
+                Self.panelInfoIDs.map(\.value),  // the cards' info buttons, in card order
+                [Self.windowPagesID.value],  // the tab strip
+                [26, 43, 44, 45, Self.windowFilterBarToggleID.value],  // the filter and Find fields, Previous, Next, the filter-bar toggle
+                [5],  // the process table
+                [60],  // the inspector's command line
+                [79, 84],  // Tag, Prepare action
+            ], in: try keyViewLoop("Processes"), "Processes")
+
+            // The device tables' focus shortcuts: bound, announced, and only moving focus, on the
+            // page that shows the table; the table is in that page's key-view loop.
+            for page in Self.devicePages {
+                try await Self.showPage(client, page.page)
+                let handle = try #require(registry.handle(for: page.table))
+                #expect(handle.shortcutDiagnostic == nil, "#\(page.table.value): \(String(describing: handle.shortcutDiagnostic))")
+                #expect(handle.accessibilityMetadata.shortcut == page.shortcut, "#\(page.table.value)")
+                let table = try #require((handle.view as? NSScrollView)?.documentView as? NSTableView)
+                #expect(table.accessibilityHelp()?.hasSuffix("Keyboard shortcut \(page.shortcut)") == true,
+                        "#\(page.table.value): \(table.accessibilityHelp() ?? "nil")")
+                sent = client.tap.events.count
+                #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(page.key, [.command, .option], keyCode: page.keyCode, in: window)))
+                #expect(window.firstResponder === table, "\(page.shortcut) focuses #\(page.table.value)")
+                #expect(client.tap.events.count == sent, "a focus shortcut sends nothing")
+                try expectOrder([[Self.windowPagesID.value], [page.table.value]], in: try keyViewLoop(page.name), page.name)
+            }
+
+            // The Commands page: the panel layout controls, where a user can see and press them.
+            try await Self.showPage(client, Self.windowCommandsPageID)
 
             // The accessibility API: each control is located by role and label, is a native
             // button, and announces its label, its role, its enabled state and what it does.
@@ -1266,9 +1472,7 @@ extension ProcessExplorerShellTests {
                 (Self.layoutButtonIDs(1)[0], "Hide Memory and swap panel", true),
                 (Self.layoutButtonIDs(3)[2], "Move Network panel later", false),
                 (Self.panelRestoreID, "Restore default panels", false),
-                (Self.panelToggleIDs[2], "Expand Disk panel", true),
-                (Self.diskSeriesID, "Expand the Disk panel to show a disk's own series", false),
-                (Self.networkSeriesID, "Expand the Network panel to show an interface's own series", false),
+                (Self.windowGraphsToggleID, "Hide graphs", true),
             ]
             var report: [String] = []
             for (id, label, enabled) in announced {
@@ -1277,6 +1481,7 @@ extension ProcessExplorerShellTests {
                 #expect(handle.node.state.enabled == enabled, "\(label)")
                 #expect(handle.supportedEventTypes == [.EVENT_ACTIVATE], "\(label)")
                 let button = try #require(registry.view(for: id) as? NSButton, "\(label) is a native button")
+                #expect(!button.isHiddenOrHasHiddenAncestor, "\(label) is shown")
                 #expect(button.accessibilityLabel() == label)
                 // AppKit exposes a button's role on the button or, as here, on its cell.
                 #expect(button.accessibilityRole() == .button || button.cell?.accessibilityRole() == .button, "\(label)")
@@ -1286,56 +1491,10 @@ extension ProcessExplorerShellTests {
             }
             print("PX-073-G03 accessibility:\n" + report.joined(separator: "\n"))
 
-            // The device tables' focus shortcuts: bound, announced, and only moving focus.
-            for (id, key, keyCode, display) in [
-                (Self.diskTableID, "i", UInt16(34), "⌥⌘I"), (Self.networkTableID, "n", UInt16(45), "⌥⌘N"),
-            ] {
-                let handle = try #require(registry.handle(for: id))
-                #expect(handle.shortcutDiagnostic == nil, "#\(id.value): \(String(describing: handle.shortcutDiagnostic))")
-                #expect(handle.accessibilityMetadata.shortcut == display, "#\(id.value)")
-                let table = try #require((handle.view as? NSScrollView)?.documentView as? NSTableView)
-                #expect(table.accessibilityHelp()?.hasSuffix("Keyboard shortcut \(display)") == true,
-                        "#\(id.value): \(table.accessibilityHelp() ?? "nil")")
-                let sent = client.tap.events.count
-                #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(key, [.command, .option], keyCode: keyCode, in: window)))
-                #expect(window.firstResponder === table, "\(display) focuses #\(id.value)")
-                #expect(client.tap.events.count == sent, "a focus shortcut sends nothing")
-            }
-
-            // The key-view loop, from the filter field around the window (dashboard.md §4).
-            window.recalculateKeyViewLoop()
-            @MainActor func nodeID(of view: NSView) -> UInt64? {
-                registry.allHandles.first {
-                    $0.view === view || ($0.view as? NSScrollView)?.documentView === view
-                }?.nodeID.value
-            }
-            let filter = try #require(registry.view(for: NodeId(26)))
-            var loop: [UInt64] = []
-            var visited = Set<ObjectIdentifier>()
-            var current: NSView = filter
-            while let next = current.nextKeyView, next !== filter, visited.insert(ObjectIdentifier(next)).inserted {
-                if let id = nodeID(of: next), loop.last != id { loop.append(id) }
-                current = next
-            }
-            print("PX-073-G03 key-view loop from the filter (\(NSApp.isFullKeyboardAccessEnabled ? "full" : "text and lists") keyboard access): \(loop)")
+            // The panel layout controls, in panel order, in the Commands page's key-view loop.
             let layoutButtons = (0..<4).flatMap { Self.layoutButtonIDs($0) }.map(\.value) + [Self.panelRestoreID.value]
-            let expectedOrder: [[UInt64]] = [
-                [43],  // the search field
-                [5],  // the process table
-                [60],  // the inspector's command line
-                [84],  // Prepare action
-                layoutButtons,  // the panel layout controls, in panel order
-                Self.panelToggleIDs.map(\.value),  // the panels' presentation buttons, in panel order
-                [Self.diskTableID.value, Self.networkTableID.value],  // the device tables
-            ]
-            var positions: [Int] = []
-            for group in expectedOrder {
-                for id in group {
-                    let at = try #require(loop.firstIndex(of: id), "#\(id) is in the key-view loop: \(loop)")
-                    positions.append(at)
-                }
-            }
-            #expect(positions == positions.sorted(), "key-view order \(positions) in \(loop)")
+            let loop = try keyViewLoop("Commands")
+            try expectOrder([[Self.windowPagesID.value], layoutButtons], in: loop, "Commands")
 
             // Keyboard: the focused button's own action. A button takes focus, as Tab or Full
             // Keyboard Access gives it; its space-bar press is AppKit's `performClick`, which this
@@ -1345,17 +1504,18 @@ extension ProcessExplorerShellTests {
             #expect(loop.contains(Self.layoutButtonIDs(0)[2].value), "Move CPU panel later is in the key-view loop")
             #expect(window.makeFirstResponder(later))
             #expect(window.firstResponder === later, "Move CPU panel later takes keyboard focus")
-            var sent = client.tap.events.count
+            sent = client.tap.events.count
             NativeActivation.click(later)
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU panel moved later") {
+            let movedLater = [Self.panelColumnIDs[1], Self.panelColumnIDs[0], Self.panelColumnIDs[2], Self.panelColumnIDs[3]]
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU card moved later") {
                 client.tap.events.count == sent + 1
-                    && inspector.snapshot().node(Self.panelGroupIDs[0])?.childIDs == [Self.panelColumnIDs[1], Self.panelColumnIDs[0]]
+                    && inspector.snapshot().node(Self.windowGraphBandID)?.childIDs == movedLater
                     && inspector.snapshot().node(Self.layoutButtonIDs(0)[1])?.state.enabled == true
             }
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native panels moved") {
-                // A panel group is a Row in a Column: a wrapping row (PX-070-G04).
-                let group = registry.view(for: Self.panelGroupIDs[0]) as? WrappingRowView
-                return group?.arrangedSubviews.first === registry.view(for: Self.panelColumnIDs[1])
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native cards moved") {
+                // The graph band is a Row in a Column: a wrapping row (PX-070-G04).
+                let band = registry.view(for: Self.windowGraphBandID) as? WrappingRowView
+                return band?.arrangedSubviews.first === registry.view(for: Self.panelColumnIDs[1])
                     && (registry.view(for: Self.layoutButtonIDs(0)[1]) as? NSButton)?.isEnabled == true
             }
 
@@ -1363,16 +1523,18 @@ extension ProcessExplorerShellTests {
             // Memory and swap panel, located by role and label.
             sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory card hidden") {
                 let snapshot = inspector.snapshot()
                 return client.tap.events.count == sent + 1
                     && snapshot.node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
+                    && snapshot.node(Self.windowGraphBandID)?.childIDs == [Self.panelColumnIDs[0], Self.panelColumnIDs[2], Self.panelColumnIDs[3]]
                     && snapshot.node(Self.layoutButtonIDs(1)[0])?.label == "Show Memory and swap panel"
             }
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native memory panel hidden") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native memory card hidden") {
                 let column = registry.view(for: Self.panelColumnIDs[1])
                 let button = registry.view(for: Self.layoutButtonIDs(1)[0]) as? NSButton
                 return column?.isHiddenOrHasHiddenAncestor == true
+                    && registry.view(for: Self.panelColumnIDs[0])?.isHiddenOrHasHiddenAncestor == false
                     && button?.accessibilityLabel() == "Show Memory and swap panel"
                     && (registry.view(for: Self.layoutButtonIDs(1)[1]) as? NSButton)?.isAccessibilityEnabled() == false
             }
@@ -1387,24 +1549,20 @@ extension ProcessExplorerShellTests {
             NativeActivation.click(try #require(registry.view(for: Self.layoutButtonIDs(1)[1]) as? NSButton))
             try await Task.sleep(for: .milliseconds(300))
             #expect(client.tap.events.count == sent, "a disabled control sends nothing")
-            // Expanding the disk panel: its device button now asks for a selection.
-            NativeActivation.click(try #require(registry.view(for: Self.panelToggleIDs[2]) as? NSButton))
-            try await client.waitForLabel(Self.diskSeriesID, "Select a disk in Block devices to show its own series")
             let restore = try #require(registry.view(for: Self.panelRestoreID) as? NSButton)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Restore default panels enabled") {
                 restore.isAccessibilityEnabled()
             }
             sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Restore default panels").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default panels") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default cards") {
                 let snapshot = inspector.snapshot()
                 return client.tap.events.count == sent + 1
-                    && snapshot.node(Self.panelGroupIDs[0])?.childIDs == Array(Self.panelColumnIDs[0...1])
-                    && snapshot.node(Self.panelGroupIDs[1])?.childIDs == Array(Self.panelColumnIDs[2...3])
+                    && snapshot.node(Self.windowGraphBandID)?.childIDs == Self.panelColumnIDs
                     && snapshot.node(Self.hiddenPanelsID)?.childIDs.isEmpty == true
                     && snapshot.node(Self.panelRestoreID)?.state.enabled == false
             }
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native default panels") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native default cards") {
                 registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
                     && (registry.view(for: Self.panelRestoreID) as? NSButton)?.isEnabled == false
             }
@@ -1414,44 +1572,44 @@ extension ProcessExplorerShellTests {
         }
     }
 
-    /// PX-073-G11 on a real window (PX-073-G06 checklist run 2, items 11 and 16): srtop's own
-    /// panel layout transactions and a window resize, over the real SSH subsystem, in the
-    /// unchanged generic client.
+    /// PX-073-G11 on a real window, in PX-073-G16's window (PX-073-G06 checklist run 2, items 11
+    /// and 16; window-chrome.md section 4): srtop's own layout transactions and a window resize,
+    /// over the real SSH subsystem, in the unchanged generic client.
     ///
-    ///  - `Hide Memory and swap panel` and `Restore default panels` (MOVE_NODEs into the panel
-    ///    groups and the collapsed container) keep the same `NSWindow` (same window number and
-    ///    frame), the same split view, panes and pane scroll views, and the same process table.
-    ///  - The panels pane keeps the Network panel where the user scrolled it, although a panel's
-    ///    height went from above it and came back; the process pane keeps the table where it was,
-    ///    with its selection and keyboard focus.
-    ///  - Resized from 1617 x 942 to 760 x 560, the process pane still shows table rows.
+    ///  - `Hide Memory and swap panel` and `Restore default panels` (MOVE_NODEs between the graph
+    ///    band and the collapsed container) and one press of Graphs (one visibility set) keep the
+    ///    same `NSWindow` (same window number and frame), the same pages, split, panes, inspector
+    ///    scroll view and process table.
+    ///  - The inspector keeps the History caption where the user scrolled it, and the process
+    ///    table keeps its first shown row, its selection and keyboard focus.
+    ///  - Resized from 1617 x 942 to 760 x 560, the page still shows table rows.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func dashboardLayoutChangesKeepTheWindowAndWhatEachPaneShows() async throws {
         try await Self.withAutomationExplorer(
             arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
                 "--refresh-interval-ms", "250",
             ]
         ) { client in
             try await client.waitUntilReady(
-                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.diskSeriesID, NodeId(84)
+                NodeId(5), Self.windowProcessSplitID, Self.panelRestoreID, Self.windowHistoryCaptionID, NodeId(84)
             )
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
             let registry = client.renderer.registry
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
-            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 560))
             let number = window.windowNumber
             let frame = window.frame
             let panes = split.panes
             #expect(panes.count == 2)
-            let paneScrolls = try panes.map { try #require(registry.view(for: $0.nodeID) as? NSScrollView) }
-            let (panelScroll, processScroll) = (paneScrolls[0], paneScrolls[1])
+            let inspectorScroll = try #require(registry.view(for: Self.windowProcessInspectorID) as? NSScrollView)
             let tableScroll = try #require(registry.view(for: NodeId(5)) as? NSScrollView)
             let table = try #require(tableScroll.documentView as? NSTableView)
+            let band = try #require(registry.view(for: Self.windowGraphBandID))
 
             @MainActor func layout() { window.contentView?.layoutSubtreeIfNeeded() }
             /// How far below the top of what `scroll` shows the top of `view` is.
@@ -1474,25 +1632,34 @@ extension ProcessExplorerShellTests {
                 return (range.location..<(range.location + range.length))
                     .filter { visible.insetBy(dx: 0, dy: -0.5).contains(table.rect(ofRow: $0)) }.count
             }
+            /// The first row wholly in view: where the user scrolled the table.
+            @MainActor func firstRowInView() -> Int {
+                let visible = table.visibleRect
+                let range = table.rows(in: visible)
+                return (range.location..<(range.location + range.length))
+                    .first { visible.insetBy(dx: 0, dy: -0.5).contains(table.rect(ofRow: $0)) } ?? -1
+            }
 
-            // The user's place: the Network panel at the top of the panels pane, the process
-            // table at the top of the process pane, a row selected, keyboard focus in the table.
-            let networkToggle = try #require(registry.view(for: Self.panelToggleIDs[3]))
-            #expect(table.numberOfRows >= 2)
+            // The user's place: the History caption near the top of the inspector, the table
+            // scrolled to its twelfth row, a row selected there, keyboard focus in the table.
+            let caption = try #require(registry.view(for: Self.windowHistoryCaptionID))
+            #expect(table.numberOfRows >= 30)
             // A user's click on a row: AppKit delivers the selection change to the table's delegate.
-            table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+            table.selectRowIndexes(IndexSet(integer: 13), byExtendingSelection: false)
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
                 (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
             }
             layout()
-            scroll(panelScroll, placing: networkToggle, at: 14)
-            scroll(processScroll, placing: tableScroll, at: 8)
+            scroll(inspectorScroll, placing: caption, at: 14)
+            table.scroll(NSPoint(x: 0, y: table.rect(ofRow: 12).minY))
+            tableScroll.reflectScrolledClipView(tableScroll.contentView)
             layout()
             #expect(window.makeFirstResponder(table))
             let selection = table.selectedRowIndexes
             #expect(selection.count == 1)
-            #expect(abs(offset(of: networkToggle, in: panelScroll) - 14) < 1.5 && abs(offset(of: tableScroll, in: processScroll) - 8) < 1.5)
-            let panelTop = panelScroll.contentView.bounds.origin.y
+            let firstRow = firstRowInView()
+            #expect(firstRow >= 11, "the table was scrolled to row \(firstRow)")
+            #expect(abs(offset(of: caption, in: inspectorScroll) - 14) < 1.5)
             var report: [String] = []
 
             @MainActor func expectKept(_ step: String) throws {
@@ -1502,37 +1669,33 @@ extension ProcessExplorerShellTests {
                 #expect(registry.surfaceHandles.count == 1)
                 #expect(current.windowNumber == number, "\(step): window number \(current.windowNumber), was \(number)")
                 #expect(current.frame == frame, "\(step): frame \(current.frame), was \(frame)")
-                #expect(registry.view(for: Self.dashboardSplitID) === split, "\(step): the same split view")
+                #expect(registry.view(for: Self.windowProcessSplitID) === split, "\(step): the same split view")
                 #expect(split.panes.elementsEqual(panes, by: ===), "\(step): the same panes")
-                for (pane, scrollView) in zip(panes, paneScrolls) {
-                    #expect(registry.view(for: pane.nodeID) === scrollView, "\(step): pane #\(pane.nodeID.value) is the same scroll view")
-                }
+                #expect(registry.view(for: Self.windowProcessInspectorID) === inspectorScroll, "\(step): the same inspector")
                 #expect(registry.view(for: NodeId(5)) === tableScroll, "\(step): the same process table")
-                let network = offset(of: networkToggle, in: panelScroll), list = offset(of: tableScroll, in: processScroll)
-                #expect(registry.view(for: Self.panelToggleIDs[3]) === networkToggle)
-                #expect(abs(network - 14) < 1.5, "\(step): the Network panel is \(network) pt below the panels pane's top, was 14")
-                #expect(abs(list - 8) < 1.5, "\(step): the table is \(list) pt below the process pane's top, was 8")
+                #expect(registry.view(for: Self.windowGraphBandID) === band, "\(step): the same graph band")
+                let placed = offset(of: caption, in: inspectorScroll)
+                #expect(registry.view(for: Self.windowHistoryCaptionID) === caption)
+                #expect(abs(placed - 14) < 1.5, "\(step): the History caption is \(placed) pt below the inspector's top, was 14")
+                #expect(firstRowInView() == firstRow, "\(step): the table shows row \(firstRowInView()) first, was \(firstRow)")
                 #expect(table.selectedRowIndexes == selection, "\(step): the selection")
                 #expect(window.firstResponder === table, "\(step): keyboard focus stays in the table")
-                let line = "\(step): window number \(current.windowNumber) frame \(current.frame); Network panel \(network) pt and table \(list) pt "
-                    + "below their panes' tops; panels pane origin \(panelScroll.contentView.bounds.origin.y) (was \(panelTop))"
+                let line = "\(step): window number \(current.windowNumber) frame \(current.frame); History caption \(placed) pt below the "
+                    + "inspector's top; first table row in view \(firstRowInView()); \(rowsInView()) rows in view"
                 report.append(line)
                 print("PX-073-G11 native evidence: \(line)")
             }
             try expectKept("placed")
 
-            // Item 11: hide the Memory and swap panel. One panel per line at this width, so a
-            // panel's height leaves the content above the Network panel.
+            // Item 11: hide the Memory and swap panel, then restore the default panels.
             var sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden natively") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory card hidden natively") {
                 client.tap.events.count == sent + 1
                     && inspector.snapshot().node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == true
             }
             try expectKept("hidden")
-            #expect(abs(panelScroll.contentView.bounds.origin.y - panelTop) > 100,
-                    "the content above the Network panel is a panel shorter: origin \(panelScroll.contentView.bounds.origin.y), was \(panelTop)")
             // Samples keep arriving; the panes stay put.
             try await Task.sleep(for: .milliseconds(700))
             try expectKept("hidden, three samples later")
@@ -1545,39 +1708,51 @@ extension ProcessExplorerShellTests {
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
             }
             try expectKept("restored")
-            #expect(abs(panelScroll.contentView.bounds.origin.y - panelTop) < 1.5, "the panel's height is back above the Network panel")
+
+            // One press of Graphs hides the band and one shows it again: the table's height
+            // changes, its first row, selection and focus do not.
+            for label in ["Show graphs", "Hide graphs"] {
+                NativeActivation.click(try #require(registry.view(for: Self.windowGraphsToggleID) as? NSButton))
+                try await client.waitForLabel(Self.windowGraphsToggleID, label)
+                #expect(band.isHiddenOrHasHiddenAncestor == (label == "Show graphs"))
+                try expectKept(label == "Show graphs" ? "graphs hidden" : "graphs shown again")
+            }
 
             // Item 16: from 1617 x 942 to 760 x 560 with the table in view.
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1617, height: 942))
-            layout()
-            scroll(processScroll, placing: tableScroll, at: 8)
             layout()
             let wideRows = rowsInView()
             #expect(wideRows >= 1, "wide: the table's rows are in view")
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 560))
             layout()
             let compactRows = rowsInView()
-            #expect(compactRows >= 1, "compact: \(compactRows) table rows in view; the table is \(offset(of: tableScroll, in: processScroll)) pt below the pane's top")
+            #expect(compactRows >= 1, "compact: \(compactRows) table rows in view")
             #expect(registry.allHandles.compactMap(\.window).first === window && window.windowNumber == number)
-            let line = "resized \(window.frame.size): \(compactRows) table rows in view (\(wideRows) at 1617 x 942); the table is "
-                + "\(offset(of: tableScroll, in: processScroll)) pt below the process pane's top; pane \(processScroll.contentView.bounds.size)"
+            let line = "resized \(window.frame.size): \(compactRows) table rows in view (\(wideRows) at 1617 x 942)"
             report.append(line)
             print("PX-073-G11 native evidence: \(line)")
             try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px073g11-layout-change-continuity")
         }
     }
 
-    /// PX-073-G04: the dashboard's accessibility names, by which VoiceOver announces each panel.
-    fileprivate static let panelGroupNames = ["CPU panel", "Memory and swap panel", "Disk panel", "Network panel"]
+    /// PX-073-G04, in PX-073-G16's window: the names by which VoiceOver announces each card
+    /// (`window::card_name`: the panel's, in one word). The layout controls keep the panels' names.
+    fileprivate static let panelGroupNames = ["CPU", "Memory", "Disk", "Network"]
+    /// The labelled groups of the approved regions (window-chrome.md §§4, 7).
+    fileprivate static let windowGroupNames = [
+        "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "History",
+        "Selected disk", "Selected interface", "Activity", "Status",
+    ]
 
-    /// PX-073-G04 on a real window: srtop's four panel columns (with `--dashboard`) are native
-    /// accessibility groups (`AXGroup`) named `CPU panel`, `Memory and swap panel`, `Disk panel`
-    /// and `Network panel`, exposed in the window's accessibility tree with their children inside
-    /// them; after moving a panel (MOVE_NODE, a remount, and the group rows relabelled in place),
-    /// hiding one (it moves into the collapsed container and leaves the accessibility tree, still
-    /// a group) and restoring the defaults, every panel is still its group. At each step every
-    /// Row and Column the server publishes is audited: a native group exactly when it carries a
-    /// non-empty label, with that label; the labelled ones are listed in the evidence.
+    /// PX-073-G04 on a real window: srtop's four cards (with `--dashboard`) are native
+    /// accessibility groups (`AXGroup`) named `CPU`, `Memory`, `Disk` and `Network`, exposed in the
+    /// window's accessibility tree with their children inside them; after moving a card (MOVE_NODE,
+    /// a remount), hiding one (it moves into the collapsed container and leaves the accessibility
+    /// tree, still a group) and restoring the defaults, every card is still its group. At each
+    /// step every Row and Column the server publishes is audited: a native group exactly when it
+    /// carries a non-empty label, with that label; the labelled ones are listed in the evidence,
+    /// the approved regions' groups are among them under their names, and no group the window
+    /// exposes is named like its only child group (window-chrome.md §10 check 7).
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func dashboardPanelsAreNativeAccessibilityGroups() async throws {
@@ -1585,61 +1760,87 @@ extension ProcessExplorerShellTests {
             arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
         ) { client in
             try await client.waitUntilReady(
-                NodeId(5), Self.dashboardSplitID, Self.panelRestoreID, Self.dashboardCPUGraphID
+                NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.panelRestoreID, Self.dashboardCPUGraphID
             )
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
             let registry = client.renderer.registry
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
-            let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+            let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
             Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
             var evidence: [String] = []
+            @MainActor func audit(hidden: Set<NodeId>, when: String) throws {
+                try Self.expectPanelGroups(client, hidden: hidden, when: when)
+                try Self.expectWindowGroups(client, when: when)
+                evidence.append(try Self.auditLabelledContainers(client, when: when))
+            }
 
-            try Self.expectPanelGroups(client, hidden: [], when: "default layout")
-            evidence.append(try Self.auditLabelledContainers(client, when: "default layout"))
+            try audit(hidden: [], when: "default layout")
 
-            // Move the CPU panel later: a MOVE_NODE (remount) and the group rows relabelled.
+            // Move the CPU card later: a MOVE_NODE (remount) in the graph band. The layout
+            // controls are on the Commands page, which is not shown: T35 activates them there.
             var sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Move CPU panel later").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU panel moved later") {
+            let movedLater = [Self.panelColumnIDs[1], Self.panelColumnIDs[0], Self.panelColumnIDs[2], Self.panelColumnIDs[3]]
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU card moved later") {
                 client.tap.events.count == sent + 1
-                    && inspector.snapshot().node(Self.panelGroupIDs[0])?.childIDs == [Self.panelColumnIDs[1], Self.panelColumnIDs[0]]
-                    && (registry.view(for: Self.panelGroupIDs[0]) as? WrappingRowView)?.arrangedSubviews.first
+                    && inspector.snapshot().node(Self.windowGraphBandID)?.childIDs == movedLater
+                    && (registry.view(for: Self.windowGraphBandID) as? WrappingRowView)?.arrangedSubviews.first
                         === registry.view(for: Self.panelColumnIDs[1])
             }
-            try Self.expectPanelGroups(client, hidden: [], when: "CPU moved later")
-            evidence.append(try Self.auditLabelledContainers(client, when: "CPU moved later"))
+            try audit(hidden: [], when: "CPU moved later")
 
             // Hide the Memory and swap panel: into the collapsed container, out of the tree.
             sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Hide Memory and swap panel").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory panel hidden") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the memory card hidden") {
                 client.tap.events.count == sent + 1
                     && inspector.snapshot().node(Self.panelColumnIDs[1])?.parentID == Self.hiddenPanelsID
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == true
             }
-            try Self.expectPanelGroups(client, hidden: [Self.panelColumnIDs[1]], when: "Memory and swap hidden")
-            evidence.append(try Self.auditLabelledContainers(client, when: "Memory and swap hidden"))
+            try audit(hidden: [Self.panelColumnIDs[1]], when: "Memory and swap hidden")
 
-            // Restore the default panels: every panel shown in its group again.
+            // Restore the default panels: every card shown in the band again.
             sent = client.tap.events.count
             _ = try await client.locate(role: .button, label: "Restore default panels").activate()
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default panels") {
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the default cards") {
                 let snapshot = inspector.snapshot()
                 return client.tap.events.count == sent + 1
-                    && snapshot.node(Self.panelGroupIDs[0])?.childIDs == Array(Self.panelColumnIDs[0...1])
-                    && snapshot.node(Self.panelGroupIDs[1])?.childIDs == Array(Self.panelColumnIDs[2...3])
+                    && snapshot.node(Self.windowGraphBandID)?.childIDs == Self.panelColumnIDs
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
             }
-            try Self.expectPanelGroups(client, hidden: [], when: "restored")
-            evidence.append(try Self.auditLabelledContainers(client, when: "restored"))
+            try audit(hidden: [], when: "restored")
 
             let settled = try await client.waitForSettlement(of: client.tap.events.count)
             #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")
             try DashboardEvidence.write(evidence.joined(separator: "\n\n") + "\n", name: "px073g04-groups")
             print("PX-073-G04 labelled Row/Column audit:\n" + evidence.joined(separator: "\n\n"))
         }
+    }
+
+    /// The approved regions' groups are published under their names (window-chrome.md §§4, 7), and
+    /// no group the window exposes to assistive technology is named like its only child group
+    /// (§10 check 7).
+    @MainActor
+    fileprivate static func expectWindowGroups(_ client: AutomationClient, when: String) throws {
+        let snapshot = try #require(client.inspector).snapshot()
+        let labelled = Set(snapshot.nodes.filter { $0.role == .row || $0.role == .column }.compactMap(\.label))
+        let missing = windowGroupNames.filter { !labelled.contains($0) }
+        #expect(missing.isEmpty, "\(when): no Row or Column is labelled \(missing)")
+        // A structural commit (MOVE_NODE) remounts and so replaces the Surface's window.
+        let window = try #require(client.renderer.registry.allHandles.compactMap(\.window).first, "\(when): the window")
+        window.contentView?.layoutSubtreeIfNeeded()
+        let groups = try exposedViews(in: window).filter { $0.accessibilityRole() == .group }
+        #expect(groups.count >= panelGroupNames.count, "\(when): the window exposes its groups: \(groups.count)")
+        let twins = groups.compactMap { group -> String? in
+            let children = accessibilityChildren(of: group).compactMap(accessibilityView)
+                .filter { $0.accessibilityRole() == .group }
+            guard children.count == 1, let label = group.accessibilityLabel(), !label.isEmpty,
+                  children[0].accessibilityLabel() == label else { return nil }
+            return label
+        }
+        #expect(twins.isEmpty, "\(when): groups named like their only child group: \(twins)")
     }
 
     /// PX-073-G04 without `--dashboard` (srtop's default shell): every Row and Column the server
@@ -1701,7 +1902,7 @@ extension ProcessExplorerShellTests {
         return views
     }
 
-    /// The four panel columns are native groups with their names, their semantic description
+    /// The four cards' columns are native groups with their names, their semantic description
     /// as help, and their shown children inside them; the ones in `hidden` keep their grouping
     /// but are absent from the window's accessibility tree, the others present.
     @MainActor
@@ -1780,13 +1981,14 @@ extension ProcessExplorerShellTests {
             + lines.joined(separator: "\n")
     }
 
-    /// PX-073-G03 on Linux: a device's own series through the controls, against srtop built for
-    /// Linux and run with `--live-source --dashboard` in a disposable container (real disks and
-    /// interfaces), reached by the client's unchanged SSH transport whose `ssh` binary is the
-    /// wrapper `PX073G03_LINUX_SSH` names. Keyboard: ⌥⌘I and ⌥⌘N focus the device tables and
-    /// the arrow key selects a row natively; the Show series button (its own action, as the space
-    /// bar's) then shows that device's two series in the panel's native graph, and Hide series
-    /// removes them. Opt-in: without the wrapper it is reported skipped, never passed.
+    /// PX-073-G03's device series, as PX-073-G16 shows them (window-chrome.md decision D3; the
+    /// Show series buttons are gone), on Linux: against srtop built for Linux and run with
+    /// `--live-source --dashboard` in a disposable container (real disks and interfaces), reached
+    /// by the client's unchanged SSH transport whose `ssh` binary is the wrapper
+    /// `PX073G03_LINUX_SSH` names. Keyboard: ⌥⌘I and ⌥⌘N focus the device table of the page
+    /// shown and the arrow key selects a row natively; that device's two series are then in the
+    /// page's inspector graph, and another row's replace them. Opt-in: without the wrapper it is
+    /// reported skipped, never passed.
     @Test(
         .timeLimit(.minutes(3)),
         .enabled(if: ProcessInfo.processInfo.environment["PX073G03_LINUX_SSH"] != nil)
@@ -1810,64 +2012,100 @@ extension ProcessExplorerShellTests {
         if let failure { throw failure }
     }
 
+    /// The same exercise on this machine, over the deterministic host fixture (`--fake-host`:
+    /// twelve block devices and three interfaces; every other fixture states none).
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func dashboardDeviceSeriesFollowTheRowSelectedOnItsPage() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
+        ) { client in
+            try await Self.exerciseDeviceSeries(client)
+            // Both devices' series go on recording while neither page is shown: a page that is not
+            // shown is not paused (the R-Dashboard gate reads the two inspectors' series together).
+            try await Self.showPage(client, Self.windowProcessesPageID)
+            let registry = client.renderer.registry
+            @MainActor func samples() -> [Int] {
+                Self.devicePages.map { page in
+                    ((registry.view(for: page.graph) as? MetricsGraphView)?.snapshot?.series ?? []).reduce(0) { $0 + $1.samples.count }
+                }
+            }
+            let before = samples()
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "more samples of both devices while Processes is shown") {
+                zip(samples(), before).allSatisfy { $0 > $1 }
+            }
+        }
+    }
+
+    /// On each device page: no device's series is shown before a row is selected; the page is
+    /// shown (a click on its tab), its table focused with the table's shortcut and its first row
+    /// selected with the arrow key, natively; the page's inspector then names that device and
+    /// states its identity, and its graph shows exactly that device's two series, while the card
+    /// keeps the host's two aggregates and no device's. Selecting another row
+    /// (`NSTableView.selectRowIndexes`, which is what a click does) replaces the series: one
+    /// device per page, where PX-073-G03's buttons showed up to eight per panel.
     @MainActor
     fileprivate static func exerciseDeviceSeries(_ client: AutomationClient) async throws {
-        try await client.waitUntilReady(NodeId(5), Self.diskSeriesID, Self.networkSeriesID, Self.diskTableID)
+        try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.diskTableID, Self.networkTableID)
         let inspector = client.controller.makeSemanticInspector()
         client.inspector = inspector
         let registry = client.renderer.registry
         let window = try #require(registry.allHandles.compactMap(\.window).first)
         SurfacePresentation.forHostApplication().present(window)
-        let split = try #require(registry.view(for: Self.dashboardSplitID) as? SemanticSplitView)
+        let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
         Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
         client.renderer.layoutRenderer.shortcutRouter.isWindowKey = { $0 === window }
+        @MainActor func series(_ graph: NodeId) -> [(label: String, samples: Int)] {
+            ((registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []).map { ($0.label, $0.samples.count) }
+        }
+        /// The page's graph shows exactly `name`'s two series, both with samples, and the
+        /// inspector names it and states its identity.
+        @MainActor func shows(_ page: DevicePage, _ name: String) -> Bool {
+            let shown = series(page.graph)
+            let tree = inspector.snapshot()
+            return shown.map(\.label).sorted() == page.words.map { "\($0) \(name)" }.sorted()
+                && shown.allSatisfy { $0.samples > 0 }
+                && tree.node(page.nameLine)?.text == name
+                && (tree.node(page.identityLine)?.text ?? "").hasPrefix("Identity: ")
+        }
         var evidence: [String] = []
-        for (panel, toggle, table, button, graph, key, keyCode, noun, words) in [
-            ("Disk", Self.panelToggleIDs[2], Self.diskTableID, Self.diskSeriesID, Self.dashboardDiskGraphID,
-             "i", UInt16(34), "disk", ["read", "write"]),
-            ("Network", Self.panelToggleIDs[3], Self.networkTableID, Self.networkSeriesID, Self.dashboardNetworkGraphID,
-             "n", UInt16(45), "interface", ["rx", "tx"]),
-        ] {
-            NativeActivation.click(try #require(registry.view(for: toggle) as? NSButton))
-            try await client.waitForLabel(toggle, "Compact \(panel) panel")
-            let native = try #require((registry.view(for: table) as? NSScrollView)?.documentView as? NSTableView)
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel) rows") {
+        for page in Self.devicePages {
+            #expect(series(page.graph).isEmpty, "\(page.name): no device's series before a row is selected: \(series(page.graph))")
+            try await Self.showPage(client, page.page)
+            let native = try #require((registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name) rows") {
                 native.numberOfRows > 0
             }
-            let rows = try client.semanticRows(of: table)
-            let name = try #require(rows.first?.cells.first, "\(panel): a first row")
+            let rows = try client.semanticRows(of: page.table)
+            let name = try #require(rows.first?.cells.first, "\(page.name): a first row")
             // Keyboard: the table's focus shortcut, then the arrow key selects the first row.
-            #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(key, [.command, .option], keyCode: keyCode, in: window)))
+            #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent(page.key, [.command, .option], keyCode: page.keyCode, in: window)))
             #expect(window.firstResponder === native)
             native.keyDown(with: try Self.dashboardKeyEvent(
                 String(Character(UnicodeScalar(UInt32(NSDownArrowFunctionKey))!)), [.numericPad, .function],
                 keyCode: 125, in: window))
-            try await client.waitForLabel(button, "Show series of \(noun) \(name)")
-            let control = try #require(registry.view(for: button) as? NSButton)
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "\(panel) button enabled") {
-                control.isEnabled && control.accessibilityLabel() == "Show series of \(noun) \(name)"
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): the series and identity of \(name)") {
+                shows(page, name)
             }
-            #expect(window.makeFirstResponder(control))
-            NativeActivation.click(control)
-            try await client.waitForLabel(button, "Hide series of \(noun) \(name)")
-            let labels = words.map { "\($0) \(name)" }
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel): \(labels) hold samples") {
-                let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
-                return labels.allSatisfy { label in series.contains { $0.label == label && !$0.samples.isEmpty } }
+            // The card keeps the host's aggregates: no device's series is added to it.
+            let card = series(page.card).map(\.label)
+            #expect(card.count == 2 && !card.contains { $0.hasSuffix(" \(name)") }, "\(page.name): the card's series \(card)")
+            evidence.append("\(page.name): selected \(name) with the keyboard; inspector graph series \(series(page.graph).map(\.label)); "
+                + "identity \"\(inspector.snapshot().node(page.identityLine)?.text ?? "")\"; card series \(card)")
+            // Another row, as a click selects it: its series replace the first device's.
+            guard let other = rows.firstIndex(where: { $0.cells.first != name }), let otherName = rows[other].cells.first else {
+                evidence.append("\(page.name): one device only, a replacement was not exercised")
+                continue
             }
-            let shown = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series.map(\.label) ?? []
-            evidence.append("\(panel): selected \(name) with the keyboard; graph series \(shown)")
-            // Hide series: the device's series leave the graph.
-            NativeActivation.click(control)
-            try await client.waitForLabel(button, "Show series of \(noun) \(name)")
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(panel): \(labels) removed") {
-                let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
-                return labels.allSatisfy { label in !series.contains { $0.label == label } }
+            native.selectRowIndexes(IndexSet(integer: other), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): \(otherName) replaces \(name)") {
+                shows(page, otherName)
             }
+            evidence.append("\(page.name): selected \(otherName); inspector graph series \(series(page.graph).map(\.label))")
         }
         let settled = try await client.waitForSettlement(of: client.tap.events.count)
         #expect(settled.allSatisfy { $0.ack.status == .processed })
-        print("PX-073-G03 Linux device series evidence:\n" + evidence.joined(separator: "\n")
+        print("PX-073-G03 device series evidence:\n" + evidence.joined(separator: "\n")
             + "\nevents \(settled.count), all processed")
     }
 
@@ -1919,31 +2157,297 @@ extension ProcessExplorerShellTests {
         return (checked, outside)
     }
 
-    /// The process table (node 5), the inspector's history line (149) and the drill-down graph
-    /// (180) each lie inside the process pane's visible rect, or do after the pane is scrolled to
-    /// them: the pane (a `Scroll`, node 153) never hides them for good.
+    /// The process table (node 5) lies inside the Processes page's list pane, and the inspector's
+    /// History caption (281) and its two graphs (180, 329) each lie inside the inspector pane's
+    /// visible rect, or do after the inspector (a `Scroll`, node 276) is scrolled to them: no pane
+    /// hides them for good. The caption stands where the long history line (149) stood: PX-073-G16
+    /// keeps that line's text in the tree and shows the caption.
     @MainActor
     fileprivate static func expectReachableInProcessPane(
         _ client: AutomationClient, split: SemanticSplitView, window: NSWindow, when: String
     ) throws {
-        let pane = try #require(client.renderer.registry.view(for: NodeId(153)) as? NSScrollView)
-        let paneSlot = try #require(split.arrangedSubviews.last)
+        let registry = client.renderer.registry
+        let inspectorPane = try #require(registry.view(for: Self.windowProcessInspectorID) as? NSScrollView)
+        let listSlot = try #require(split.arrangedSubviews.first)
+        let inspectorSlot = try #require(split.arrangedSubviews.last)
         var report: [String] = []
-        for (name, id) in [("process table", NodeId(5)), ("history line", Self.automationHistoryID), ("drill-down", Self.dashboardDrillGraphID)] {
-            let view = try #require(client.renderer.registry.view(for: id), "\(name) is mounted")
+        for (name, id, inInspector) in [
+            ("process table", NodeId(5), false), ("history caption", Self.windowHistoryCaptionID, true),
+            ("CPU history graph", Self.dashboardDrillGraphID, true),
+            ("resident memory history graph", Self.windowDriveResidentGraphID, true),
+        ] {
+            let view = try #require(registry.view(for: id), "\(name) is mounted")
+            let slot = inInspector ? inspectorSlot : listSlot
+            #expect(view.isDescendant(of: slot), "\(when): the \(name) is in its pane")
             view.scrollToVisible(view.bounds)
             window.contentView?.layoutSubtreeIfNeeded()
-            let visible = pane.contentView.convert(pane.contentView.bounds, to: nil)
-                .intersection(paneSlot.convert(paneSlot.bounds, to: nil))
+            var visible = slot.convert(slot.bounds, to: nil)
+            if inInspector {
+                visible = visible.intersection(inspectorPane.contentView.convert(inspectorPane.contentView.bounds, to: nil))
+            }
             let frame = view.convert(view.bounds, to: nil)
             let shown = visible.intersection(frame)
             report.append("\(name) \(frame) shown \(shown.height) pt")
             #expect(
                 !shown.isNull && shown.height >= min(20, frame.height) && shown.width >= min(20, frame.width),
-                "\(when): the \(name) at \(frame) is not reachable in the process pane \(visible)"
+                "\(when): the \(name) at \(frame) is not reachable in its pane \(visible)"
             )
         }
-        print("PX-073-G01 process pane (\(when)): pane \(paneSlot.frame.size); " + report.joined(separator: "; "))
+        print("PX-073-G01 process panes (\(when)): list \(listSlot.frame.size), inspector \(inspectorSlot.frame.size); "
+            + report.joined(separator: "; "))
+    }
+
+    // PX-073-G16: the window's regions (apps/srtop/src/window.rs).
+    fileprivate static let windowMeterLineID = NodeId(230)
+    fileprivate static let windowGraphsToggleID = NodeId(231)
+    fileprivate static let windowGraphBandID = NodeId(243)
+    fileprivate static let windowPagesID = NodeId(260)
+    fileprivate static let windowProcessesPageID = NodeId(261)
+    fileprivate static let windowDisksPageID = NodeId(262)
+    fileprivate static let windowNetworkPageID = NodeId(263)
+    fileprivate static let windowFindRowID = NodeId(267)
+    fileprivate static let windowFilterBarToggleID = NodeId(270)
+    fileprivate static let windowFilterBarID = NodeId(271)
+    fileprivate static let windowProcessSplitID = NodeId(274)
+    fileprivate static let windowProcessInspectorID = NodeId(276)
+    fileprivate static let windowStatusBarID = NodeId(311)
+    fileprivate static let windowDriveResidentGraphID = NodeId(329)
+
+    /// PX-073-G16 native acceptance (window-chrome.md §4, §10 checks 7 and 9): in the unchanged
+    /// generic client the window's regions are, from the top, the meter line, the graph band, the
+    /// pages and the status bar, at 1728 by 1084 and at 760 by 560; at 760 by 560 nothing a shown
+    /// region holds is clipped sideways and the process table shows at least ten rows with the
+    /// graphs shown; hiding the graphs is one click that rebuilds nothing; a page keeps its table
+    /// selection while another is shown; and no accessibility group is named like its only child
+    /// group. With `PX073G16_CAPTURE_DIR` set it also writes images of this window alone
+    /// (`captureWindowImage`).
+    @Test(.timeLimit(.minutes(4)))
+    @MainActor
+    func windowRegionsMatchTheApprovedLayoutAtBothSizes() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--no-settings", "--refresh-interval-ms", "500",
+            ]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.dashboardCPUGraphID)
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            @MainActor func view(_ id: NodeId) throws -> NSView {
+                try #require(registry.view(for: id), "#\(id.value) is mounted")
+            }
+            // Select the busy worker: the inspector and both history graphs follow it.
+            // A native selection, as a click makes it: the highlight is the client's own.
+            let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
+            let processRows = try client.semanticRows(of: table.id)
+            let busy = try #require(processRows.firstIndex { $0.cells.contains("rdash-busy") })
+            let tableView = try #require((try view(NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            tableView.selectRowIndexes(IndexSet(integer: busy), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "both history graphs hold samples") {
+                [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID].allSatisfy {
+                    (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+                }
+            }
+            // A few more samples, so the graphs have a trace to show.
+            try await Task.sleep(for: .seconds(6))
+            var report: [String] = []
+            let tabs = try #require(try view(Self.windowPagesID) as? SemanticTabsView)
+            @MainActor func show(_ page: NodeId) async throws {
+                let index = try #require(tabs.tabPageIDs.firstIndex(of: page))
+                tabs.strip.selectedSegment = index
+                _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+                try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") {
+                    tabs.shownPageID == page
+                }
+            }
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(700))
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            /// The regions' frames in window coordinates, top to bottom.
+            @MainActor func regions() throws -> [(String, NSRect)] {
+                try [("meter line", Self.windowMeterLineID), ("graph band", Self.windowGraphBandID),
+                     ("pages", Self.windowPagesID), ("status bar", Self.windowStatusBarID)].compactMap { name, id in
+                    let region = try view(id)
+                    return region.isHiddenOrHasHiddenAncestor ? nil : (name, region.convert(region.bounds, to: nil))
+                }
+            }
+            /// Shown node views a shown ancestor cuts off sideways.
+            @MainActor func clipped() -> [String] {
+                registry.allHandles.compactMap { handle -> String? in
+                    let v = handle.view
+                    guard v.window === window, !v.isHiddenOrHasHiddenAncestor, v.bounds.width > 0 else { return nil }
+                    // A table's and a text view's own document scrolls inside its scroll view.
+                    guard v.enclosingScrollView == nil || v is NSScrollView else { return nil }
+                    // A view scrolled wholly out of sight has an empty visible rect: not cut sideways.
+                    let shown = v.visibleRect
+                    guard shown.height > 0 else { return nil }
+                    return shown.width < v.bounds.width - 0.5
+                        ? "#\(handle.nodeID.value) \(Int(shown.width)) of \(Int(v.bounds.width)) pt" : nil
+                }
+            }
+            @MainActor func tableRows() throws -> Int {
+                let scroll = try #require(try view(NodeId(5)) as? NSScrollView)
+                let table = try #require(scroll.documentView as? NSTableView)
+                let rows = table.rows(in: table.visibleRect)
+                // Only rows that are wholly in view count.
+                return (rows.location..<rows.location + rows.length).filter { table.visibleRect.contains(table.rect(ofRow: $0)) }.count
+            }
+            for (name, size) in [("1728x1084", NSSize(width: 1728, height: 1084)), ("760x560", NSSize(width: 760, height: 560))] {
+                try await settle(size)
+                let got = window.frame.size
+                let frames = try regions()
+                let rows = try tableRows()
+                let cut = clipped()
+                let line = "\(name): window \(Int(got.width))x\(Int(got.height)); "
+                    + frames.map { "\($0.0) y \(Int($0.1.minY))..\(Int($0.1.maxY)) x \(Int($0.1.minX))..\(Int($0.1.maxX))" }.joined(separator: "; ")
+                    + "; table rows in view \(rows); clipped sideways: \(cut.isEmpty ? "none" : cut.joined(separator: ", "))"
+                report.append(line)
+                print("PX-073-G16 window: \(line)")
+                #expect(frames.map(\.0) == ["meter line", "graph band", "pages", "status bar"], "\(line)")
+                // Top to bottom: each region is under the one before it (window coordinates grow up).
+                for (above, below) in zip(frames, frames.dropFirst()) {
+                    #expect(below.1.maxY <= above.1.minY + 0.5, "\(below.0) is under \(above.0): \(line)")
+                }
+                let content = window.contentView?.bounds.width ?? 0
+                for (region, frame) in frames {
+                    #expect(frame.minX >= -0.5 && frame.maxX <= content + 0.5, "\(region) is inside the window: \(line)")
+                }
+                // The inspector is beside the table, to its right, inside the pages.
+                let processes = try view(NodeId(5)).convert(try view(NodeId(5)).bounds, to: nil)
+                let inspectorPane = try view(Self.windowProcessInspectorID)
+                let beside = inspectorPane.convert(inspectorPane.bounds, to: nil)
+                #expect(beside.minX >= processes.maxX - 0.5, "the inspector is right of the table: \(line)")
+                if size.width <= 760 || got.width <= 760.5 {
+                    #expect(got.height <= 560.5, "the window is as short as asked: \(line)")
+                    #expect(cut.isEmpty, "nothing is clipped sideways at 760 by 560: \(line)")
+                    #expect(rows >= 10, "ten table rows with the graphs shown at 760 by 560: \(line)")
+                }
+                if let note = try Self.captureWindowImage(window, name: "window-\(name)-graphs-shown") {
+                    print("PX-073-G16 image: \(note)")
+                }
+            }
+            // No accessibility group is named like its only child group (window-chrome.md §10 check 7).
+            let exposed = try Self.exposedViews(in: window)
+            let twins = exposed.filter { $0.accessibilityRole() == .group }.compactMap { group -> String? in
+                let children = Self.accessibilityChildren(of: group).compactMap(Self.accessibilityView)
+                    .filter { $0.accessibilityRole() == .group }
+                guard children.count == 1, let label = group.accessibilityLabel(), !label.isEmpty,
+                      children[0].accessibilityLabel() == label else { return nil }
+                return label
+            }
+            #expect(twins.isEmpty, "groups named like their only child group: \(twins)")
+            report.append("accessibility groups named like their only child group: \(twins.isEmpty ? "none" : twins.joined(separator: ", "))")
+
+            // One click hides the graphs: one visibility commit, nothing rebuilt, the selection kept.
+            let selected = tableView.selectedRow
+            let bandView = try view(Self.windowGraphBandID)
+            let handlesBefore = registry.allHandles.count
+            for (name, size) in [("760x560", NSSize(width: 760, height: 560)), ("1728x1084", NSSize(width: 1728, height: 1084))] {
+                try await settle(size)
+                let shownRows = try tableRows()
+                NativeActivation.click(try #require(try view(Self.windowGraphsToggleID) as? NSButton))
+                try await client.waitForLabel(Self.windowGraphsToggleID, "Show graphs")
+                try await settle(size)
+                #expect(bandView.isHiddenOrHasHiddenAncestor, "the band is hidden")
+                #expect(try view(Self.windowGraphBandID) === bandView && registry.allHandles.count == handlesBefore, "nothing was rebuilt")
+                #expect(tableView.selectedRow == selected && selected >= 0, "the table keeps its selection")
+                let collapsedRows = try tableRows()
+                #expect(collapsedRows > shownRows, "hiding the graphs gives the table rows: \(shownRows) then \(collapsedRows)")
+                let rates = [NodeId(241), NodeId(242)].map { inspector.snapshot().node($0)?.text ?? "" }
+                #expect(rates[0].hasPrefix("Disk ") && rates[1].hasPrefix("Network "), "the meter line carries the rates: \(rates)")
+                report.append("\(name) graphs hidden: table rows in view \(collapsedRows) (were \(shownRows)); meter line \(rates)")
+                if let note = try Self.captureWindowImage(window, name: "window-\(name)-graphs-collapsed") {
+                    print("PX-073-G16 image: \(note)")
+                }
+                NativeActivation.click(try #require(try view(Self.windowGraphsToggleID) as? NSButton))
+                try await client.waitForLabel(Self.windowGraphsToggleID, "Hide graphs")
+            }
+
+            // The filter bar, then the Disks and Network pages; Processes keeps its selection.
+            try await settle(NSSize(width: 1728, height: 1084))
+            // A click flips a push-on/push-off toggle, then sends its action.
+            let filterToggle = try #require(try view(Self.windowFilterBarToggleID) as? NSButton)
+            filterToggle.state = .on
+            NativeActivation.click(filterToggle)
+            try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "the filter bar is shown") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == false
+            }
+            try await settle(NSSize(width: 1728, height: 1084))
+            if let note = try Self.captureWindowImage(window, name: "window-1728x1084-filter-bar") {
+                print("PX-073-G16 image: \(note)")
+            }
+            NativeActivation.click(try #require(try view(NodeId(273)) as? NSButton))
+            try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "the filter bar is hidden") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == true
+            }
+            for (name, page, tableLabel, device) in [
+                ("disks", Self.windowDisksPageID, "Block devices", "nvme0n1"),
+                ("network", Self.windowNetworkPageID, "Network interfaces", "ens5"),
+            ] {
+                try await show(page)
+                let devices = try #require(inspector.findAll(role: .table, label: tableLabel).first)
+                let deviceRow = try #require(try client.semanticRows(of: devices.id).firstIndex { $0.cells.first == device })
+                let deviceTable = try #require((try view(devices.id) as? NSScrollView)?.documentView as? NSTableView)
+                deviceTable.selectRowIndexes(IndexSet(integer: deviceRow), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the \(device) inspector") {
+                    let tree = inspector.snapshot()
+                    return tree.nodes.contains { $0.text == device } && tree.nodes.contains { ($0.text ?? "").hasPrefix("Identity: ") }
+                }
+                try await settle(NSSize(width: 1728, height: 1084))
+                if let note = try Self.captureWindowImage(window, name: "window-1728x1084-\(name)") {
+                    print("PX-073-G16 image: \(note)")
+                }
+            }
+            try await show(Self.windowProcessesPageID)
+            #expect(tableView.selectedRow == selected, "the Processes page kept its selection while another was shown")
+            try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px073g16-window")
+            if let directory = ProcessInfo.processInfo.environment["PX073G16_CAPTURE_DIR"] {
+                try (report.joined(separator: "\n") + "\n").write(toFile: "\(directory)/window-report.txt", atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    /// Writes an image of `window` alone to `PX073G16_CAPTURE_DIR`: AppKit's own drawing of the
+    /// window's frame view, title bar included (never the screen). With `PX073G16_SCREENCAPTURE`
+    /// set it also asks the window server for the same window (`screencapture -l`), which needs
+    /// the window on screen (it is ordered behind every other window of an accessory application
+    /// that is never activated) and a Screen Recording grant for the process that runs the tests;
+    /// without the grant that file is blank, which is why the drawing is the default.
+    @MainActor
+    fileprivate static func captureWindowImage(_ window: NSWindow, name: String) throws -> String? {
+        guard let directory = ProcessInfo.processInfo.environment["PX073G16_CAPTURE_DIR"] else { return nil }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.display()
+        let path = "\(directory)/\(name).png"
+        guard let frameView = window.contentView?.superview,
+              let bitmap = frameView.bitmapImageRepForCachingDisplay(in: frameView.bounds) else {
+            return "no image: the window has no frame view to draw"
+        }
+        frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        var note = "\(path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, the window's own drawing)"
+        if ProcessInfo.processInfo.environment["PX073G16_SCREENCAPTURE"] != nil {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            window.orderBack(nil)
+            CATransaction.flush()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            let serverPath = "\(directory)/\(name)-screencapture.png"
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), serverPath]
+            capture.standardOutput = FileHandle.nullDevice
+            capture.standardError = FileHandle.nullDevice
+            try capture.run()
+            capture.waitUntilExit()
+            note += "; \(serverPath) (screencapture -l \(window.windowNumber), exit \(capture.terminationStatus))"
+        }
+        return note
     }
 
     /// Starts srtop over SSH, a generic client with a wire tap and its own outbox, runs `body`,

@@ -1595,6 +1595,50 @@ fn test_tabs_pages_titles_and_page_selection() {
         assert_eq!(tabs.selected_page(store), Some(page(3)));
     });
 
+    // A collapsed page has no tab, so it is never the page shown (the renderer shows the first
+    // page that has one): with no selection, with the collapsed page selected, and with every
+    // page collapsed.
+    let collapse = |session: &Session, id: u64| {
+        session
+            .transaction(|ui| {
+                ui.set(
+                    id,
+                    PropertyRef::VISIBILITY,
+                    visibility_value(Visibility::Collapsed),
+                )
+                .map(|_| ())
+            })
+            .expect("collapse a page");
+    };
+    collapse(&session, 3);
+    session.with_store(|store| {
+        assert!(!Tabs::page_has_tab(store, page(3)));
+        assert!(Tabs::page_has_tab(store, page(4)));
+        assert_eq!(tabs.selected_page(store), Some(page(4)));
+    });
+    session
+        .transaction(|ui| tabs.select_page(ui, 3u64).map(|_| ()))
+        .expect("select the collapsed page");
+    session.with_store(|store| {
+        assert_eq!(tabs.selection(store), Some(page(3)));
+        assert_eq!(tabs.selected_page(store), Some(page(4)));
+    });
+    // A hidden page keeps its tab.
+    session
+        .transaction(|ui| {
+            ui.set(
+                3u64,
+                PropertyRef::VISIBILITY,
+                visibility_value(Visibility::Hidden),
+            )
+            .map(|_| ())
+        })
+        .expect("hide the page");
+    session.with_store(|store| assert_eq!(tabs.selected_page(store), Some(page(3))));
+    collapse(&session, 3);
+    collapse(&session, 4);
+    session.with_store(|store| assert_eq!(tabs.selected_page(store), None));
+
     // A Tabs with no page shows none.
     let (mut store, surface) = surface_store();
     let bare = Tabs::builder(2)

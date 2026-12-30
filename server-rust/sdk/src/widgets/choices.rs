@@ -692,13 +692,23 @@ impl Tabs {
         selected_of_node(node).map(tabs_page_node_id)
     }
 
-    /// The page shown: the child `value` names, or the first page when `value` is absent or names
-    /// no current child. `None` when the Tabs has no page.
+    /// Whether `page` has a tab: a page whose `visibility` is `collapsed` has none (§7.2).
+    pub fn page_has_tab(store: &SemanticStore, page: NodeId) -> bool {
+        let collapsed = Value::EnumToken(EnumToken::from(Visibility::Collapsed));
+        store
+            .get_node(page)
+            .is_some_and(|node| node.get_property(PropertyRef::VISIBILITY) != Some(&collapsed))
+    }
+
+    /// The page shown: the child `value` names when that child has a tab, else the first page
+    /// that has one. `None` when the Tabs has no page with a tab. This is the page the renderer
+    /// shows.
     pub fn selected_page(&self, store: &SemanticStore) -> Option<NodeId> {
         let pages = self.pages(store);
+        let has_tab = |page: &NodeId| Self::page_has_tab(store, *page);
         self.selection(store)
-            .filter(|page| pages.contains(page))
-            .or_else(|| pages.first().copied())
+            .filter(|page| pages.contains(page) && has_tab(page))
+            .or_else(|| pages.iter().copied().find(has_tab))
     }
 
     /// Returns the [`Operation::SetProperty`] selecting `page`, checked against `store`.

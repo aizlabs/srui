@@ -581,6 +581,34 @@ struct ChoiceDialogTabsRenderingTests {
     }
 
     @Test
+    func aSheetIsSizedFromTheCommittedContentWhateverTheOperationOrder() async throws {
+        let long = String(repeating: "A long sentence that names the view being saved. ", count: 4)
+        let present = SemanticModel.Operation.setProperty(
+            id: 7, property: .visibility, value: .enumToken(.visibilityVisible)
+        )
+        let retitle = SemanticModel.Operation.setProperty(id: 70, property: .text, value: .string(long))
+        func sheetSize(after operations: [SemanticModel.Operation]) async throws -> NSSize {
+            let h = try Harness()
+            try h.commit(operations)
+            await h.settle { h.window.attachedSheet != nil }
+            let sheet = h.dialog.sheet
+            let content = try #require(sheet.contentView)
+            content.layoutSubtreeIfNeeded()
+            // A window's size is whole points; the fitting size need not be.
+            let size = sheet.contentRect(forFrameRect: sheet.frame).size
+            let fitting = content.fittingSize
+            #expect(abs(size.width - fitting.width) < 1 && abs(size.height - fitting.height) < 1)
+            return sheet.frame.size
+        }
+        // Presented by the commit's first operation, with the text changed by a later one: the
+        // sheet fits the committed text, as it does in the other order.
+        let presentedFirst = try await sheetSize(after: [present, retitle])
+        let presentedLast = try await sheetSize(after: [retitle, present])
+        #expect(presentedFirst == presentedLast)
+        #expect(presentedFirst != (try await sheetSize(after: [present])), "the long text changes the sheet's size")
+    }
+
+    @Test
     func focusEntersTheDialogAndIsBackWhereItWasWhenItGoes() async throws {
         let h = try Harness()
         let window = h.window

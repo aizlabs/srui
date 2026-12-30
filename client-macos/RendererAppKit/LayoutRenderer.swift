@@ -39,6 +39,11 @@ public final class LayoutRenderer {
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
     private var surfacesShown = false
 
+    /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
+    /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
+    /// content whatever the order of the commit's operations (PX-016-G03).
+    private var dialogsNeedReconcile = false
+
     /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
     /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
@@ -182,6 +187,7 @@ public final class LayoutRenderer {
             return nil
         })
 
+        dialogsNeedReconcile = false
         var affectedCollectionNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
@@ -262,6 +268,11 @@ public final class LayoutRenderer {
         let keepVisibleCandidates = affectedCollectionNodeIDs.union(keepVisibleNodeIDs)
         if !keepVisibleCandidates.isEmpty {
             applyKeepVisible(store: newStore, explicit: keepVisibleNodeIDs, only: keepVisibleCandidates)
+        }
+        // Last, after every property, model and collection of this commit reached its view.
+        if dialogsNeedReconcile {
+            dialogsNeedReconcile = false
+            reconcileDialogs(in: newStore)
         }
 
         return classifications
@@ -572,9 +583,10 @@ public final class LayoutRenderer {
             to: handle,
             store: store
         )
-        // A Dialog is presented and dismissed in place through its `visibility` (PX-016-G03).
+        // A Dialog is presented and dismissed in place through its `visibility` (PX-016-G03),
+        // once the rest of the commit is applied.
         if property == .visibility, handle.nodeType == .dialog {
-            reconcileDialogs(in: store)
+            dialogsNeedReconcile = true
         }
         // Clearing `shrink` resets compression resistance to the generic default; a Text in a
         // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).

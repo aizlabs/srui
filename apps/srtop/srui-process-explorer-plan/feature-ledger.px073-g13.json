@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G13",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Design prerequisite found by PX-073-G06 checklist run 2: a specification of the Process Explorer window's native chrome and visual design (D1 sections 7.2, 7.3, 22, 23), written as inventory, information architecture, wireframes, high-fidelity mocks and a task walkthrough, with a mapping of every content control to its new place and acceptance checks for the tickets that build it; no code, protocol or registry change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "WC": "docs/process-explorer/design/window-chrome.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G13-001",
+      "feature": "The chosen window layout is specified: option C (meter line, a collapsible band of four graph cards, a tab strip switching the process, disk and interface tables, an inspector beside the table, a status bar), chosen by the person from three wireframed layouts, with the graphs collapsible from a toolbar toggle, a disclosure button and the View menu",
+      "scope": "PX-073-G13/docs/process-explorer/design/window-chrome.md sections 2, 4; window-chrome/ sheets",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-073-G13",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G13.md",
+        "docs/process-explorer/design/window-chrome.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G13-002",
+      "feature": "Every control the dashboard window shows today has a specified new place: the 77 content buttons (one table row each, generated from the accessibility tree of checklist run 2), the 4 checkboxes, the 7 fields and the 11 long explanations; only the four per-panel Compact/Expand commands are removed",
+      "scope": "PX-073-G13/docs/process-explorer/design/window-chrome.md sections 1, 5, 6",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-073-G13",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G13.md",
+        "docs/process-explorer/design/window-chrome.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G13-003",
+      "feature": "The keyboard tab order, the VoiceOver reading order and the E1 to E4 walkthrough are specified against the mocks; existing shortcuts are kept and none is added",
+      "scope": "PX-073-G13/docs/process-explorer/design/window-chrome.md sections 5, 7, 8",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-073-G13",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G13.md",
+        "docs/process-explorer/design/window-chrome.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G13-004",
+      "feature": "The generic capabilities the design needs and this checkout lacks are named with owners: Menu and Toolbar (PX-016-G02), Dialog, ChoiceGroup, Select and Tabs (new PX-016-G03), card and table presentation (PX-073-G15); header-click sorting is left out as a protocol change",
+      "scope": "PX-073-G13/docs/process-explorer/design/window-chrome.md section 9; tickets/PX-016-G03, PX-016-G02",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-073-G13",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G13.md",
+        "docs/process-explorer/design/window-chrome.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G13-005",
+      "feature": "Objective acceptance checks are stated for PX-073-G16, PX-073-G14 and PX-073-G15, and the plan carries the tickets: PX-016-G03 and PX-073-G16 added, PX-016-G02, PX-073-G14, PX-073-G15 and PX-073-G10 revised, PX-073-G06 depending on all",
+      "scope": "PX-073-G13/docs/process-explorer/design/window-chrome.md sections 10, 11; task-index.json; IMPLEMENTATION_PLAN.md; TASK_INDEX.md",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-073-G13",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G13.md",
+        "docs/process-explorer/design/window-chrome.md"
+      ]
+    }
+  ]
+}

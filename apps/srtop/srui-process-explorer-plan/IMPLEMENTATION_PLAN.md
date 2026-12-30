@@ -2879,12 +2879,12 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-016-G02 — Render the standard Menu and Toolbar node types natively
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-016-G01, PX-073-G13
-**Read:** D1 §§7.2, 7.3, 12, 22.5, 23, 26, 32; protocol/registry.yaml (Menu id 26, Toolbar id 27); PX-016-G01 completion note
+**Dependencies:** PX-016-G01, PX-073-G13, PX-016-G03
+**Read:** D1 §§7.2, 7.3, 12, 22.5, 23, 26, 32; protocol/registry.yaml (Menu id 26, Toolbar id 27); PX-016-G01 and PX-016-G03 completion notes; docs/process-explorer/design/window-chrome.md sections 5, 9
 
 ##### Build
 
-Generic prerequisite for PX-073-G14. Menu and Toolbar are registry node types 26 and 27 at tier `deferred`, with no properties and no renderer mapping. Promote them to the tier the shell needs, define the minimal properties and children (Menu: title, items as Button/Toggle/Separator/submenu Menu with the existing `shortcut` property; Toolbar: items as Button, Toggle, TextInput (search/filter), NumberInput; window-level placement) and the events they emit through the existing ACTIVATE/VALUE_CHANGED paths, regenerate Rust and Swift bindings (protocol/generate_proto.sh; semantic-tree build.rs counts), add conformance vectors and manifest counts, and render them in the AppKit renderer: a window's Menu as that window's menu-bar items (NSMenu, updated in place on property changes), context menus attachable to a node, and Toolbar as NSToolbar with in-place item updates, disabled states and accessibility labels. Unknown or unsupported placements fail explicitly (§4 inv. 13).
+Generic prerequisite for PX-073-G14. Menu and Toolbar are registry node types 26 and 27 at tier `deferred`, with no properties and no renderer mapping. Promote them to the tier the shell needs and define the minimum docs/process-explorer/design/window-chrome.md section 5 uses. Menu: a title (`label`) and items that are `Button` (command), `Toggle` (an item with a check mark), `Separator` and nested `Menu` (submenu), each with the existing `shortcut`, `enabled` and `accessible_description`; two placements: a window's menu-bar menus, merged after the client's own Edit menu while that window is key, and a context menu attached to a node (the process table). Toolbar: one per window, its items `Button`, `Toggle`, `ChoiceGroup`, `Select`, `TextInput` (search role) and flexible space, rendered as `NSToolbar` with AppKit's own overflow. An item's icon: add the smallest registry change that lets a `Button` or `Toggle` name a semantic icon from a closed enum (initially exactly the icons section 5.1 and the content controls need), mapped by the client to system symbols, usable in content as well; an unknown value fails explicitly (§4 inv. 13). The item's `label` is its tooltip, accessibility label and overflow title. Items emit through the existing ACTIVATE, VALUE_CHANGED, SELECTION_CHANGED and TEXT_EDIT paths, update in place when a title, check mark, enabled state or shortcut changes, and are all disabled while the session is stale. Regenerate Rust and Swift bindings (protocol/generate_proto.sh; semantic-tree build.rs counts), add conformance vectors and manifest counts. Unknown or unsupported placements fail explicitly. The registry change is made under the person's delegation of 2026-12-30 and is recorded as such in the completion note.
 
 ##### Out of scope
 
@@ -2892,7 +2892,7 @@ No srtop change (PX-073-G14). No customizable toolbar, no overflow policy beyond
 
 ##### Verification / acceptance criteria
 
-Tests: registry/codegen counts and generated files fresh; Rust and Swift conformance vectors for Menu/Toolbar trees and their events; RendererAppKit tests that a Menu becomes NSMenuItems with titles, key equivalents, enabled state and actions that emit the node's event, that property changes update items in place, that a Toolbar becomes NSToolbar items with accessibility labels, and that a context menu opens for its node. Reverting mutants for each.
+Tests: registry validation, codegen freshness and conformance vectors with exact manifest counts in Rust and Swift; SDK builders; native AppKit tests: a window's menus appear in the menu bar only while it is key and are removed when it closes; a check mark, title, enabled state and shortcut change in place without rebuilding the menu; a menu item's activation and its shortcut send exactly one event through the same path as the equivalent content control; the context menu opens on its node with the same commands; toolbar items of every admitted kind render, update in place, send exactly one event per user change, and are disabled while stale; every icon value maps to a system symbol and an unknown one is refused; accessibility: every item has a label, a role and its state. Reverting mutants for the placement, stale and in-place rules. A fixture window with both, screenshot in the completion note.
 
 ##### Handoff and completion
 
@@ -2902,13 +2902,13 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 #### PX-073-G14 — Move Process Explorer's commands into menus, the toolbar and a Customize dialog
 
-**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-016-G02, PX-073-G13
-**Read:** D1 §§7, 22; dashboard.md; the PX-073-G13 design spec
+**Phase:** G · **Scope size:** L · **Status:** planned · **Gate:** none
+**Dependencies:** PX-016-G02, PX-016-G03, PX-073-G13, PX-073-G16
+**Read:** D1 §§7, 22; dashboard.md; docs/process-explorer/design/window-chrome.md sections 5, 6, 7, 10; PX-016-G02, PX-016-G03 and PX-073-G16 completion notes
 
 ##### Build
 
-Apply the PX-073-G13 spec to srtop's shell: Pause/Resume, Refresh, the refresh interval and the filter move to the window's Toolbar; meter, panel and column show/hide/move commands move to View menu submenus, to context menus on the column headers and panel headers, and to a Customize... dialog (the standard Dialog node); the inline explanatory prose becomes help (tooltips and accessibility help) while data, status and short labels stay visible. Keep every command's existing event, handler and server-side validation: only where it is presented changes. Keep keyboard shortcuts (PX-016) and VoiceOver names working, and update the automated T35 tasks (ProcessExplorerDashboardGateTests) and CHECKLIST.md's wording for the new places.
+Move every command of the Process Explorer window to the place docs/process-explorer/design/window-chrome.md gives it: the toolbar of section 5.1, the View and Process menus of 5.2, the process table's context menu of 5.3 and the dialogs of 5.4 (Customize Layout…, Terminate…, Save as New View…, Rename Active View…, Update Interval › Other…, About the figures). Section 6.1 maps each of the 77 content buttons and 6.2 the checkboxes and fields; a control the inventory did not show (it was taken with the default dashboard) follows its kind's rule in section 3. Each new control is bound to the handler today's control uses, not to a copy, keeps its enabled rule, its refusal text and its existing shortcut, which the menu item then shows. The three Graphs controls and the two Inspector controls stay in step. While the session is stale every toolbar item, menu command and field is disabled. Remove the content buttons and the visible layout-control rows. Update `apps/srtop/README.md`, the rdash gate, its client check and CHECKLIST.md to the new controls, and restate dashboard.md section 7's node bound with measured counts.
 
 ##### Out of scope
 
@@ -2916,7 +2916,7 @@ No new commands, no change to what a command does, no collection change; visual 
 
 ##### Verification / acceptance criteria
 
-Tests: no configuration Button remains in the content area (tree walk); each former button's event is reachable from its new menu/toolbar/dialog place and handled identically (table-driven over the G13 mapping); shortcuts unchanged; ProcessExplorerDashboardGateTests' E1-E4 pass. Reverting mutant: putting one button back fails the content-area test. Native: screenshots at 1728x1084 and 760x560 match the G13 mocks.
+The acceptance checks 1 to 10 of docs/process-explorer/design/window-chrome.md section 10 for PX-073-G14 and PX-073-G16, as tests on the srtop tree and on the native accessibility tree: the content area holds exactly the buttons check 1 lists; a generated test walks sections 6.1 and 6.2 and for every row finds the named item, asserts its enabled state follows today's rule, activates it and observes the same server effect as today's control; every shortcut of section 5 works and is shown on its menu item; each dialog opens, applies and cancels with no effect on cancel; the Graphs and Inspector controls agree after a change from any of them; all are disabled while stale. The rdash selftest and E1 to E4 pass with unchanged thresholds. Screenshots of the toolbar, each menu and each dialog in the completion note.
 
 ##### Handoff and completion
 
@@ -2926,13 +2926,13 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 #### PX-073-G15 — Tune the dashboard's density, spacing and typography to the design
 
-**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-073-G14
-**Read:** D1 §§22, 23; the PX-073-G13 design spec; PX-074 (presentation preferences)
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G14, PX-073-G16
+**Read:** D1 §§22, 23; docs/process-explorer/design/window-chrome.md sections 4, 10 and the sheets in docs/process-explorer/design/window-chrome/; PX-074 (presentation preferences)
 
 ##### Build
 
-Pull forward the part of PX-074 the dashboard needs now: renderer-side spacing, type sizes and weights, row density, section headers and colour roles per the PX-073-G13 spec, applied generically (renderer presentation defaults keyed by semantic role, not srtop-specific styling), with Dynamic Type and contrast behaviour unchanged. PX-074 keeps the user-facing preference controls.
+Make the running window look like the approved mocks (docs/process-explorer/design/window-chrome.md, sheets `mock-c-*`), in light and dark, at 1728 by 1084 and 760 by 560. Generic renderer, each as a semantic rule with no geometry on the wire: a labelled group can be drawn as a card (background, rounded border, padding); tables use alternating row backgrounds, a compact row height and right-aligned figures with tabular digits; status-role text is small and secondary; spacing and padding roles map to one consistent scale; a window's frame is restored when it reopens. srtop: assign the roles, alignments and figure formats the mocks show; graph series colours as in section 10; fix the wording run 2 found ("CPU paused of one CPU", the cut-off Connections error text). Work by looking: run the window on this Mac against the fake, sequence and devbox sources, screenshot it beside each mock, and correct differences in structure, alignment, spacing and legibility until none remains that a person would notice.
 
 ##### Out of scope
 
@@ -2940,7 +2940,7 @@ No user preference UI (PX-074); no server semantics for colour; no custom-drawn 
 
 ##### Verification / acceptance criteria
 
-Screenshot review against the G13 mocks at 1728x1084 and 760x560, approved by the person; tests pin the renderer's spacing and font roles per semantic role with reverting mutants; the PX-070-G04 fit tests still pass.
+The six PX-073-G15 checks of docs/process-explorer/design/window-chrome.md section 10. Renderer tests for each generic rule (card, striping, alignment, status text, frame restore) with reverting mutants. Contrast measured at 4.5:1 or better for text in both appearances. Side-by-side screenshots of the running window and each mock, light and dark, both sizes, graphs shown and collapsed, the Disks tab and the filter bar, in the completion note, with the remaining differences listed.
 
 ##### Handoff and completion
 
@@ -2951,7 +2951,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-073-G10 — Name the dashboard's panel rows so VoiceOver never reads a panel's name twice
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-073-G04
+**Dependencies:** PX-073-G04, PX-073-G16
 **Read:** D1 §§22, 23; dashboard.md §§4, 11.3 (E1–E4 with VoiceOver); PX-073-G04 completion note
 
 ##### Build
@@ -3020,10 +3020,58 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-016-G03 — Render the standard Dialog, ChoiceGroup, Select and Tabs node types natively
+
+**Phase:** G · **Scope size:** L · **Status:** planned · **Gate:** none
+**Dependencies:** PX-070-G02, PX-073-G13
+**Read:** D1 §§4 inv. 13, 7.2, 7.4–7.6, 12, 22.4, 22.5, 23, 26, 32; protocol/registry.yaml (Dialog id 2, Select id 20, ChoiceGroup id 21, Tabs id 24); PX-070-G02 completion note; docs/process-explorer/design/window-chrome.md section 9
+
+##### Build
+
+Generic prerequisite for PX-016-G02, PX-073-G16 and PX-073-G14, found by PX-073-G13 (docs/process-explorer/design/window-chrome.md, section 9, decision D2). `Dialog`, `ChoiceGroup`, `Select` and `Tabs` are in the registry (tiers `standard` and `should`) with their events, and D1 §22.4 names their AppKit mappings, but the SDK has no builder for them and `ControlFactory.makeHandle` refuses them (`unsupportedNodeType`). Add, for each, an SDK builder and the AppKit mapping, as PX-070-G02 did for `Split`. `ChoiceGroup`: mutually exclusive visible choices from the existing `items` and selection properties, reported through the existing `SELECTION_CHANGED` path; rendered as `NSSegmentedControl` for a short list and as radio buttons otherwise (§22.4), the rule stated in the completion note. `Select`: the same semantics as a compact `NSPopUpButton`. `Tabs`: a page container with a native tab strip; each child is one page and its `label` is the tab's title; the selected page is server state, changed locally at native speed and reported once through `SELECTION_CHANGED`; pages keep their own state (scroll position, table selection) while not shown. `Dialog`: a transient surface presented as a sheet on its window while it exists and is visible, with its title from `label`; Escape and Return reach the Buttons that carry the existing `shortcut` values `escape` and `return`, so dismissal needs no new event; keyboard focus enters the dialog and returns to the control that had it when the dialog goes; a second dialog on the same window while one is shown fails explicitly. All four update in place for content and state changes (§23), honour `enabled`, `visibility`, `accessible_description` and the stale-session freeze (PX-022-G02), and expose native accessibility roles, labels and values. Prefer existing properties; if a property or enum value is unavoidable, add the minimum, regenerate (protocol/generate_proto.sh, semantic-tree build.rs counts) and record it in the completion note as a registry change made under the person's delegation of 2026-12-30. Add conformance vectors and manifest counts for whatever suites the four types enter.
+
+##### Out of scope
+
+No Menu or Toolbar (PX-016-G02). No Slider or NumberInput. No popover. No srtop change. No custom-drawn control.
+
+##### Verification / acceptance criteria
+
+Tests: SDK builders (positive, and explicit refusal of invalid configurations); conformance vectors in Rust and Swift with exact manifest counts; native AppKit tests per type: build, in-place update of items, labels, selection and enabled state without rebuilding siblings; exactly one event per user change and none for a server-set value; disabled and stale controls send nothing; accessibility role, label and value; a hidden page of `Tabs` keeps its table selection and scroll position. `Dialog`: presents as a sheet, Escape activates the `escape` Button, Return the `return` Button, focus returns to the previous first responder, and removal while shown closes the sheet. Reverting mutants for each mapping. A fixture or example window showing all four, with a screenshot in the completion note.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-016-G03.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G16 — Rebuild the Process Explorer window in the approved layout
+
+**Phase:** G · **Scope size:** L · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G13, PX-016-G03, PX-073-G11, PX-070-G02
+**Read:** D1 §§7, 12, 22, 23; dashboard.md sections 4–7, 11; docs/process-explorer/design/window-chrome.md sections 4, 6.3, 7, 10
+
+##### Build
+
+Build the window of docs/process-explorer/design/window-chrome.md section 4 (option C), from the top: the meter line (the Graphs disclosure Button, then one compact meter per shown meter); the graph band, one labelled group holding a card per shown panel (name, current figures, the PX-073 graph, the time-axis ends, an info Button), collapsed and shown as one unit by changing one node's `visibility`, with the meter line carrying the disk and network rates while it is collapsed; the `Tabs` strip with the pages Processes (table or tree), Disks (block devices) and Network (interfaces), the Find field with Previous and Next at its right end on Processes and one status line on the other pages; the filter bar (Go to PID, User, PIDs, Done), collapsed by default; a `Split` of the page's table and the inspector, which shows the selected process, device or interface (identity, totals, and its series; the process history as two graphs on one time axis); and the status bar. Remove the visible explanation paragraphs of section 6.3: each becomes its group's `accessible_description`. Remove the per-panel Compact/Expand controls and the in-panel device tables (decision D3); `Rate baseline` and `Identity` leave the device and interface tables for the inspector and the status line. Every time shown or put in accessibility text is UTC and says so. Commands other than these stay where they are until PX-073-G14; the Graphs state and the inspector's visibility are part of a saved view. Update the rdash gate (`apps/srtop/rdash/`), its client check and CHECKLIST.md to the new tree, with every threshold unchanged, and restate dashboard.md section 7's node bound with measured counts.
+
+##### Out of scope
+
+No Menu or Toolbar and no moving of commands (PX-073-G14). No new collector, metric or command. No header-click sorting (decision D4). No colour, spacing or typography tuning (PX-073-G15).
+
+##### Verification / acceptance criteria
+
+Tests (srtop tree): the regions exist in section 4's order with its node types; showing or hiding the graphs is one `visibility` change in one transaction and moves the disk and network rates onto the meter line; each tab page holds its table and keeps its selection and scroll position while another page is shown; selecting a device or interface puts its series in the inspector with exactly one structural change (dashboard.md E3(e)); no visible text is longer than 120 characters and each explanation of section 6.3 is an `accessible_description`; no group has the same label as its only child; every sample time names UTC. Native: the accessibility tree at 1728 by 1084 and at 760 by 560 matches the spec's regions; nothing is clipped horizontally at 760 by 560 and the table shows at least ten rows with the graphs shown. The rdash selftest and E1 to E4 pass with unchanged thresholds. Screenshots of the running window at both sizes, graphs shown and collapsed, in the completion note.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G16.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

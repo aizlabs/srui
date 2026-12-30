@@ -5,8 +5,8 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-016-G02 — Render the standard Menu and Toolbar node types natively
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-016-G01, PX-073-G13
-**Read:** D1 §§7.2, 7.3, 12, 22.5, 23, 26, 32; protocol/registry.yaml (Menu id 26, Toolbar id 27); PX-016-G01 completion note
+**Dependencies:** PX-016-G01, PX-073-G13, PX-016-G03
+**Read:** D1 §§7.2, 7.3, 12, 22.5, 23, 26, 32; protocol/registry.yaml (Menu id 26, Toolbar id 27); PX-016-G01 and PX-016-G03 completion notes; docs/process-explorer/design/window-chrome.md sections 5, 9
 
 ### Standing execution contract
 
@@ -36,7 +36,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 ### Build
 
-Generic prerequisite for PX-073-G14. Menu and Toolbar are registry node types 26 and 27 at tier `deferred`, with no properties and no renderer mapping. Promote them to the tier the shell needs, define the minimal properties and children (Menu: title, items as Button/Toggle/Separator/submenu Menu with the existing `shortcut` property; Toolbar: items as Button, Toggle, TextInput (search/filter), NumberInput; window-level placement) and the events they emit through the existing ACTIVATE/VALUE_CHANGED paths, regenerate Rust and Swift bindings (protocol/generate_proto.sh; semantic-tree build.rs counts), add conformance vectors and manifest counts, and render them in the AppKit renderer: a window's Menu as that window's menu-bar items (NSMenu, updated in place on property changes), context menus attachable to a node, and Toolbar as NSToolbar with in-place item updates, disabled states and accessibility labels. Unknown or unsupported placements fail explicitly (§4 inv. 13).
+Generic prerequisite for PX-073-G14. Menu and Toolbar are registry node types 26 and 27 at tier `deferred`, with no properties and no renderer mapping. Promote them to the tier the shell needs and define the minimum docs/process-explorer/design/window-chrome.md section 5 uses. Menu: a title (`label`) and items that are `Button` (command), `Toggle` (an item with a check mark), `Separator` and nested `Menu` (submenu), each with the existing `shortcut`, `enabled` and `accessible_description`; two placements: a window's menu-bar menus, merged after the client's own Edit menu while that window is key, and a context menu attached to a node (the process table). Toolbar: one per window, its items `Button`, `Toggle`, `ChoiceGroup`, `Select`, `TextInput` (search role) and flexible space, rendered as `NSToolbar` with AppKit's own overflow. An item's icon: add the smallest registry change that lets a `Button` or `Toggle` name a semantic icon from a closed enum (initially exactly the icons section 5.1 and the content controls need), mapped by the client to system symbols, usable in content as well; an unknown value fails explicitly (§4 inv. 13). The item's `label` is its tooltip, accessibility label and overflow title. Items emit through the existing ACTIVATE, VALUE_CHANGED, SELECTION_CHANGED and TEXT_EDIT paths, update in place when a title, check mark, enabled state or shortcut changes, and are all disabled while the session is stale. Regenerate Rust and Swift bindings (protocol/generate_proto.sh; semantic-tree build.rs counts), add conformance vectors and manifest counts. Unknown or unsupported placements fail explicitly. The registry change is made under the person's delegation of 2026-12-30 and is recorded as such in the completion note.
 
 ### Out of scope
 
@@ -44,7 +44,7 @@ No srtop change (PX-073-G14). No customizable toolbar, no overflow policy beyond
 
 ### Verification / acceptance criteria
 
-Tests: registry/codegen counts and generated files fresh; Rust and Swift conformance vectors for Menu/Toolbar trees and their events; RendererAppKit tests that a Menu becomes NSMenuItems with titles, key equivalents, enabled state and actions that emit the node's event, that property changes update items in place, that a Toolbar becomes NSToolbar items with accessibility labels, and that a context menu opens for its node. Reverting mutants for each.
+Tests: registry validation, codegen freshness and conformance vectors with exact manifest counts in Rust and Swift; SDK builders; native AppKit tests: a window's menus appear in the menu bar only while it is key and are removed when it closes; a check mark, title, enabled state and shortcut change in place without rebuilding the menu; a menu item's activation and its shortcut send exactly one event through the same path as the equivalent content control; the context menu opens on its node with the same commands; toolbar items of every admitted kind render, update in place, send exactly one event per user change, and are disabled while stale; every icon value maps to a system symbol and an unknown one is refused; accessibility: every item has a label, a role and its state. Reverting mutants for the placement, stale and in-place rules. A fixture window with both, screenshot in the completion note.
 
 ### Handoff and completion
 

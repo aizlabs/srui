@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-073-G10 — Name the dashboard's panel rows so VoiceOver never reads a panel's name twice
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-073-G04
+**Dependencies:** PX-073-G04, PX-073-G16
 **Read:** D1 §§22, 23; dashboard.md §§4, 11.3 (E1–E4 with VoiceOver); PX-073-G04 completion note
 
 ### Standing execution contract

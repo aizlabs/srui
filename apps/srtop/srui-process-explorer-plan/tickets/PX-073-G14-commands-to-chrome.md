@@ -4,9 +4,9 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 
 ## PX-073-G14 — Move Process Explorer's commands into menus, the toolbar and a Customize dialog
 
-**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-016-G02, PX-073-G13
-**Read:** D1 §§7, 22; dashboard.md; the PX-073-G13 design spec
+**Phase:** G · **Scope size:** L · **Status:** planned · **Gate:** none
+**Dependencies:** PX-016-G02, PX-016-G03, PX-073-G13, PX-073-G16
+**Read:** D1 §§7, 22; dashboard.md; docs/process-explorer/design/window-chrome.md sections 5, 6, 7, 10; PX-016-G02, PX-016-G03 and PX-073-G16 completion notes
 
 ### Standing execution contract
 
@@ -36,7 +36,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 ### Build
 
-Apply the PX-073-G13 spec to srtop's shell: Pause/Resume, Refresh, the refresh interval and the filter move to the window's Toolbar; meter, panel and column show/hide/move commands move to View menu submenus, to context menus on the column headers and panel headers, and to a Customize... dialog (the standard Dialog node); the inline explanatory prose becomes help (tooltips and accessibility help) while data, status and short labels stay visible. Keep every command's existing event, handler and server-side validation: only where it is presented changes. Keep keyboard shortcuts (PX-016) and VoiceOver names working, and update the automated T35 tasks (ProcessExplorerDashboardGateTests) and CHECKLIST.md's wording for the new places.
+Move every command of the Process Explorer window to the place docs/process-explorer/design/window-chrome.md gives it: the toolbar of section 5.1, the View and Process menus of 5.2, the process table's context menu of 5.3 and the dialogs of 5.4 (Customize Layout…, Terminate…, Save as New View…, Rename Active View…, Update Interval › Other…, About the figures). Section 6.1 maps each of the 77 content buttons and 6.2 the checkboxes and fields; a control the inventory did not show (it was taken with the default dashboard) follows its kind's rule in section 3. Each new control is bound to the handler today's control uses, not to a copy, keeps its enabled rule, its refusal text and its existing shortcut, which the menu item then shows. The three Graphs controls and the two Inspector controls stay in step. While the session is stale every toolbar item, menu command and field is disabled. Remove the content buttons and the visible layout-control rows. Update `apps/srtop/README.md`, the rdash gate, its client check and CHECKLIST.md to the new controls, and restate dashboard.md section 7's node bound with measured counts.
 
 ### Out of scope
 
@@ -44,7 +44,7 @@ No new commands, no change to what a command does, no collection change; visual 
 
 ### Verification / acceptance criteria
 
-Tests: no configuration Button remains in the content area (tree walk); each former button's event is reachable from its new menu/toolbar/dialog place and handled identically (table-driven over the G13 mapping); shortcuts unchanged; ProcessExplorerDashboardGateTests' E1-E4 pass. Reverting mutant: putting one button back fails the content-area test. Native: screenshots at 1728x1084 and 760x560 match the G13 mocks.
+The acceptance checks 1 to 10 of docs/process-explorer/design/window-chrome.md section 10 for PX-073-G14 and PX-073-G16, as tests on the srtop tree and on the native accessibility tree: the content area holds exactly the buttons check 1 lists; a generated test walks sections 6.1 and 6.2 and for every row finds the named item, asserts its enabled state follows today's rule, activates it and observes the same server effect as today's control; every shortcut of section 5 works and is shown on its menu item; each dialog opens, applies and cancels with no effect on cancel; the Graphs and Inspector controls agree after a change from any of them; all are disabled while stale. The rdash selftest and E1 to E4 pass with unchanged thresholds. Screenshots of the toolbar, each menu and each dialog in the completion note.
 
 ### Handoff and completion
 

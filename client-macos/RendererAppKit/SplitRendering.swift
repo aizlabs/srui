@@ -148,6 +148,18 @@ public final class SplitPaneView: NSView {
         )
     }
 
+    /// Gives the child's view back before the pane is dropped (PX-073-G11): the width this pane
+    /// held a `Scroll`'s document at goes with it, so the next pane of that view sets its own.
+    func releaseContent() {
+        documentWidth?.isActive = false
+        documentWidth = nil
+        if let clip = scrollContent?.contentView {
+            NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: clip)
+        }
+        scrollContent = nil
+        subviews.first?.removeFromSuperview()
+    }
+
     @objc private func clipFrameDidChange(_ notification: Notification) {
         followClipWidth()
     }
@@ -291,6 +303,21 @@ public final class SemanticSplitView: NSSplitView, NSSplitViewDelegate {
         addArrangedSubview(pane)
         setNeedsProportionRestore()
         return pane
+    }
+
+    /// Takes `pane` out of the split view, leaving the other panes and their views in place
+    /// (PX-073-G11): its child was deleted, moved away, or is about to be attached again at
+    /// another place among the panes.
+    func removePane(_ pane: SplitPaneView) {
+        guard pane.owner === self else { return }
+        panes.removeAll { $0 === pane }
+        if pane.superview === self {
+            removeArrangedSubview(pane)
+            pane.removeFromSuperview()
+        }
+        pane.releaseContent()
+        pane.owner = nil
+        setNeedsProportionRestore()
     }
 
     /// Collapses or restores `pane` (its child's `visibility` is or is no longer `collapsed`).

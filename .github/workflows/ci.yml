@@ -368,8 +368,15 @@ jobs:
       # the test host exits early, with no summary and no result for the tests still running. This
       # wrapper runs the same suite under the wedge watchdog and then fails if the run did not
       # account for every test it started.
+      #
+      # Two passes, two test processes (PX-073-G11): every test of one `swift test` shares one main
+      # thread, and the AppKit renderer tests, which mount and lay out whole windows on it, starve
+      # the time-bound waits of the session and Process Explorer suites when they run beside them
+      # (`.githooks/pre-push-full` has the measurement). Together the passes run every test once.
       - name: Build and test client-macos
-        run: scripts/assert-swift-test-run-complete.sh
+        run: scripts/assert-swift-test-run-complete.sh --skip '^RendererAppKitTests\.'
+      - name: Test client-macos AppKit renderer
+        run: scripts/assert-swift-test-run-complete.sh --filter '^RendererAppKitTests\.'
       # PX-026: the full run above shares one test process between suites that open listeners,
       # so the automation test there only reports its lsof listener diff. Run those three tests
       # alone with the strict diff on; the script fails unless the run was isolated. Reuses the

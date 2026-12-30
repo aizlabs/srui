@@ -99,8 +99,10 @@ page of the `Tabs`, is refused on the status line and the authoritative value is
 report with no item id is rejected outright.
 
 The `Dialog` is in the tree from the first transaction with `visibility: collapsed`. Presenting
-and dismissing it are scalar commits, never `CREATE_NODE` or `DELETE_NODE`: a structural commit
-would remount the window (§23). The status line under the button reports the last choice, page,
+and dismissing it are scalar commits (`visibility`), never `CREATE_NODE` or `DELETE_NODE`. The
+client would apply those in place too (§23, PX-073-G11: a created `Dialog` is presented and a
+deleted one ended without touching the window), but a kept node keeps what was typed in it. The
+status line under the button reports the last choice, page,
 row, or dialog action the server committed, so a screenshot proves the round trip.
 
 ### Honest limitations, labelled in the UI

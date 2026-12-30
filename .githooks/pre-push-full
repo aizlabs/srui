@@ -116,7 +116,7 @@ if [ "$(uname -s)" = Darwin ]; then
 	# SRUI_TEST_TIMEOUT, the same knob the script documents.
 	client_test_timeout=${SRUI_TEST_TIMEOUT:-900}
 	swift_client_tests() {
-		if SRUI_TEST_TIMEOUT="$client_test_timeout" bash scripts/run-swift-tests.sh; then
+		if SRUI_TEST_TIMEOUT="$client_test_timeout" bash scripts/run-swift-tests.sh "$@"; then
 			return 0
 		else
 			status=$?
@@ -134,7 +134,16 @@ if [ "$(uname -s)" = Darwin ]; then
 			return "$status"
 		fi
 	}
-	run "swift: swift test (watchdog, ${client_test_timeout}s)" swift_client_tests
+	# Two passes, two test processes (PX-073-G11). Every test of one `swift test` shares one main
+	# thread. The AppKit renderer tests mount and lay out whole windows on it, and run beside the
+	# session and Process Explorer suites they starve those suites' time-bound waits: with the
+	# layout-continuity suites added, the PX-025 latency samples at 0 ms RTT went from under 1.1 s
+	# to 2.5 s against a 2 s ceiling and `SessionResumeContinuityTests`' 2 s stop drain missed its
+	# snapshot, while each suite passed alone. Apart, the same samples stay under 0.6 s.
+	run "swift: swift test, all but the AppKit renderer tests (watchdog, ${client_test_timeout}s)" \
+		swift_client_tests --skip '^RendererAppKitTests\.'
+	run "swift: swift test, the AppKit renderer tests (watchdog, ${client_test_timeout}s)" \
+		swift_client_tests --filter '^RendererAppKitTests\.'
 	# PX-026: the strict lsof listener diff, with the automation tests alone in their process.
 	run "swift: PX-026 isolated endpoint check" bash scripts/run-px026-isolated-endpoint-check.sh
 	run "benchmarks: isolated Swift driver tests" \

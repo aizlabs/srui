@@ -384,8 +384,12 @@ struct KeepVisibleRenderingTests {
         try harness.commit(Self.hint(row: 6_000))
         harness.click(row: 6_003)
 
-        // A structural commit rebuilds the table; its viewport restarts at the origin.
-        try harness.commit([.create(id: NodeId(3), nodeType: .text, parentID: Self.surfaceID)])
+        // A remount (a resume's snapshot, §18) rebuilds the table; its viewport restarts at the
+        // origin. A structural commit elsewhere no longer does (PX-073-G11).
+        let before = harness.tableView
+        try harness.renderer.mount(store: harness.store)
+        harness.observeNotifications()
+        #expect(harness.tableView !== before)
         #expect(harness.visibleRows.contains(6_000))
         #expect(harness.selectedItems == [ItemId(6_004)])
         #expect(harness.interactions.count == 1)

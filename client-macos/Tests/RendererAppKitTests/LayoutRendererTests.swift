@@ -88,12 +88,17 @@ struct LayoutRendererTests {
         adapter.notifyTextDidChangeForTests()
         #expect(renderer.controlFactory.textEditingSession.localValue(for: editorID) == "hello!")
 
-        let structural = SemanticModel.Operation.createNode(id: 3, nodeType: .text, parentID: 1)
-        let newStore = try makeStore(base + [structural])
+        // A commit that rebuilds the editor: it moves under a new parent (PX-073-G11).
+        let structural: [SemanticModel.Operation] = [
+            .createNode(id: 3, nodeType: .column, parentID: 1),
+            .moveNode(id: 2, newParentID: 3, newChildIndex: nil),
+        ]
+        let newStore = try makeStore(base + structural)
         _ = try renderer.apply(
-            transaction: Transaction(baseRevision: store.revision, operations: [structural]),
+            transaction: Transaction(baseRevision: store.revision, operations: structural),
             newStore: newStore
         )
+        #expect(try #require(renderer.registry.view(for: editorID)) !== field, "the editor was rebuilt")
 
         let after = try #require(renderer.registry.handle(for: editorID))
         let fieldAfter = try #require(after.view as? NSTextField)
@@ -126,12 +131,18 @@ struct LayoutRendererTests {
         adapter.notifyTextDidChangeForTests()
         #expect(renderer.controlFactory.textEditingSession.isComposing(for: editorID))
 
-        let structural = SemanticModel.Operation.createNode(id: 3, nodeType: .text, parentID: 1)
-        let newStore = try makeStore(base + [structural])
+        // A commit that rebuilds the editor: it moves under a new parent (PX-073-G11 applies a
+        // commit elsewhere in place and leaves the editor, and its composition, alone).
+        let structural: [SemanticModel.Operation] = [
+            .createNode(id: 3, nodeType: .column, parentID: 1),
+            .moveNode(id: 2, newParentID: 3, newChildIndex: nil),
+        ]
+        let newStore = try makeStore(base + structural)
         _ = try renderer.apply(
-            transaction: Transaction(baseRevision: store.revision, operations: [structural]),
+            transaction: Transaction(baseRevision: store.revision, operations: structural),
             newStore: newStore
         )
+        #expect(try #require(renderer.registry.view(for: editorID)) !== field, "the editor was rebuilt")
 
         let after = try #require(renderer.registry.handle(for: editorID))
         let adapterAfter = try #require(after.textAdapter)
@@ -223,7 +234,7 @@ struct LayoutRendererTests {
     }
 
     @Test
-    func reorderChildrenRemountsWithoutOrphanSubviews() throws {
+    func reorderChildrenReordersTheSameViewsWithoutOrphanSubviews() throws {
         let base: [SemanticModel.Operation] = [
             .createNode(id: 1, nodeType: .surface),
             .createNode(id: 2, nodeType: .column, parentID: 1),
@@ -260,8 +271,10 @@ struct LayoutRendererTests {
         #expect(arranged.count == 2)
         #expect((arranged[0] as? NSTextField)?.stringValue == "Second")
         #expect((arranged[1] as? NSTextField)?.stringValue == "First")
-        #expect(firstBefore.superview == nil)
-        #expect(secondBefore.superview == nil)
+        // In place (PX-073-G11): the same two views, in the new order, and nothing else.
+        #expect(arranged[0] === secondBefore)
+        #expect(arranged[1] === firstBefore)
+        #expect(column.subviews.count == 2)
         assertEveryHandleIsMounted(in: renderer)
     }
 

@@ -10,7 +10,15 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 }
 
 /// Retained hierarchy coordinator. Scalar mutations and model content updates update existing
-/// handles in place; graph mutations and model creation take a conservative full-remount path.
+/// handles in place. A graph mutation (CREATE_NODE, DELETE_NODE, MOVE_NODE, REORDER_CHILDREN) is
+/// applied in place too (PX-073-G11; §23's structure-affecting class): only the subtree it names
+/// is rebuilt, under its surviving parent, so no Surface window is closed or recreated by a
+/// commit, and every view outside that subtree keeps its identity, scroll position, selection and
+/// keyboard focus (`applyStructure`). A full remount (`mount(store:)`) is the attach, resume and
+/// replacement path only (§18).
+///
+/// A standard Scroll keeps what it shows across a layout change (`ScrollAnchorRendering.swift`):
+/// each commit notes it before changing any view, and the window's next layout pass restores it.
 ///
 /// A committed operation on a List/Table/Tree `value` is a server promotion of its selection
 /// (§6.3): it is applied after that commit's model refresh and reveals the row once. Other commits
@@ -43,6 +51,11 @@ public final class LayoutRenderer {
     /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
     /// content whatever the order of the commit's operations (PX-016-G03).
     private var dialogsNeedReconcile = false
+
+    /// Presented Dialogs whose content the commit being applied changed: a structural change
+    /// inside one, or a property of a node in its sheet. Each is fitted to its content once, at
+    /// the end of the commit, for the same reason (PX-073-G11).
+    private var dialogsNeedFit: Set<NodeId> = []
 
     /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
     /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
@@ -86,6 +99,10 @@ public final class LayoutRenderer {
 
     /// Local dispatch of the standard `shortcut` property for this renderer's surfaces.
     public let shortcutRouter: ShortcutRouter
+
+    /// The nodes `mount(nodeID:from:)` mounts while a structural commit is applied in place
+    /// (PX-073-G11); `nil` outside `applyStructure`.
+    private var mountedInPlace: Set<NodeId>?
 
     public init(
         registry: RenderRegistry = RenderRegistry(),
@@ -163,36 +180,53 @@ public final class LayoutRenderer {
         let promotedNodeIDs = Self.promotionTargets(of: transaction, in: newStore)
         let keepVisibleNodeIDs = Self.keepVisibleTargets(of: transaction, in: newStore)
         shortcutRouter.store = newStore
-        if classifications.contains(where: \.isStructureAffecting) {
+        dialogsNeedReconcile = false
+        dialogsNeedFit = []
+        // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
+        captureScrollAnchors()
+        let structural = classifications.contains(where: \.isStructureAffecting)
+        // Nodes this commit mounted: built from the committed store, so no operation is applied
+        // to them again.
+        var mounted: Set<NodeId> = []
+        if structural {
             RendererDiagnostics.log(
-                "transaction revision=\(transaction.newRevision) structural; remounting"
+                "transaction revision=\(transaction.newRevision) structural; applying in place"
             )
-            try mount(
-                store: newStore,
-                preserveLocalText: true,
-                promotedNodeIDs: promotedNodeIDs,
-                keepVisibleNodeIDs: keepVisibleNodeIDs
+            mounted = try applyStructure(of: transaction, store: newStore)
+            // Putting the changed hierarchy in place can lay the window out (the key view loop
+            // is recalculated), which restores the Scrolls and uses up what was noted above. The
+            // commit's property operations come next and can move content as well: note again
+            // whatever is no longer pending.
+            captureScrollAnchors()
+        } else {
+            RendererDiagnostics.log(
+                "transaction revision=\(transaction.newRevision) non-structural operations=\(transaction.operations.count)"
             )
-            return classifications
         }
 
-        RendererDiagnostics.log(
-            "transaction revision=\(transaction.newRevision) non-structural operations=\(transaction.operations.count)"
-        )
-
-        let changedModelIDs = Set(classifications.compactMap { classification -> ModelId? in
+        var changedModelIDs = Set(classifications.compactMap { classification -> ModelId? in
             if case .modelContent(let modelID) = classification {
                 return modelID
             }
             return nil
         })
+        // A model created by this commit is new content for the mounted nodes that name it.
+        for case .createModel(let modelID, _, _) in transaction.operations {
+            changedModelIDs.insert(modelID)
+        }
 
-        dialogsNeedReconcile = false
+        /// Whether an operation on `nodeID` is already shown: the node was mounted by this
+        /// commit, or a later operation of the commit deleted it.
+        func isSettled(_ nodeID: NodeId) -> Bool {
+            structural && (mounted.contains(nodeID) || newStore.getNode(nodeID) == nil)
+        }
+
         var affectedCollectionNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
             case .setProperty(let nodeID, let property, _),
                  .clearProperty(let nodeID, let property):
+                guard !isSettled(nodeID) else { continue }
                 guard !controlFactory.extensionMountResolver.isSuppressedFallbackNode(
                     nodeID,
                     in: newStore
@@ -211,6 +245,7 @@ public final class LayoutRenderer {
                 }
 
             case .batchPropertySet(let nodeID, let properties):
+                guard !isSettled(nodeID) else { continue }
                 guard !controlFactory.extensionMountResolver.isSuppressedFallbackNode(
                     nodeID,
                     in: newStore
@@ -235,7 +270,7 @@ public final class LayoutRenderer {
         }
 
         if !changedModelIDs.isEmpty {
-            for handle in registry.allHandles {
+            for handle in registry.allHandles where !mounted.contains(handle.nodeID) {
                 if let node = newStore.getNode(handle.nodeID),
                    let modelRef = node.modelRef,
                    changedModelIDs.contains(modelRef) {
@@ -259,13 +294,19 @@ public final class LayoutRenderer {
             )
         }
 
+        // A collection this commit mounted takes its selection and its hinted row from semantic
+        // state and local memory, as after a remount (§6.3, §22.5).
+        let mountedCollections = mounted.filter { nodeID in
+            registry.handle(for: nodeID).map { isSelectableCollection($0.nodeType) } ?? false
+        }
         // After the model refresh, so the promoted item's row reflects this commit (§6.3, §8).
-        if !promotedNodeIDs.isEmpty {
-            applyPromotedSelections(store: newStore, explicit: promotedNodeIDs, only: promotedNodeIDs)
+        let promotionCandidates = promotedNodeIDs.union(mountedCollections)
+        if !promotionCandidates.isEmpty {
+            applyPromotedSelections(store: newStore, explicit: promotedNodeIDs, only: promotionCandidates)
         }
         // Also after the model refresh: a commit that moved the hinted item reveals its new row;
         // a collection this commit neither refreshed nor hinted cannot have moved it (§6.3, §22.7).
-        let keepVisibleCandidates = affectedCollectionNodeIDs.union(keepVisibleNodeIDs)
+        let keepVisibleCandidates = affectedCollectionNodeIDs.union(keepVisibleNodeIDs).union(mountedCollections)
         if !keepVisibleCandidates.isEmpty {
             applyKeepVisible(store: newStore, explicit: keepVisibleNodeIDs, only: keepVisibleCandidates)
         }
@@ -274,8 +315,408 @@ public final class LayoutRenderer {
             dialogsNeedReconcile = false
             reconcileDialogs(in: newStore)
         }
+        // A sheet that was already up follows its committed content; one just presented is fitted
+        // by its presentation, and fitting again changes nothing.
+        for dialogID in dialogsNeedFit {
+            if let handle = registry.handle(for: dialogID),
+               let controller = controlFactory.dialogController(of: handle), controller.isPresented {
+                controller.fitToContent()
+            }
+        }
+        dialogsNeedFit = []
 
         return classifications
+    }
+
+    /// Notes what every Scroll of this renderer's windows shows (PX-073-G11); the windows' next
+    /// layout pass restores it (`ScrollAnchorRendering.swift`). Nothing is laid out here: a
+    /// commit is not a frame (§12.2).
+    private func captureScrollAnchors() {
+        for handle in registry.surfaceHandles {
+            guard let content = handle.window?.contentView as? SurfaceContentView else { continue }
+            content.scrollAnchors.capture(in: content)
+        }
+        // A Dialog's sheet is a window of its own, with its own content view and anchor host: a
+        // Scroll in a presented sheet registers there, not with its Surface's window.
+        for handle in registry.allHandles where handle.nodeType == .dialog {
+            guard let controller = controlFactory.dialogController(of: handle), controller.isPresented,
+                  let content = controller.sheet.contentView as? SurfaceContentView else { continue }
+            content.scrollAnchors.capture(in: content)
+        }
+    }
+
+    // MARK: - Structure in place (PX-073-G11; §23)
+
+    /// Applies the graph mutations of `transaction` to the mounted tree in place and returns the
+    /// nodes it mounted.
+    ///
+    /// The result is read from `store`, the committed state, not replayed operation by
+    /// operation, so a node an operation creates and a later one moves or deletes is handled
+    /// once:
+    ///
+    /// - A node that was deleted, moved under another parent, or whose `split_axis` changed is
+    ///   torn down with its subtree. A node moved under another parent is mounted again there
+    ///   rather than re-parented: what a view is depends on where it sits (a Row wraps only in a
+    ///   vertical container, a Text or a collection behaves differently inside a Scroll or a
+    ///   Split pane, an extension may suppress its children), and mounting it again gives exactly
+    ///   what a mount of the committed tree gives.
+    ///   lc-debt: a node moved to another parent loses its views' local state (a nested table's
+    ///   scroll position); upgrade path: re-parent the same views when the old and the new place
+    ///   give the same view classes and pane/scroll context.
+    /// - Every parent whose children an operation changed is reconciled with its committed child
+    ///   order: children that kept their place are untouched, a child that changed place among the
+    ///   same siblings is attached again as the same view, and a missing child is mounted.
+    /// - A root (Surface) is mounted or closed only when the commit creates or deletes it. No
+    ///   other window is closed, shown again or made key.
+    /// - A Dialog (PX-016-G03) is not in its parent's layout: creating one mounts its sheet and
+    ///   presents it, deleting one ends its sheet, and neither moves a sibling or touches the
+    ///   window under it. A commit inside a presented Dialog changes the sheet's content in place
+    ///   and sizes the sheet to it again. A Tabs page is removed, added or attached again like any
+    ///   child; the other pages, hidden ones included, keep their views, and the selection stays
+    ///   with its page.
+    ///
+    /// Keyboard focus that was in a view this takes out of the window returns to that node's
+    /// view. Local text is preserved, as across a remount (§22.6), when an editor is rebuilt or
+    /// loses focus by being re-attached.
+    private func applyStructure(of transaction: Transaction, store: SemanticStore) throws -> Set<NodeId> {
+        var dirtyParents: [NodeId] = []
+        var seenParents: Set<NodeId> = []
+        var rootsChanged = false
+        func markParent(_ parentID: NodeId?) {
+            guard let parentID else {
+                rootsChanged = true
+                return
+            }
+            if seenParents.insert(parentID).inserted {
+                dirtyParents.append(parentID)
+            }
+        }
+        // Mounted nodes an operation deletes, moves or rebuilds, and those among them that are
+        // never kept (deleted or rebuilt; a moved one is kept when its parent is the same).
+        var candidates: [NodeId] = []
+        var replaced: Set<NodeId> = []
+        func rebuild(_ nodeID: NodeId) {
+            guard registry.handle(for: nodeID) != nil else { return }
+            candidates.append(nodeID)
+            replaced.insert(nodeID)
+        }
+        for operation in transaction.operations {
+            switch operation {
+            case .createNode(_, _, let parentID, _, _):
+                markParent(parentID)
+            case .deleteNode(let nodeID):
+                rebuild(nodeID)
+            case .moveNode(let nodeID, let newParentID, _):
+                markParent(newParentID)
+                if registry.handle(for: nodeID) != nil {
+                    candidates.append(nodeID)
+                }
+            case .reorderChildren(let parentID, _):
+                markParent(parentID)
+            // A Split's axis re-lays out its panes: that Split is rebuilt, nothing above it.
+            case .setProperty(let nodeID, .splitAxis, _), .clearProperty(let nodeID, .splitAxis):
+                rebuild(nodeID)
+            case .batchPropertySet(let nodeID, let properties)
+                where properties.contains(where: { $0.property == .splitAxis }):
+                rebuild(nodeID)
+            default:
+                break
+            }
+        }
+
+        var teardownRoots: [RenderHandle] = []
+        var teardownIDs: Set<NodeId> = []
+        for nodeID in candidates {
+            guard let handle = registry.handle(for: nodeID), !teardownIDs.contains(nodeID) else { continue }
+            let node = store.getNode(nodeID)
+            if replaced.contains(nodeID) || node == nil || node?.parentID != handle.parentID {
+                teardownIDs.insert(nodeID)
+                teardownRoots.append(handle)
+                markParent(handle.parentID)
+                if let node {
+                    markParent(node.parentID)
+                }
+            } else {
+                // Moved among the same siblings: its parent's order is reconciled.
+                markParent(handle.parentID)
+            }
+        }
+
+        // What this takes out of its window: the torn-down subtrees, and the children of a
+        // reconciled parent that changed place (they are attached again).
+        var affected = teardownRoots
+        for parentID in dirtyParents {
+            guard let parent = registry.handle(for: parentID), let node = store.getNode(parentID) else { continue }
+            affected += placement(of: parent, desired: laidOutChildren(of: node, in: store), without: teardownIDs)
+                .reattached.compactMap { registry.handle(for: $0) }
+        }
+        let focus = focusedViews(in: affected)
+        // The editors whose views leave their window: every one in a torn-down subtree, and a
+        // focused one that is attached again. Only these lose a composition (§22.6).
+        var editors = textEditors(in: teardownRoots)
+        editors.formUnion(focus.filter(\.isTextEditor).map(\.nodeID))
+
+        // The Dialogs a commit inside them changed, to size their sheets to the new content.
+        let changedDialogs = Set(dirtyParents.compactMap { enclosingDialog(of: $0) })
+
+        let body: () throws -> Set<NodeId> = {
+            for root in teardownRoots where self.registry.handle(for: root.nodeID) === root {
+                self.tearDownSubtree(root)
+            }
+            self.mountedInPlace = []
+            defer { self.mountedInPlace = nil }
+            for parentID in dirtyParents {
+                try self.reconcileChildren(of: parentID, store: store)
+            }
+            if rootsChanged {
+                for rootID in store.rootIDs where self.registry.handle(for: rootID) == nil {
+                    try self.mount(nodeID: rootID, from: store)
+                }
+            }
+            return self.mountedInPlace ?? []
+        }
+        // Taking an editor's view out of its window ends editing synchronously; that callback
+        // must not flush a draft the rebuilt or re-attached editor still shows (§22.6).
+        let mounted = editors.isEmpty
+            ? try body()
+            : try controlFactory.textEditingSession.withPreservedLocalText(abandoningCompositionsOf: editors, body)
+
+        // Only a window this commit created is brought on screen; the others stay as they are.
+        if surfacesShown {
+            let presentation = SurfacePresentation.forHostApplication()
+            for nodeID in mounted {
+                if let window = registry.handle(for: nodeID)?.window {
+                    presentation.present(window)
+                }
+            }
+        }
+        // The Tab order follows the changed hierarchy (§22.5).
+        recalculateKeyViewLoops()
+        restore(focus)
+        // A Dialog this commit created is presented on its window; nothing else is touched, and
+        // a sheet already up stays up (PX-016-G03). One this commit deleted ended with its handle.
+        // Presented once the rest of the commit is applied (`apply(transaction:newStore:)`), so a
+        // Dialog the same commit also makes visible is sized from its committed content.
+        if mounted.contains(where: { registry.handle(for: $0)?.nodeType == .dialog }) {
+            dialogsNeedReconcile = true
+        }
+        // Fitted at the end of the commit, after its property operations reached the views.
+        dialogsNeedFit.formUnion(changedDialogs.subtracting(mounted))
+        let present = registry.nodeIDs
+        controlFactory.pruneCollectionSelectionMemory(keeping: present)
+        controlFactory.pruneSplitProportionMemory(keeping: present)
+        surfaceFrameMemory = surfaceFrameMemory.filter { present.contains($0.key) }
+        controlFactory.textEditingSession.syncPresentNodes(present)
+        Task {
+            await controlFactory.terminalSession.syncPresentNodes(present)
+        }
+        RendererDiagnostics.log(
+            "structure applied in place: removed=\(teardownRoots.count) subtrees mounted=\(mounted.count) nodes handles=\(registry.count)"
+        )
+        return mounted
+    }
+
+    /// Removes `root` and its subtree from the registry and the window. A Surface among them
+    /// closes its window, and a Dialog among them ends its sheet: the commit deleted it.
+    private func tearDownSubtree(_ root: RenderHandle) {
+        let parent = root.parentID.flatMap { registry.handle(for: $0) }
+        let removed = registry.removeSubtree(rootID: root.nodeID)
+        // Sheets end before their content is taken out and before their window closes.
+        dismissDialogs(of: removed)
+        detach(root.view)
+        for handle in removed {
+            handle.window?.close()
+        }
+        parent?.childIDs.removeAll { $0 == root.nodeID }
+    }
+
+    /// The children of `node` that have a place in its view. A Dialog has none: its view is its
+    /// own sheet's content (`DialogRendering.swift`).
+    private func laidOutChildren(of node: Node, in store: SemanticStore) -> [NodeId] {
+        node.orderedChildren.filter { store.getNode($0)?.nodeType != .dialog }
+    }
+
+    /// The Dialog `nodeID` is, or is inside of, if any.
+    private func enclosingDialog(of nodeID: NodeId) -> NodeId? {
+        var current = registry.handle(for: nodeID)
+        while let handle = current {
+            if handle.nodeType == .dialog { return handle.nodeID }
+            current = handle.parentID.flatMap { registry.handle(for: $0) }
+        }
+        return nil
+    }
+
+    /// Takes a mounted child's view out of its parent's view, leaving both intact.
+    private func detach(_ view: NSView) {
+        if let pane = view.superview as? SplitPaneView, let split = pane.owner {
+            split.removePane(pane)
+        } else if let page = view.superview as? TabsPageView, let tabs = page.owner {
+            tabs.removePage(page)
+        } else if let grid = view.superview as? NSGridView, let row = grid.cell(for: view)?.row {
+            view.removeFromSuperview()
+            grid.removeRow(at: grid.index(of: row))
+        } else if let scroll = view.enclosingScrollView, scroll.documentView === view {
+            scroll.removeFromSuperview()
+        }
+        view.removeFromSuperview()
+    }
+
+    /// How the mounted children of `parent` stand against the committed order `desired`: how
+    /// many keep their place at the front, and which mounted ones after those are attached
+    /// again. `removed` are children about to be torn down.
+    private func placement(
+        of parent: RenderHandle,
+        desired: [NodeId],
+        without removed: Set<NodeId> = []
+    ) -> (kept: Int, reattached: [NodeId]) {
+        let wanted = Set(desired)
+        let attached = parent.childIDs.filter {
+            wanted.contains($0) && !removed.contains($0) && registry.handle(for: $0) != nil
+        }
+        var kept = 0
+        while kept < attached.count, kept < desired.count, attached[kept] == desired[kept] {
+            kept += 1
+        }
+        return (kept, Array(attached[kept...]))
+    }
+
+    /// Makes the mounted children of `parentID` the committed ones, in the committed order.
+    ///
+    /// The children that kept their place at the front are untouched. From the first difference
+    /// on, mounted children are attached again in order (the same views; `attach` appends) and
+    /// missing ones are mounted. Nothing is done for a parent this commit mounted or removed.
+    private func reconcileChildren(of parentID: NodeId, store: SemanticStore) throws {
+        guard let parent = registry.handle(for: parentID), let node = store.getNode(parentID),
+              mountedInPlace?.contains(parentID) != true else { return }
+        switch controlFactory.extensionMountResolver.decision(for: node, in: store) {
+        case .native:
+            // A native extension shows none of its fallback children (§11.1).
+            return
+        case .rejected(let error):
+            throw error
+        case .standard, .fallback:
+            break
+        }
+        let desired = node.orderedChildren
+        let wanted = Set(desired)
+        // A mounted child the committed parent no longer lists was deleted or moved by an
+        // operation, and so already torn down; this only keeps the bookkeeping exact.
+        for childID in parent.childIDs where !wanted.contains(childID) {
+            if let stray = registry.handle(for: childID), stray.parentID == parentID {
+                tearDownSubtree(stray)
+            }
+        }
+        // A Dialog child has no place among its siblings' views, so it never makes one move.
+        let laidOut = laidOutChildren(of: node, in: store)
+        let (kept, reattached) = placement(of: parent, desired: laidOut)
+        if !reattached.isEmpty || kept < laidOut.count {
+            for childID in reattached {
+                if let child = registry.view(for: childID) {
+                    detach(child)
+                }
+            }
+            for childID in laidOut[kept...] {
+                if let child = registry.handle(for: childID), let childNode = store.getNode(childID) {
+                    attach(child, node: childNode, to: parent)
+                } else {
+                    try mount(nodeID: childID, from: store)
+                }
+            }
+        }
+        // A Dialog the commit created is mounted into its own sheet; a mounted one stays as it is.
+        if laidOut.count != desired.count {
+            for childID in desired where registry.handle(for: childID) == nil {
+                try mount(nodeID: childID, from: store)
+            }
+        }
+        parent.childIDs = desired
+        // Whether a container takes the available width depends on its children (PX-070-G04):
+        // the fill constraints of this parent and of every container above it are rebuilt, and
+        // the wrapping rows around it break their lines again, as a mount would.
+        reconcileFillConstraints(for: parent)
+        reconcileAncestorFillConstraints(of: parent)
+        WrappingRowView.contentDidChange(in: parent.view)
+    }
+
+    /// The text editors mounted in the subtrees of `roots`.
+    private func textEditors(in roots: [RenderHandle]) -> Set<NodeId> {
+        var pending = roots
+        var visited: Set<NodeId> = []
+        var editors: Set<NodeId> = []
+        while let handle = pending.popLast() {
+            guard visited.insert(handle.nodeID).inserted else { continue }
+            if handle.textAdapter != nil { editors.insert(handle.nodeID) }
+            pending += handle.childIDs.compactMap { registry.handle(for: $0) }
+        }
+        return editors
+    }
+
+    /// Keyboard focus a structural commit may take out of its window (PX-073-G11).
+    private struct Focus {
+        let window: NSWindow
+        let responder: NSResponder
+        /// The view that holds the focus: the responder, or the control a field editor edits.
+        let view: NSView
+        /// The node whose view holds the focus, to focus again when that view was rebuilt.
+        let nodeID: NodeId
+        let isTextEditor: Bool
+        /// A text editor's selection (its caret), put back with the focus.
+        let selection: NSRange?
+    }
+
+    /// The first responders of this renderer's windows that are in the view of one of `handles`
+    /// or under it.
+    private func focusedViews(in handles: [RenderHandle]) -> [Focus] {
+        guard !handles.isEmpty else { return [] }
+        var affected: [ObjectIdentifier: RenderHandle]?
+        var found: [Focus] = []
+        // A presented Dialog's sheet holds its own keyboard focus (PX-016-G03).
+        let windows = registry.surfaceHandles.flatMap { [$0.window, $0.window?.attachedSheet].compactMap { $0 } }
+        for window in windows {
+            guard let responder = window.firstResponder as? NSView else { continue }
+            var view = responder
+            if let editor = responder as? NSText, editor.isFieldEditor, let edited = editor.delegate as? NSView {
+                view = edited
+            }
+            // Is the focus in one of the views, or under one? Its ancestors are walked once.
+            let byView = affected ?? Dictionary(handles.map { (ObjectIdentifier($0.view), $0) }) { first, _ in first }
+            affected = byView
+            var ancestor: NSView? = view
+            while let candidate = ancestor, byView[ObjectIdentifier(candidate)] == nil {
+                ancestor = candidate.superview
+            }
+            guard let ancestor, var current = byView[ObjectIdentifier(ancestor)] else { continue }
+            // The deepest mounted node under it whose view holds the focus.
+            while let next = current.childIDs.lazy.compactMap({ self.registry.handle(for: $0) })
+                .first(where: { view === $0.view || view.isDescendant(of: $0.view) }) {
+                current = next
+            }
+            found.append(Focus(
+                window: window, responder: responder, view: view, nodeID: current.nodeID,
+                isTextEditor: responder is NSText, selection: (responder as? NSText)?.selectedRange
+            ))
+        }
+        return found
+    }
+
+    /// Gives keyboard focus back where a structural commit took it out of the window: to the same
+    /// view when it was attached again, to its node's new view when it was rebuilt.
+    private func restore(_ focus: [Focus]) {
+        for entry in focus where entry.window.firstResponder !== entry.responder {
+            if entry.view.window === entry.window {
+                entry.window.makeFirstResponder(entry.view)
+            } else if let handle = registry.handle(for: entry.nodeID), handle.view.window === entry.window {
+                // A collection or a text area is focused through its scroll view's document.
+                let target = (handle.view as? NSScrollView)?.documentView ?? handle.view
+                entry.window.makeFirstResponder(target)
+            } else {
+                continue
+            }
+            if let selection = entry.selection, let editor = entry.window.firstResponder as? NSText,
+               NSMaxRange(selection) <= (editor.string as NSString).length {
+                editor.selectedRange = selection
+            }
+        }
     }
 
     /// Native metrics views (PX-073) re-read their node and models after a non-structural commit
@@ -461,6 +902,7 @@ public final class LayoutRenderer {
             mountDecision: mountDecision
         )
         try registry.register(handle)
+        mountedInPlace?.insert(node.id)
         if let window = handle.window {
             // PX-073-G07: the window a remount rebuilds opens where its predecessor was.
             if let frame = surfaceFrameMemory[node.id] {
@@ -587,6 +1029,10 @@ public final class LayoutRenderer {
         // once the rest of the commit is applied.
         if property == .visibility, handle.nodeType == .dialog {
             dialogsNeedReconcile = true
+        }
+        // A property of a node in a presented sheet can change the size the sheet needs.
+        if handle.view.window?.isSheet == true, let dialogID = enclosingDialog(of: nodeID) {
+            dialogsNeedFit.insert(dialogID)
         }
         // Clearing `shrink` resets compression resistance to the generic default; a Text in a
         // Split pane takes its pane-aware default back, as a remount would (PX-070-G03).

@@ -41,6 +41,10 @@ public final class TabsPageView: NSView {
     }
 }
 
+/// The area under the tab strip that holds every page, the shown one and the hidden ones.
+@MainActor
+final class TabsPageAreaView: NSView {}
+
 /// A Tabs container: a native tab strip (`NSSegmentedControl`) above its pages.
 @MainActor
 public final class SemanticTabsView: NSView {
@@ -55,7 +59,7 @@ public final class SemanticTabsView: NSView {
 
     /// The tab strip. One segment per page that is not collapsed, in page order.
     public let strip = NSSegmentedControl(frame: .zero)
-    private let pageContainer = NSView(frame: .zero)
+    private let pageContainer = TabsPageAreaView(frame: .zero)
     private var pages: [Page] = []
     /// The page the server's `value` or the user's later local change selects.
     private var selectedPageID: NodeId?
@@ -133,6 +137,19 @@ public final class SemanticTabsView: NSView {
         pages.append(Page(view: page, fill: fill, title: title, collapsed: collapsed))
         reload()
         return page
+    }
+
+    /// Takes `page` out, leaving the other pages, their views and the selection in place
+    /// (PX-073-G11): its node was deleted, moved away, or is about to be attached again at another
+    /// place among the pages. The selection is by page node, so a page that comes back is shown
+    /// again if it was the selected one.
+    func removePage(_ page: TabsPageView) {
+        guard let index = pages.firstIndex(where: { $0.view === page }) else { return }
+        pages.remove(at: index)
+        page.subviews.first?.removeFromSuperview()
+        page.removeFromSuperview()
+        page.owner = nil
+        reload()
     }
 
     /// A page's tab title: its `label`, or its 1-based position when it has none.

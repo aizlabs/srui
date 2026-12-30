@@ -555,7 +555,7 @@ struct ChoiceDialogTabsRenderingTests {
         #expect(table.selectedRowIndexes == IndexSet(integer: 150))
         #expect(scroll.contentView.bounds.origin.y == offset)
 
-        // A page added by a structural commit remounts; the selection memory still restores it.
+        // Shown or not, the page keeps its table's selection.
         try h.commit([.setProperty(id: 5, property: .value, value: .itemID(tabsPageItemID(Self.disksPage)))])
         #expect(table.selectedRowIndexes == IndexSet(integer: 150))
     }
@@ -606,6 +606,40 @@ struct ChoiceDialogTabsRenderingTests {
     }
 
     @Test
+    func aPresentedSheetFollowsItsCommittedContent() async throws {
+        let h = try Harness()
+        let sheet = h.dialog.sheet
+        try h.commit([.setProperty(id: 7, property: .visibility, value: .enumToken(.visibilityVisible))])
+        await h.settle { h.window.attachedSheet != nil }
+        let content = try #require(sheet.contentView)
+        func fits() -> Bool {
+            content.layoutSubtreeIfNeeded()
+            let size = sheet.contentRect(forFrameRect: sheet.frame).size
+            let fitting = content.fittingSize
+            return abs(size.width - fitting.width) < 1 && abs(size.height - fitting.height) < 1
+        }
+        let presented = sheet.frame.size
+        #expect(fits())
+        // A structural change inside the sheet together with a property of a surviving child:
+        // the sheet is fitted after both (PX-073-G11), not between them.
+        let long = String(repeating: "A long sentence that names the view being saved. ", count: 4)
+        try h.commit([
+            .createNode(id: 74, nodeType: .text, parentID: 7, properties: [(.text, .string("One more line"))]),
+            .setProperty(id: 70, property: .text, value: .string(long)),
+        ])
+        #expect(fits())
+        #expect(sheet.frame.width > presented.width && sheet.frame.height > presented.height)
+        #expect(h.window.attachedSheet === sheet, "the sheet stays up")
+        // A property alone, in either direction.
+        try h.commit([.setProperty(id: 70, property: .text, value: .string("Name the view"))])
+        #expect(fits())
+        #expect(sheet.frame.width == presented.width)
+        try h.commit([.setProperty(id: 74, property: .visibility, value: .enumToken(.visibilityCollapsed))])
+        #expect(fits())
+        #expect(sheet.frame.size == presented)
+    }
+
+    @Test
     func aSheetIsSizedFromTheCommittedContentWhateverTheOperationOrder() async throws {
         let long = String(repeating: "A long sentence that names the view being saved. ", count: 4)
         let present = SemanticModel.Operation.setProperty(
@@ -630,6 +664,12 @@ struct ChoiceDialogTabsRenderingTests {
         let presentedFirst = try await sheetSize(after: [present, retitle])
         let presentedLast = try await sheetSize(after: [retitle, present])
         #expect(presentedFirst == presentedLast)
+        // The same when the commit is structural as well (PX-073-G11): another Dialog it creates
+        // is mounted before the text operation reaches its view.
+        let another = SemanticModel.Operation.createNode(id: 8, nodeType: .dialog, parentID: 1, properties: [
+            (.label, .string("Rename view")), (.visibility, .enumToken(.visibilityCollapsed)),
+        ])
+        #expect(try await sheetSize(after: [another, present, retitle]) == presentedLast)
         #expect(presentedFirst != (try await sheetSize(after: [present])), "the long text changes the sheet's size")
     }
 
@@ -727,11 +767,18 @@ struct ChoiceDialogTabsRenderingTests {
         let firstController = h.dialog
         #expect(firstWindow.attachedSheet === firstController.sheet)
 
-        // A structural commit elsewhere remounts: the sheet is up again on the rebuilt window.
+        // A structural commit elsewhere leaves the sheet up on the same window (PX-073-G11).
         let structural = try h.commit([
             .createNode(id: 8, nodeType: .text, parentID: 1, properties: [(.text, .string("added"))]),
         ])
         #expect(structural.contains { $0.isStructureAffecting })
+        #expect(h.window === firstWindow && h.dialog === firstController)
+        #expect(firstController.isPresented && firstWindow.attachedSheet === firstController.sheet,
+                "a commit elsewhere keeps the sheet")
+        // A remount (a resume's snapshot, §18) ends the old sheet with its window; the sheet is up
+        // again on the rebuilt window.
+        try h.renderer.mount(store: h.store)
+        #expect(h.window !== firstWindow)
         #expect(!firstController.isPresented, "the old sheet ended with its window")
         await h.settle { h.window.attachedSheet != nil }
         #expect(h.window.attachedSheet === h.dialog.sheet)

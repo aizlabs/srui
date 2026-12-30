@@ -42,7 +42,7 @@ struct SessionWindowIdentityTests {
         #expect(original.tabbingIdentifier == hostA.groupIdentifier)
         #expect(identityFields(of: original).count == 1)
 
-        // A structural commit rebuilds the window and adds another: both carry it.
+        // A structural commit adds another window and keeps the open one (PX-073-G11): both carry it.
         let addSurface = SemanticModel.Operation.createNode(
             id: 3, nodeType: .surface, properties: [(.label, .string("Dialog"))]
         )
@@ -53,7 +53,7 @@ struct SessionWindowIdentityTests {
         )
         let rebuilt = try #require(renderer.registry.handle(for: 1)?.window)
         let added = try #require(renderer.registry.handle(for: 3)?.window)
-        #expect(rebuilt !== original)
+        #expect(rebuilt === original, "a commit that adds a window does not rebuild the open one")
         for window in [rebuilt, added] {
             #expect(window.sessionIdentityText == hostA.text)
             #expect(window.tabbingIdentifier == hostA.groupIdentifier)

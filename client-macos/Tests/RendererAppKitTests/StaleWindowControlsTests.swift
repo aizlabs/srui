@@ -200,11 +200,16 @@ struct StaleWindowControlsTests {
         let harness = try Harness()
         defer { harness.tearDown() }
         harness.renderer.setSessionWindowStatus(Self.stale)
-        // A structural commit (a resynchronization snapshot remounts the same way) rebuilds every view.
+        // A structural commit builds its new control, and a remount (a resynchronization
+        // snapshot, §18) rebuilds every view, while stale.
         let before = harness.control(Self.button)
         try harness.commit([
             .createNode(id: 8, nodeType: .button, parentID: 1, properties: [(.label, .string("Refresh"))]),
         ])
+        #expect(harness.control(Self.button) === before, "a commit elsewhere keeps the view (PX-073-G11)")
+        #expect(harness.shownEnabled(NodeId(8)) == false, "built while stale")
+        try harness.renderer.mount(store: harness.store)
+        harness.renderer.shortcutRouter.isWindowKey = { _ in true }
         #expect(harness.control(Self.button) !== before, "the views were rebuilt")
         for id in Self.actions + [NodeId(8)] {
             #expect(harness.shownEnabled(id) == false, "remounted while stale: node \(id)")

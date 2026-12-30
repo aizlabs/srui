@@ -6089,10 +6089,10 @@ public final class SessionController: @unchecked Sendable {
                 } catch {
                     SessionDiagnostics.error("Renderer update failed: \(error)")
                     // Any renderer failure may have left a partially torn-down view tree: the
-                    // incremental path remounts internally for structural transactions, so a throw
-                    // can mean every surface window was closed. Force a full re-attach from the
-                    // committed store on the next transaction rather than mutating a tree we no
-                    // longer trust.
+                    // incremental path rebuilds subtrees in place for structural transactions
+                    // (PX-073-G11), so a throw can leave one half removed or half mounted. Force a
+                    // full re-attach from the committed store on the next transaction rather than
+                    // mutating a tree we no longer trust.
                     self.hasMountedInitialTree = false
                     self.nativeRenderedRevision = previouslyRendered
                     return RendererUpdateResult(

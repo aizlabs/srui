@@ -204,6 +204,11 @@ public final class LayoutRenderer {
                 "transaction revision=\(transaction.newRevision) structural; applying in place"
             )
             mounted = try applyStructure(of: transaction, store: newStore)
+            // Putting the changed hierarchy in place can lay the window out (the key view loop
+            // is recalculated), which restores the Scrolls and uses up what was noted above. The
+            // commit's property operations come next and can move content as well: note again
+            // whatever is no longer pending.
+            captureScrollAnchors()
         } else {
             RendererDiagnostics.log(
                 "transaction revision=\(transaction.newRevision) non-structural operations=\(transaction.operations.count)"
@@ -347,6 +352,13 @@ public final class LayoutRenderer {
     private func captureScrollAnchors() {
         for handle in registry.surfaceHandles {
             guard let content = handle.window?.contentView as? SurfaceContentView else { continue }
+            content.scrollAnchors.capture(in: content)
+        }
+        // A Dialog's sheet is a window of its own, with its own content view and anchor host: a
+        // Scroll in a presented sheet registers there, not with its Surface's window.
+        for handle in registry.allHandles where handle.nodeType == .dialog {
+            guard let controller = controlFactory.dialogController(of: handle), controller.isPresented,
+                  let content = controller.sheet.contentView as? SurfaceContentView else { continue }
             content.scrollAnchors.capture(in: content)
         }
     }

@@ -54,6 +54,27 @@ struct RenderRegistryTests {
     }
 
     @Test
+    func removeSubtreeLeavesAListedChildThatIsMountedUnderAnotherParent() throws {
+        let registry = RenderRegistry()
+        let factory = ControlFactory()
+        // Node 1 still lists node 3, which is mounted under node 2 (a native extension's
+        // fallback child moved into an ordinary container, PX-073-G11).
+        let stale = try factory.makeHandle(for: Node(id: 1, nodeType: .column, orderedChildren: [3, 4]))
+        let owner = try factory.makeHandle(for: Node(id: 2, nodeType: .column, orderedChildren: [3]))
+        let moved = try factory.makeHandle(for: Node(id: 3, nodeType: .text, parentID: 2))
+        let own = try factory.makeHandle(for: Node(id: 4, nodeType: .text, parentID: 1))
+        for handle in [stale, owner, moved, own] {
+            try registry.register(handle)
+        }
+
+        let removed = registry.removeSubtree(rootID: 1)
+
+        #expect(Set(removed.map(\.nodeID)) == [1, 4])
+        #expect(registry.handle(for: 3) === moved, "the child mounted elsewhere keeps its handle")
+        #expect(registry.handle(for: 2) === owner)
+    }
+
+    @Test
     func removesRegisteredSubtree() throws {
         let registry = RenderRegistry()
         let factory = ControlFactory()

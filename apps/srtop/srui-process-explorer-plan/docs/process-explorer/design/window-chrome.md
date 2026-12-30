@@ -78,7 +78,7 @@ Top to bottom. Heights are the mocks' values at the default size and are targets
 | Meter line | 34 | Graphs disclosure button, then one compact meter per shown meter: label, value, and a small bar for CPU and memory | `Row` of `Button`, `Text`, `Progress` |
 | Graph band | 208 | up to four cards (CPU, Memory, Disk, Network): name, current figures, graph, time-axis ends, info button. Collapsed as one unit | `Row` (labelled group) of labelled groups; `Text`, the PX-073 graph node, `Button` |
 | Tab strip | 40 | Processes, Disks, Network. At its right end on Processes: the match count, the Find field, Previous and Next, and the filter-bar toggle. On Disks and Network: one status line for the table | `Tabs`; `Row` of `Text`, `TextInput`, `Button`, `Toggle` |
-| Filter bar | 40, hidden by default | Go to PID; User; PIDs; Done | `Row` of `TextInput`, `Button` |
+| Filter bar | 40, hidden by default | Go to PID with its Go button; User; PIDs; Done | `Row` of `TextInput`, `Button` |
 | Table and inspector | rest | the tab's table on the left, the inspector on the right (340 wide, resizable, can be hidden) | `Split` of `Table` or `Tree`, and `Scroll` of `Column` |
 | Status bar | 24 | left: row count, selection, filter summary; right: last sample time, interval, source | `Row` of `Text` (status role) |
 
@@ -145,7 +145,7 @@ The application, File, Edit, Window and Help menus are the client's own. The ser
 | --- | --- |
 | Find | ⌘F is the Find field's own shortcut and focuses it; the menu shows it for discovery |
 | Find Next, Find Previous | ⌘G, ⇧⌘G; disabled with no match |
-| Show Filter Bar / Hide Filter Bar | the same as the tab strip's toggle; Go to PID, User and PIDs are in the bar |
+| Show Filter Bar / Hide Filter Bar | the same as the tab strip's toggle; Go to PID (with its Go button), User and PIDs are in the bar |
 | Filter… | ⌥⌘F; focuses the toolbar's filter field |
 | Focus Process Table, Focus Command Line, Focus Disk Table, Focus Interface Table | ⌘L, ⌘I, ⌥⌘I, ⌥⌘N; the two table items also select their tab |
 | Tag or Untag Selected, Tag Selected and Descendants, Clear All Tags | ⇧⌘T, ⇧⌘D |
@@ -222,7 +222,7 @@ All are window sheets (`Dialog`), dismissed by Escape and by their Cancel or Don
 | 45 | All visible users | find / scope | Toolbar: All users segment; View › All Users | ⌥⌘U |
 | 46 | Previous match | find / scope | Tab strip: Previous, beside the Find field; Process › Find Previous | ⇧⌘G |
 | 47 | Next match | find / scope | Tab strip: Next, beside the Find field; Process › Find Next | ⌘G |
-| 48 | Go to PID | find / scope | Filter bar: Go to PID field, Return |  |
+| 48 | Go to PID | find / scope | Filter bar: the Go button beside the Go to PID field (a field emits only `TEXT_EDIT`, so the command keeps its button) |  |
 | 49 | Sort by PID | sort | View › Sort By › PID; the same item again reverses the order | ⌘1 |
 | 50 | Sort by Name | sort | View › Sort By › Name; the same item again reverses the order | ⌘2 |
 | 51 | Sort by Resident | sort | View › Sort By › Resident; the same item again reverses the order | ⌘3 |
@@ -264,7 +264,7 @@ The four Compact/Expand buttons are the only commands removed. What they offered
 | Show user threads, Show kernel threads | View › Show User Threads, View › Show Kernel Threads |
 | Filter processes | toolbar filter field (⌥⌘F) |
 | Find processes, with Previous match and Next match | tab strip, right end (⌘F, ⌘G, ⇧⌘G) |
-| PID to find, with Go to PID | filter bar; Return in the field is Go to PID |
+| PID to find, with Go to PID | filter bar: the field and its Go button |
 | User, PID set | filter bar; while either is set and the bar is hidden, the status bar names the filter |
 | Refresh interval (ms), with Apply interval | View › Update Interval, and its Other… dialog |
 | View name | the Save as New View… and Rename Active View… dialogs |
@@ -285,7 +285,7 @@ The four Compact/Expand buttons are the only commands removed. What they offered
 
 ## 7. Keyboard and VoiceOver
 
-Tab order with macOS Keyboard navigation on (`mock-c-keyboard-voiceover-order`): toolbar items left to right; the Graphs disclosure button; the four info buttons (skipped while the band is collapsed); the tab strip (one stop, arrows switch), then the Find field, Previous, Next and the filter-bar toggle; the filter bar's fields and Done when shown; the table (one stop); the inspector's command line, Tag and Terminate… (skipped while hidden). Scroll bars, text and graphs take no stop (run 2, item 9).
+Tab order with macOS Keyboard navigation on (`mock-c-keyboard-voiceover-order`): toolbar items left to right; the Graphs disclosure button; the four info buttons (skipped while the band is collapsed); the tab strip (one stop, arrows switch), then the Find field, Previous, Next and the filter-bar toggle; the filter bar's fields, Go and Done when shown; the table (one stop); the inspector's command line, Tag and Terminate… (skipped while hidden). Scroll bars, text and graphs take no stop (run 2, item 9).
 
 VoiceOver order is the same regions in the same order, then the status bar. The meter line is a group named Host summary in which each meter is one phrase. Each graph card is one group whose label is the panel's name and whose value is its current figures; the graph's samples stay reachable inside it as PX-073 built them. No group has the same label as its only child (run 2, item 11). VoiceOver verification with a person is deferred by the person's instruction of 2026-12-30; the accessibility-tree checks in section 10 are not.
 
@@ -328,7 +328,7 @@ Checks are on the default state at 1728 by 1084 unless they say otherwise, read 
 
 **PX-073-G14 (commands) and PX-073-G16 (layout)**
 
-1. In the content area (everything under the toolbar) the only buttons are: Graphs; one info button per shown graph card; Previous and Next beside the Find field; Done while the filter bar is shown; the inspector's Tag and Terminate…. With the filter bar hidden and four cards shown that is 9. Today it is 77.
+1. In the content area (everything under the toolbar) the only buttons are: Graphs; one info button per shown graph card; Previous and Next beside the Find field; Go and Done while the filter bar is shown; the inspector's Tag and Terminate…. With the filter bar hidden and four cards shown that is 9. Today it is 77.
 2. Every row of 6.1 and 6.2 resolves: the named menu item, toolbar item or dialog control exists with that title, is enabled exactly when today's control is, and its activation reaches the same server handler as today's control (same handler, not a copy).
 3. Every shortcut in section 5 still works and is shown on its menu item.
 4. No visible text in the window is longer than 120 characters; each visible text is a value, a label or a status line. The explanations of 6.3 are each present as an `accessible_description` and in an About dialog.

@@ -71,7 +71,11 @@ public final class RenderRegistry {
             // Child metadata is not guaranteed acyclic, so visited tracking bounds the walk.
             guard let handle = handles[nodeID], visited.insert(nodeID).inserted else { continue }
             orderedIDs.append(nodeID)
-            pending.append(contentsOf: handle.childIDs)
+            // Only the children that are mounted under this node. `childIDs` can name a node that
+            // is mounted elsewhere by now: a native extension lists the fallback children it
+            // never mounts, and one of them moved into an ordinary container is mounted there
+            // (PX-073-G11). Removing the extension must leave that handle alone.
+            pending.append(contentsOf: handle.childIDs.filter { handles[$0]?.parentID == nodeID })
         }
 
         var removed: [RenderHandle] = []

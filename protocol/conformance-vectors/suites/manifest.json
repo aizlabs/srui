@@ -18,7 +18,7 @@
       "status": "active",
       "vectors": {
         "dir": "suites/01-core-state-machine/vectors",
-        "count": 114
+        "count": 136
       },
       "rust": [
         [
@@ -50,6 +50,16 @@
           "srui-semantic-tree",
           "--test",
           "column_metadata_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "choice_dialog_test"
         ]
       ],
       "swift": [
@@ -76,6 +86,14 @@
           "client-macos",
           "--filter",
           "ColumnMetadataStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ChoiceDialogStoreTests"
         ]
       ]
     },
@@ -150,6 +168,16 @@
           "srui-sdk",
           "--test",
           "column_metadata_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "choice_dialog_test"
         ]
       ],
       "swift": [
@@ -232,6 +260,22 @@
           "client-macos",
           "--filter",
           "ColumnMetadataRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ChoiceDialogStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ChoiceDialogTabsRenderingTests"
         ]
       ],
       "gaps": [
@@ -966,6 +1010,14 @@
           "client-macos",
           "--filter",
           "ColumnMetadataRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ChoiceDialogTabsRenderingTests"
         ]
       ],
       "not_applicable": {
@@ -1072,6 +1124,14 @@
           "client-macos",
           "--filter",
           "ColumnMetadataRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ChoiceDialogTabsRenderingTests"
         ]
       ],
       "not_applicable": {

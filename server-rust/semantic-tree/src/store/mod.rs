@@ -42,6 +42,15 @@
 //! changes `columns` alone to another length is refused; a commit that sets or clears `columns`
 //! must also restate each list the node keeps ([`SemanticStore::validate_column_metadata_commit`]).
 
+//!
+//! The choice controls and the `Dialog` container (§4 inv. 13, §7.2, §7.6, §22.4;
+//! [`crate::choice`], [`crate::dialog`]): on a `ChoiceGroup` or `Select`, `items` must be a list
+//! of choices and `value` the `ItemId` of one of them; on a `Tabs`, `value` must be an `ItemId`
+//! (checked on the properties the node would hold after `CREATE_NODE`, `SET_PROPERTY`,
+//! `CLEAR_PROPERTY` and `BATCH_PROPERTY_SET`). At most one `Dialog` of a tree is presented, and
+//! the dialog keys `return` and `escape` are admitted only on a `Button` inside a `Dialog` and
+//! are unique within the nearest one (also checked on `MOVE_NODE`).
+
 pub mod error;
 pub mod limits;
 pub mod node;
@@ -53,10 +62,12 @@ pub use limits::{
 };
 pub use node::Node;
 
+use crate::choice::{check_choice_state, ChoiceStateError};
 use crate::columns::{
     admits_column_metadata, check_column_metadata_value, column_metadata_property_name,
     is_column_metadata_property,
 };
+use crate::dialog::{dialog_is_presented, is_dialog, is_dialog_key_value};
 use crate::ids::{ItemId, ModelId, NodeId, PropertyRef, StandardSelectionMode, TypeRef};
 use crate::model::{Model, ModelItem};
 use crate::shortcut::{shortcut_behavior, Shortcut, ShortcutError};
@@ -138,6 +149,26 @@ fn validate_keep_visible(
     Err(StoreError::InvalidKeepVisible {
         node_id,
         reason: reason.to_string(),
+    })
+}
+
+/// Validates the `items` and `value` one `ChoiceGroup`, `Select` or `Tabs` would hold after a
+/// mutation ([`crate::choice`]); every other node type is accepted.
+fn validate_choice_state(
+    node_id: NodeId,
+    node_type: TypeRef,
+    items: Option<&Value>,
+    value: Option<&Value>,
+) -> Result<(), StoreError> {
+    check_choice_state(node_type, items, value).map_err(|e| match e {
+        ChoiceStateError::Items(e) => StoreError::InvalidChoiceItems {
+            node_id,
+            reason: e.to_string(),
+        },
+        ChoiceStateError::Selection(e) => StoreError::InvalidChoiceSelection {
+            node_id,
+            reason: e.to_string(),
+        },
     })
 }
 
@@ -453,11 +484,16 @@ impl SemanticStore {
         shortcut: &str,
         exclude: &HashSet<NodeId>,
     ) -> Option<NodeId> {
+        // A dialog key is scoped by its nearest Dialog: one in a nested Dialog is another scope.
+        let dialog_key = is_dialog_key_value(&Value::String(shortcut.to_string()));
         let mut stack = vec![scope];
         while let Some(id) = stack.pop() {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
+            if dialog_key && id != scope && is_dialog(node.node_type) {
+                continue;
+            }
             if !exclude.contains(&id)
                 && matches!(
                     node.get_property(PropertyRef::SHORTCUT),
@@ -469,6 +505,106 @@ impl SemanticStore {
             stack.extend(node.ordered_children.iter().copied());
         }
         None
+    }
+
+    /// The nearest `Dialog` at or above `id`, if any.
+    fn nearest_dialog(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            let node = self.nodes.get(&node_id)?;
+            if is_dialog(node.node_type) {
+                return Some(node_id);
+            }
+            current = node.parent_id;
+        }
+        None
+    }
+
+    /// The node a `shortcut` value on `node_id` must be unique under: the tree's root, or for a
+    /// dialog key the nearest `Dialog` at or above `anchor` (the node itself, or the parent of a
+    /// node being created). `Ok(None)` when a node without a parent holds an ordinary shortcut.
+    fn shortcut_scope_for(
+        &self,
+        node_id: NodeId,
+        node_type: TypeRef,
+        anchor: Option<NodeId>,
+        value: &Value,
+    ) -> Result<Option<NodeId>, StoreError> {
+        if !is_dialog_key_value(value) {
+            return Ok(anchor.map(|a| self.shortcut_scope(a)));
+        }
+        if node_type != TypeRef::BUTTON {
+            return Err(StoreError::ShortcutNotAdmitted { node_id, node_type });
+        }
+        match anchor.and_then(|a| self.nearest_dialog(a)) {
+            Some(dialog) => Ok(Some(dialog)),
+            None => Err(StoreError::DialogShortcutOutsideDialog {
+                node_id,
+                shortcut: value.as_string().unwrap_or_default().to_string(),
+            }),
+        }
+    }
+
+    /// A presented `Dialog` in `scope`'s subtree other than those in `exclude` (§4 inv. 13).
+    ///
+    /// lc-debt: O(nodes in the tree) per operation that presents a Dialog; the tree holds at most
+    /// one, so a per-root slot would make it O(1) at the cost of maintaining it on every
+    /// MOVE_NODE/DELETE_NODE.
+    fn find_presented_dialog(&self, scope: NodeId, exclude: &HashSet<NodeId>) -> Option<NodeId> {
+        let mut stack = vec![scope];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if !exclude.contains(&id)
+                && is_dialog(node.node_type)
+                && dialog_is_presented(node.get_property(PropertyRef::VISIBILITY))
+            {
+                return Some(id);
+            }
+            stack.extend(node.ordered_children.iter().copied());
+        }
+        None
+    }
+
+    /// Refuses presenting the `Dialog` `node_id` while another one of `anchor`'s tree is.
+    fn check_single_presented_dialog(
+        &self,
+        node_id: NodeId,
+        anchor: NodeId,
+    ) -> Result<(), StoreError> {
+        let exclude = HashSet::from([node_id]);
+        match self.find_presented_dialog(self.shortcut_scope(anchor), &exclude) {
+            Some(existing) => Err(StoreError::DialogAlreadyPresented { node_id, existing }),
+            None => Ok(()),
+        }
+    }
+
+    /// Dialog check for a MOVE_NODE that would re-parent `id` under `new_parent_id`: a presented
+    /// `Dialog` the moved subtree carries must not join a tree that already presents one.
+    fn check_move_keeps_one_dialog(
+        &self,
+        id: NodeId,
+        new_parent_id: Option<NodeId>,
+    ) -> Result<(), StoreError> {
+        let Some(new_parent) = new_parent_id else {
+            return Ok(());
+        };
+        let destination = self.shortcut_scope(new_parent);
+        if destination == self.shortcut_scope(id) {
+            return Ok(());
+        }
+        let none = HashSet::new();
+        let Some(carried) = self.find_presented_dialog(id, &none) else {
+            return Ok(());
+        };
+        match self.find_presented_dialog(destination, &none) {
+            Some(existing) => Err(StoreError::DialogAlreadyPresented {
+                node_id: carried,
+                existing,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Refuses `value` for `node_id` (inside `scope`) when another node of the scope holds it.
@@ -493,11 +629,59 @@ impl SemanticStore {
     }
 
     /// Shortcut checks for a MOVE_NODE that would re-parent `id` under `new_parent_id`.
+    ///
+    /// A dialog key whose `Dialog` lies above the moved node needs a `Dialog` above its new place
+    /// and must be unique in it; one whose `Dialog` moves with it keeps its scope. Every other
+    /// shortcut the subtree carries joins the destination tree.
     fn check_move_keeps_shortcuts_unique(
         &self,
         id: NodeId,
         new_parent_id: Option<NodeId>,
     ) -> Result<(), StoreError> {
+        let old_parent = self.nodes.get(&id).and_then(|n| n.parent_id);
+        let mut moved = HashSet::new();
+        let mut carried = Vec::new();
+        let mut carried_dialog_keys = Vec::new();
+        let mut stack = vec![(id, false)];
+        while let Some((current, inside_dialog)) = stack.pop() {
+            let Some(node) = self.nodes.get(&current) else {
+                continue;
+            };
+            moved.insert(current);
+            if let Some(value @ Value::String(s)) = node.get_property(PropertyRef::SHORTCUT) {
+                if !is_dialog_key_value(value) {
+                    carried.push((current, s.clone()));
+                } else if !inside_dialog {
+                    carried_dialog_keys.push((current, s.clone()));
+                }
+            }
+            let inside = inside_dialog || is_dialog(node.node_type);
+            stack.extend(node.ordered_children.iter().map(|child| (*child, inside)));
+        }
+
+        if !carried_dialog_keys.is_empty() {
+            let old_dialog = old_parent.and_then(|p| self.nearest_dialog(p));
+            let new_dialog = new_parent_id.and_then(|p| self.nearest_dialog(p));
+            for (holder, shortcut) in carried_dialog_keys {
+                let Some(dialog) = new_dialog else {
+                    return Err(StoreError::DialogShortcutOutsideDialog {
+                        node_id: holder,
+                        shortcut,
+                    });
+                };
+                if old_dialog == Some(dialog) {
+                    continue;
+                }
+                if let Some(existing) = self.find_shortcut_holder(dialog, &shortcut, &moved) {
+                    return Err(StoreError::DuplicateShortcut {
+                        node_id: holder,
+                        existing,
+                        shortcut,
+                    });
+                }
+            }
+        }
+
         let Some(new_parent) = new_parent_id else {
             // A new root is its own scope; its subtree's shortcuts were already unique.
             return Ok(());
@@ -506,20 +690,7 @@ impl SemanticStore {
         if destination == self.shortcut_scope(id) {
             return Ok(());
         }
-        // Every shortcut the moved subtree carries joins the destination tree.
-        let mut moved = HashSet::new();
-        let mut carried = Vec::new();
-        let mut stack = vec![id];
-        while let Some(current) = stack.pop() {
-            let Some(node) = self.nodes.get(&current) else {
-                continue;
-            };
-            moved.insert(current);
-            if let Some(Value::String(s)) = node.get_property(PropertyRef::SHORTCUT) {
-                carried.push((current, s.clone()));
-            }
-            stack.extend(node.ordered_children.iter().copied());
-        }
+        // Every other shortcut the moved subtree carries joins the destination tree.
         for (holder, shortcut) in carried {
             if let Some(existing) = self.find_shortcut_holder(destination, &shortcut, &moved) {
                 return Err(StoreError::DuplicateShortcut {
@@ -597,6 +768,12 @@ impl SemanticStore {
             last_assigned(&prop_list, PropertyRef::KEEP_VISIBLE),
             last_assigned(&prop_list, PropertyRef::MODEL_REF),
         )?;
+        validate_choice_state(
+            id,
+            node_type,
+            last_assigned(&prop_list, PropertyRef::ITEMS),
+            last_assigned(&prop_list, PropertyRef::VALUE),
+        )?;
         for (prop, val) in &prop_list {
             if *prop == PropertyRef::SPLIT_AXIS {
                 validate_split_axis_value(id, node_type, val)?;
@@ -608,11 +785,17 @@ impl SemanticStore {
                 validate_shortcut_value(id, node_type, val)?;
             }
         }
-        if let (Some(shortcut), Some(pid)) =
-            (last_assigned(&prop_list, PropertyRef::SHORTCUT), parent_id)
-        {
-            if self.nodes.contains_key(&pid) {
-                self.check_shortcut_unique(id, self.shortcut_scope(pid), shortcut)?;
+        if let Some(shortcut) = last_assigned(&prop_list, PropertyRef::SHORTCUT) {
+            if let Some(scope) = self.shortcut_scope_for(id, node_type, parent_id, shortcut)? {
+                self.check_shortcut_unique(id, scope, shortcut)?;
+            }
+        }
+        // §4 inv. 13: a window presents at most one Dialog.
+        if let Some(pid) = parent_id {
+            if is_dialog(node_type)
+                && dialog_is_presented(last_assigned(&prop_list, PropertyRef::VISIBILITY))
+            {
+                self.check_single_presented_dialog(id, pid)?;
             }
         }
 
@@ -745,7 +928,30 @@ impl SemanticStore {
                 .ok_or(StoreError::NodeNotFound(id))?
                 .node_type;
             validate_shortcut_value(id, node_type, &val)?;
-            self.check_shortcut_unique(id, self.shortcut_scope(id), &val)?;
+            if let Some(scope) = self.shortcut_scope_for(id, node_type, Some(id), &val)? {
+                self.check_shortcut_unique(id, scope, &val)?;
+            }
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if prop == PropertyRef::ITEMS || prop == PropertyRef::VALUE {
+                let items = if prop == PropertyRef::ITEMS {
+                    Some(&val)
+                } else {
+                    node.get_property(PropertyRef::ITEMS)
+                };
+                let value = if prop == PropertyRef::VALUE {
+                    Some(&val)
+                } else {
+                    node.get_property(PropertyRef::VALUE)
+                };
+                validate_choice_state(id, node.node_type, items, value)?;
+            }
+            if prop == PropertyRef::VISIBILITY
+                && is_dialog(node.node_type)
+                && dialog_is_presented(Some(&val))
+            {
+                self.check_single_presented_dialog(id, id)?;
+            }
         }
         if prop == PropertyRef::SPLIT_AXIS {
             let node_type = self
@@ -786,6 +992,19 @@ impl SemanticStore {
         id: NodeId,
         prop: PropertyRef,
     ) -> Result<Option<Value>, StoreError> {
+        if let Some(node) = self.nodes.get(&id) {
+            if prop == PropertyRef::ITEMS {
+                let value = node.get_property(PropertyRef::VALUE);
+                validate_choice_state(id, node.node_type, None, value)?;
+            }
+            // Clearing `visibility` presents a Dialog that was hidden or collapsed.
+            if prop == PropertyRef::VISIBILITY
+                && is_dialog(node.node_type)
+                && !dialog_is_presented(node.get_property(PropertyRef::VISIBILITY))
+            {
+                self.check_single_presented_dialog(id, id)?;
+            }
+        }
         let node = self
             .nodes
             .get_mut(&id)
@@ -822,6 +1041,9 @@ impl SemanticStore {
             let model_ref = last_assigned(&prop_list, PropertyRef::MODEL_REF)
                 .or_else(|| node.get_property(PropertyRef::MODEL_REF));
             validate_keep_visible(id, node.node_type, keep_visible, model_ref)?;
+            let items = last_assigned(&prop_list, PropertyRef::ITEMS)
+                .or_else(|| node.get_property(PropertyRef::ITEMS));
+            validate_choice_state(id, node.node_type, items, value)?;
             for (prop, val) in &prop_list {
                 if *prop == PropertyRef::SPLIT_AXIS {
                     validate_split_axis_value(id, node.node_type, val)?;
@@ -834,7 +1056,16 @@ impl SemanticStore {
                 }
             }
             if let Some(shortcut) = last_assigned(&prop_list, PropertyRef::SHORTCUT) {
-                self.check_shortcut_unique(id, self.shortcut_scope(id), shortcut)?;
+                if let Some(scope) =
+                    self.shortcut_scope_for(id, node.node_type, Some(id), shortcut)?
+                {
+                    self.check_shortcut_unique(id, scope, shortcut)?;
+                }
+            }
+            if let Some(visibility) = last_assigned(&prop_list, PropertyRef::VISIBILITY) {
+                if is_dialog(node.node_type) && dialog_is_presented(Some(visibility)) {
+                    self.check_single_presented_dialog(id, id)?;
+                }
             }
         }
 
@@ -940,8 +1171,10 @@ impl SemanticStore {
             }
         }
 
-        // Shortcut uniqueness within the destination Surface (§7.4).
+        // Shortcut uniqueness within the destination Surface, or Dialog for a dialog key (§7.4).
         self.check_move_keeps_shortcuts_unique(id, new_parent_id)?;
+        // At most one presented Dialog in the destination tree.
+        self.check_move_keeps_one_dialog(id, new_parent_id)?;
 
         // 4. Remove from old location
         match old_parent_id {

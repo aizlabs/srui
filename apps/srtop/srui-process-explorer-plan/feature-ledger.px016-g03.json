@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-016-G03",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic standard Dialog, ChoiceGroup, Select and Tabs node types (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4, §22.5, §22.8, §23, §32): Rust and Swift store rules for choices, selections, one presented Dialog per window and the dialog keys `return` and `escape`, SDK builders, AppKit mappings (segmented control or radio buttons, pop-up button, tab strip over pages, sheet), conformance vectors for suite 1 and runners for suites 2, 10 and 12, and a ui-gallery section; no node type, property, enum or event added, no Menu or Toolbar, no srtop change",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "CHROME": "docs/process-explorer/design/window-chrome.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX016G03-001",
+      "feature": "Semantics on existing registry entries, made under the person's delegation of 2026-12-30 and recorded in the completion note: on ChoiceGroup and Select, `items` is a list of [ItemId, title] choices and `value` the ItemId of one of them; on Tabs, `value` is the ItemId whose number is the selected page's NodeId; a Dialog is presented while `visibility` is absent or visible and at most one per window is; the `shortcut` grammar admits bare `return` and `escape` (the dialog keys), admitted only on a Button inside a Dialog and unique within the nearest one. No registry id, count, proto or generated file changed; registry.yaml descriptions, spec/registries.md and the shared shortcut grammar table (53 to 57 rows) updated",
+      "scope": "PX-016-G03/protocol registry.yaml descriptions, conformance-vectors/shortcut_grammar_cases.json; spec/registries.md",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G03.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G03-002",
+      "feature": "Store rules, identical in the Rust store and the Swift replica and checked per operation: invalid_choice_items, invalid_choice_selection (CREATE_NODE, SET_PROPERTY, CLEAR_PROPERTY, BATCH_PROPERTY_SET), dialog_already_presented and dialog_shortcut_outside_dialog (also MOVE_NODE); a refused operation discards its transaction; suite 1 vectors 116 to 137 (manifest count 114 to 136) replayed by both implementations",
+      "scope": "PX-016-G03/server-rust/semantic-tree choice.rs, dialog.rs, shortcut.rs, store/mod.rs, store/error.rs, tests/choice_dialog_test.rs; client-macos/SemanticModel Choice.swift, Dialog.swift, Shortcut.swift, SemanticStore.swift; Tests ChoiceDialogStoreTests; conformance vectors and manifest",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-016-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G03.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G03-003",
+      "feature": "SDK builders and handles ChoiceGroup, Select, Tabs and Dialog: choices and selection with one-batch replacement, page selection checked against the authoritative store, present and dismiss, typed readers and handlers for SELECTION_CHANGED (ChoiceSelection, TabsPageSelection); every invalid configuration is refused with the store's error, never a panic or a coercion",
+      "scope": "PX-016-G03/server-rust/sdk widgets/choices.rs, widgets/primitives.rs, widgets/mod.rs, lib.rs, tests/widgets_test.rs",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-016-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G03.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G03-004",
+      "feature": "Generic AppKit rendering: ChoiceGroup as NSSegmentedControl for at most 5 choices with titles of at most 20 characters and radio buttons otherwise; Select as NSPopUpButton; Tabs as a segmented tab strip over pages that stay mounted while hidden (table selection and scroll position kept); Dialog as a sheet on its window, presented and dismissed in place through visibility, focus entering it and the window keeping its first responder, the dialog keys bound through the shortcut router and as native key equivalents. Choices, titles, selection, shown page and enabled state change in place; a user's change sends exactly one SELECTION_CHANGED and a server-set value none; disabled and stale controls send nothing; native accessibility role, label and value",
+      "scope": "PX-016-G03/client-macos/RendererAppKit ChoiceRendering.swift, TabsRendering.swift, DialogRendering.swift, ControlFactory.swift, LayoutRenderer.swift, ShortcutRouting.swift, RenderHandle.swift; Tests ChoiceDialogTabsRenderingTests, ControlFactoryTests, WidgetSemanticsConformanceTests",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G03.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G03-005",
+      "feature": "ui-gallery section `Choices and dialogs` showing all four node types end to end: two ChoiceGroups (segmented and radio), a Select, a three-page Tabs with a table, and a Save view Dialog opened by a Button and dismissed by its escape and return Buttons; the server commits each reported selection and a status line names it",
+      "scope": "PX-016-G03/examples/ui-gallery src/ids.rs, src/ui.rs, src/lib.rs, tests/gallery_test.rs, README.md",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G03",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G03.md"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,234 @@
+{
+  "name": "dialog_keys_move_with_their_dialog_success",
+  "description": "A Dialog moved to another place in its window, or to another window, keeps its dialog keys: their scope is the Dialog, which moves with them. A Button moved into a Dialog that lacks its key is accepted, and an ordinary shortcut stays unique per window inside a Dialog too (§7.4, §13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Button",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Open",
+            "shortcut": "primary+o"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Terminate",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 32,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Save view",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 41,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 42,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        }
+      ]
+    },
+    {
+      "base_revision": 1,
+      "new_revision": 2,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 100,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Second window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 5,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "About",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 2,
+    "new_revision": 3,
+    "operations": [
+      {
+        "type": "MOVE_NODE",
+        "node_id": 4,
+        "new_parent_id": 100,
+        "new_child_index": null
+      },
+      {
+        "type": "MOVE_NODE",
+        "node_id": 31,
+        "new_parent_id": 5,
+        "new_child_index": null
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 32,
+        "property": "shortcut",
+        "value": "primary+return"
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 3,
+    "store_state": {
+      "node_count": 10,
+      "roots": [
+        1,
+        100
+      ],
+      "nodes": {
+        "4": {
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 100,
+          "ordered_children": [
+            41,
+            42
+          ],
+          "properties": {
+            "label": "Save view",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        "5": {
+          "node_id": 5,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "ordered_children": [
+            31
+          ],
+          "properties": {
+            "label": "About",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        "31": {
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 5,
+          "ordered_children": [],
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        "32": {
+          "node_id": 32,
+          "node_type": "Button",
+          "parent_id": 3,
+          "ordered_children": [],
+          "properties": {
+            "label": "OK",
+            "shortcut": "primary+return"
+          }
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

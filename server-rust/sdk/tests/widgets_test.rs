@@ -8,6 +8,10 @@
 //!    and no separate "Checkbox" or "Switch" node types exist.
 //! 5. Appearance roles (`TextRole`, `ActionRole`, `InputRole`, `Importance`) are strongly typed.
 //! 6. Builder `.into_operation()` works seamlessly in transactional workflows (§12.1).
+//! 7. PX-016-G03: the standard `ChoiceGroup`, `Select`, `Tabs` and `Dialog` builders emit exactly
+//!    the documented properties and operations, their `SELECTION_CHANGED` reports are read and
+//!    checked against the store, and every invalid configuration is refused explicitly
+//!    (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4).
 
 use srui_sdk::*;
 use srui_semantic_tree::{
@@ -997,4 +1001,1088 @@ fn test_shortcut_builder_set_and_clear_on_every_admitted_widget() {
         .create(&mut store)
         .unwrap_err();
     assert_eq!(refused.conformance_code(), "shortcut_not_admitted");
+}
+
+// =============================================================================
+// PX-016-G03: ChoiceGroup, Select, Tabs and Dialog
+// (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4)
+// =============================================================================
+
+fn item(id: u64) -> Value {
+    Value::ItemId(ItemId::new(id))
+}
+
+fn live_history() -> Vec<Choice> {
+    vec![Choice::new(1u64, "Live"), Choice::new(2u64, "History")]
+}
+
+fn saved_views() -> Vec<Choice> {
+    vec![
+        Choice::new(10u64, "Default"),
+        Choice::new(11u64, "Busy processes"),
+        Choice::new(12u64, "My processes"),
+    ]
+}
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, StoreError>) -> &'static str {
+    result
+        .expect_err("the configuration must be refused")
+        .conformance_code()
+}
+
+fn visibility_value(visibility: Visibility) -> Value {
+    Value::EnumToken(EnumToken::from(visibility))
+}
+
+/// A store holding one Surface, node 1.
+fn surface_store() -> (SemanticStore, NodeId) {
+    let mut store = SemanticStore::new();
+    let surface = Surface::builder(1).create(&mut store).expect("surface");
+    (store, surface.id())
+}
+
+/// Runs `$body` once with `$widget` naming `ChoiceGroup` and once naming `Select`: the two share
+/// one choice API and one set of rules.
+macro_rules! for_choice_controls {
+    (|$widget:ident| $body:block) => {{
+        {
+            type $widget = ChoiceGroup;
+            $body
+        }
+        {
+            type $widget = Select;
+            $body
+        }
+    }};
+}
+
+/// The builders emit the choices as `items` (`[ItemId, title]` pairs) and the selection as
+/// `value` (an `ItemId`), and the handle reads, changes and clears them.
+#[test]
+fn test_choice_group_and_select_build_choices_and_a_selection() {
+    assert_eq!(ChoiceGroup::NODE_TYPE, TypeRef::CHOICE_GROUP);
+    assert_eq!(ChoiceGroup::NODE_TYPE, TypeRef::standard(21));
+    assert_eq!(Select::NODE_TYPE, TypeRef::SELECT);
+    assert_eq!(Select::NODE_TYPE, TypeRef::standard(20));
+
+    let (mut store, surface) = surface_store();
+
+    // `choice` appends one at a time.
+    let group = ChoiceGroup::builder(2)
+        .parent(surface)
+        .label("Mode")
+        .choice(1u64, "Live")
+        .choice(2u64, "History")
+        .selected(1u64)
+        .enabled(true)
+        .create(&mut store)
+        .expect("choice group");
+    let node = store.get_node(group.id()).expect("node");
+    assert_eq!(node.node_type, TypeRef::CHOICE_GROUP);
+    assert_eq!(
+        node.get_property(PropertyRef::ITEMS),
+        Some(&Value::List(vec![
+            Value::List(vec![item(1), Value::String("Live".into())]),
+            Value::List(vec![item(2), Value::String("History".into())]),
+        ]))
+    );
+    assert_eq!(node.get_property(PropertyRef::VALUE), Some(&item(1)));
+    assert_eq!(group.label(&store), Some("Mode"));
+    assert_eq!(group.enabled(&store), Some(true));
+    assert_eq!(group.choices(&store), live_history());
+    assert_eq!(ChoiceGroup::choices_of(node), live_history());
+    assert_eq!(group.selected(&store), Some(ItemId::new(1)));
+    assert_eq!(
+        group.selected_choice(&store),
+        Some(Choice::new(1u64, "Live"))
+    );
+
+    // `choices` sets them all; the exact CREATE_NODE carries label, items, value in that order.
+    let builder = Select::builder(3)
+        .parent(surface)
+        .label("Saved view")
+        .choice(99u64, "replaced by choices()")
+        .choices(saved_views())
+        .selected(10u64);
+    let expected = Operation::create_node(
+        NodeId::new(3),
+        TypeRef::SELECT,
+        Some(surface),
+        None,
+        [
+            (PropertyRef::LABEL, Value::String("Saved view".into())),
+            (PropertyRef::ITEMS, choices_value(&saved_views())),
+            (PropertyRef::VALUE, item(10)),
+        ],
+    );
+    assert_eq!(builder.clone().into_operation(), expected);
+    assert_eq!(builder.clone().try_into_operation(), Ok(expected));
+    let select = builder.create(&mut store).expect("select");
+    assert_eq!(select.choices(&store), saved_views());
+    assert_eq!(select.selected(&store), Some(ItemId::new(10)));
+
+    // The selection changes and clears through the handle and the operation forms.
+    select.set_selected(&mut store, 12u64).expect("set");
+    assert_eq!(
+        select.selected_choice(&store),
+        Some(Choice::new(12u64, "My processes"))
+    );
+    assert_eq!(
+        select.op_set_selected(11u64),
+        Operation::set_property(select.id(), PropertyRef::VALUE, item(11))
+    );
+    assert_eq!(
+        select.op_clear_selected(),
+        Operation::clear_property(select.id(), PropertyRef::VALUE)
+    );
+    select.clear_selected(&mut store).expect("clear");
+    assert_eq!(select.selected(&store), None);
+    assert_eq!(select.selected_choice(&store), None);
+
+    // With nothing selected the choices can be replaced alone.
+    select
+        .set_choices(&mut store, [Choice::new(20u64, "Only")])
+        .expect("set choices");
+    assert_eq!(select.choices(&store), vec![Choice::new(20u64, "Only")]);
+    assert_eq!(
+        select.op_set_choices(saved_views()),
+        Operation::set_property(
+            select.id(),
+            PropertyRef::ITEMS,
+            choices_value(&saved_views())
+        )
+    );
+
+    // A control with no choices and no selection is valid and reads as empty.
+    let empty = ChoiceGroup::builder(4)
+        .parent(surface)
+        .create(&mut store)
+        .expect("empty");
+    assert!(empty.choices(&store).is_empty());
+    assert_eq!(empty.selected(&store), None);
+    assert!(ChoiceGroup::new(NodeId::new(404))
+        .choices(&store)
+        .is_empty());
+}
+
+/// Replacing the choices and the selection together is ONE `BATCH_PROPERTY_SET`; replacing the
+/// choices alone is refused when it drops the selected `ItemId`.
+#[test]
+fn test_choices_and_selection_are_replaced_together_in_one_batch() {
+    let disks = || vec![Choice::new(7u64, "Disks"), Choice::new(8u64, "Volumes")];
+
+    for_choice_controls!(|W| {
+        let session = Session::new("choices");
+        let control = W::new(NodeId::new(2));
+        session
+            .transaction(|ui| {
+                Surface::builder(1).create(ui)?;
+                W::builder(2)
+                    .parent(1)
+                    .choices(live_history())
+                    .selected(2u64)
+                    .create(ui)?;
+                Ok(())
+            })
+            .expect("build");
+
+        // Invalid configuration: `items` replaced alone under a selection it no longer holds.
+        let alone = session.transaction(|ui| control.set_choices(ui, disks()).map(|_| ()));
+        match alone {
+            Err(SdkError::Store(error)) => assert_eq!(
+                error,
+                StoreError::InvalidChoiceSelection {
+                    node_id: control.id(),
+                    reason: "the selection names ItemId 2, which is not among the node's items"
+                        .into(),
+                }
+            ),
+            other => panic!("expected a refused selection, got {other:?}"),
+        }
+        session.with_store(|store| {
+            assert_eq!(control.choices(store), live_history());
+            assert_eq!(control.selected(store), Some(ItemId::new(2)));
+        });
+
+        // Together: exactly one BATCH_PROPERTY_SET, items then value.
+        let ops = session
+            .transaction(|ui| {
+                control.replace_choices(ui, disks(), Some(ItemId::new(7)))?;
+                Ok(ui.operations().to_vec())
+            })
+            .expect("replace");
+        assert_eq!(
+            ops,
+            vec![Operation::batch_property_set(
+                control.id(),
+                [
+                    (PropertyRef::ITEMS, choices_value(&disks())),
+                    (PropertyRef::VALUE, item(7)),
+                ],
+            )]
+        );
+        assert_eq!(
+            control.op_replace_choices(disks(), 7u64),
+            Ok(ops[0].clone())
+        );
+        session.with_store(|store| {
+            assert_eq!(control.choices(store), disks());
+            assert_eq!(control.selected(store), Some(ItemId::new(7)));
+        });
+
+        // With no selection to keep: the selection is cleared first, then the choices are set.
+        let ops = session
+            .transaction(|ui| {
+                control.replace_choices(ui, live_history(), None)?;
+                Ok(ui.operations().to_vec())
+            })
+            .expect("replace without a selection");
+        assert_eq!(
+            ops,
+            vec![
+                Operation::clear_property(control.id(), PropertyRef::VALUE),
+                Operation::set_property(
+                    control.id(),
+                    PropertyRef::ITEMS,
+                    choices_value(&live_history())
+                ),
+            ]
+        );
+        session.with_store(|store| {
+            assert_eq!(control.choices(store), live_history());
+            assert_eq!(control.selected(store), None);
+        });
+
+        // A refused replacement records nothing, so the transaction stays committable.
+        session
+            .transaction(|ui| {
+                let before = ui.op_count();
+                assert_eq!(
+                    refusal(control.replace_choices(ui, disks(), Some(ItemId::new(99)))),
+                    "invalid_choice_selection"
+                );
+                assert_eq!(
+                    refusal(control.replace_choices(
+                        ui,
+                        [Choice::new(1u64, "A"), Choice::new(1u64, "B")],
+                        None
+                    )),
+                    "invalid_choice_items"
+                );
+                assert_eq!(
+                    control.replace_choices(ui, disks(), None),
+                    Ok(()),
+                    "a valid replacement still applies after the refused ones"
+                );
+                assert_eq!(ui.op_count(), before + 1);
+                // The node must be this widget type, and must exist.
+                assert_eq!(
+                    refusal(Tabs::new(NodeId::new(1)).select_page(ui, 2u64)),
+                    "invalid_choice_selection"
+                );
+                assert_eq!(
+                    W::new(NodeId::new(1)).replace_choices(ui, disks(), None),
+                    Err(StoreError::InvalidChoiceItems {
+                        node_id: NodeId::new(1),
+                        reason: format!(
+                            "the node is not a {}",
+                            W::NODE_TYPE.standard_name().expect("standard type")
+                        ),
+                    })
+                );
+                assert_eq!(
+                    W::new(NodeId::new(404)).replace_choices(ui, disks(), None),
+                    Err(StoreError::NodeNotFound(NodeId::new(404)))
+                );
+                assert_eq!(ui.op_count(), before + 1);
+                Ok(())
+            })
+            .expect("refusals do not poison the transaction");
+    });
+}
+
+/// Invalid configuration: two choices share an `ItemId`.
+#[test]
+fn test_duplicate_choice_item_ids_are_refused() {
+    let duplicate = || vec![Choice::new(1u64, "Live"), Choice::new(1u64, "Again")];
+    for_choice_controls!(|W| {
+        let (mut store, surface) = surface_store();
+        let expected = StoreError::InvalidChoiceItems {
+            node_id: NodeId::new(2),
+            reason: "choice 1 repeats ItemId 1 of choice 0".into(),
+        };
+
+        let created = W::builder(2)
+            .parent(surface)
+            .choice(1u64, "Live")
+            .choice(1u64, "Again")
+            .create(&mut store);
+        assert_eq!(created, Err(expected.clone()));
+        assert!(!store.contains_node(NodeId::new(2)));
+        assert_eq!(
+            W::builder(2)
+                .parent(surface)
+                .choices(duplicate())
+                .try_into_operation(),
+            Err(expected)
+        );
+
+        let control = W::builder(3)
+            .parent(surface)
+            .choices(live_history())
+            .selected(1u64)
+            .create(&mut store)
+            .expect("valid control");
+        assert_eq!(
+            refusal(control.set_choices(&mut store, duplicate())),
+            "invalid_choice_items"
+        );
+        assert_eq!(
+            refusal(control.op_replace_choices(duplicate(), 1u64)),
+            "invalid_choice_items"
+        );
+        assert_eq!(control.choices(&store), live_history());
+    });
+}
+
+/// Invalid configuration: a choice has an empty title.
+#[test]
+fn test_an_empty_choice_title_is_refused() {
+    let untitled = || vec![Choice::new(1u64, "Live"), Choice::new(2u64, "")];
+    for_choice_controls!(|W| {
+        let (mut store, surface) = surface_store();
+        let expected = StoreError::InvalidChoiceItems {
+            node_id: NodeId::new(2),
+            reason: "choice 1 has an empty title".into(),
+        };
+
+        let created = W::builder(2)
+            .parent(surface)
+            .choice(1u64, "Live")
+            .choice(2u64, "")
+            .create(&mut store);
+        assert_eq!(created, Err(expected.clone()));
+        assert!(!store.contains_node(NodeId::new(2)));
+        assert_eq!(
+            W::builder(2)
+                .parent(surface)
+                .choices(untitled())
+                .try_into_operation(),
+            Err(expected)
+        );
+
+        let control = W::builder(3)
+            .parent(surface)
+            .choices(live_history())
+            .create(&mut store)
+            .expect("valid control");
+        assert_eq!(
+            refusal(control.set_choices(&mut store, untitled())),
+            "invalid_choice_items"
+        );
+        assert_eq!(
+            refusal(control.op_replace_choices(untitled(), 1u64)),
+            "invalid_choice_items"
+        );
+        assert_eq!(control.choices(&store), live_history());
+    });
+}
+
+/// Invalid configuration: the selection names no choice of the node.
+#[test]
+fn test_a_selection_that_names_no_choice_is_refused() {
+    for_choice_controls!(|W| {
+        let (mut store, surface) = surface_store();
+        let expected = StoreError::InvalidChoiceSelection {
+            node_id: NodeId::new(2),
+            reason: "the selection names ItemId 9, which is not among the node's items".into(),
+        };
+
+        let created = W::builder(2)
+            .parent(surface)
+            .choices(live_history())
+            .selected(9u64)
+            .create(&mut store);
+        assert_eq!(created, Err(expected.clone()));
+        assert!(!store.contains_node(NodeId::new(2)));
+        assert_eq!(
+            W::builder(2)
+                .parent(surface)
+                .choices(live_history())
+                .selected(9u64)
+                .try_into_operation(),
+            Err(expected.clone())
+        );
+        // A selection with no choices at all names no choice either.
+        assert_eq!(
+            W::builder(2)
+                .parent(surface)
+                .selected(9u64)
+                .try_into_operation(),
+            Err(expected)
+        );
+
+        let control = W::builder(3)
+            .parent(surface)
+            .choices(live_history())
+            .selected(1u64)
+            .create(&mut store)
+            .expect("valid control");
+        assert_eq!(
+            refusal(control.set_selected(&mut store, 9u64)),
+            "invalid_choice_selection"
+        );
+        assert_eq!(
+            refusal(control.op_replace_choices(live_history(), 9u64)),
+            "invalid_choice_selection"
+        );
+        // Dropping every choice while one is selected is the same violation.
+        assert_eq!(
+            refusal(store.clear_property(control.id(), PropertyRef::ITEMS)),
+            "invalid_choice_selection"
+        );
+        assert_eq!(control.selected(&store), Some(ItemId::new(1)));
+    });
+}
+
+/// Invalid configuration: `items` that are not choices, or a selection that is not an `ItemId`,
+/// set through the generic property escape hatch. Neither is coerced.
+#[test]
+fn test_items_that_are_not_choices_and_a_selection_that_is_not_an_item_id_are_refused() {
+    for_choice_controls!(|W| {
+        let (mut store, surface) = surface_store();
+
+        let not_a_list = W::builder(2)
+            .parent(surface)
+            .property(PropertyRef::ITEMS, "Live");
+        assert_eq!(
+            not_a_list.clone().try_into_operation(),
+            Err(StoreError::InvalidChoiceItems {
+                node_id: NodeId::new(2),
+                reason: "items must be a list of choices".into(),
+            })
+        );
+        // `choice` after a malformed `items` does not quietly replace it.
+        assert_eq!(
+            refusal(not_a_list.choice(1u64, "Live").create(&mut store)),
+            "invalid_choice_items"
+        );
+
+        let bare_titles = W::builder(2).parent(surface).property(
+            PropertyRef::ITEMS,
+            Value::List(vec![Value::String("Live".into())]),
+        );
+        assert_eq!(
+            bare_titles.create(&mut store),
+            Err(StoreError::InvalidChoiceItems {
+                node_id: NodeId::new(2),
+                reason: "choice 0 must be a list of an ItemId and a title string".into(),
+            })
+        );
+
+        // A row index is never read as the selection.
+        let by_index = W::builder(2)
+            .parent(surface)
+            .choices(live_history())
+            .property(PropertyRef::VALUE, Value::UnsignedInt(1));
+        assert_eq!(
+            by_index.create(&mut store),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: NodeId::new(2),
+                reason: "the selection must be an ItemId".into(),
+            })
+        );
+        assert!(!store.contains_node(NodeId::new(2)));
+    });
+}
+
+/// A Tabs shows its children as pages titled by their own `label`; the selection is the page's
+/// `NodeId`, carried as an `ItemId`, and defaults to the first page.
+#[test]
+fn test_tabs_pages_titles_and_page_selection() {
+    assert_eq!(Tabs::NODE_TYPE, TypeRef::TABS);
+    assert_eq!(Tabs::NODE_TYPE, TypeRef::standard(24));
+    assert_eq!(tabs_page_item_id(NodeId::new(5)), ItemId::new(5));
+    assert_eq!(tabs_page_node_id(ItemId::new(5)), NodeId::new(5));
+
+    let session = Session::new("tabs");
+    let tabs = Tabs::new(NodeId::new(2));
+    let created = session
+        .transaction(|ui| {
+            Surface::builder(1).create(ui)?;
+            Tabs::builder(2)
+                .parent(1)
+                .label("Resources")
+                .grow(1.0)
+                .create(ui)?;
+            for (id, title) in [(3u64, "Processes"), (4, "Disks"), (5, "Network")] {
+                Column::builder(id)
+                    .parent(2)
+                    .property(PropertyRef::LABEL, title)
+                    .create(ui)?;
+            }
+            Ok(ui.operations()[1].clone())
+        })
+        .expect("build");
+    assert_eq!(
+        created,
+        Operation::create_node(
+            tabs.id(),
+            TypeRef::TABS,
+            Some(NodeId::new(1)),
+            None,
+            [
+                (PropertyRef::LABEL, Value::String("Resources".into())),
+                (PropertyRef::GROW, Value::Float64(1.0)),
+            ],
+        )
+    );
+    let page = |id: u64| NodeId::new(id);
+    session.with_store(|store| {
+        assert_eq!(tabs.label(store), Some("Resources"));
+        assert_eq!(tabs.pages(store), &[page(3), page(4), page(5)]);
+        assert_eq!(Tabs::page_title(store, page(4)), Some("Disks"));
+        assert_eq!(tabs.selection(store), None);
+        assert_eq!(
+            tabs.selected_page(store),
+            Some(page(3)),
+            "no selection means the first page"
+        );
+    });
+
+    // Selecting a page is one SET_PROPERTY of `value` to the page's ItemId form.
+    let ops = session
+        .transaction(|ui| {
+            tabs.select_page(ui, 5u64)?;
+            Ok(ui.operations().to_vec())
+        })
+        .expect("select");
+    let select_network = Operation::set_property(tabs.id(), PropertyRef::VALUE, item(5));
+    assert_eq!(ops, vec![select_network.clone()]);
+    session.with_store(|store| {
+        assert_eq!(tabs.op_select_page(store, page(5)), Ok(select_network));
+        assert_eq!(
+            store
+                .get_node(tabs.id())
+                .unwrap()
+                .get_property(PropertyRef::VALUE),
+            Some(&item(5))
+        );
+        assert_eq!(tabs.selection(store), Some(page(5)));
+        assert_eq!(tabs.selected_page(store), Some(page(5)));
+    });
+
+    // A selected page that is deleted later is no longer a page: the first page is shown.
+    session
+        .transaction(|ui| ui.delete(5u64).map(|_| ()))
+        .expect("delete the selected page");
+    session.with_store(|store| {
+        assert_eq!(tabs.pages(store), &[page(3), page(4)]);
+        assert_eq!(tabs.selection(store), Some(page(5)));
+        assert_eq!(tabs.selected_page(store), Some(page(3)));
+    });
+
+    // Clearing the selection.
+    assert_eq!(
+        tabs.op_clear_selected_page(),
+        Operation::clear_property(tabs.id(), PropertyRef::VALUE)
+    );
+    session
+        .transaction(|ui| tabs.clear_selected_page(ui).map(|_| ()))
+        .expect("clear");
+    session.with_store(|store| {
+        assert_eq!(tabs.selection(store), None);
+        assert_eq!(tabs.selected_page(store), Some(page(3)));
+    });
+
+    // A Tabs with no page shows none.
+    let (mut store, surface) = surface_store();
+    let bare = Tabs::builder(2)
+        .parent(surface)
+        .create(&mut store)
+        .expect("tabs");
+    assert!(bare.pages(&store).is_empty());
+    assert_eq!(bare.selected_page(&store), None);
+}
+
+/// Invalid configuration: a Tabs selection naming a node that is not a child of that Tabs,
+/// checked against the authoritative store.
+#[test]
+fn test_a_tabs_selection_naming_a_node_that_is_not_its_page_is_refused() {
+    let session = Session::new("tabs-refusals");
+    let tabs = Tabs::new(NodeId::new(2));
+    session
+        .transaction(|ui| {
+            Surface::builder(1).create(ui)?;
+            Tabs::builder(2).parent(1).create(ui)?;
+            Column::builder(3).parent(2).create(ui)?;
+            Column::builder(4).parent(2).create(ui)?;
+            // A grandchild, a sibling of the Tabs, and a page of another Tabs.
+            Text::builder(6).parent(3).create(ui)?;
+            Text::builder(7).parent(1).create(ui)?;
+            Tabs::builder(8).parent(1).create(ui)?;
+            Column::builder(9).parent(8).create(ui)?;
+            Ok(())
+        })
+        .expect("build");
+
+    session
+        .transaction(|ui| {
+            let before = ui.op_count();
+            for stranger in [6u64, 7, 9, 8, 2, 1, 404] {
+                assert_eq!(
+                    tabs.select_page(ui, stranger),
+                    Err(StoreError::InvalidChoiceSelection {
+                        node_id: tabs.id(),
+                        reason: format!(
+                            "the selection names node {stranger}, which is not a page of this Tabs"
+                        ),
+                    }),
+                    "node {stranger}"
+                );
+                assert_eq!(
+                    refusal(tabs.op_select_page(ui, stranger)),
+                    "invalid_choice_selection"
+                );
+            }
+            // The handle must name a Tabs that exists.
+            assert_eq!(
+                Tabs::new(NodeId::new(3)).select_page(ui, 6u64),
+                Err(StoreError::InvalidChoiceSelection {
+                    node_id: NodeId::new(3),
+                    reason: "only a Tabs holds a page selection".into(),
+                })
+            );
+            assert_eq!(
+                Tabs::new(NodeId::new(404)).select_page(ui, 3u64),
+                Err(StoreError::NodeNotFound(NodeId::new(404)))
+            );
+            assert_eq!(ui.op_count(), before, "a refused page records nothing");
+            assert_eq!(tabs.selection(ui), None);
+            // A real page is still accepted afterwards.
+            tabs.select_page(ui, 4u64)
+        })
+        .expect("refusals do not poison the transaction");
+    session.with_store(|store| assert_eq!(tabs.selected_page(store), Some(NodeId::new(4))));
+
+    // The store's own rule: the selection is an ItemId, never a page index.
+    let (mut store, surface) = surface_store();
+    assert_eq!(
+        Tabs::builder(2)
+            .parent(surface)
+            .property(PropertyRef::VALUE, Value::UnsignedInt(0))
+            .create(&mut store),
+        Err(StoreError::InvalidChoiceSelection {
+            node_id: NodeId::new(2),
+            reason: "the selection must be an ItemId".into(),
+        })
+    );
+}
+
+/// A Dialog is built presented or not (`visibility`), and presented and dismissed in place with
+/// one scalar SET_PROPERTY each; its Buttons carry the dialog keys.
+#[test]
+fn test_dialog_is_built_presented_or_not_and_flipped_in_place() {
+    assert_eq!(Dialog::NODE_TYPE, TypeRef::DIALOG);
+    assert_eq!(Dialog::NODE_TYPE, TypeRef::standard(2));
+    assert_eq!(Dialog::DEFAULT_SHORTCUT, "return");
+    assert_eq!(Dialog::CANCEL_SHORTCUT, "escape");
+    for key in [Dialog::DEFAULT_SHORTCUT, Dialog::CANCEL_SHORTCUT] {
+        assert!(Shortcut::parse(key).expect("canonical").is_dialog_key());
+    }
+
+    let (mut store, surface) = surface_store();
+    let builder = Dialog::builder(2)
+        .parent(surface)
+        .label("Save view")
+        .presented(false);
+    assert_eq!(
+        builder.clone().into_operation(),
+        Operation::create_node(
+            NodeId::new(2),
+            TypeRef::DIALOG,
+            Some(surface),
+            None,
+            [
+                (PropertyRef::LABEL, Value::String("Save view".into())),
+                (
+                    PropertyRef::VISIBILITY,
+                    visibility_value(Visibility::Collapsed)
+                ),
+            ],
+        )
+    );
+    let dialog = builder.create(&mut store).expect("dialog");
+    assert_eq!(dialog.label(&store), Some("Save view"));
+    assert_eq!(dialog.visibility(&store), Some(Visibility::Collapsed));
+    assert!(!dialog.is_presented(&store));
+    assert!(dialog_is_presented(None));
+
+    // Content, with the cancel and default Buttons.
+    let cancel = Button::builder(3)
+        .parent(dialog.id())
+        .label("Cancel")
+        .shortcut(Dialog::CANCEL_SHORTCUT)
+        .create(&mut store)
+        .expect("cancel");
+    let save = Button::builder(4)
+        .parent(dialog.id())
+        .label("Save")
+        .role(ActionRole::Primary)
+        .shortcut(Dialog::DEFAULT_SHORTCUT)
+        .create(&mut store)
+        .expect("save");
+    assert_eq!(cancel.shortcut(&store), Some("escape"));
+    assert_eq!(save.shortcut(&store), Some("return"));
+
+    // Presenting and dismissing are scalar and keep every node.
+    let nodes = store.node_count();
+    assert_eq!(
+        dialog.op_present(),
+        Operation::set_property(
+            dialog.id(),
+            PropertyRef::VISIBILITY,
+            visibility_value(Visibility::Visible)
+        )
+    );
+    assert_eq!(
+        dialog.op_dismiss(),
+        Operation::set_property(
+            dialog.id(),
+            PropertyRef::VISIBILITY,
+            visibility_value(Visibility::Collapsed)
+        )
+    );
+    dialog.present(&mut store).expect("present");
+    assert!(dialog.is_presented(&store));
+    assert_eq!(dialog.visibility(&store), Some(Visibility::Visible));
+    dialog.dismiss(&mut store).expect("dismiss");
+    assert!(!dialog.is_presented(&store));
+    assert_eq!(dialog.visibility(&store), Some(Visibility::Collapsed));
+    assert_eq!(store.node_count(), nodes);
+    assert_eq!(
+        store.children_of(dialog.id()),
+        Some(&[cancel.id(), save.id()][..])
+    );
+
+    // `hidden` is not presented either; an absent visibility is.
+    dialog
+        .set_visibility(&mut store, Visibility::Hidden)
+        .expect("hidden");
+    assert!(!dialog.is_presented(&store));
+    dialog.clear_visibility(&mut store).expect("absent");
+    assert!(dialog.is_presented(&store));
+    assert!(!Dialog::new(NodeId::new(404)).is_presented(&store));
+
+    // `presented` replaces a visibility set earlier on the builder.
+    assert_eq!(
+        Dialog::builder(5)
+            .visibility(Visibility::Hidden)
+            .presented(true)
+            .into_operation(),
+        Operation::create_node(
+            NodeId::new(5),
+            TypeRef::DIALOG,
+            None,
+            None,
+            [(
+                PropertyRef::VISIBILITY,
+                visibility_value(Visibility::Visible)
+            )],
+        )
+    );
+}
+
+/// Invalid configuration: a second presented Dialog in one window, on every SDK path that
+/// presents one.
+#[test]
+fn test_a_second_presented_dialog_in_a_window_is_refused() {
+    let (mut store, surface) = surface_store();
+    let first = Dialog::builder(2)
+        .parent(surface)
+        .create(&mut store)
+        .expect("first dialog, presented because visibility is absent");
+    assert!(first.is_presented(&store));
+
+    // Created presented, with visibility absent or visible.
+    assert_eq!(
+        Dialog::builder(3).parent(surface).create(&mut store),
+        Err(StoreError::DialogAlreadyPresented {
+            node_id: NodeId::new(3),
+            existing: first.id(),
+        })
+    );
+    assert_eq!(
+        refusal(
+            Dialog::builder(3)
+                .parent(surface)
+                .presented(true)
+                .create(&mut store)
+        ),
+        "dialog_already_presented"
+    );
+    assert!(!store.contains_node(NodeId::new(3)));
+
+    // Created dismissed, then presented.
+    let second = Dialog::builder(3)
+        .parent(surface)
+        .presented(false)
+        .create(&mut store)
+        .expect("a dismissed dialog may coexist");
+    assert_eq!(
+        second.present(&mut store),
+        Err(StoreError::DialogAlreadyPresented {
+            node_id: second.id(),
+            existing: first.id(),
+        })
+    );
+    assert_eq!(
+        refusal(second.op_present().apply(&mut store)),
+        "dialog_already_presented"
+    );
+    assert_eq!(
+        refusal(second.clear_visibility(&mut store)),
+        "dialog_already_presented"
+    );
+    assert!(!second.is_presented(&store));
+
+    // One at a time: dismissing the first makes room for the second.
+    first.dismiss(&mut store).expect("dismiss");
+    second.present(&mut store).expect("present");
+    assert_eq!(
+        refusal(first.present(&mut store)),
+        "dialog_already_presented"
+    );
+
+    // Another window presents its own.
+    let other = Surface::builder(10).create(&mut store).expect("window");
+    let elsewhere = Dialog::builder(11)
+        .parent(other.id())
+        .create(&mut store)
+        .expect("a dialog of another window");
+    assert!(elsewhere.is_presented(&store));
+}
+
+/// Invalid configuration: a dialog key outside a Dialog, on a widget that is not a Button, or
+/// twice in one Dialog.
+#[test]
+fn test_dialog_keys_are_refused_outside_a_dialog_and_twice_in_one() {
+    let (mut store, surface) = surface_store();
+    let dialog = Dialog::builder(2)
+        .parent(surface)
+        .presented(false)
+        .create(&mut store)
+        .expect("dialog");
+    Button::builder(3)
+        .parent(dialog.id())
+        .shortcut(Dialog::DEFAULT_SHORTCUT)
+        .create(&mut store)
+        .expect("default button");
+
+    for key in [Dialog::DEFAULT_SHORTCUT, Dialog::CANCEL_SHORTCUT] {
+        assert_eq!(
+            Button::builder(4)
+                .parent(surface)
+                .shortcut(key)
+                .create(&mut store),
+            Err(StoreError::DialogShortcutOutsideDialog {
+                node_id: NodeId::new(4),
+                shortcut: key.to_string(),
+            }),
+            "{key} outside a Dialog"
+        );
+        assert_eq!(
+            refusal(
+                Toggle::checkbox(4)
+                    .parent(dialog.id())
+                    .shortcut(key)
+                    .create(&mut store)
+            ),
+            "shortcut_not_admitted",
+            "{key} on a Toggle inside a Dialog"
+        );
+    }
+    assert_eq!(
+        refusal(
+            Button::builder(4)
+                .parent(dialog.id())
+                .shortcut(Dialog::DEFAULT_SHORTCUT)
+                .create(&mut store)
+        ),
+        "duplicate_shortcut"
+    );
+    assert!(!store.contains_node(NodeId::new(4)));
+
+    // The other key is free, and a Button outside keeps its ordinary shortcuts.
+    Button::builder(4)
+        .parent(dialog.id())
+        .shortcut(Dialog::CANCEL_SHORTCUT)
+        .create(&mut store)
+        .expect("cancel button");
+    let outside = Button::builder(5)
+        .parent(surface)
+        .shortcut("primary+s")
+        .create(&mut store)
+        .expect("ordinary shortcut");
+    assert_eq!(
+        refusal(outside.set_shortcut(&mut store, Dialog::CANCEL_SHORTCUT)),
+        "dialog_shortcut_outside_dialog"
+    );
+    assert_eq!(outside.shortcut(&store), Some("primary+s"));
+}
+
+/// `SELECTION_CHANGED` from a ChoiceGroup, Select or Tabs is read as an `ItemId` or a page
+/// `NodeId` and checked against the authoritative store; an invalid report never reaches a
+/// typed handler.
+#[test]
+fn test_selection_events_are_read_and_checked_against_the_store() {
+    use std::sync::{Arc, Mutex};
+
+    let session = Session::new("selection-events");
+    let group = ChoiceGroup::new(NodeId::new(2));
+    let select = Select::new(NodeId::new(3));
+    let tabs = Tabs::new(NodeId::new(4));
+    session
+        .transaction(|ui| {
+            Surface::builder(1).create(ui)?;
+            ChoiceGroup::builder(2)
+                .parent(1)
+                .choices(live_history())
+                .selected(1u64)
+                .create(ui)?;
+            Select::builder(3)
+                .parent(1)
+                .choices(saved_views())
+                .create(ui)?;
+            Tabs::builder(4).parent(1).create(ui)?;
+            Column::builder(5).parent(4).create(ui)?;
+            Column::builder(6).parent(4).create(ui)?;
+            Text::builder(7).parent(1).create(ui)?;
+            Ok(())
+        })
+        .expect("build");
+    let revision = session.current_revision();
+
+    let history = Event::selection_changed(1, "e1", revision, group.id(), 2u64);
+    let stale = Event::selection_changed(2, "e2", revision, group.id(), 99u64);
+    let cleared = Event::selection_cleared(3, "e3", revision, group.id());
+    let view = Event::selection_changed(4, "e4", revision, select.id(), 12u64);
+    let second_page = Event::selection_changed(5, "e5", revision, tabs.id(), 6u64);
+    let stranger = Event::selection_changed(6, "e6", revision, tabs.id(), 7u64);
+
+    let chosen = ChoiceSelection {
+        node: group.id(),
+        item: ItemId::new(2),
+        observed_revision: revision,
+    };
+    let paged = TabsPageSelection {
+        node: tabs.id(),
+        page: NodeId::new(6),
+        observed_revision: revision,
+    };
+    assert_eq!(ChoiceSelection::from_event(&history), Some(chosen));
+    assert_eq!(ChoiceSelection::from_event(&cleared), None);
+    assert_eq!(
+        ChoiceSelection::from_event(&Event::activate(7, "e7", revision, group.id())),
+        None
+    );
+    assert_eq!(TabsPageSelection::from_event(&second_page), Some(paged));
+    assert_eq!(TabsPageSelection::from_event(&cleared), None);
+
+    session.with_store(|store| {
+        assert_eq!(ChoiceSelection::read(store, &history), Ok(chosen));
+        assert_eq!(
+            ChoiceSelection::read(store, &view).map(|selection| selection.item),
+            Ok(ItemId::new(12))
+        );
+        assert_eq!(
+            ChoiceSelection::read(store, &stale),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: group.id(),
+                reason: "the selection names ItemId 99, which is not among the node's items".into(),
+            })
+        );
+        assert_eq!(
+            ChoiceSelection::read(store, &cleared),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: group.id(),
+                reason: "the selection must be an ItemId".into(),
+            })
+        );
+        // A Tabs report is not a choice report, and the other way round.
+        assert_eq!(
+            ChoiceSelection::read(store, &second_page),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: tabs.id(),
+                reason: "only a ChoiceGroup or Select reports a choice selection".into(),
+            })
+        );
+        assert_eq!(
+            TabsPageSelection::read(store, &history),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: group.id(),
+                reason: "only a Tabs holds a page selection".into(),
+            })
+        );
+
+        assert_eq!(TabsPageSelection::read(store, &second_page), Ok(paged));
+        assert_eq!(
+            TabsPageSelection::read(store, &stranger),
+            Err(StoreError::InvalidChoiceSelection {
+                node_id: tabs.id(),
+                reason: "the selection names node 7, which is not a page of this Tabs".into(),
+            })
+        );
+        let missing = Event::selection_changed(8, "e8", revision, 404u64, 1u64);
+        assert_eq!(
+            ChoiceSelection::read(store, &missing),
+            Err(StoreError::NodeNotFound(NodeId::new(404)))
+        );
+        assert_eq!(
+            TabsPageSelection::read(store, &missing),
+            Err(StoreError::NodeNotFound(NodeId::new(404)))
+        );
+    });
+
+    // Typed handlers receive only checked reports and commit the authoritative value.
+    let choices_seen = Arc::new(Mutex::new(Vec::new()));
+    let pages_seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&choices_seen);
+    group.on_selection_changed(&session, move |ctx, selection| {
+        ctx.transaction(|ui| group.set_selected(ui, selection.item).map(|_| ()))
+            .expect("commit the choice");
+        sink.lock().unwrap().push(selection);
+    });
+    let sink = Arc::clone(&choices_seen);
+    select.on_selection_changed(&session, move |ctx, selection| {
+        ctx.transaction(|ui| select.set_selected(ui, selection.item).map(|_| ()))
+            .expect("commit the choice");
+        sink.lock().unwrap().push(selection);
+    });
+    let sink = Arc::clone(&pages_seen);
+    tabs.on_page_selected(&session, move |ctx, selection| {
+        ctx.transaction(|ui| tabs.select_page(ui, selection.page))
+            .expect("commit the page");
+        sink.lock().unwrap().push(selection);
+    });
+    assert_eq!(session.handler_count(group.id(), SELECTION_CHANGED), 1);
+
+    for event in [history, stale, cleared, view, second_page, stranger] {
+        session.dispatch(event).expect("the event itself is valid");
+    }
+    assert_eq!(
+        choices_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|selection| (selection.node, selection.item))
+            .collect::<Vec<_>>(),
+        vec![(group.id(), ItemId::new(2)), (select.id(), ItemId::new(12))]
+    );
+    assert_eq!(*pages_seen.lock().unwrap(), vec![paged]);
+    session.with_store(|store| {
+        assert_eq!(group.selected(store), Some(ItemId::new(2)));
+        assert_eq!(select.selected(store), Some(ItemId::new(12)));
+        assert_eq!(tabs.selected_page(store), Some(NodeId::new(6)));
+    });
 }

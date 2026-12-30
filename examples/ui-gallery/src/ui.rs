@@ -3,9 +3,10 @@
 //! # Architecture & Design Invariants
 //!
 //! - **Renderer support set**: every node type built here is one the AppKit ControlFactory
-//!   actually renders: the required-tier node types. Optional and deferred registry types,
-//!   including Menu, remain absent because advertising an unrenderable node would be exactly
-//!   the silent degradation §4 inv. 13 forbids.
+//!   actually renders: the required-tier node types, plus the standard ChoiceGroup, Select, Tabs
+//!   and Dialog (PX-016-G03; §7.2, §7.4, §7.6, §22.4). The remaining optional and deferred
+//!   registry types, including Menu, stay absent because advertising an unrenderable node would
+//!   be exactly the silent degradation §4 inv. 13 forbids.
 //! - **Section builders**: each build function owns one 100-wide id block from crate::ids
 //!   and appends one column to the gallery. Adding a widget means extending one builder, adding
 //!   one scene entry in crate::scenes, and one test.
@@ -94,6 +95,42 @@ pub const BASELINE_TREE_ITEMS: [&str; 6] = [
     "    sessiond/",
 ];
 
+/// Choices of the two-choice `ChoiceGroup`: `(item id, title)`.
+pub const MODE_CHOICES: [(u64, &str); 2] = [(1, "Live"), (2, "History")];
+/// Choices of the long `ChoiceGroup`: `(item id, title)`. The item id is the interval in
+/// milliseconds; it is an identity, never a position.
+pub const REFRESH_CHOICES: [(u64, &str); 7] = [
+    (250, "250 milliseconds"),
+    (500, "500 milliseconds"),
+    (1_000, "1 second"),
+    (2_000, "2 seconds"),
+    (5_000, "5 seconds"),
+    (10_000, "10 seconds"),
+    (30_000, "30 seconds"),
+];
+/// Choices of the `Select`: `(item id, title)`.
+pub const VIEW_CHOICES: [(u64, &str); 3] =
+    [(1, "Default"), (2, "Busy processes"), (3, "My processes")];
+
+pub const BASELINE_MODE: ItemId = ItemId::new(1);
+pub const BASELINE_REFRESH: ItemId = ItemId::new(1_000);
+pub const BASELINE_VIEW: ItemId = ItemId::new(1);
+pub const BASELINE_TABS_PAGE: NodeId = ids::TABS_PAGE_PROCESSES;
+pub const BASELINE_DIALOG_INPUT: &str = "My view";
+pub const BASELINE_CHOICE_STATUS: &str = "No choice, page or dialog action yet";
+
+/// Titles of the three [`ids::TABS_PAGES`], in tab order.
+pub const TABS_PAGE_TITLES: [&str; 3] = ["Processes", "Disks", "Network"];
+
+pub const PROCESS_COLUMNS: [&str; 3] = ["Process", "PID", "CPU"];
+/// Sample rows of the table on the Processes page: `(item id, [process, pid, cpu])`.
+pub const BASELINE_PROCESS_ROWS: [(u64, [&str; 3]); 4] = [
+    (201, ["srui-sessiond", "412", "1.8%"]),
+    (202, ["ui-gallery", "977", "0.6%"]),
+    (203, ["sshd", "1203", "0.1%"]),
+    (204, ["RendererDemoApp", "1518", "3.2%"]),
+];
+
 /// Every node type this gallery instantiates: the AppKit `ControlFactory` support set, except the
 /// SHOULD-tier `Split` (PX-070-G02), which the renderer builds but this gallery does not show.
 pub fn supported_node_types() -> Vec<TypeRef> {
@@ -116,21 +153,16 @@ pub fn supported_node_types() -> Vec<TypeRef> {
         List::NODE_TYPE,
         Table::NODE_TYPE,
         Tree::NODE_TYPE,
+        ChoiceGroup::NODE_TYPE,
+        Select::NODE_TYPE,
+        Tabs::NODE_TYPE,
+        Dialog::NODE_TYPE,
     ]
 }
 
 /// Registry node types the AppKit renderer cannot build yet, which the gallery must never create.
 pub fn unsupported_node_type_names() -> Vec<&'static str> {
-    vec![
-        "Dialog",
-        "Select",
-        "ChoiceGroup",
-        "Slider",
-        "NumberInput",
-        "Tabs",
-        "Toolbar",
-        "Menu",
-    ]
+    vec!["Slider", "NumberInput", "Toolbar", "Menu"]
 }
 // =============================================================================
 
@@ -151,6 +183,7 @@ pub fn build_initial_ui(
         build_controls(ui)?;
         build_layout(ui)?;
         build_collections(ui)?;
+        build_choices(ui)?;
         build_inspector(ui, &scene_label)?;
         build_connection(ui)?;
         Ok(ui.operations().to_vec())
@@ -196,6 +229,20 @@ fn build_models(ui: &mut UiTransaction) -> Result<(), StoreError> {
         ids::TRACE_MODEL,
         Table::NODE_TYPE,
         0,
+    ))?;
+
+    ui.apply_op(&Operation::create_model(
+        ids::TABS_PROCESS_MODEL,
+        Table::NODE_TYPE,
+        0,
+    ))?;
+    ui.apply_op(&Operation::model_insert(
+        ids::TABS_PROCESS_MODEL,
+        0,
+        BASELINE_PROCESS_ROWS
+            .iter()
+            .map(|(id, cells)| ModelItem::new(ItemId::new(*id), table_row(cells), []))
+            .collect::<Vec<_>>(),
     ))?;
     Ok(())
 }
@@ -888,6 +935,167 @@ fn build_collections(ui: &mut UiTransaction) -> Result<(), StoreError> {
         .accessible_description(
             "Most recent SELECTION_CHANGED resolved against authoritative state",
         )
+        .create(ui)?;
+
+    Ok(())
+}
+
+// =============================================================================
+// Choices and dialogs — ChoiceGroup, Select, Tabs, Dialog (§7.2, §7.4, §7.6, §22.4; PX-016-G03)
+// =============================================================================
+
+/// Builds a choice list from `(item id, title)` pairs.
+pub fn choices(entries: &[(u64, &str)]) -> Vec<Choice> {
+    entries
+        .iter()
+        .map(|(id, title)| Choice::new(ItemId::new(*id), *title))
+        .collect()
+}
+
+fn build_choices(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    open_section(
+        ui,
+        ids::CHOICE_COLUMN,
+        ids::CHOICE_HEADING,
+        ids::CHOICE_SEPARATOR,
+        "Choices and dialogs \u{b7} ChoiceGroup, Select, Tabs, Dialog",
+    )?;
+
+    // Each selection is set explicitly: it is authoritative state the user changes and Reset
+    // restores.
+    ChoiceGroup::builder(ids::CHOICE_MODE)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Mode")
+        .accessible_description("Two mutually exclusive choices")
+        .choices(choices(&MODE_CHOICES))
+        .selected(BASELINE_MODE)
+        .create(ui)?;
+    ChoiceGroup::builder(ids::CHOICE_REFRESH)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Refresh interval")
+        .accessible_description("Seven mutually exclusive choices with longer titles")
+        .choices(choices(&REFRESH_CHOICES))
+        .selected(BASELINE_REFRESH)
+        .create(ui)?;
+    Select::builder(ids::SELECT_VIEW)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Saved view")
+        .accessible_description("One choice from a pop-up set")
+        .choices(choices(&VIEW_CHOICES))
+        .selected(BASELINE_VIEW)
+        .create(ui)?;
+
+    Tabs::builder(ids::TABS)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Resources")
+        .accessible_description("Three pages; each child is one page, titled by its own label")
+        .create(ui)?;
+    for (page, title) in ids::TABS_PAGES.into_iter().zip(TABS_PAGE_TITLES) {
+        // `ColumnBuilder` has no typed `label`: a Column is titled only as a Tabs page.
+        Column::builder(page)
+            .parent(ids::TABS)
+            .property(LABEL, title)
+            .spacing_role(SpacingRole::Tight)
+            .padding_role(PaddingRole::Normal)
+            .create(ui)?;
+    }
+    // The pages exist now, so the selection can name one of them.
+    Tabs::new(ids::TABS).select_page(ui, BASELINE_TABS_PAGE)?;
+
+    Table::builder(ids::TABS_PROCESS_TABLE)
+        .parent(ids::TABS_PAGE_PROCESSES)
+        .model_ref(ids::TABS_PROCESS_MODEL)
+        .columns(
+            PROCESS_COLUMNS
+                .iter()
+                .map(|title| Value::String((*title).to_string())),
+        )
+        .selection_mode(SelectionMode::Single)
+        .label("Sample processes")
+        .accessible_description("Model-backed table inside a Tabs page, single selection")
+        .create(ui)?;
+    Text::builder(ids::TABS_PROCESS_CAPTION)
+        .parent(ids::TABS_PAGE_PROCESSES)
+        .text("Sample rows \u{b7} selecting one reports SELECTION_CHANGED to the server")
+        .role(TextRole::Caption)
+        .create(ui)?;
+
+    Text::builder(ids::TABS_DISKS_TEXT)
+        .parent(ids::TABS_PAGE_DISKS)
+        .text("Disks page \u{b7} its own subtree under the Tabs")
+        .role(TextRole::Body)
+        .create(ui)?;
+    Text::builder(ids::TABS_DISKS_CAPTION)
+        .parent(ids::TABS_PAGE_DISKS)
+        .text("Switching pages commits the Tabs value; no node is created or deleted")
+        .role(TextRole::Caption)
+        .create(ui)?;
+
+    Text::builder(ids::TABS_NETWORK_TEXT)
+        .parent(ids::TABS_PAGE_NETWORK)
+        .text("Network page \u{b7} the selection names this page by its NodeId")
+        .role(TextRole::Body)
+        .create(ui)?;
+    Text::builder(ids::TABS_NETWORK_CAPTION)
+        .parent(ids::TABS_PAGE_NETWORK)
+        .text("SELECTION_CHANGED carries that id in the same ItemId form the choice controls use")
+        .role(TextRole::Caption)
+        .create(ui)?;
+
+    Button::builder(ids::BTN_OPEN_DIALOG)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Open dialog\u{2026}")
+        .role(ActionRole::Normal)
+        .action_key(ids::ACTION_DIALOG_OPEN)
+        .create(ui)?;
+
+    Text::builder(ids::CHOICE_STATUS)
+        .parent(ids::CHOICE_COLUMN)
+        .text(BASELINE_CHOICE_STATUS)
+        .role(TextRole::Status)
+        .accessible_description("Most recent choice, page or dialog action the server committed")
+        .create(ui)?;
+
+    // In the tree from the start and collapsed: presenting and dismissing it are scalar
+    // visibility commits, never a CREATE_NODE or DELETE_NODE that would remount the window (§23).
+    Dialog::builder(ids::DIALOG)
+        .parent(ids::CHOICE_COLUMN)
+        .label("Save view")
+        .accessible_description("Sheet with a text field, a cancel button and a default button")
+        .presented(false)
+        .create(ui)?;
+    Text::builder(ids::DIALOG_TEXT)
+        .parent(ids::DIALOG)
+        .text("Name this view. Return saves it; Escape cancels.")
+        .role(TextRole::Body)
+        .create(ui)?;
+    TextInput::builder(ids::DIALOG_INPUT)
+        .parent(ids::DIALOG)
+        .label("View name")
+        .role(InputRole::Plain)
+        .value(BASELINE_DIALOG_INPUT)
+        .placeholder("View name")
+        .read_only(false)
+        .validation_state(ValidationState::Valid)
+        .create(ui)?;
+    Row::builder(ids::DIALOG_BUTTON_ROW)
+        .parent(ids::DIALOG)
+        .spacing_role(SpacingRole::Normal)
+        .accessible_description("Dialog actions")
+        .create(ui)?;
+    Button::builder(ids::DIALOG_CANCEL)
+        .parent(ids::DIALOG_BUTTON_ROW)
+        .label("Cancel")
+        .role(ActionRole::Normal)
+        .shortcut(Dialog::CANCEL_SHORTCUT)
+        .action_key(ids::ACTION_DIALOG_CANCEL)
+        .create(ui)?;
+    Button::builder(ids::DIALOG_SAVE)
+        .parent(ids::DIALOG_BUTTON_ROW)
+        .label("Save")
+        .role(ActionRole::Primary)
+        .shortcut(Dialog::DEFAULT_SHORTCUT)
+        .action_key(ids::ACTION_DIALOG_SAVE)
         .create(ui)?;
 
     Ok(())

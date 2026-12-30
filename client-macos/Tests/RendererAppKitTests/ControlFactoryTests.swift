@@ -43,8 +43,7 @@ private let controlFactoryRequiredTierTypes: [TypeRef] = [
 ]
 
 private let controlFactoryUnsupportedTypes: [TypeRef] = [
-    .dialog, .select, .choiceGroup, .slider, .numberInput,
-    .tabs, .menu, .toolbar,
+    .slider, .numberInput, .menu, .toolbar,
 ]
 
 @MainActor

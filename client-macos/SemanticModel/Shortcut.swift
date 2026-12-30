@@ -15,7 +15,9 @@
 //              | "up" | "down" | "left" | "right" | "home" | "end" | "page_up" | "page_down"
 //              | "f1".."f12"
 //
-// `primary` is Command on macOS and Control elsewhere. Every key except f1–f12 requires `primary`.
+// `primary` is Command on macOS and Control elsewhere. Every key except f1–f12 requires `primary`,
+// except the two dialog keys (PX-016-G03): `return` and `escape` with no modifier at all, which
+// the store admits only on a Button inside a Dialog (`Shortcut.isDialogKey`, `Dialog.swift`).
 //
 
 import Foundation
@@ -97,7 +99,7 @@ public enum ShortcutError: Error, Equatable, Sendable, CustomStringConvertible {
             return "modifier \"\(m)\" is out of the canonical primary, shift, alt order"
         case .missingKey: return "a shortcut must end in a key"
         case .requiresPrimary(let key):
-            return "key \"\(escapedShortcutToken(key))\" requires the primary modifier; only f1-f12 may be bare"
+            return "key \"\(escapedShortcutToken(key))\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare"
         }
     }
 }
@@ -206,7 +208,9 @@ public struct Shortcut: Hashable, Sendable, CustomStringConvertible {
         guard let key = Self.parseKey(keyToken) else {
             throw ShortcutError.unknownToken(text(keyToken))
         }
-        if !seen[0] && !key.isFunctionKey {
+        let isDialogKey = !seen[0] && !seen[1] && !seen[2]
+            && (key == .named(.return) || key == .named(.escape))
+        if !seen[0] && !key.isFunctionKey && !isDialogKey {
             throw ShortcutError.requiresPrimary(text(keyToken))
         }
         self.primary = seen[0]
@@ -228,6 +232,14 @@ public struct Shortcut: Hashable, Sendable, CustomStringConvertible {
             return .character(Character(UnicodeScalar(token[0])))
         }
         return ShortcutNamedKey.parse(token).map(ShortcutKey.named)
+    }
+
+    /// Whether this is a dialog key: `return` or `escape` with no modifier at all (PX-016-G03).
+    /// The grammar accepts it and the store admits it only on a Button inside a Dialog, unique
+    /// within that Dialog (`Dialog.swift`): Return activates the dialog's default action and
+    /// Escape its cancel action, the same ACTIVATE a click sends (§7.6).
+    public var isDialogKey: Bool {
+        !primary && !shift && !alt && (key == .named(.return) || key == .named(.escape))
     }
 
     /// The canonical spelling; `Shortcut(parsing: s).canonical == s` for every valid `s`.

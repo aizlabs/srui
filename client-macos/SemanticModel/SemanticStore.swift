@@ -30,6 +30,14 @@
 // SET_PROPERTY, BATCH_PROPERTY_SET), and a CREATE_NODE or MOVE_NODE that would give a Split more
 // than `maxSplitPanes` children is refused. Same rules, order and codes as the Rust store.
 //
+// The choice controls and the Dialog container (§4 inv. 13, §7.2, §7.6, §22.4; `Choice.swift`,
+// `Dialog.swift`; PX-016-G03): on a ChoiceGroup or Select, `items` must be a list of choices and
+// `value` the ItemId of one of them; on a Tabs, `value` must be an ItemId (checked on the
+// properties the node would hold after CREATE_NODE, SET_PROPERTY, CLEAR_PROPERTY and
+// BATCH_PROPERTY_SET). At most one Dialog of a tree is presented, and the dialog keys `return` and
+// `escape` are admitted only on a Button inside a Dialog and are unique within the nearest one
+// (also checked on MOVE_NODE). Same rules, order and codes as the Rust store.
+//
 // Per-column metadata of a Table or Tree (§4 inv. 13, §8, §26; `ColumnMetadata.swift`):
 // `column_units` and `column_sensitivities` must parse and are admitted on no other node type
 // (CREATE_NODE, SET_PROPERTY, BATCH_PROPERTY_SET; value first, then type), and
@@ -466,6 +474,14 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
     case splitAxisNotAdmitted(nodeID: NodeId, nodeType: TypeRef)
     /// A Split already holds `maxSplitPanes` panes, so it cannot gain another (§26).
     case maxSplitPanesExceeded(splitID: NodeId, limit: Int)
+    /// The `items` of a ChoiceGroup or Select are not a list of choices (§4 inv. 13, §7.4).
+    case invalidChoiceItems(nodeID: NodeId, reason: String)
+    /// The `value` of a ChoiceGroup, Select or Tabs is not a valid selection (§4 inv. 13).
+    case invalidChoiceSelection(nodeID: NodeId, reason: String)
+    /// A Dialog would be presented while another one of the same window is (§4 inv. 13).
+    case dialogAlreadyPresented(nodeID: NodeId, existing: NodeId)
+    /// A bare `return` or `escape` shortcut is not on a Button inside a Dialog (§7.4).
+    case dialogShortcutOutsideDialog(nodeID: NodeId, shortcut: String)
     /// A `column_units` value is not a list of unit tokens from the closed set (§4 inv. 13, §8).
     case invalidColumnUnits(nodeID: NodeId, reason: String)
     /// A `column_sensitivities` value is not a list of ColumnSensitivity values (§4 inv. 13).
@@ -551,6 +567,14 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
             return "node \(nodeID) of type \(nodeType) does not admit split_axis; only a Split does"
         case .maxSplitPanesExceeded(let splitID, let limit):
             return "split \(splitID) already holds \(limit) panes, the most a Split admits (§26)"
+        case .invalidChoiceItems(let nodeID, let reason):
+            return "invalid items on node \(nodeID): \(reason)"
+        case .invalidChoiceSelection(let nodeID, let reason):
+            return "invalid selection on node \(nodeID): \(reason)"
+        case .dialogAlreadyPresented(let nodeID, let existing):
+            return "dialog \(nodeID) cannot be presented while dialog \(existing) is presented in the same window"
+        case .dialogShortcutOutsideDialog(let nodeID, let shortcut):
+            return "shortcut \"\(shortcut)\" on node \(nodeID) is admitted only on a Button inside a Dialog"
         case .invalidColumnUnits(let nodeID, let reason):
             return "invalid column_units on node \(nodeID): \(reason)"
         case .invalidColumnSensitivities(let nodeID, let reason):
@@ -604,6 +628,10 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
         case .invalidSplitAxis: return "invalid_split_axis"
         case .splitAxisNotAdmitted: return "split_axis_not_admitted"
         case .maxSplitPanesExceeded: return "max_split_panes_exceeded"
+        case .invalidChoiceItems: return "invalid_choice_items"
+        case .invalidChoiceSelection: return "invalid_choice_selection"
+        case .dialogAlreadyPresented: return "dialog_already_presented"
+        case .dialogShortcutOutsideDialog: return "dialog_shortcut_outside_dialog"
         case .invalidColumnUnits: return "invalid_column_units"
         case .invalidColumnSensitivities: return "invalid_column_sensitivities"
         case .columnMetadataNotAdmitted: return "column_metadata_not_admitted"
@@ -1344,9 +1372,12 @@ public struct SemanticStore: Equatable, Sendable {
         shortcut: String,
         exclude: Set<NodeId>
     ) -> NodeId? {
+        // A dialog key is scoped by its nearest Dialog: one in a nested Dialog is another scope.
+        let dialogKey = isDialogKeyValue(.string(shortcut))
         var stack = [scope]
         while let id = stack.popLast() {
             guard let node = nodes[id] else { continue }
+            if dialogKey, id != scope, isDialog(node.nodeType) { continue }
             if !exclude.contains(id), node.properties[.shortcut]?.asString == shortcut {
                 return id
             }
@@ -1362,24 +1393,135 @@ public struct SemanticStore: Equatable, Sendable {
         }
     }
 
+    /// Validates the `items` and `value` one ChoiceGroup, Select or Tabs would hold after a
+    /// mutation (`Choice.swift`); every other node type is accepted.
+    private func validateChoiceState(
+        nodeID: NodeId,
+        nodeType: TypeRef,
+        items: Value?,
+        value: Value?
+    ) throws {
+        switch checkChoiceState(nodeType: nodeType, items: items, value: value) {
+        case nil: return
+        case .items(let error):
+            throw StoreError.invalidChoiceItems(nodeID: nodeID, reason: error.description)
+        case .selection(let error):
+            throw StoreError.invalidChoiceSelection(nodeID: nodeID, reason: error.description)
+        }
+    }
+
+    /// The nearest Dialog at or above `id`, if any.
+    private func nearestDialog(_ id: NodeId) -> NodeId? {
+        var current: NodeId? = id
+        while let nodeID = current, let node = nodes[nodeID] {
+            if isDialog(node.nodeType) { return nodeID }
+            current = node.parentID
+        }
+        return nil
+    }
+
+    /// The node a `shortcut` value on `nodeID` must be unique under: the tree's root, or for a
+    /// dialog key the nearest Dialog at or above `anchor` (the node itself, or the parent of a
+    /// node being created). `nil` when a node without a parent holds an ordinary shortcut.
+    private func shortcutScope(
+        nodeID: NodeId,
+        nodeType: TypeRef,
+        anchor: NodeId?,
+        value: Value
+    ) throws -> NodeId? {
+        guard isDialogKeyValue(value) else { return anchor.map(shortcutScope) }
+        guard nodeType == .button else {
+            throw StoreError.shortcutNotAdmitted(nodeID: nodeID, nodeType: nodeType)
+        }
+        guard let dialog = anchor.flatMap(nearestDialog) else {
+            throw StoreError.dialogShortcutOutsideDialog(
+                nodeID: nodeID, shortcut: value.asString ?? ""
+            )
+        }
+        return dialog
+    }
+
+    /// A presented Dialog in `scope`'s subtree other than those in `exclude` (§4 inv. 13).
+    ///
+    /// lc-debt: O(nodes in the tree) per operation that presents a Dialog; the tree holds at most
+    /// one, so a per-root slot would make it O(1) at the cost of maintaining it on every
+    /// MOVE_NODE/DELETE_NODE.
+    private func findPresentedDialog(scope: NodeId, exclude: Set<NodeId>) -> NodeId? {
+        var stack = [scope]
+        while let id = stack.popLast() {
+            guard let node = nodes[id] else { continue }
+            if !exclude.contains(id), isDialog(node.nodeType),
+               dialogIsPresented(visibility: node.properties[.visibility]) {
+                return id
+            }
+            stack.append(contentsOf: node.orderedChildren)
+        }
+        return nil
+    }
+
+    /// Refuses presenting the Dialog `nodeID` while another one of `anchor`'s tree is.
+    private func checkSinglePresentedDialog(nodeID: NodeId, anchor: NodeId) throws {
+        if let existing = findPresentedDialog(scope: shortcutScope(anchor), exclude: [nodeID]) {
+            throw StoreError.dialogAlreadyPresented(nodeID: nodeID, existing: existing)
+        }
+    }
+
+    /// Dialog check for a MOVE_NODE that would re-parent `id` under `newParentID`: a presented
+    /// Dialog the moved subtree carries must not join a tree that already presents one.
+    private func checkMoveKeepsOneDialog(id: NodeId, newParentID: NodeId?) throws {
+        guard let newParent = newParentID else { return }
+        let destination = shortcutScope(newParent)
+        guard destination != shortcutScope(id),
+              let carried = findPresentedDialog(scope: id, exclude: []) else { return }
+        if let existing = findPresentedDialog(scope: destination, exclude: []) {
+            throw StoreError.dialogAlreadyPresented(nodeID: carried, existing: existing)
+        }
+    }
+
     /// Shortcut checks for a MOVE_NODE that would re-parent `id` under `newParentID`.
+    ///
+    /// A dialog key whose Dialog lies above the moved node needs a Dialog above its new place and
+    /// must be unique in it; one whose Dialog moves with it keeps its scope. Every other shortcut
+    /// the subtree carries joins the destination tree. Same order as the Rust store.
     private func checkMoveKeepsShortcutsUnique(id: NodeId, newParentID: NodeId?) throws {
+        let oldParent = nodes[id]?.parentID
+        var moved = Set<NodeId>()
+        var carried: [(NodeId, String)] = []
+        var carriedDialogKeys: [(NodeId, String)] = []
+        var stack: [(NodeId, Bool)] = [(id, false)]
+        while let (current, insideDialog) = stack.popLast() {
+            guard let node = nodes[current] else { continue }
+            moved.insert(current)
+            if let shortcut = node.properties[.shortcut]?.asString {
+                if !isDialogKeyValue(.string(shortcut)) {
+                    carried.append((current, shortcut))
+                } else if !insideDialog {
+                    carriedDialogKeys.append((current, shortcut))
+                }
+            }
+            let inside = insideDialog || isDialog(node.nodeType)
+            stack.append(contentsOf: node.orderedChildren.map { ($0, inside) })
+        }
+
+        if !carriedDialogKeys.isEmpty {
+            let oldDialog = oldParent.flatMap(nearestDialog)
+            let newDialog = newParentID.flatMap(nearestDialog)
+            for (holder, shortcut) in carriedDialogKeys {
+                guard let dialog = newDialog else {
+                    throw StoreError.dialogShortcutOutsideDialog(nodeID: holder, shortcut: shortcut)
+                }
+                if oldDialog == dialog { continue }
+                if let existing = findShortcutHolder(scope: dialog, shortcut: shortcut, exclude: moved) {
+                    throw StoreError.duplicateShortcut(nodeID: holder, existing: existing, shortcut: shortcut)
+                }
+            }
+        }
+
         // A new root is its own scope; its subtree's shortcuts were already unique.
         guard let newParent = newParentID else { return }
         let destination = shortcutScope(newParent)
         guard destination != shortcutScope(id) else { return }
-        // Every shortcut the moved subtree carries joins the destination tree.
-        var moved = Set<NodeId>()
-        var carried: [(NodeId, String)] = []
-        var stack = [id]
-        while let current = stack.popLast() {
-            guard let node = nodes[current] else { continue }
-            moved.insert(current)
-            if let shortcut = node.properties[.shortcut]?.asString {
-                carried.append((current, shortcut))
-            }
-            stack.append(contentsOf: node.orderedChildren)
-        }
+        // Every other shortcut the moved subtree carries joins the destination tree.
         for (holder, shortcut) in carried {
             if let existing = findShortcutHolder(scope: destination, shortcut: shortcut, exclude: moved) {
                 throw StoreError.duplicateShortcut(nodeID: holder, existing: existing, shortcut: shortcut)
@@ -1469,6 +1611,12 @@ public struct SemanticStore: Equatable, Sendable {
             keepVisible: properties.last(where: { $0.0 == .keepVisible })?.1,
             modelRef: properties.last(where: { $0.0 == .modelRef })?.1
         )
+        try validateChoiceState(
+            nodeID: id,
+            nodeType: nodeType,
+            items: properties.last(where: { $0.0 == .items })?.1,
+            value: properties.last(where: { $0.0 == .value })?.1
+        )
         for (prop, val) in properties {
             if prop == .splitAxis {
                 try validateSplitAxisValue(nodeID: id, nodeType: nodeType, value: val)
@@ -1480,9 +1628,16 @@ public struct SemanticStore: Equatable, Sendable {
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: id, nodeType: nodeType, value: val)
         }
-        if let shortcut = properties.last(where: { $0.0 == .shortcut })?.1, let pid = parentID,
-           nodes[pid] != nil {
-            try checkShortcutUnique(nodeID: id, scope: shortcutScope(pid), value: shortcut)
+        if let shortcut = properties.last(where: { $0.0 == .shortcut })?.1,
+           let scope = try shortcutScope(
+               nodeID: id, nodeType: nodeType, anchor: parentID, value: shortcut
+           ) {
+            try checkShortcutUnique(nodeID: id, scope: scope, value: shortcut)
+        }
+        // §4 inv. 13: a window presents at most one Dialog.
+        if let pid = parentID, isDialog(nodeType),
+           dialogIsPresented(visibility: properties.last(where: { $0.0 == .visibility })?.1) {
+            try checkSinglePresentedDialog(nodeID: id, anchor: pid)
         }
 
         // 5. Validate insertion index bounds
@@ -1609,7 +1764,22 @@ public struct SemanticStore: Equatable, Sendable {
         }
         if property == .shortcut {
             try validateShortcutValue(nodeID: nodeID, nodeType: node.nodeType, value: value)
-            try checkShortcutUnique(nodeID: nodeID, scope: shortcutScope(nodeID), value: value)
+            if let scope = try shortcutScope(
+                nodeID: nodeID, nodeType: node.nodeType, anchor: nodeID, value: value
+            ) {
+                try checkShortcutUnique(nodeID: nodeID, scope: scope, value: value)
+            }
+        }
+        if property == .items || property == .value {
+            try validateChoiceState(
+                nodeID: nodeID,
+                nodeType: node.nodeType,
+                items: property == .items ? value : node.properties[.items],
+                value: property == .value ? value : node.properties[.value]
+            )
+        }
+        if property == .visibility, isDialog(node.nodeType), dialogIsPresented(visibility: value) {
+            try checkSinglePresentedDialog(nodeID: nodeID, anchor: nodeID)
         }
         if property == .splitAxis {
             try validateSplitAxisValue(nodeID: nodeID, nodeType: node.nodeType, value: value)
@@ -1652,6 +1822,16 @@ public struct SemanticStore: Equatable, Sendable {
     ) throws -> Value? {
         guard let node = nodes[nodeID] else {
             throw StoreError.nodeNotFound(nodeID)
+        }
+        if property == .items {
+            try validateChoiceState(
+                nodeID: nodeID, nodeType: node.nodeType, items: nil, value: node.properties[.value]
+            )
+        }
+        // Clearing `visibility` presents a Dialog that was hidden or collapsed.
+        if property == .visibility, isDialog(node.nodeType),
+           !dialogIsPresented(visibility: node.properties[.visibility]) {
+            try checkSinglePresentedDialog(nodeID: nodeID, anchor: nodeID)
         }
         if property == .selectionMode {
             try validateCollectionSelection(
@@ -1698,6 +1878,12 @@ public struct SemanticStore: Equatable, Sendable {
                 ?? node.properties[.keepVisible],
             modelRef: properties.last(where: { $0.0 == .modelRef })?.1 ?? node.properties[.modelRef]
         )
+        try validateChoiceState(
+            nodeID: nodeID,
+            nodeType: node.nodeType,
+            items: properties.last(where: { $0.0 == .items })?.1 ?? node.properties[.items],
+            value: properties.last(where: { $0.0 == .value })?.1 ?? node.properties[.value]
+        )
         for (prop, val) in properties {
             if prop == .splitAxis {
                 try validateSplitAxisValue(nodeID: nodeID, nodeType: node.nodeType, value: val)
@@ -1709,8 +1895,15 @@ public struct SemanticStore: Equatable, Sendable {
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: nodeID, nodeType: node.nodeType, value: val)
         }
-        if let shortcut = properties.last(where: { $0.0 == .shortcut })?.1 {
-            try checkShortcutUnique(nodeID: nodeID, scope: shortcutScope(nodeID), value: shortcut)
+        if let shortcut = properties.last(where: { $0.0 == .shortcut })?.1,
+           let scope = try shortcutScope(
+               nodeID: nodeID, nodeType: node.nodeType, anchor: nodeID, value: shortcut
+           ) {
+            try checkShortcutUnique(nodeID: nodeID, scope: scope, value: shortcut)
+        }
+        if let visibility = properties.last(where: { $0.0 == .visibility })?.1,
+           isDialog(node.nodeType), dialogIsPresented(visibility: visibility) {
+            try checkSinglePresentedDialog(nodeID: nodeID, anchor: nodeID)
         }
         for (prop, val) in properties {
             nodes[nodeID]?.properties[prop] = val
@@ -1805,8 +1998,10 @@ public struct SemanticStore: Equatable, Sendable {
             throw StoreError.maxSplitPanesExceeded(splitID: pid, limit: maxSplitPanes)
         }
 
-        // Shortcut uniqueness within the destination Surface (§7.4).
+        // Shortcut uniqueness within the destination Surface, or Dialog for a dialog key (§7.4).
         try checkMoveKeepsShortcutsUnique(id: nodeID, newParentID: newParentID)
+        // At most one presented Dialog in the destination tree.
+        try checkMoveKeepsOneDialog(id: nodeID, newParentID: newParentID)
 
         // 4. Remove from old location
         if let oldPID = oldParentID {

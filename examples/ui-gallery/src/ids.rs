@@ -226,13 +226,55 @@ pub const CONN_NOTE: NodeId = NodeId::new(730);
 /// Telemetry counters advance monotonically with traffic, so a baseline comparison across a scene
 /// cycle must exclude them. Tests use this range instead of enumerating individual ids.
 pub const TELEMETRY_ID_FLOOR: u64 = 600;
-/// Exclusive upper bound of the telemetry range.
-pub const TELEMETRY_ID_CEILING: u64 = 900;
+/// Exclusive upper bound of the telemetry range: the inspector and connection blocks only. The
+/// block above it is gallery content again.
+pub const TELEMETRY_ID_CEILING: u64 = 800;
 
 /// Whether `id` names a telemetry node rather than gallery content.
 pub fn is_telemetry(id: NodeId) -> bool {
     (TELEMETRY_ID_FLOOR..TELEMETRY_ID_CEILING).contains(&id.get())
 }
+
+// =============================================================================
+// Choices and dialogs (800..899) — ChoiceGroup, Select, Tabs, Dialog (PX-016-G03)
+// =============================================================================
+
+pub const CHOICE_COLUMN: NodeId = NodeId::new(800);
+pub const CHOICE_HEADING: NodeId = NodeId::new(801);
+pub const CHOICE_SEPARATOR: NodeId = NodeId::new(802);
+
+/// Two-choice `ChoiceGroup`: Live or History.
+pub const CHOICE_MODE: NodeId = NodeId::new(810);
+/// Seven-choice `ChoiceGroup` with longer titles: the refresh interval.
+pub const CHOICE_REFRESH: NodeId = NodeId::new(811);
+/// `Select`: the saved view.
+pub const SELECT_VIEW: NodeId = NodeId::new(812);
+
+pub const TABS: NodeId = NodeId::new(820);
+pub const TABS_PAGE_PROCESSES: NodeId = NodeId::new(821);
+pub const TABS_PAGE_DISKS: NodeId = NodeId::new(822);
+pub const TABS_PAGE_NETWORK: NodeId = NodeId::new(823);
+/// The pages of [`TABS`], in tab order. Each is a child of the `Tabs` titled by its own `label`.
+pub const TABS_PAGES: [NodeId; 3] = [TABS_PAGE_PROCESSES, TABS_PAGE_DISKS, TABS_PAGE_NETWORK];
+pub const TABS_PROCESS_TABLE: NodeId = NodeId::new(824);
+pub const TABS_PROCESS_CAPTION: NodeId = NodeId::new(825);
+pub const TABS_DISKS_TEXT: NodeId = NodeId::new(826);
+pub const TABS_DISKS_CAPTION: NodeId = NodeId::new(827);
+pub const TABS_NETWORK_TEXT: NodeId = NodeId::new(828);
+pub const TABS_NETWORK_CAPTION: NodeId = NodeId::new(829);
+
+pub const BTN_OPEN_DIALOG: NodeId = NodeId::new(830);
+/// Reports the last choice, page or dialog action the server committed.
+pub const CHOICE_STATUS: NodeId = NodeId::new(831);
+
+/// The "Save view" `Dialog`. It exists from the start, collapsed, and is presented and dismissed
+/// in place: creating or deleting it would be a structural commit (§23).
+pub const DIALOG: NodeId = NodeId::new(840);
+pub const DIALOG_TEXT: NodeId = NodeId::new(841);
+pub const DIALOG_INPUT: NodeId = NodeId::new(842);
+pub const DIALOG_BUTTON_ROW: NodeId = NodeId::new(843);
+pub const DIALOG_CANCEL: NodeId = NodeId::new(844);
+pub const DIALOG_SAVE: NodeId = NodeId::new(845);
 
 // =============================================================================
 // Transient nodes created by scenes (900 and upward)
@@ -252,6 +294,8 @@ pub const TRANSIENT_ID_BASE: u64 = 900;
 pub const LIST_MODEL: ModelId = ModelId::new(1);
 pub const TABLE_MODEL: ModelId = ModelId::new(2);
 pub const TRACE_MODEL: ModelId = ModelId::new(3);
+/// Rows of the table on the Processes page of [`TABS`].
+pub const TABS_PROCESS_MODEL: ModelId = ModelId::new(4);
 
 /// Baseline list item ids, in baseline index order.
 pub const LIST_ITEMS: [ItemId; 5] = [
@@ -290,3 +334,6 @@ pub const ACTION_BUTTON_QUIET: &str = "gallery.button.quiet";
 pub const ACTION_TOGGLE_CHECKBOX: &str = "gallery.toggle.checkbox";
 pub const ACTION_TOGGLE_SWITCH: &str = "gallery.toggle.switch";
 pub const ACTION_TOGGLE_AUTOMATIC: &str = "gallery.toggle.automatic";
+pub const ACTION_DIALOG_OPEN: &str = "gallery.dialog.open";
+pub const ACTION_DIALOG_CANCEL: &str = "gallery.dialog.cancel";
+pub const ACTION_DIALOG_SAVE: &str = "gallery.dialog.save";

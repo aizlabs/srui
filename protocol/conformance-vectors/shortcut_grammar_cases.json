@@ -169,13 +169,13 @@
       "input": "r",
       "outcome": "requires_primary",
       "token": "r",
-      "message": "key \"r\" requires the primary modifier; only f1-f12 may be bare"
+      "message": "key \"r\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare"
     },
     {
       "input": "shift+return",
       "outcome": "requires_primary",
       "token": "return",
-      "message": "key \"return\" requires the primary modifier; only f1-f12 may be bare"
+      "message": "key \"return\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare"
     },
     {
       "input": "primary+\u00e9",
@@ -300,6 +300,28 @@
       "outcome": "unknown_token",
       "token": "page_down",
       "message": "unknown shortcut token \"page_down\""
+    },
+    {
+      "input": "return",
+      "outcome": "ok",
+      "canonical": "return"
+    },
+    {
+      "input": "escape",
+      "outcome": "ok",
+      "canonical": "escape"
+    },
+    {
+      "input": "shift+escape",
+      "outcome": "requires_primary",
+      "token": "escape",
+      "message": "key \"escape\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare"
+    },
+    {
+      "input": "alt+return",
+      "outcome": "requires_primary",
+      "token": "return",
+      "message": "key \"return\" requires the primary modifier; only f1-f12, or return or escape alone on a Button in a Dialog, may be bare"
     }
   ]
 }

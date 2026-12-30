@@ -152,6 +152,14 @@ pub enum StoreError {
     SplitAxisNotAdmitted { node_id: NodeId, node_type: TypeRef },
     /// A `Split` already holds [`crate::MAX_SPLIT_PANES`] panes, so it cannot gain another (§26).
     MaxSplitPanesExceeded { split_id: NodeId, limit: usize },
+    /// The `items` of a `ChoiceGroup` or `Select` are not a list of choices (§4 inv. 13, §7.4).
+    InvalidChoiceItems { node_id: NodeId, reason: String },
+    /// The `value` of a `ChoiceGroup`, `Select` or `Tabs` is not a valid selection (§4 inv. 13).
+    InvalidChoiceSelection { node_id: NodeId, reason: String },
+    /// A `Dialog` would be presented while another one of the same window is (§4 inv. 13).
+    DialogAlreadyPresented { node_id: NodeId, existing: NodeId },
+    /// A bare `return` or `escape` shortcut is not on a `Button` inside a `Dialog` (§7.4).
+    DialogShortcutOutsideDialog { node_id: NodeId, shortcut: String },
     /// A `column_units` value is not a list of unit tokens from the closed set (§4 inv. 13, §8).
     InvalidColumnUnits { node_id: NodeId, reason: String },
     /// A `column_sensitivities` value is not a list of `ColumnSensitivity` values (§4 inv. 13).
@@ -332,6 +340,22 @@ impl fmt::Display for StoreError {
                 "split {} already holds {} panes, the most a Split admits (§26)",
                 split_id, limit
             ),
+            Self::InvalidChoiceItems { node_id, reason } => {
+                write!(f, "invalid items on node {}: {}", node_id, reason)
+            }
+            Self::InvalidChoiceSelection { node_id, reason } => {
+                write!(f, "invalid selection on node {}: {}", node_id, reason)
+            }
+            Self::DialogAlreadyPresented { node_id, existing } => write!(
+                f,
+                "dialog {} cannot be presented while dialog {} is presented in the same window",
+                node_id, existing
+            ),
+            Self::DialogShortcutOutsideDialog { node_id, shortcut } => write!(
+                f,
+                "shortcut \"{}\" on node {} is admitted only on a Button inside a Dialog",
+                shortcut, node_id
+            ),
             Self::InvalidColumnUnits { node_id, reason } => {
                 write!(f, "invalid column_units on node {}: {}", node_id, reason)
             }
@@ -423,6 +447,10 @@ impl StoreError {
             Self::InvalidSplitAxis { .. } => "invalid_split_axis",
             Self::SplitAxisNotAdmitted { .. } => "split_axis_not_admitted",
             Self::MaxSplitPanesExceeded { .. } => "max_split_panes_exceeded",
+            Self::InvalidChoiceItems { .. } => "invalid_choice_items",
+            Self::InvalidChoiceSelection { .. } => "invalid_choice_selection",
+            Self::DialogAlreadyPresented { .. } => "dialog_already_presented",
+            Self::DialogShortcutOutsideDialog { .. } => "dialog_shortcut_outside_dialog",
             Self::InvalidColumnUnits { .. } => "invalid_column_units",
             Self::InvalidColumnSensitivities { .. } => "invalid_column_sensitivities",
             Self::ColumnMetadataNotAdmitted { .. } => "column_metadata_not_admitted",

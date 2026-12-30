@@ -22,7 +22,7 @@ final class ShortcutStoreTests: XCTestCase {
         for value in [
             "primary+r", "primary+shift+r", "primary+alt+r", "primary+shift+alt+r", "primary+0",
             "primary+9", "primary+return", "primary+shift+alt+page_down", "f1", "f12",
-            "shift+f5", "alt+f3", "primary+f10",
+            "shift+f5", "alt+f3", "primary+f10", "return", "escape",
         ] {
             XCTAssertEqual(try Shortcut(parsing: value).canonical, value)
         }
@@ -103,7 +103,7 @@ final class ShortcutStoreTests: XCTestCase {
             JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
         )
         let cases = try XCTUnwrap(table["cases"] as? [[String: Any]])
-        XCTAssertEqual(cases.count, 53, "update both languages' exact row count")
+        XCTAssertEqual(cases.count, 57, "update both languages' exact row count")
         for row in cases {
             let input = try XCTUnwrap(row["input"] as? String)
             let outcome = try XCTUnwrap(row["outcome"] as? String)
@@ -213,10 +213,16 @@ final class ShortcutStoreTests: XCTestCase {
     func testABareTypingKeyNeverBindsButABareFunctionKeyDoes() throws {
         var store = try surfaceStore()
         try store.createNode(id: 2, nodeType: .textInput, parentID: 1)
-        for bare in ["a", "z", "0", "space", "tab", "return", "delete", "up", "shift+a", "alt+a"] {
+        for bare in ["a", "z", "0", "space", "tab", "delete", "up", "shift+a", "alt+a", "shift+return"] {
             XCTAssertEqual(code {
                 try store.setProperty(nodeID: 2, property: .shortcut, value: .string(bare))
             }, "invalid_shortcut", bare)
+        }
+        // The dialog keys are in the grammar but belong to a Button in a Dialog (PX-016-G03).
+        for dialogKey in ["return", "escape"] {
+            XCTAssertEqual(code {
+                try store.setProperty(nodeID: 2, property: .shortcut, value: .string(dialogKey))
+            }, "shortcut_not_admitted", dialogKey)
         }
         XCTAssertNoThrow(try store.setProperty(nodeID: 2, property: .shortcut, value: .string("f6")))
     }

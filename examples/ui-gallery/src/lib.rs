@@ -21,6 +21,10 @@
 //!   in the UI rather than pretending it works.
 //! - **§7.7 `action_key` is data**: keys are published for the client and for logs. Dispatch is by
 //!   `(NodeId, TypeRef)` handler registration only; no key is ever parsed or executed.
+//! - **§7.2, §7.6, §22.4 Choices and dialogs (PX-016-G03)**: the `ChoiceGroup`s, the `Select` and
+//!   the `Tabs` report `SELECTION_CHANGED`; the server checks the id against authoritative state
+//!   and commits it as the node's `value`. The `Dialog` stays in the tree and is presented and
+//!   dismissed by a scalar `visibility` commit, never created or deleted.
 //!
 //! # Locking
 //!
@@ -397,6 +401,12 @@ impl GalleryApp {
         Text::set_text_for(ui, ids::CTRL_STATUS, ui::BASELINE_CTRL_STATUS)?;
         Text::set_text_for(ui, ids::COLL_SELECTION, ui::BASELINE_COLL_SELECTION)?;
         Text::set_text_for(ui, ids::HERO_STATUS, ui::BASELINE_HERO_STATUS)?;
+        for control in ChoiceControl::ALL {
+            control.select(ui, control.baseline())?;
+        }
+        Tabs::new(ids::TABS).select_page(ui, ui::BASELINE_TABS_PAGE)?;
+        Dialog::new(ids::DIALOG).dismiss(ui)?;
+        Text::set_text_for(ui, ids::CHOICE_STATUS, ui::BASELINE_CHOICE_STATUS)?;
         for (node, value) in [
             (ids::TOGGLE_AUTOPLAY, ui::BASELINE_AUTOPLAY),
             (ids::TOGGLE_CHECKBOX, ui::BASELINE_TOGGLE_CHECKBOX),
@@ -411,6 +421,7 @@ impl GalleryApp {
             (ids::INPUT_SECURE, ui::BASELINE_INPUT_SECURE),
             (ids::INPUT_COMMAND, ui::BASELINE_INPUT_COMMAND),
             (ids::INPUT_INVALID, ui::BASELINE_INPUT_INVALID),
+            (ids::DIALOG_INPUT, ui::BASELINE_DIALOG_INPUT),
         ] {
             TextInput::set_value_for(ui, node, value)?;
             TextInput::set_validation_state_for(ui, node, ValidationState::Valid)?;
@@ -486,6 +497,7 @@ impl GalleryApp {
             ids::INPUT_COMMAND,
             ids::INPUT_INVALID,
             ids::TEXT_AREA,
+            ids::DIALOG_INPUT,
         ] {
             let target: Weak<Self> = Arc::downgrade(self);
             self.session
@@ -510,6 +522,46 @@ impl GalleryApp {
                     let app = target.upgrade().ok_or_else(handler_target_unavailable)?;
                     app.on_selection_changed(collection, event)
                 });
+        }
+
+        for control in ChoiceControl::ALL {
+            let target: Weak<Self> = Arc::downgrade(self);
+            self.session
+                .on_result(control.node(), SELECTION_CHANGED, move |_, event| {
+                    let app = target.upgrade().ok_or_else(handler_target_unavailable)?;
+                    app.on_choice_selected(control, event)
+                });
+        }
+
+        let tabs: Weak<Self> = Arc::downgrade(self);
+        self.session
+            .on_result(ids::TABS, SELECTION_CHANGED, move |_, event| {
+                let app = tabs.upgrade().ok_or_else(handler_target_unavailable)?;
+                app.on_tabs_page_selected(event)
+            });
+
+        let page_table: Weak<Self> = Arc::downgrade(self);
+        self.session.on_result(
+            ids::TABS_PROCESS_TABLE,
+            SELECTION_CHANGED,
+            move |_, event| {
+                let app = page_table
+                    .upgrade()
+                    .ok_or_else(handler_target_unavailable)?;
+                app.on_page_row_selected(event)
+            },
+        );
+
+        for (node, action) in [
+            (ids::BTN_OPEN_DIALOG, DialogAction::Open),
+            (ids::DIALOG_CANCEL, DialogAction::Cancel),
+            (ids::DIALOG_SAVE, DialogAction::Save),
+        ] {
+            let target: Weak<Self> = Arc::downgrade(self);
+            self.session.on_result(node, ACTIVATE, move |_, event| {
+                let app = target.upgrade().ok_or_else(handler_target_unavailable)?;
+                app.on_dialog_action(action, event)
+            });
         }
     }
 
@@ -693,6 +745,261 @@ impl GalleryApp {
             Ok(())
         })
         .map(|_| ())
+    }
+
+    // =========================================================================
+    // Choices and dialogs (§7.2, §7.6, §7.7, §22.4; PX-016-G03)
+    // =========================================================================
+
+    /// Commits the choice the user made on a `ChoiceGroup` or `Select` as its `value`.
+    fn on_choice_selected(
+        &self,
+        control: ChoiceControl,
+        event: &WireEvent,
+    ) -> Result<(), SessionError> {
+        let started = Instant::now();
+        let (semantic, requested) = decode_semantic_event(event)
+            .and_then(|semantic| {
+                let requested = ChoiceSelection::from_event(&semantic)?;
+                Some((semantic, requested))
+            })
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "SELECTION_CHANGED on the {} control requires an item id value",
+                    control.title()
+                ))
+            })?;
+        let trigger = event_trigger(event, format!("choice item {}", requested.item.get()));
+
+        self.commit(trigger, Vec::new(), Some(started), move |ui, _| {
+            // Only the item id is trusted, and only if the control still offers that choice. A
+            // title or position from the client is never consulted (§7.7, §27).
+            let text = match ChoiceSelection::read(ui, &semantic) {
+                Ok(selection) => {
+                    control.select(ui, selection.item)?;
+                    let title = control
+                        .selected(ui)
+                        .map(|choice| choice.title)
+                        .unwrap_or_default();
+                    format!(
+                        "{} \u{2192} {title} \u{b7} item {}",
+                        control.title(),
+                        selection.item.get()
+                    )
+                }
+                Err(_) => {
+                    // Echo the authoritative selection so the client's control returns to it.
+                    if let Some(current) = control.selected(ui) {
+                        control.select(ui, current.item_id)?;
+                    }
+                    format!(
+                        "{} choice refused \u{b7} item {} is not one of its choices",
+                        control.title(),
+                        requested.item.get()
+                    )
+                }
+            };
+            Text::set_text_for(ui, ids::CHOICE_STATUS, text)?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Commits the page the user switched to as the `Tabs` `value`.
+    fn on_tabs_page_selected(&self, event: &WireEvent) -> Result<(), SessionError> {
+        let started = Instant::now();
+        let (semantic, requested) = decode_semantic_event(event)
+            .and_then(|semantic| {
+                let requested = TabsPageSelection::from_event(&semantic)?;
+                Some((semantic, requested))
+            })
+            .ok_or_else(|| {
+                SessionError::InvalidInput(
+                    "SELECTION_CHANGED on the Tabs requires an item id value naming a page"
+                        .to_string(),
+                )
+            })?;
+        let trigger = event_trigger(event, format!("page node {}", requested.page.get()));
+
+        self.commit(trigger, Vec::new(), Some(started), move |ui, _| {
+            let tabs = Tabs::new(ids::TABS);
+            // The page must be a child of the Tabs in authoritative state (§7.7, §27).
+            let text = match TabsPageSelection::read(ui, &semantic) {
+                Ok(selection) => {
+                    tabs.select_page(ui, selection.page)?;
+                    format!(
+                        "Tabs \u{2192} {} \u{b7} page node {}",
+                        Tabs::page_title(ui, selection.page).unwrap_or("untitled"),
+                        selection.page.get()
+                    )
+                }
+                Err(_) => {
+                    // Echo the authoritative page so the client's tab strip returns to it.
+                    if let Some(current) = tabs.selected_page(ui) {
+                        tabs.select_page(ui, current)?;
+                    }
+                    format!(
+                        "Tabs page refused \u{b7} node {} is not one of its pages",
+                        requested.page.get()
+                    )
+                }
+            };
+            Text::set_text_for(ui, ids::CHOICE_STATUS, text)?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Reports a row selection in the table on the Processes page of the `Tabs`.
+    ///
+    /// The row highlight stays local presentation state (§22.5): nothing is promoted.
+    fn on_page_row_selected(&self, event: &WireEvent) -> Result<(), SessionError> {
+        let started = Instant::now();
+        let change = decode_semantic_event(event)
+            .and_then(|semantic| semantic.selection_change())
+            .ok_or_else(|| {
+                SessionError::InvalidInput(
+                    "SELECTION_CHANGED requires an item id value, or no value for a cleared selection"
+                        .to_string(),
+                )
+            })?;
+        let detail = match change {
+            SelectionChange::Item(item) => format!("item {}", item.get()),
+            SelectionChange::Cleared => "cleared".to_string(),
+        };
+        let trigger = event_trigger(event, detail);
+
+        self.commit(trigger, Vec::new(), Some(started), move |ui, _| {
+            let text = match change {
+                SelectionChange::Cleared => {
+                    "Processes page \u{b7} row selection cleared".to_string()
+                }
+                SelectionChange::Item(item) => {
+                    let row = ui
+                        .get_model(ids::TABS_PROCESS_MODEL)
+                        .and_then(|model| model.get_item_by_id(item))
+                        .map(|row| summarize(&row.value));
+                    match row {
+                        Some(row) => format!(
+                            "Processes page \u{b7} row item {} \u{b7} {row}",
+                            item.get()
+                        ),
+                        None => format!(
+                            "Processes page \u{b7} row refused \u{b7} item {} is not in authoritative state",
+                            item.get()
+                        ),
+                    }
+                }
+            };
+            Text::set_text_for(ui, ids::CHOICE_STATUS, text)?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Presents or dismisses the "Save view" `Dialog` in place.
+    fn on_dialog_action(
+        &self,
+        action: DialogAction,
+        event: &WireEvent,
+    ) -> Result<(), SessionError> {
+        let started = Instant::now();
+        let trigger = event_trigger(event, action.detail().to_string());
+        self.commit(trigger, Vec::new(), Some(started), move |ui, _| {
+            let dialog = Dialog::new(ids::DIALOG);
+            let text = match action {
+                DialogAction::Open => {
+                    dialog.present(ui)?;
+                    "Dialog presented \u{b7} Save view".to_string()
+                }
+                DialogAction::Cancel => {
+                    dialog.dismiss(ui)?;
+                    "Dialog dismissed \u{b7} cancelled, nothing saved".to_string()
+                }
+                DialogAction::Save => {
+                    let name = TextInput::get_value(ui, ids::DIALOG_INPUT)
+                        .unwrap_or_default()
+                        .to_string();
+                    dialog.dismiss(ui)?;
+                    format!("Dialog dismissed \u{b7} saved view \u{201c}{name}\u{201d}")
+                }
+            };
+            Text::set_text_for(ui, ids::CHOICE_STATUS, text)?;
+            Ok(())
+        })
+        .map(|_| ())
+    }
+}
+
+/// Which choice control reported a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChoiceControl {
+    Mode,
+    Refresh,
+    View,
+}
+
+impl ChoiceControl {
+    const ALL: [Self; 3] = [Self::Mode, Self::Refresh, Self::View];
+
+    fn node(self) -> NodeId {
+        match self {
+            Self::Mode => ids::CHOICE_MODE,
+            Self::Refresh => ids::CHOICE_REFRESH,
+            Self::View => ids::SELECT_VIEW,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Mode => "Mode",
+            Self::Refresh => "Refresh interval",
+            Self::View => "Saved view",
+        }
+    }
+
+    fn baseline(self) -> ItemId {
+        match self {
+            Self::Mode => ui::BASELINE_MODE,
+            Self::Refresh => ui::BASELINE_REFRESH,
+            Self::View => ui::BASELINE_VIEW,
+        }
+    }
+
+    /// Commits `item` as the control's authoritative selection; the store refuses an item the
+    /// control does not offer.
+    fn select(self, ui: &mut UiTransaction, item: ItemId) -> Result<(), StoreError> {
+        match self {
+            Self::Mode | Self::Refresh => ChoiceGroup::new(self.node()).set_selected(ui, item),
+            Self::View => Select::new(self.node()).set_selected(ui, item),
+        }
+        .map(|_| ())
+    }
+
+    /// The choice the control holds as selected in `store`.
+    fn selected(self, store: &SemanticStore) -> Option<Choice> {
+        match self {
+            Self::Mode | Self::Refresh => ChoiceGroup::new(self.node()).selected_choice(store),
+            Self::View => Select::new(self.node()).selected_choice(store),
+        }
+    }
+}
+
+/// Which button of the dialog round trip was activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogAction {
+    Open,
+    Cancel,
+    Save,
+}
+
+impl DialogAction {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Open => "open dialog",
+            Self::Cancel => "dialog cancel",
+            Self::Save => "dialog save",
+        }
     }
 }
 

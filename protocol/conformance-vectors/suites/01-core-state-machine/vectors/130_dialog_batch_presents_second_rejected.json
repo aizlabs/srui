@@ -1,0 +1,159 @@
+{
+  "name": "dialog_batch_presents_second_rejected",
+  "description": "A BATCH_PROPERTY_SET that makes a second Dialog visible is refused like the single SET_PROPERTY (§4 inv. 13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.4",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Button",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Open",
+            "shortcut": "primary+o"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Terminate",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 31,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 32,
+          "node_type": "Button",
+          "parent_id": 3,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 4,
+          "node_type": "Dialog",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "Save view",
+            "visibility": {
+              "enum": "Visibility",
+              "value": "collapsed"
+            }
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 41,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "Cancel",
+            "shortcut": "escape"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 42,
+          "node_type": "Button",
+          "parent_id": 4,
+          "child_index": null,
+          "properties": {
+            "label": "OK",
+            "shortcut": "return"
+          }
+        }
+      ]
+    },
+    {
+      "base_revision": 1,
+      "new_revision": 2,
+      "operations": [
+        {
+          "type": "SET_PROPERTY",
+          "node_id": 3,
+          "property": "visibility",
+          "value": {
+            "enum": "Visibility",
+            "value": "visible"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 2,
+    "new_revision": 3,
+    "operations": [
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 4,
+        "properties": [
+          {
+            "property": "label",
+            "value": "Save"
+          },
+          {
+            "property": "visibility",
+            "value": {
+              "enum": "Visibility",
+              "value": "visible"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "dialog_already_presented",
+    "failed_op_index": 0,
+    "expected_store_revision": 2,
+    "rollback_verified": true
+  }
+}

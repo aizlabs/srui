@@ -254,7 +254,11 @@ extension ControlFactory {
         handle.shortcutBinding = nil
         handle.shortcutDiagnostic = nil
         handle.accessibilityMetadata.shortcut = nil
-        defer { refreshShortcutDiscoverability(of: handle) }
+        handle.dialogKey = nil
+        defer {
+            refreshKeyEquivalent(of: handle)
+            refreshShortcutDiscoverability(of: handle)
+        }
         guard let value else { return }
         let shortcut: Shortcut
         do {
@@ -268,6 +272,20 @@ extension ControlFactory {
             handle.shortcutDiagnostic = .notAdmitted(nodeID: handle.nodeID, nodeType: handle.nodeType)
             RendererDiagnostics.log("shortcut node=\(handle.nodeID) not admitted on \(handle.nodeType)")
             return
+        }
+        if shortcut.isDialogKey, case .named(let key) = shortcut.key {
+            // A dialog key is also the Button's native key equivalent (PX-016-G03), so AppKit's
+            // own default-button and cancel-button handling activates it where no view sees the
+            // key: Return pressed in a text field of the sheet. Everywhere else the sheet's content
+            // view asks the router first, as a Surface window's does, and one of the two handles
+            // the key. The stores admit it only on a Button inside a Dialog, so any other node
+            // type here signals a store bypass.
+            guard handle.nodeType == .button else {
+                handle.shortcutDiagnostic = .notAdmitted(nodeID: handle.nodeID, nodeType: handle.nodeType)
+                RendererDiagnostics.log("dialog key node=\(handle.nodeID) not admitted on \(handle.nodeType)")
+                return
+            }
+            handle.dialogKey = key
         }
         if let reserved = shortcut.reservedEntry(on: .macOS) {
             handle.shortcutDiagnostic = .reserved(

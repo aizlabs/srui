@@ -58,13 +58,32 @@ public final class DialogSheetController: NSObject {
     /// Whether the sheet is attached to a window.
     public var isPresented: Bool { parentWindow != nil }
 
+    /// Sizes the sheet to its content. A presented sheet stays centered on its window, where
+    /// AppKit put it (PX-073-G11: a structural commit inside a presented Dialog changes its
+    /// content in place, without presenting it again).
+    func fitToContent() {
+        guard let content = sheet.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize
+        guard fitting.width > 0, fitting.height > 0 else { return }
+        guard let parentWindow else {
+            sheet.setContentSize(fitting)
+            return
+        }
+        let old = sheet.frame
+        var frame = sheet.frameRect(forContentRect: NSRect(origin: .zero, size: fitting))
+        guard abs(frame.width - old.width) > 0.5 || abs(frame.height - old.height) > 0.5 else { return }
+        frame.origin = NSPoint(
+            x: (parentWindow.frame.midX - frame.width / 2).rounded(),
+            y: (parentWindow.frame.midY - frame.height / 2).rounded()
+        )
+        sheet.setFrame(frame, display: true)
+    }
+
     /// Presents the sheet on `window`, sized to its content.
     func present(on window: NSWindow, presentation: SurfacePresentation) {
         guard parentWindow == nil else { return }
-        sheet.contentView?.layoutSubtreeIfNeeded()
-        if let fitting = sheet.contentView?.fittingSize, fitting.width > 0, fitting.height > 0 {
-            sheet.setContentSize(fitting)
-        }
+        fitToContent()
         switch presentation {
         case .onScreen:
             sheet.alphaValue = 1
@@ -133,7 +152,8 @@ extension ControlFactory {
 extension LayoutRenderer {
     /// Presents every Dialog whose node is presented and whose window is on screen, and dismisses
     /// every other one (§22.4). Called after each mount, after the windows are shown, and after a
-    /// commit changes a Dialog's `visibility`; it rebuilds nothing.
+    /// commit changes a Dialog's `visibility` or creates a Dialog in place (PX-073-G11); it
+    /// rebuilds nothing.
     func reconcileDialogs(in store: SemanticStore) {
         let presentation = SurfacePresentation.forHostApplication()
         // Dismiss first, so a commit that swaps two dialogs frees the window for the new one.

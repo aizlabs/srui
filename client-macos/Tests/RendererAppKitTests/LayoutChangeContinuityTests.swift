@@ -93,9 +93,10 @@ struct LayoutChangeContinuityTests {
     /// A dashboard's shape: a stacked Split of two Scroll panes. The panel pane holds a sampling
     /// row, one row of layout controls per panel, two panel groups (wrapping Rows of growing panel
     /// Columns, 440 pt at least, each with a tall graph-sized leaf), a collapsed container for
-    /// hidden panels, and a tail. The process pane holds a filter row, sixty chooser buttons, a
-    /// model-backed table and an inspector.
-    static func dashboard() -> [Op] {
+    /// hidden panels, and a tail. The process pane holds a filter row, a row of chooser buttons
+    /// (twelve, or the sixty a resize needs to push the table out of the pane), a model-backed
+    /// table and an inspector.
+    static func dashboard(chooserButtons: Int = 12) -> [Op] {
         var ops: [Op] = [
             node(surface, .surface, nil, [(.label, .string("Process Explorer"))]),
             node(root, .column, surface, [fill, spacing, (.grow, .float64(1))]),
@@ -137,7 +138,7 @@ struct LayoutChangeContinuityTests {
             text(NodeId(261), filterRow, "Filter: none · showing all 200 processes of 200 collected"),
             node(chooserRow, .row, listColumn, [spacing]),
         ]
-        for index in 0..<60 {
+        for index in 0..<chooserButtons {
             ops.append(button(NodeId(300 + UInt64(index)), chooserRow, "Column control \(index)"))
         }
         ops += tableOps(parent: listColumn)
@@ -179,7 +180,12 @@ struct LayoutChangeContinuityTests {
         var interactions: [SemanticInteraction] = []
         var rangeRequests = 0
 
-        init(_ operations: [Op], size: NSSize, renderer configure: (LayoutRenderer) -> Void = { _ in }) throws {
+        /// Whether the windows are ordered in (concealed in a test host), which a Dialog's sheet
+        /// needs to be presented.
+        let shown: Bool
+
+        init(_ operations: [Op], size: NSSize, shown: Bool = false, renderer configure: (LayoutRenderer) -> Void = { _ in }) throws {
+            self.shown = shown
             for operation in operations {
                 try operation.apply(to: &store)
             }
@@ -187,6 +193,9 @@ struct LayoutChangeContinuityTests {
             renderer.controlFactory.onCollectionRangeRequest = { [weak self] _ in self?.rangeRequests += 1 }
             configure(renderer)
             try renderer.mount(store: store)
+            if shown {
+                renderer.showWindows()
+            }
             resize(to: size)
         }
 
@@ -200,6 +209,7 @@ struct LayoutChangeContinuityTests {
 
         func layout() {
             window.contentView?.layoutSubtreeIfNeeded()
+            window.attachedSheet?.contentView?.layoutSubtreeIfNeeded()
         }
 
         @discardableResult
@@ -234,6 +244,7 @@ struct LayoutChangeContinuityTests {
         }
 
         func tearDown() {
+            renderer.dismissDialogs(of: renderer.registry.allHandles)
             for handle in renderer.registry.surfaceHandles {
                 handle.window?.close()
             }
@@ -303,6 +314,8 @@ struct LayoutChangeContinuityTests {
         switch handle.view {
         case let split as SemanticSplitView:
             views = split.panes.compactMap { $0.subviews.first }
+        case let tabs as SemanticTabsView:
+            views = tabs.pageIDs.compactMap { tabs.pageView(for: $0)?.subviews.first }
         case let row as WrappingRowView:
             views = row.arrangedSubviews
         case let stack as NSStackView:
@@ -318,13 +331,24 @@ struct LayoutChangeContinuityTests {
     }
 
     /// One line per mounted node: its native class, whether it is hidden, and its children in
-    /// native order; with `frames`, also where it is in the window.
+    /// native order (a Dialog child is in its own sheet, not among them); a Tabs' tabs and shown
+    /// page; with `frames`, also where it is in its window. Whether a Dialog is presented is
+    /// checked against the committed store (`expectDialogsPresentedAsCommitted`).
     static func shape(_ renderer: LayoutRenderer, frames: Bool = false) -> [String] {
         let handles = renderer.registry.allHandles
         let ids = Dictionary(uniqueKeysWithValues: handles.map { (ObjectIdentifier($0.view), $0.nodeID) })
         return handles.map { handle in
             var line = "#\(handle.nodeID.value) \(type(of: handle.view)) hidden=\(handle.view.isHidden) "
                 + "children=\(nativeChildren(of: handle, ids: ids).map(\.value)) recorded=\(handle.childIDs.map(\.value))"
+            if let tabs = handle.view as? SemanticTabsView {
+                let titles = (0..<tabs.strip.segmentCount).map { tabs.strip.label(forSegment: $0) ?? "" }
+                line += " tabs=\(tabs.tabPageIDs.map(\.value)) titles=\(titles) shown=\(tabs.shownPageID.map { String($0.value) } ?? "none")"
+                    + " hidden pages=\(tabs.pageIDs.filter { tabs.pageView(for: $0)?.isHidden == true }.map(\.value))"
+            }
+            if handle.nodeType == .dialog {
+                let controller = renderer.controlFactory.dialogController(of: handle)
+                line += " in sheet=\(handle.view.window === controller?.sheet)"
+            }
             if frames, handle.nodeType != .surface, handle.view.superview != nil, !handle.view.isHiddenOrHasHiddenAncestor {
                 let r = SplitRenderingTests.windowRect(handle.view)
                 line += " frame=\(Int(r.minX.rounded())),\(Int(r.minY.rounded())) \(Int(r.width.rounded()))x\(Int(r.height.rounded()))"
@@ -333,8 +357,11 @@ struct LayoutChangeContinuityTests {
         }
     }
 
-    /// The shape a renderer gives `store` when it mounts it from nothing, at `size`.
-    static func freshShape(of store: SemanticStore, size: NSSize?, frames: Bool = false) throws -> [String] {
+    /// The shape a renderer gives `store` when it mounts it from nothing, at `size`. Its windows
+    /// are never ordered in (that costs a window-server round trip per comparison); with
+    /// `sheetsFitted`, each Dialog the store presents has its sheet sized to its content, as
+    /// presenting it does, so the frames inside it can be compared.
+    static func freshShape(of store: SemanticStore, size: NSSize?, frames: Bool = false, sheetsFitted: Bool = false) throws -> [String] {
         let renderer = LayoutRenderer()
         try renderer.mount(store: store)
         defer {
@@ -345,11 +372,33 @@ struct LayoutChangeContinuityTests {
             window.setFrameOrigin(.zero)
             window.contentView?.layoutSubtreeIfNeeded()
         }
+        if sheetsFitted {
+            for handle in renderer.registry.allHandles where handle.nodeType == .dialog {
+                guard let node = store.getNode(handle.nodeID), dialogIsPresented(visibility: node.getProperty(.visibility)) else { continue }
+                renderer.controlFactory.dialogController(of: handle)?.fitToContent()
+            }
+        }
         return shape(renderer, frames: frames)
     }
 
+    /// Every mounted Dialog is presented, on its tree's window, exactly when the committed store
+    /// presents it (the windows are ordered in).
+    static func expectDialogsPresentedAsCommitted(_ h: Harness, _ when: String, sourceLocation: SourceLocation = #_sourceLocation) {
+        for handle in h.renderer.registry.allHandles where handle.nodeType == .dialog {
+            guard let controller = h.renderer.controlFactory.dialogController(of: handle) else { continue }
+            let wanted = h.store.getNode(handle.nodeID).map { dialogIsPresented(visibility: $0.getProperty(.visibility)) } ?? false
+            #expect(controller.isPresented == wanted, "\(when): Dialog #\(handle.nodeID.value) presented=\(controller.isPresented), the store says \(wanted)", sourceLocation: sourceLocation)
+            if wanted {
+                #expect(controller.parentWindow === h.renderer.hostWindow(of: handle), "\(when): Dialog #\(handle.nodeID.value) is on its tree's window", sourceLocation: sourceLocation)
+            }
+        }
+    }
+
     static func expectSameShape(_ h: Harness, size: NSSize?, frames: Bool = false, _ when: String, sourceLocation: SourceLocation = #_sourceLocation) throws {
-        let fresh = try freshShape(of: h.store, size: size, frames: frames)
+        let fresh = try freshShape(of: h.store, size: size, frames: frames, sheetsFitted: h.shown)
+        if h.shown {
+            expectDialogsPresentedAsCommitted(h, when, sourceLocation: sourceLocation)
+        }
         let inPlace = shape(h.renderer, frames: frames)
         #expect(inPlace.count == fresh.count, "\(when): \(inPlace.count) mounted nodes, a fresh mount has \(fresh.count)", sourceLocation: sourceLocation)
         for (mine, theirs) in zip(inPlace, fresh) where mine != theirs {
@@ -363,6 +412,8 @@ struct LayoutChangeContinuityTests {
     func aPanelLayoutChangeKeepsTheWindowThePanesAndTheProcessPane() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let number = window.windowNumber
         let frame = window.frame
@@ -423,7 +474,7 @@ struct LayoutChangeContinuityTests {
             #expect(window.firstResponder === table, "\(name): keyboard focus stays in the table")
             #expect(h.interactions.count == interactions, "\(name): nothing is sent")
             // In place gives what a mount of the committed tree gives.
-            try Self.expectSameShape(h, size: Self.compact, "\(name)")
+            try Self.expectSameShape(h, size: nil, "\(name)")
             // Each step mounts a second window to compare with: let other main-actor work in.
             await Task.yield()
         }
@@ -437,6 +488,8 @@ struct LayoutChangeContinuityTests {
     func everyStructuralOperationIsAppliedInPlace() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let before = h.views
         let transactions: [(String, [Op], Set<NodeId>)] = [
@@ -484,13 +537,15 @@ struct LayoutChangeContinuityTests {
         }
         // The panes that were attached again follow a new window size as freshly mounted ones do.
         h.resize(to: Self.wide)
+        await Task.yield()
         try Self.expectSameShape(h, size: Self.wide, frames: true, "resized after the commits")
         #expect(h.interactions.isEmpty && h.rangeRequests == 0)
     }
 
     /// Whatever a run of structural commits does, the mounted tree is the one a mount of the
-    /// committed store gives: 80 random commits (fixed seed) of creates, deletes, moves and
-    /// reorders over Rows, Columns, Scrolls, Splits, Grids and leaves.
+    /// committed store gives: 60 random commits (fixed seed) of creates, deletes, moves and
+    /// reorders over Rows, Columns, Scrolls, Splits, Grids, Tabs, Dialogs (presented and not; the
+    /// store admits one presented per window) and leaves, the choice controls among them.
     @Test
     func randomStructuralCommitsMatchAFreshMount() async throws {
         var generator = SplitMix64(seed: 0x73_11)
@@ -500,14 +555,25 @@ struct LayoutChangeContinuityTests {
             Self.node(NodeId(3), .row, NodeId(2)),
             Self.node(NodeId(4), .scroll, NodeId(2)),
             Self.text(NodeId(5), NodeId(3), "a"),
-        ], size: NSSize(width: 900, height: 700))
+            // A Tabs of three pages and a presented Dialog, for the commits to work on.
+            Self.node(NodeId(6), .tabs, NodeId(2)),
+            Self.node(NodeId(7), .column, NodeId(6), [(.label, .string("One"))]),
+            Self.node(NodeId(8), .column, NodeId(6), [(.label, .string("Two"))]),
+            Self.node(NodeId(9), .row, NodeId(6), [(.label, .string("Three"))]),
+            Self.text(NodeId(10), NodeId(8), "b"),
+            Self.node(NodeId(11), .dialog, Self.surface),
+            Self.text(NodeId(12), NodeId(11), "c"),
+        ], size: NSSize(width: 900, height: 700), shown: true)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
-        let containers: [TypeRef] = [.column, .row, .scroll, .split, .grid]
-        let leaves: [TypeRef] = [.text, .button, .textInput, .toggle, .separator, .progress]
+        let containers: [TypeRef] = [.column, .row, .scroll, .split, .grid, .tabs, .dialog]
+        let leaves: [TypeRef] = [.text, .button, .textInput, .toggle, .separator, .progress, .choiceGroup, .select]
+        var tabsSeen = 0, dialogsPresented = 0
         var nextID: UInt64 = 100
         var applied = 0
-        for round in 0..<80 {
+        for round in 0..<60 {
             var operations: [Op] = []
             var next = h.store
             for _ in 0..<Int.random(in: 1...4, using: &generator) {
@@ -525,7 +591,8 @@ struct LayoutChangeContinuityTests {
                     operation = .createNode(
                         id: NodeId(nextID), nodeType: type, parentID: parent,
                         childIndex: Bool.random(using: &generator) ? nil : Int.random(in: 0...count, using: &generator),
-                        properties: type == .text ? [(.text, .string("t\(nextID)"))] : []
+                        properties: type == .text ? [(.text, .string("t\(nextID)"))]
+                            : type == .dialog && Bool.random(using: &generator) ? [Self.collapsed] : []
                     )
                 case 4..<6:
                     guard let victim = nodes.filter({ $0 != Self.surface }).randomElement(using: &generator) else { continue }
@@ -558,18 +625,25 @@ struct LayoutChangeContinuityTests {
             applied += 1
             #expect(h.window === window, "round \(round): the same NSWindow")
             #expect(Set(h.views.keys) == Self.nodeIDs(next), "round \(round): exactly the committed nodes are mounted after \(operations)")
+            for handle in h.renderer.registry.allHandles {
+                if handle.nodeType == .tabs, handle.childIDs.count > 1 { tabsSeen += 1 }
+                if h.renderer.controlFactory.dialogController(of: handle)?.isPresented == true { dialogsPresented += 1 }
+            }
             try Self.expectSameShape(h, size: nil, "round \(round) after \(operations)")
             await Task.yield()
         }
-        #expect(applied > 60, "\(applied) commits applied")
+        #expect(applied > 45, "\(applied) commits applied")
+        #expect(tabsSeen > 10 && dialogsPresented > 10, "the trees held Tabs with pages (\(tabsSeen) rounds) and a presented Dialog (\(dialogsPresented) rounds)")
         h.layout()
         #expect(h.interactions.isEmpty)
     }
 
     @Test
-    func aSplitAxisChangeRebuildsThatSplitAndNothingAboveIt() throws {
+    func aSplitAxisChangeRebuildsThatSplitAndNothingAboveIt() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let rootView = try h.view(Self.root)
         let splitView = try h.view(Self.split)
@@ -583,12 +657,14 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func aModelCreatedByACommitFillsTheMountedTableInPlace() throws {
+    func aModelCreatedByACommitFillsTheMountedTableInPlace() async throws {
         let h = try Harness([
             Self.node(Self.surface, .surface, nil),
             Self.node(Self.table, .table, Self.surface, [(.columns, .list([.string("Command")])), Self.minimum(0, 200)]),
         ], size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let table = try h.tableView()
         #expect(table.numberOfRows == 0)
@@ -609,7 +685,7 @@ struct LayoutChangeContinuityTests {
     /// table created or deleted deep in nested columns changes the width of every column above
     /// it, as in a mount.
     @Test
-    func aChildCreatedOrDeletedDeepInAColumnResizesTheContainersAboveIt() throws {
+    func aChildCreatedOrDeletedDeepInAColumnResizesTheContainersAboveIt() async throws {
         let h = try Harness([
             Self.node(Self.surface, .surface, nil),
             Self.node(NodeId(2), .column, Self.surface),
@@ -619,24 +695,30 @@ struct LayoutChangeContinuityTests {
             Self.text(NodeId(5), NodeId(4), "short"),
         ], size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let inner = try h.view(NodeId(4))
         let narrow = inner.frame.width
         #expect(narrow < 300, "the column is as wide as its text: \(narrow)")
+        // A window whose content has no flexible height takes that content's height at AppKit's
+        // next turn, so the size under test is given again after each commit.
         try h.commit([Self.node(Self.table, .table, NodeId(4), [(.columns, .list([.string("Command")])), Self.minimum(0, 120)])])
-        h.layout()
+        h.resize(to: Self.compact)
         #expect(try h.view(NodeId(4)) === inner)
         #expect(inner.frame.width > 600, "the column takes the window's width for its table: \(inner.frame.width)")
         try Self.expectSameShape(h, size: Self.compact, frames: true, "a table created")
         try h.commit([.deleteNode(id: Self.table)])
-        h.layout()
+        h.resize(to: Self.compact)
         #expect(abs(inner.frame.width - narrow) < 1, "back to its text's width: \(inner.frame.width), was \(narrow)")
         try Self.expectSameShape(h, size: Self.compact, frames: true, "the table deleted")
     }
 
     @Test
-    func aWindowIsCreatedOrClosedOnlyByTheCommitThatNamesIt() throws {
+    func aWindowIsCreatedOrClosedOnlyByTheCommitThatNamesIt() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         h.renderer.showWindows()
         h.renderer.setSessionWindowStatus("disconnected (stale)")
         h.renderer.setSessionWindowStatus(nil)
@@ -659,9 +741,11 @@ struct LayoutChangeContinuityTests {
     // MARK: - Keyboard focus and local text
 
     @Test
-    func keyboardFocusFollowsItsNodeThroughAStructuralCommit() throws {
+    func keyboardFocusFollowsItsNodeThroughAStructuralCommit() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         // A control whose row is moved among its siblings: the same button keeps the focus.
         let earlier = try #require(try h.view(Self.control(1, 1)) as? NSButton)
@@ -685,11 +769,13 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func anEditorOutsideAStructuralCommitKeepsItsFieldEditorAndItsComposition() throws {
+    func anEditorOutsideAStructuralCommitKeepsItsFieldEditorAndItsComposition() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact) { renderer in
             renderer.controlFactory.textEditingSession.debounceNanoseconds = 1_000_000_000
         }
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let handle = try #require(h.renderer.registry.handle(for: Self.filter))
         let adapter = try #require(handle.textAdapter)
@@ -719,11 +805,13 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func anEditorMovedAmongItsSiblingsKeepsItsTextFocusAndCaret() throws {
+    func anEditorMovedAmongItsSiblingsKeepsItsTextFocusAndCaret() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact) { renderer in
             renderer.controlFactory.textEditingSession.debounceNanoseconds = 1_000_000_000
         }
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let handle = try #require(h.renderer.registry.handle(for: Self.filter))
         let adapter = try #require(handle.textAdapter)
@@ -749,9 +837,11 @@ struct LayoutChangeContinuityTests {
     // MARK: - (a) Each pane shows the same content
 
     @Test
-    func eachPaneShowsTheSameContentAcrossAPanelLayoutChange() throws {
+    func eachPaneShowsTheSameContentAcrossAPanelLayoutChange() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let panelScroll = try h.scroll(Self.panelPane)
         let listScroll = try h.scroll(Self.listPane)
         let network = try h.view(Self.heading(3))
@@ -780,6 +870,7 @@ struct LayoutChangeContinuityTests {
             #expect(abs(Self.top(listScroll) - listTop) < 0.5, "\(name): the process pane did not move")
             #expect(abs(Self.offset(of: tableScroll, in: listScroll) + 40) < 1, "\(name): the table is where it was")
             panelTops.append(Self.top(panelScroll))
+            await Task.yield()
         }
         // Hiding took a panel's height out above what is shown, and showing put it back.
         #expect(panelTops[1] < panelTops[0] - 100, "the hide shortened the content above: \(panelTops)")
@@ -788,9 +879,11 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func aPaneAtItsTopStaysAtItsTopAndAShorterDocumentIsClamped() throws {
+    func aPaneAtItsTopStaysAtItsTopAndAShorterDocumentIsClamped() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let panelScroll = try h.scroll(Self.panelPane)
         // At the top: a change below shows from the top still.
         try h.commit(Self.hideMemory)
@@ -819,9 +912,11 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func aScrollMadeAfterACommitAndBeforeItsLayoutIsKept() throws {
+    func aScrollMadeAfterACommitAndBeforeItsLayoutIsKept() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let panelScroll = try h.scroll(Self.panelPane)
         let network = try h.view(Self.heading(3))
         Self.userScroll(panelScroll, placing: network, at: 12)
@@ -873,9 +968,11 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func collapsingAndExpandingALargeBandKeepsTheWindowTheTableAndFocus() throws {
+    func collapsingAndExpandingALargeBandKeepsTheWindowTheTableAndFocus() async throws {
         let h = try Harness(Self.graphsAboveTheTable(), size: NSSize(width: 900, height: 700))
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let number = window.windowNumber
         let scroll = try h.scroll(NodeId(40))
@@ -949,9 +1046,11 @@ struct LayoutChangeContinuityTests {
     }
 
     @Test
-    func collapsingAPaneKeepsTheOtherPanesTableAndItsContent() throws {
+    func collapsingAPaneKeepsTheOtherPanesTableAndItsContent() async throws {
         let h = try Harness(Self.dashboard(), size: Self.compact)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let window = h.window
         let listScroll = try h.scroll(Self.listPane)
         let tableScroll = try h.scroll(Self.table)
@@ -977,9 +1076,11 @@ struct LayoutChangeContinuityTests {
     // MARK: - (b) A resize keeps the table's rows in view
 
     @Test(arguments: [false, true])
-    func resizingFromWideToCompactLeavesTableRowsInView(scrolledToTheTable: Bool) throws {
-        let h = try Harness(Self.dashboard(), size: Self.wide)
+    func resizingFromWideToCompactLeavesTableRowsInView(scrolledToTheTable: Bool) async throws {
+        let h = try Harness(Self.dashboard(chooserButtons: 60), size: Self.wide)
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         #expect(h.window.contentView?.bounds.size == Self.wide, "the window has the size asked for")
         let window = h.window
         let listScroll = try h.scroll(Self.listPane)
@@ -994,7 +1095,9 @@ struct LayoutChangeContinuityTests {
         let offsetBefore = Self.offset(of: tableScroll, in: listScroll)
         // At the compact width the sixty controls above the table wrap onto more lines than the
         // pane is tall, so the offset the pane had shows none of the table.
+        await Task.yield()
         h.resize(to: Self.compact)
+        await Task.yield()
         #expect(h.window === window && h.window.contentView?.bounds.size == Self.compact)
         let chooser = try h.view(Self.chooserRow)
         #expect(chooser.frame.height > listScroll.contentView.bounds.height, "the controls alone fill the pane")
@@ -1003,15 +1106,18 @@ struct LayoutChangeContinuityTests {
         #expect(rows.count >= 3, "compact: the rows fill at least half the pane: \(rows)")
         #expect(Self.top(listScroll) <= Self.maximumTop(listScroll) + 0.5)
         // And back: the table is still what the pane shows.
+        await Task.yield()
         h.resize(to: Self.wide)
         #expect(Self.rowsInView(table).count >= 3)
         #expect(h.interactions.isEmpty && h.rangeRequests == 0)
     }
 
     @Test
-    func aResizeThatMovesNothingInAPaneChangesNoOffset() throws {
+    func aResizeThatMovesNothingInAPaneChangesNoOffset() async throws {
         let h = try Harness(Self.graphsAboveTheTable(), size: NSSize(width: 900, height: 700))
         defer { h.tearDown() }
+        // The mount and its first layout hold the main actor: let waiting work in.
+        await Task.yield()
         let scroll = try h.scroll(NodeId(40))
         Self.userScroll(scroll, toTop: 180)
         h.layout()

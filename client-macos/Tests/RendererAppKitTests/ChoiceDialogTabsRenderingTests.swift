@@ -555,7 +555,7 @@ struct ChoiceDialogTabsRenderingTests {
         #expect(table.selectedRowIndexes == IndexSet(integer: 150))
         #expect(scroll.contentView.bounds.origin.y == offset)
 
-        // A page added by a structural commit remounts; the selection memory still restores it.
+        // Shown or not, the page keeps its table's selection.
         try h.commit([.setProperty(id: 5, property: .value, value: .itemID(tabsPageItemID(Self.disksPage)))])
         #expect(table.selectedRowIndexes == IndexSet(integer: 150))
     }
@@ -727,11 +727,18 @@ struct ChoiceDialogTabsRenderingTests {
         let firstController = h.dialog
         #expect(firstWindow.attachedSheet === firstController.sheet)
 
-        // A structural commit elsewhere remounts: the sheet is up again on the rebuilt window.
+        // A structural commit elsewhere leaves the sheet up on the same window (PX-073-G11).
         let structural = try h.commit([
             .createNode(id: 8, nodeType: .text, parentID: 1, properties: [(.text, .string("added"))]),
         ])
         #expect(structural.contains { $0.isStructureAffecting })
+        #expect(h.window === firstWindow && h.dialog === firstController)
+        #expect(firstController.isPresented && firstWindow.attachedSheet === firstController.sheet,
+                "a commit elsewhere keeps the sheet")
+        // A remount (a resume's snapshot, §18) ends the old sheet with its window; the sheet is up
+        // again on the rebuilt window.
+        try h.renderer.mount(store: h.store)
+        #expect(h.window !== firstWindow)
         #expect(!firstController.isPresented, "the old sheet ended with its window")
         await h.settle { h.window.attachedSheet != nil }
         #expect(h.window.attachedSheet === h.dialog.sheet)

@@ -206,6 +206,21 @@ public final class TextEditingSession {
         return try body()
     }
 
+    /// The same for a structural commit applied in place (PX-073-G11), which rebuilds or
+    /// re-attaches only some editors: only the compositions of `nodeIDs` are abandoned. Every
+    /// other editor keeps its field editor, so its composition goes on.
+    public func withPreservedLocalText<T>(
+        abandoningCompositionsOf nodeIDs: Set<NodeId>,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        preservingLocalTextAcrossRemount = true
+        for nodeID in nodeIDs.sorted() {
+            abandonComposition(nodeID: nodeID)
+        }
+        defer { preservingLocalTextAcrossRemount = false }
+        return try body()
+    }
+
     /// True while `LayoutRenderer` is tearing down and rebuilding under `withPreservedLocalText`.
     /// AppKit end-editing callbacks must not flush in this window.
     public var isPreservingLocalTextAcrossRemount: Bool {

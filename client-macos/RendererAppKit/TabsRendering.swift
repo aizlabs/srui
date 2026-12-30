@@ -135,6 +135,19 @@ public final class SemanticTabsView: NSView {
         return page
     }
 
+    /// Takes `page` out, leaving the other pages, their views and the selection in place
+    /// (PX-073-G11): its node was deleted, moved away, or is about to be attached again at another
+    /// place among the pages. The selection is by page node, so a page that comes back is shown
+    /// again if it was the selected one.
+    func removePage(_ page: TabsPageView) {
+        guard let index = pages.firstIndex(where: { $0.view === page }) else { return }
+        pages.remove(at: index)
+        page.subviews.first?.removeFromSuperview()
+        page.removeFromSuperview()
+        page.owner = nil
+        reload()
+    }
+
     /// A page's tab title: its `label`, or its 1-based position when it has none.
     public func setTitle(_ title: String?, forPage nodeID: NodeId) {
         guard let index = pages.firstIndex(where: { $0.view.nodeID == nodeID }) else { return }

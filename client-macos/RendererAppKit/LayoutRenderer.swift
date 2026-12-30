@@ -341,6 +341,12 @@ public final class LayoutRenderer {
     ///   same siblings is attached again as the same view, and a missing child is mounted.
     /// - A root (Surface) is mounted or closed only when the commit creates or deletes it. No
     ///   other window is closed, shown again or made key.
+    /// - A Dialog (PX-016-G03) is not in its parent's layout: creating one mounts its sheet and
+    ///   presents it, deleting one ends its sheet, and neither moves a sibling or touches the
+    ///   window under it. A commit inside a presented Dialog changes the sheet's content in place
+    ///   and sizes the sheet to it again. A Tabs page is removed, added or attached again like any
+    ///   child; the other pages, hidden ones included, keep their views, and the selection stays
+    ///   with its page.
     ///
     /// Keyboard focus that was in a view this takes out of the window returns to that node's
     /// view. Local text is preserved, as across a remount (§22.6), when an editor is rebuilt or
@@ -409,17 +415,22 @@ public final class LayoutRenderer {
             }
         }
 
-        // Views this takes out of their window: the torn-down subtrees, and the children of a
+        // What this takes out of its window: the torn-down subtrees, and the children of a
         // reconciled parent that changed place (they are attached again).
-        var affectedViews = teardownRoots.map(\.view)
+        var affected = teardownRoots
         for parentID in dirtyParents {
             guard let parent = registry.handle(for: parentID), let node = store.getNode(parentID) else { continue }
-            affectedViews += placement(of: parent, desired: node.orderedChildren, without: teardownIDs)
-                .reattached.compactMap { registry.view(for: $0) }
+            affected += placement(of: parent, desired: laidOutChildren(of: node, in: store), without: teardownIDs)
+                .reattached.compactMap { registry.handle(for: $0) }
         }
-        let focus = focusedViews(in: affectedViews, teardownRoots: teardownRoots)
-        let preservesText = focus.contains(where: \.isTextEditor)
-            || teardownRoots.contains(where: subtreeHoldsTextEditor)
+        let focus = focusedViews(in: affected)
+        // The editors whose views leave their window: every one in a torn-down subtree, and a
+        // focused one that is attached again. Only these lose a composition (§22.6).
+        var editors = textEditors(in: teardownRoots)
+        editors.formUnion(focus.filter(\.isTextEditor).map(\.nodeID))
+
+        // The Dialogs a commit inside them changed, to size their sheets to the new content.
+        let changedDialogs = Set(dirtyParents.compactMap { enclosingDialog(of: $0) })
 
         let body: () throws -> Set<NodeId> = {
             for root in teardownRoots where self.registry.handle(for: root.nodeID) === root {
@@ -439,9 +450,9 @@ public final class LayoutRenderer {
         }
         // Taking an editor's view out of its window ends editing synchronously; that callback
         // must not flush a draft the rebuilt or re-attached editor still shows (§22.6).
-        let mounted = preservesText
-            ? try controlFactory.textEditingSession.withPreservedLocalText(body)
-            : try body()
+        let mounted = editors.isEmpty
+            ? try body()
+            : try controlFactory.textEditingSession.withPreservedLocalText(abandoningCompositionsOf: editors, body)
 
         // Only a window this commit created is brought on screen; the others stay as they are.
         if surfacesShown {
@@ -455,6 +466,17 @@ public final class LayoutRenderer {
         // The Tab order follows the changed hierarchy (§22.5).
         recalculateKeyViewLoops()
         restore(focus)
+        // A Dialog this commit created is presented on its window; nothing else is touched, and
+        // a sheet already up stays up (PX-016-G03). One this commit deleted ended with its handle.
+        if mounted.contains(where: { registry.handle(for: $0)?.nodeType == .dialog }) {
+            reconcileDialogs(in: store)
+        }
+        for dialogID in changedDialogs where !mounted.contains(dialogID) {
+            if let handle = registry.handle(for: dialogID),
+               let controller = controlFactory.dialogController(of: handle), controller.isPresented {
+                controller.fitToContent()
+            }
+        }
         let present = registry.nodeIDs
         controlFactory.pruneCollectionSelectionMemory(keeping: present)
         controlFactory.pruneSplitProportionMemory(keeping: present)
@@ -470,20 +492,41 @@ public final class LayoutRenderer {
     }
 
     /// Removes `root` and its subtree from the registry and the window. A Surface among them
-    /// closes its window: the commit deleted it.
+    /// closes its window, and a Dialog among them ends its sheet: the commit deleted it.
     private func tearDownSubtree(_ root: RenderHandle) {
         let parent = root.parentID.flatMap { registry.handle(for: $0) }
+        let removed = registry.removeSubtree(rootID: root.nodeID)
+        // Sheets end before their content is taken out and before their window closes.
+        dismissDialogs(of: removed)
         detach(root.view)
-        for handle in registry.removeSubtree(rootID: root.nodeID) {
+        for handle in removed {
             handle.window?.close()
         }
         parent?.childIDs.removeAll { $0 == root.nodeID }
+    }
+
+    /// The children of `node` that have a place in its view. A Dialog has none: its view is its
+    /// own sheet's content (`DialogRendering.swift`).
+    private func laidOutChildren(of node: Node, in store: SemanticStore) -> [NodeId] {
+        node.orderedChildren.filter { store.getNode($0)?.nodeType != .dialog }
+    }
+
+    /// The Dialog `nodeID` is, or is inside of, if any.
+    private func enclosingDialog(of nodeID: NodeId) -> NodeId? {
+        var current = registry.handle(for: nodeID)
+        while let handle = current {
+            if handle.nodeType == .dialog { return handle.nodeID }
+            current = handle.parentID.flatMap { registry.handle(for: $0) }
+        }
+        return nil
     }
 
     /// Takes a mounted child's view out of its parent's view, leaving both intact.
     private func detach(_ view: NSView) {
         if let pane = view.superview as? SplitPaneView, let split = pane.owner {
             split.removePane(pane)
+        } else if let page = view.superview as? TabsPageView, let tabs = page.owner {
+            tabs.removePage(page)
         } else if let grid = view.superview as? NSGridView, let row = grid.cell(for: view)?.row {
             view.removeFromSuperview()
             grid.removeRow(at: grid.index(of: row))
@@ -538,25 +581,30 @@ public final class LayoutRenderer {
                 tearDownSubtree(stray)
             }
         }
-        let (kept, reattached) = placement(of: parent, desired: desired)
-        if !reattached.isEmpty || kept < desired.count {
+        // A Dialog child has no place among its siblings' views, so it never makes one move.
+        let laidOut = laidOutChildren(of: node, in: store)
+        let (kept, reattached) = placement(of: parent, desired: laidOut)
+        if !reattached.isEmpty || kept < laidOut.count {
             for childID in reattached {
                 if let child = registry.view(for: childID) {
                     detach(child)
                 }
             }
-            parent.childIDs = Array(desired[..<kept])
-            for childID in desired[kept...] {
+            for childID in laidOut[kept...] {
                 if let child = registry.handle(for: childID), let childNode = store.getNode(childID) {
                     attach(child, node: childNode, to: parent)
                 } else {
                     try mount(nodeID: childID, from: store)
                 }
-                parent.childIDs.append(childID)
             }
-        } else {
-            parent.childIDs = desired
         }
+        // A Dialog the commit created is mounted into its own sheet; a mounted one stays as it is.
+        if laidOut.count != desired.count {
+            for childID in desired where registry.handle(for: childID) == nil {
+                try mount(nodeID: childID, from: store)
+            }
+        }
+        parent.childIDs = desired
         // Whether a container takes the available width depends on its children (PX-070-G04):
         // the fill constraints of this parent and of every container above it are rebuilt, and
         // the wrapping rows around it break their lines again, as a mount would.
@@ -565,15 +613,17 @@ public final class LayoutRenderer {
         WrappingRowView.contentDidChange(in: parent.view)
     }
 
-    private func subtreeHoldsTextEditor(_ root: RenderHandle) -> Bool {
-        var pending = [root]
+    /// The text editors mounted in the subtrees of `roots`.
+    private func textEditors(in roots: [RenderHandle]) -> Set<NodeId> {
+        var pending = roots
         var visited: Set<NodeId> = []
+        var editors: Set<NodeId> = []
         while let handle = pending.popLast() {
             guard visited.insert(handle.nodeID).inserted else { continue }
-            if handle.textAdapter != nil { return true }
+            if handle.textAdapter != nil { editors.insert(handle.nodeID) }
             pending += handle.childIDs.compactMap { registry.handle(for: $0) }
         }
-        return false
+        return editors
     }
 
     /// Keyboard focus a structural commit may take out of its window (PX-073-G11).
@@ -582,44 +632,42 @@ public final class LayoutRenderer {
         let responder: NSResponder
         /// The view that holds the focus: the responder, or the control a field editor edits.
         let view: NSView
-        /// The node whose subtree is torn down with the focus in it, to focus again when rebuilt.
-        let nodeID: NodeId?
+        /// The node whose view holds the focus, to focus again when that view was rebuilt.
+        let nodeID: NodeId
         let isTextEditor: Bool
         /// A text editor's selection (its caret), put back with the focus.
         let selection: NSRange?
     }
 
-    /// The first responders of this renderer's windows that are inside one of `views`.
-    private func focusedViews(in views: [NSView], teardownRoots: [RenderHandle]) -> [Focus] {
-        guard !views.isEmpty else { return [] }
-        var affected: Set<ObjectIdentifier>?
+    /// The first responders of this renderer's windows that are in the view of one of `handles`
+    /// or under it.
+    private func focusedViews(in handles: [RenderHandle]) -> [Focus] {
+        guard !handles.isEmpty else { return [] }
+        var affected: [ObjectIdentifier: RenderHandle]?
         var found: [Focus] = []
-        for surface in registry.surfaceHandles {
-            guard let window = surface.window, let responder = window.firstResponder as? NSView else { continue }
+        // A presented Dialog's sheet holds its own keyboard focus (PX-016-G03).
+        let windows = registry.surfaceHandles.flatMap { [$0.window, $0.window?.attachedSheet].compactMap { $0 } }
+        for window in windows {
+            guard let responder = window.firstResponder as? NSView else { continue }
             var view = responder
             if let editor = responder as? NSText, editor.isFieldEditor, let edited = editor.delegate as? NSView {
                 view = edited
             }
             // Is the focus in one of the views, or under one? Its ancestors are walked once.
-            let identifiers = affected ?? Set(views.map { ObjectIdentifier($0) })
-            affected = identifiers
+            let byView = affected ?? Dictionary(handles.map { (ObjectIdentifier($0.view), $0) }) { first, _ in first }
+            affected = byView
             var ancestor: NSView? = view
-            while let candidate = ancestor, !identifiers.contains(ObjectIdentifier(candidate)) {
+            while let candidate = ancestor, byView[ObjectIdentifier(candidate)] == nil {
                 ancestor = candidate.superview
             }
-            guard ancestor != nil else { continue }
-            // The deepest mounted node of a torn-down subtree that holds the focus.
-            var nodeID: NodeId?
-            if let root = teardownRoots.first(where: { view === $0.view || view.isDescendant(of: $0.view) }) {
-                var current = root
-                while let next = current.childIDs.lazy.compactMap({ self.registry.handle(for: $0) })
-                    .first(where: { view === $0.view || view.isDescendant(of: $0.view) }) {
-                    current = next
-                }
-                nodeID = current.nodeID
+            guard let ancestor, var current = byView[ObjectIdentifier(ancestor)] else { continue }
+            // The deepest mounted node under it whose view holds the focus.
+            while let next = current.childIDs.lazy.compactMap({ self.registry.handle(for: $0) })
+                .first(where: { view === $0.view || view.isDescendant(of: $0.view) }) {
+                current = next
             }
             found.append(Focus(
-                window: window, responder: responder, view: view, nodeID: nodeID,
+                window: window, responder: responder, view: view, nodeID: current.nodeID,
                 isTextEditor: responder is NSText, selection: (responder as? NSText)?.selectedRange
             ))
         }
@@ -632,8 +680,7 @@ public final class LayoutRenderer {
         for entry in focus where entry.window.firstResponder !== entry.responder {
             if entry.view.window === entry.window {
                 entry.window.makeFirstResponder(entry.view)
-            } else if let nodeID = entry.nodeID, let handle = registry.handle(for: nodeID),
-                      handle.view.window === entry.window {
+            } else if let handle = registry.handle(for: entry.nodeID), handle.view.window === entry.window {
                 // A collection or a text area is focused through its scroll view's document.
                 let target = (handle.view as? NSScrollView)?.documentView ?? handle.view
                 entry.window.makeFirstResponder(target)

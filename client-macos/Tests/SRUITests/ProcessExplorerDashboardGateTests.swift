@@ -519,8 +519,10 @@ final class GateTap: Transport, @unchecked Sendable {
 
     /// The nodes the dashboard adds to the shell (`is_dashboard_node` in
     /// `apps/srtop/src/dashboard.rs`): the cards, the CPU history graph, the panel layout controls
-    /// and the collapsed container (156...201), and the window's regions (230...331, PX-073-G16).
-    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...331]
+    /// and the collapsed container (156...201), the window's regions (230...330, PX-073-G16) and
+    /// the window's commands: its toolbar, menus and sheets (331...478, `chrome::FIRST_NODE` to
+    /// `chrome::LAST_NODE`, PX-073-G14).
+    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...330, 331...478]
     static func isDashboardNode(_ node: UInt64) -> Bool { dashboardNodeRanges.contains { $0.contains(node) } }
     /// The dashboard's models: eight graphs of twenty models each from model 16 (`FIRST_MODEL`,
     /// `GRAPHS`, `MODELS_PER_GRAPH`): the four cards', the process history's two, and the Disks and
@@ -789,9 +791,40 @@ final class GateSession {
         _ = try await handle.activate()
     }
 
+    /// T35: one check item or toggle set through the semantic path, as choosing it does.
+    func check(_ id: UInt64, _ value: Bool = true) async throws {
+        let handle = try #require(try inspector().node(id: NodeId(id)), "#\(id)")
+        _ = try await handle.setValue(.bool(value))
+    }
+
     func select(table: UInt64, item: ItemId) async throws {
         let handle = try #require(try inspector().node(id: NodeId(table)), "#\(table)")
         _ = try await handle.select(item)
+    }
+
+    /// Whether the Terminate sheet is presented (its Dialog's `visibility`; PX-073-G14).
+    var terminateSheetShown: Bool {
+        guard let sheet = node(ProcessExplorerDashboardGateTests.terminateSheet) else { return false }
+        return sheet.state.visibility == nil || sheet.state.visibility == .visibilityVisible
+    }
+
+    /// Prepare, as the window offers it since PX-073-G14: Process › Terminate… presents the
+    /// Terminate sheet, and Prepare Dry Run is its default button. The sheet stays presented, with
+    /// the status line that says what was prepared or why it was refused.
+    func prepareInTerminateSheet() async throws {
+        if !terminateSheetShown {
+            try await activate(ProcessExplorerDashboardGateTests.terminateItem)
+            try await waitFor("the Terminate sheet", timeout: 20) { self.terminateSheetShown }
+        }
+        try await activate(ProcessExplorerDashboardGateTests.prepare)
+    }
+
+    /// The Terminate sheet's Cancel: discards a prepared request and dismisses the sheet. Nothing
+    /// if the sheet is not presented.
+    func cancelTerminateSheet() async throws {
+        guard terminateSheetShown else { return }
+        try await activate(ProcessExplorerDashboardGateTests.terminateCancel)
+        try await waitFor("the Terminate sheet dismissed", timeout: 20) { !self.terminateSheetShown }
     }
 
     /// Shows a page of the window's pages (PX-073-G16) as a click on its tab does: the strip's
@@ -911,16 +944,30 @@ enum GateSeries {
 @Suite(.serialized, .enabled(if: DashboardGateConfig.fromEnvironment() != nil,
                              "needs the R-Dashboard gate harness: apps/srtop/rdash/gate.sh native or matrix"))
 struct ProcessExplorerDashboardGateTests {
-    static let filterInput: UInt64 = 26, filterStatus: UInt64 = 27, sortCPU: UInt64 = 24
+    /// The filter field is the toolbar's search field since PX-073-G14 (the same node, 26). The
+    /// shell's filter status line (27) and its history line (149) are not shown in the approved
+    /// window, but srtop keeps publishing them, and the tasks read the committed filter and the
+    /// recording from them as before.
+    static let filterInput: UInt64 = 26, filterStatus: UInt64 = 27
     static let inspectorProcess: UInt64 = 56, inspectorDetails: UInt64 = 58, historyLine: UInt64 = 149
-    static let pause: UInt64 = 62, samplingStatus: UInt64 = 66, prepare: UInt64 = 84, actionsStatus: UInt64 = 87
+    /// PX-073-G14's commands (`apps/srtop/src/chrome.rs`): View › Sort By › CPU, a check item whose
+    /// title carries the direction while CPU is the sort key (the shell's Sort by CPU button, 24,
+    /// is not shown); the toolbar's Pause, which reads Resume while paused (the shell's Pause view,
+    /// 62, is not shown); and Terminate…: the Process menu's item, the toolbar's and the inspector's
+    /// buttons, each of which presents the Terminate sheet, whose default button is Prepare Dry
+    /// Run (the shell's Prepare, the same node 84) above the action status line (87), and whose
+    /// Cancel discards a prepared request and dismisses the sheet.
+    static let sortCPU: UInt64 = 380, pause: UInt64 = 332
+    static let terminateItem: UInt64 = 436, toolbarTerminate: UInt64 = 338, inspectorTerminate: UInt64 = 328
+    static let terminateSheet: UInt64 = 459, terminateCancel: UInt64 = 464
+    static let prepare: UInt64 = 84, actionsStatus: UInt64 = 87, inspectorTag: UInt64 = 79
     static let diskTable: UInt64 = 143, networkTable: UInt64 = 148
     /// PX-073-G16's window (`apps/srtop/src/window.rs`): the pages (`Tabs`) and their page nodes,
     /// the Processes page's Split of the table and the inspector, the inspector's History caption,
     /// the status bar's left text (the row count, the selection and the committed filter), and the
     /// device inspectors' columns with their Activity groups.
     static let pages: UInt64 = 260, processesPage: UInt64 = 261, disksPage: UInt64 = 262, networkPage: UInt64 = 263
-    static let splitID: UInt64 = 274, historyCaption: UInt64 = 281, statusLeft: UInt64 = 312
+    static let splitID: UInt64 = 274, historyCaption: UInt64 = 281, statusLeft: UInt64 = 312, statusRight: UInt64 = 314
     static let diskInspector: UInt64 = 286, diskActivity: UInt64 = 292
     static let networkInspector: UInt64 = 300, networkActivity: UInt64 = 306
     /// D1 section 31.4 / dashboard.md E1(d).
@@ -1046,7 +1093,7 @@ struct ProcessExplorerDashboardGateTests {
             try await b.waitFor("B inspects \(name)", timeout: 20) { b.text(Self.inspectorProcess).hasPrefix("Selected process: PID \(pid) \u{00B7} \(name)") }
             try await b.waitFor("B records \(name)", timeout: 20) { (b.node(GateSeries.drillGraph)?.valueDescription ?? "").contains(name) }
             if b.node(Self.prepare)?.state.enabled == true {
-                try await b.activate(Self.prepare)
+                try await b.prepareInTerminateSheet()
                 try await b.waitFor("B's intent", timeout: 20) { b.text(Self.actionsStatus).contains("Prepared #") }
             }
             try await Task.sleep(for: .seconds(3))
@@ -1140,15 +1187,17 @@ struct ProcessExplorerDashboardGateTests {
     /// For the nodes the tasks read on the Processes page, whether their content is wider than what
     /// their pane of the page's Split shows (`SplitPaneReach`: a wrapped line, or one inside a
     /// document that scrolls sideways, is shown). Since PX-073-G16 the cards' graphs are in no
-    /// Split, the filter and sampling status lines are on the temporary Commands page, and the
-    /// History caption is shown where the long history line was.
+    /// Split and the History caption is shown where the long history line was; since PX-073-G14 the
+    /// filter, sampling and action status lines are in no pane (the action status is in the
+    /// Terminate sheet), and the inspector ends with its Tag and Terminate… buttons.
     @MainActor
     static func clippingCheck(_ session: GateSession, ledger: GateLedger, when: String) async throws {
         guard let registry = session.renderer?.registry, let window = session.window,
               let split = registry.view(for: NodeId(splitID)) as? NSSplitView else { return }
         let nodes: [(String, UInt64)] = [
             ("inspector process line", inspectorProcess), ("inspector details", inspectorDetails),
-            ("inspector metrics", 59), ("history caption", historyCaption), ("actions status", actionsStatus),
+            ("inspector metrics", 59), ("history caption", historyCaption),
+            ("inspector Tag", inspectorTag), ("inspector Terminate…", inspectorTerminate),
             ("CPU history graph", GateSeries.drillGraph), ("resident memory history graph", GateSeries.residentGraph),
             ("process table", 5),
         ]
@@ -1165,10 +1214,13 @@ struct ProcessExplorerDashboardGateTests {
         let config = session.config
         let interval = config.interval
         var actions = 0
-        // From the default state: no sort until the first click (PX-009).
-        try await session.activate(sortCPU)
+        // From the default state: no sort until the first choice (PX-009). View › Sort By › CPU, or
+        // its key equivalent ⌘4, is one action; the item's title then carries the direction.
+        try await session.check(sortCPU)
         actions += 1
-        try await session.waitFor("CPU sort", timeout: 20) { (session.node(sortCPU)?.label ?? "").hasPrefix("Sort by CPU ") }
+        try await session.waitFor("CPU sort", timeout: 20) {
+            (session.node(sortCPU)?.label ?? "").hasPrefix("CPU ") && session.node(sortCPU)?.value == .bool(true)
+        }
         let name = "rdash-b-\(Int.random(in: 1000...9999))"
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e1-sampler.jsonl", "120", "100"], detached: true)
         _ = try await box.helper(["usage", "/home/srui/rdash/log/e1-usage.json", "60", "srtop", "srui-ssh-bridge", "sshd"], detached: true)
@@ -1262,10 +1314,11 @@ struct ProcessExplorerDashboardGateTests {
         _ = try await box.helper(["stop", name])
     }
 
-    /// Types `text` into the filter field through the field editor's key handling: each local echo
-    /// and each committed filter result (the server's status line naming the text: since
-    /// PX-073-G16 the status bar's left text, `... · filter "text"`, which is what the window shows;
-    /// the shell's own filter status line is on the temporary Commands page).
+    /// Types `text` into the filter field (since PX-073-G14 the toolbar's search field) through the
+    /// field editor's key handling: each local echo and each committed filter result. The result
+    /// is read from the shell's filter status line (node 27), which names the committed text:
+    /// srtop keeps publishing it and the client keeps its native text, though the approved window
+    /// does not show it (the status bar's left text, `... · filter "text"`, is what a user reads).
     @MainActor
     static func typeFilter(_ session: GateSession, _ text: String, ledger: GateLedger) async throws -> (local: [Double], remote: [Double]) {
         let window = try #require(session.window)
@@ -1335,15 +1388,17 @@ struct ProcessExplorerDashboardGateTests {
             try await Task.sleep(for: .milliseconds(500))
         }
         // (c) Pause for three intervals, then Resume.
-        try await session.waitFor("Pause view", timeout: 10) { session.node(pause)?.label == "Pause view" }
+        // The toolbar's Pause (View › Pause Updates, ⌥⌘P), which reads Resume while paused.
+        try await session.waitFor("Pause", timeout: 10) { session.node(pause)?.label == "Pause" }
         let pauseFrom = clock.toBox(Date().timeIntervalSince1970)
         try await session.activate(pause)
-        try await session.waitFor("paused", timeout: 20) { session.node(pause)?.label == "Resume view" }
+        try await session.waitFor("paused", timeout: 20) { session.node(pause)?.label == "Resume" }
         let pausedLine = session.node(GateSeries.cpuGraph)?.valueDescription ?? ""
-        let samplingLine = session.text(samplingStatus)
+        // What the window says of sampling while paused: the status bar's right text.
+        let samplingLine = session.text(statusRight)
         try await Task.sleep(for: .milliseconds(Int(3 * interval * 1000)))
         try await session.activate(pause)
-        try await session.waitFor("resumed", timeout: 20) { session.node(pause)?.label == "Pause view" }
+        try await session.waitFor("resumed", timeout: 20) { session.node(pause)?.label == "Pause" }
         let pauseTo = clock.toBox(Date().timeIntervalSince1970) + interval
         try await Task.sleep(for: .milliseconds(Int(3 * interval * 1000) + 500))
         host.add(GateSeries.read(session, GateSeries.cpuGraph))
@@ -1438,20 +1493,25 @@ struct ProcessExplorerDashboardGateTests {
         let kept = !(GateSeries.read(session, GateSeries.drillGraph)["CPU"] ?? []).isEmpty
         let inspectorAfter = session.text(inspectorProcess)
         let targetsExited = inspectorAfter.hasPrefix("Selected process: PID \(pid) ")
-        let prepareEnabled = session.node(prepare)?.state.enabled ?? false
-        // Whatever the button shows, the server is the authority: a Prepare for the exited
+        // The action controls the window offers (PX-073-G14): Terminate… in the Process menu, the
+        // toolbar and the inspector, and Prepare Dry Run in the Terminate sheet they present.
+        let prepareEnabled = [prepare, terminateItem, toolbarTerminate, inspectorTerminate]
+            .contains { session.node($0)?.state.enabled ?? false }
+        // Whatever the controls show, the server is the authority: a Prepare for the exited
         // process must be refused (dry-run executor; nothing is ever signalled).
         var refusal = "not pressed"
         if prepareEnabled && targetsExited {
-            try await session.activate(prepare)
+            try await session.prepareInTerminateSheet()
             try await Task.sleep(for: .seconds(2))
             refusal = session.text(actionsStatus)
+            // The tasks that follow use the window: the sheet is dismissed.
+            try await session.cancelTerminateSheet()
         }
         let refused = !(prepareEnabled && targetsExited) || refusal.lowercased().contains("refused")
         // "No action is enabled for it": the control itself, not only the server's refusal.
         ledger.check("E2d", drillSummary.contains("recorded since") && kept && exited.contains("exited") && refused
                         && !(prepareEnabled && targetsExited),
-                     "history line \"\(historyLine)\"; drill-down \"\(drillSummary)\"; after the exit \"\(exited)\", samples kept: \(kept); inspector \"\(inspectorAfter)\"; Prepare shown enabled: \(prepareEnabled); a Prepare for the exited process: \"\(refusal)\"")
+                     "history line \"\(historyLine)\"; drill-down \"\(drillSummary)\"; after the exit \"\(exited)\", samples kept: \(kept); inspector \"\(inspectorAfter)\"; Terminate… or Prepare shown enabled: \(prepareEnabled); a Prepare for the exited process: \"\(refusal)\"")
 
         // (e) retained samples within section 7's caps.
         var counts: [String] = []
@@ -1829,7 +1889,9 @@ struct ProcessExplorerDashboardGateTests {
                 session.text(inspectorProcess).contains("\u{00B7} \(target)") && session.node(prepare)?.state.enabled == true
             }
             if session.node(prepare)?.state.enabled == true {
-                try await session.activate(prepare)
+                // Prepared in the Terminate sheet, which stays presented through the restart: the
+                // new incarnation's sheet is dismissed and holds no intent.
+                try await session.prepareInTerminateSheet()
                 try? await session.waitFor("an intent for \(target)", timeout: 20) {
                     session.text(actionsStatus).contains("Prepared #") && session.text(actionsStatus).contains(target)
                 }
@@ -1943,11 +2005,15 @@ struct ProcessExplorerDashboardGateTests {
                 ledger.measure("\(label) T35 selection while stale", "\(error)")
             }
         }
-        // The action control as the user meets it: shown enabled or not, and whether a click on it
-        // while detached sends anything (D1 section 18: no new semantic event until a decision).
-        let prepareButton = session.renderer?.registry.view(for: NodeId(prepare)) as? NSButton
-        let prepareEnabled = prepareButton?.isEnabled ?? false
-        if let prepareButton { NativeActivation.click(prepareButton) }
+        // The action controls as the user meets them (PX-073-G14: the inspector's and the toolbar's
+        // Terminate…, which present the Terminate sheet, and the sheet's Prepare Dry Run): shown
+        // enabled or not, and whether a click on each while detached sends anything (D1 section
+        // 18: no new semantic event until a decision).
+        let actionButtons = [inspectorTerminate, toolbarTerminate, prepare].compactMap {
+            session.renderer?.registry.view(for: NodeId($0)) as? NSButton
+        }
+        let prepareEnabled = actionButtons.contains { $0.isEnabled }
+        for button in actionButtons { NativeActivation.click(button) }
         let summariesStale = [GateSeries.cpuGraph, GateSeries.memoryGraph].map { session.node($0)?.valueDescription ?? "" }
         let zeroed = zip(summariesBefore, summariesStale).contains { before, now in now != before && (now.contains(" 0.0%") || now.contains(" 0 B")) }
         try await Task.sleep(for: .seconds(max(0, detached - (Date().timeIntervalSince1970 - cutAt))))
@@ -1957,7 +2023,7 @@ struct ProcessExplorerDashboardGateTests {
         let exercised = listed >= 2 && automationRefused != nil
         let kept = DashboardGatePredicates.valuesKept(before: summariesBefore, stale: summariesStale)
         let staleCheck = (exercised && selectionHeld && automationRefused == true && kept && !zeroed && sentWhileStale == 0,
-                          "while stale (\(listed) rows listed): the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not exercised"); Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
+                          "while stale (\(listed) rows listed): the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); T35 selection of another row refused: \(automationRefused.map { "\($0)" } ?? "not exercised"); Terminate… or Prepare shown enabled: \(prepareEnabled), and clicked: events sent while stale \(sentWhileStale); summaries unchanged: \(summariesBefore == summariesStale), zeroed: \(zeroed)")
         // Reconnect.
         let reconnectAt = Date().timeIntervalSince1970
         var connectedAt: Double?, clearedAt: Double?
@@ -1980,9 +2046,10 @@ struct ProcessExplorerDashboardGateTests {
             ledger.measure("\(label) not current", "\(error)")
         }
         let completed = tracker.completedAt.map { max($0, clearedAt ?? $0) - reconnectAt } ?? .infinity
-        // The click on Prepare while stale must not have been kept and sent after the resume.
+        // The clicks on Terminate… and Prepare while stale must not have been kept and sent after
+        // the resume: no intent prepared, no Terminate sheet presented.
         try await Task.sleep(for: .milliseconds(Int(2 * session.config.interval * 1000)))
-        let replayed = session.text(actionsStatus).contains("Prepared #")
+        let replayed = session.text(actionsStatus).contains("Prepared #") || session.terminateSheetShown
         // The selection part of E4(b) on its own, so its result is visible whatever Prepare shows.
         let selectionDetail = "\(listed) rows listed while stale; the user's Down Arrow moved the selection: \(exercised ? "\(!selectionHeld)" : "not exercised"); a T35 selection of another row was refused: \(automationRefused.map { "\($0)" } ?? "not exercised")"
         if exercised {
@@ -1991,7 +2058,7 @@ struct ProcessExplorerDashboardGateTests {
             ledger.notExercised("E4b-selection \(label)", selectionDetail)
         }
         ledger.check("E4b \(label)", staleCheck.0 && !replayed && !prepareEnabled,
-                     staleCheck.1 + "; after the resume the stale click had prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
+                     staleCheck.1 + "; after the resume the stale clicks had presented the Terminate sheet or prepared an intent: \(replayed) (\"\(session.text(actionsStatus))\")")
         // Phases (verification round 2): the attempt's transport made, its first server frame (SSH
         // and the subsystem up), ready (handshake and resume done), every panel current.
         let attempt = session.tap

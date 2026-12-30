@@ -11,19 +11,18 @@
 //!    node;
 //! 3. the **pages** ([`PAGES`], `Tabs`): Processes, Disks and Network, each a
 //!    `Split` of its table and its inspector under one row (the Find row or
-//!    the table's status line), and the temporary Commands page;
+//!    the table's status line); a History page that has a tab only while
+//!    History is chosen, and Alerts and Explanations pages that have one
+//!    only where srtop was started with them;
 //! 4. the **status bar** ([`STATUS_BAR`]).
 //!
 //! The server sends no geometry: every size here is a layout hint (§10).
 //! This module names the nodes and words the texts; [`crate::dashboard`]
 //! creates the nodes and publishes them, and [`crate::refresh`] says when.
 //!
-//! **Temporary.** [`PAGE_COMMANDS`] holds every command the approved layout
-//! has no content place for (sampling, Live/History, scope, sort, columns,
-//! meters, panels, saved views, tags, the checkboxes), each with the handler,
-//! enabled rule and shortcut it always had, until PX-073-G14 moves them to
-//! the toolbar, the menus and the dialogs. A page that is not shown is not
-//! semantically hidden, so its buttons' shortcuts keep working.
+//! Every command is in the toolbar, the two menus and the dialogs
+//! ([`crate::chrome`], PX-073-G14). The shell's own command rows are not
+//! shown: they are in [`PARKED`], a page of [`PAGES`] that never has a tab.
 
 use crate::dashboard::Panel;
 use crate::meters::Meter;
@@ -60,14 +59,16 @@ pub const PAGES: NodeId = NodeId::new(260);
 pub const PAGE_PROCESSES: NodeId = NodeId::new(261);
 pub const PAGE_DISKS: NodeId = NodeId::new(262);
 pub const PAGE_NETWORK: NodeId = NodeId::new(263);
-/// The temporary Commands page (a one-pane `Split`, see [`COMMANDS_PANE`])
-/// and its column.
-pub const PAGE_COMMANDS: NodeId = NodeId::new(264);
-pub const COMMANDS: NodeId = NodeId::new(265);
-pub const COMMANDS_HEADING: NodeId = NodeId::new(266);
-/// The row under the tab strip on Processes: the filter field (until
-/// PX-073-G14 moves it to the toolbar), the match count, the Find field,
-/// Previous, Next and the filter-bar toggle.
+/// The History page (PX-091's view): a page with a tab only while History
+/// is chosen. Its recorded-time and comparison buttons act on the tables
+/// beside them.
+pub const PAGE_HISTORY: NodeId = NodeId::new(264);
+/// The Alerts (PX-093) and Explanations (PX-096) pages: read-only lists,
+/// with a tab only where srtop was started with them.
+pub const PAGE_ALERTS: NodeId = NodeId::new(265);
+pub const PAGE_EXPLANATIONS: NodeId = NodeId::new(266);
+/// The row under the tab strip on Processes: the match count, the Find
+/// field, Previous, Next and the filter-bar toggle.
 pub const FIND_ROW: NodeId = NodeId::new(267);
 pub const FIND_SPACER: NodeId = NodeId::new(268);
 pub const FIND_COUNT: NodeId = NodeId::new(269);
@@ -96,33 +97,30 @@ pub const STATUS_BAR: NodeId = NodeId::new(311);
 pub const STATUS_LEFT: NodeId = NodeId::new(312);
 pub const STATUS_SPACER: NodeId = NodeId::new(313);
 pub const STATUS_RIGHT: NodeId = NodeId::new(314);
-/// Shell nodes the approved window does not show (the title text, the
-/// sentences of the PX-070 summary, the process history's long line): a
-/// collapsed `Column`. Nothing is deleted, so no node ID is ever reused.
+/// Shell nodes the approved window does not show: the title text, the
+/// sentences of the PX-070 summary, the process history's long line and,
+/// since PX-073-G14, the shell's command rows, whose state the toolbar,
+/// menus and dialogs mirror ([`crate::chrome`]). A collapsed page of
+/// [`PAGES`]: it has no tab, is never shown and sizes nothing. Nothing is
+/// deleted, so no node ID is ever reused.
 pub const PARKED: NodeId = NodeId::new(315);
 const ABOUT_BASE: u64 = 316;
 const NODES_PER_ABOUT: u64 = 3;
-/// The temporary Hide inspector/Show inspector `Button`, on the Commands
-/// page until PX-073-G14's toolbar toggle and menu item.
-pub const INSPECTOR_TOGGLE: NodeId = NodeId::new(328);
+/// The inspector's Terminate… `Button`: opens the Terminate sheet
+/// (PX-073-G14). Collapsed where srtop runs without `--actions`.
+pub const INSPECTOR_TERMINATE: NodeId = NodeId::new(328);
 /// The resident-memory history graph and its fallback: the second of the
 /// inspector's two graphs ([`crate::dashboard::DRILL_GRAPH`] is the CPU one).
 pub const DRILL_RESIDENT_GRAPH: NodeId = NodeId::new(329);
 pub const DRILL_RESIDENT_FALLBACK: NodeId = NodeId::new(330);
-/// The temporary Commands page's one pane: its `Scroll`. The page itself is
-/// a `Split` of this one pane, because the generic renderer wraps a
-/// `Scroll`'s lines to its width only where the `Scroll` is a `Split` pane
-/// (PX-070-G03); as a bare `Tabs` page its longest status line would set the
-/// window's least width.
-pub const COMMANDS_PANE: NodeId = NodeId::new(331);
 /// The first and last node of this module's range, and how many it holds.
 pub const FIRST_NODE: NodeId = METER_LINE;
-pub const LAST_NODE: NodeId = COMMANDS_PANE;
+pub const LAST_NODE: NodeId = DRILL_RESIDENT_FALLBACK;
 pub const NODE_COUNT: usize = (LAST_NODE.get() - FIRST_NODE.get() + 1) as usize;
 const _: () = assert!(
     CARD_BASE + 4 * NODES_PER_CARD == PAGES.get()
         && DEVICE_PAGE_BASE + 2 * NODES_PER_DEVICE_PAGE == STATUS_BAR.get()
-        && ABOUT_BASE + 4 * NODES_PER_ABOUT == INSPECTOR_TOGGLE.get()
+        && ABOUT_BASE + 4 * NODES_PER_ABOUT == INSPECTOR_TERMINATE.get()
         && FIRST_NODE.get() > crate::explain_view::GUIDE_TABLE.get()
         && LAST_NODE.get() < crate::actions::PANEL_RANGE_START
 );
@@ -238,19 +236,32 @@ pub enum Page {
     Processes,
     Disks,
     Network,
-    /// The temporary Commands page (PX-073-G14 removes it).
-    Commands,
+    /// PX-091's recorded samples: has a tab only while History is chosen.
+    History,
+    /// PX-093's threshold alerts, where srtop was started with rules.
+    Alerts,
+    /// PX-096's explanations, where srtop was started with them.
+    Explanations,
 }
 
 impl Page {
-    pub const ALL: [Self; 4] = [Self::Processes, Self::Disks, Self::Network, Self::Commands];
+    pub const ALL: [Self; 6] = [
+        Self::Processes,
+        Self::Disks,
+        Self::Network,
+        Self::History,
+        Self::Alerts,
+        Self::Explanations,
+    ];
 
     pub const fn node(self) -> NodeId {
         match self {
             Self::Processes => PAGE_PROCESSES,
             Self::Disks => PAGE_DISKS,
             Self::Network => PAGE_NETWORK,
-            Self::Commands => PAGE_COMMANDS,
+            Self::History => PAGE_HISTORY,
+            Self::Alerts => PAGE_ALERTS,
+            Self::Explanations => PAGE_EXPLANATIONS,
         }
     }
 
@@ -260,7 +271,9 @@ impl Page {
             Self::Processes => "Processes",
             Self::Disks => "Disks",
             Self::Network => "Network",
-            Self::Commands => "Commands",
+            Self::History => "History",
+            Self::Alerts => "Alerts",
+            Self::Explanations => "Explanations",
         }
     }
 
@@ -269,9 +282,6 @@ impl Page {
     }
 }
 
-/// What the temporary Commands page says of itself, as its heading and its
-/// column's label.
-pub const COMMANDS_TITLE: &str = "Commands (moving to the toolbar and menus in PX-073-G14)";
 /// The longest visible text of the approved regions, in characters
 /// (window-chrome.md §10 check 4): a value, a label or a status line.
 pub const MAX_VISIBLE_TEXT_CHARS: usize = 120;
@@ -542,6 +552,26 @@ pub struct Chrome {
     /// The device the server resolved as selected in each table, whose
     /// figures an inspector states when no device shows series there.
     pub selected_devices: [Option<crate::dashboard::DeviceRef>; 2],
+    /// Whether History is chosen: its page has a tab only then.
+    pub history_shown: bool,
+    /// Whether the alerts and the explanations are installed: their pages
+    /// have a tab only then.
+    pub alerts: bool,
+    pub explanations: bool,
+    /// The process the Terminate sheet is about: the selected one's name
+    /// and PID, or that none is selected.
+    pub terminate_target: String,
+    /// The rows of the Customize Layout sheet's lists, every section's in
+    /// its layout's order: the item's name, whether it is shown, and a
+    /// meter's style.
+    pub customize: Vec<(crate::chrome::Item, [String; 3])>,
+    /// What the toolbar, the menus and the sheets read from the view; the
+    /// window fills in its own part (the Customize Layout sheet's list and
+    /// selection, and what the view-name sheet's Save does).
+    pub commands: crate::chrome::Model,
+    /// The filter bar's status line: what the search says, or nothing while
+    /// nothing is searched.
+    pub filter_bar_status: String,
 }
 
 #[cfg(test)]
@@ -554,7 +584,6 @@ mod tests {
             assert!(card_description(panel).chars().count() > MAX_VISIBLE_TEXT_CHARS);
             assert!(about_label(panel).chars().count() <= MAX_VISIBLE_TEXT_CHARS);
         }
-        assert!(COMMANDS_TITLE.chars().count() <= MAX_VISIBLE_TEXT_CHARS);
     }
 
     #[test]

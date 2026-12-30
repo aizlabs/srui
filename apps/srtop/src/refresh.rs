@@ -1544,6 +1544,9 @@ impl ProcessView {
         if let Err(error) = gate.publish_if_changed(session) {
             eprintln!("srtop: action controls not published: {error}");
         }
+        drop(gate);
+        // Terminate… follows Prepare (PX-073-G14).
+        self.sync_chrome(session, None);
     }
 
     /// [`Self::apply`], before the tag accounting is checked.
@@ -2087,7 +2090,11 @@ impl ProcessView {
         action: ColumnAction,
     ) -> Result<Refreshed, SessionError> {
         let layout = action.apply(&self.columns);
-        self.publish_layout(session, layout)
+        let published = self.publish_layout(session, layout);
+        // The Columns items and the Customize Layout sheet's list follow
+        // the layout (PX-073-G14).
+        self.sync_window(session);
+        published
     }
 
     /// Shows exactly `fields`, in that order (PX-068). A request that is not a
@@ -2099,8 +2106,9 @@ impl ProcessView {
         fields: &[ProcessField],
     ) -> Result<Refreshed, ColumnsError> {
         let layout = ColumnLayout::new(fields).map_err(ColumnsError::Layout)?;
-        self.publish_layout(session, layout)
-            .map_err(ColumnsError::Session)
+        let published = self.publish_layout(session, layout);
+        self.sync_window(session);
+        published.map_err(ColumnsError::Session)
     }
 
     /// Shows the catalogued default columns again (PX-068).
@@ -2108,7 +2116,9 @@ impl ProcessView {
         &mut self,
         session: &Session,
     ) -> Result<Refreshed, SessionError> {
-        self.publish_layout(session, ColumnLayout::default())
+        let published = self.publish_layout(session, ColumnLayout::default());
+        self.sync_window(session);
+        published
     }
 
     /// Makes `layout` the published column layout (PX-068).
@@ -5138,7 +5148,189 @@ impl ProcessView {
                 self.device_selection[1].is_some(),
             ],
             selected_devices: self.selected_devices(),
+            history_shown: self.inspecting_history(),
+            alerts: self.alerts_view.is_some(),
+            explanations: self.explain_view.is_some(),
+            terminate_target: match self.inspector.selected_row() {
+                Some(row) => history_subject(row),
+                None => "No process selected".to_string(),
+            },
+            customize: self.customize_rows(),
+            commands: self.chrome_model(),
+            filter_bar_status: match self.search_status() {
+                crate::search::IDLE_STATUS => String::new(),
+                status => status
+                    .strip_prefix("Search: ")
+                    .unwrap_or(status)
+                    .to_string(),
+            },
         }
+    }
+
+    /// The rows of the Customize Layout sheet's three lists (PX-073-G14),
+    /// each in its layout's order with what is hidden last: the item's
+    /// name, whether it is shown, and a meter's style.
+    fn customize_rows(&self) -> Vec<(crate::chrome::Item, [String; 3])> {
+        use crate::chrome::Item;
+        let cells = |item: Item, shown: bool, style: &str| {
+            (
+                item,
+                [
+                    item.name().to_string(),
+                    if shown { "Shown" } else { "Hidden" }.to_string(),
+                    style.to_string(),
+                ],
+            )
+        };
+        let mut rows = Vec::new();
+        let placed: Vec<_> = self.meters.groups().iter().flatten().collect();
+        for placement in &placed {
+            let style = match placement.presentation {
+                crate::meters::Presentation::Bar => "Bar",
+                crate::meters::Presentation::Text => "Text",
+            };
+            rows.push(cells(Item::Meter(placement.meter), true, style));
+        }
+        for meter in crate::meters::METERS {
+            if !placed.iter().any(|placement| placement.meter == meter) {
+                rows.push(cells(Item::Meter(meter), false, ""));
+            }
+        }
+        let panels = self.panel_layout();
+        for panel in panels.order() {
+            rows.push(cells(Item::Graph(panel), panels.is_shown(panel), ""));
+        }
+        for field in self.columns.fields() {
+            rows.push(cells(Item::Column(*field), true, ""));
+        }
+        for field in crate::catalogue::PROCESS_LIST {
+            if !self.columns.shows(field) {
+                rows.push(cells(Item::Column(field), false, ""));
+            }
+        }
+        rows
+    }
+
+    /// What the toolbar, the menus and the sheets read from this view and
+    /// not from the shell's controls (PX-073-G14). The window adds its own
+    /// part ([`crate::dashboard::Dashboard::commands`]).
+    fn chrome_model(&self) -> crate::chrome::Model {
+        use crate::owner::OwnerChoice;
+        crate::chrome::Model {
+            interval_ms: u64::try_from(self.sampling.interval().as_millis()).unwrap_or(u64::MAX),
+            scope: match self.owner.choice() {
+                _ if !self.owner.input().is_empty() => None,
+                OwnerChoice::Current => Some(crate::chrome::SCOPE_MINE),
+                OwnerChoice::AllVisible => Some(crate::chrome::SCOPE_ALL),
+                _ => None,
+            },
+            history: self
+                .history_view
+                .as_ref()
+                .map(|view| view.mode() == crate::history_view::Mode::History),
+            ..crate::chrome::Model::default()
+        }
+    }
+
+    /// Brings the toolbar, the menus and the sheets to what the shell's
+    /// controls and this view say now (PX-073-G14): one transaction of
+    /// scalar `SET_PROPERTY`s, or nothing. `reassert` is the check item or
+    /// choice control a user just changed, whose value is sent whether it
+    /// changed or not, so a refused or repeated change is put back (§6.3).
+    /// A failure is logged; the next publication brings them forward.
+    pub fn sync_chrome(&self, session: &Session, reassert: Option<NodeId>) -> bool {
+        let Some(dashboard) = &self.dashboard else {
+            return false;
+        };
+        let model = dashboard.commands(&self.window_chrome());
+        let targets = session.with_store(|store| crate::chrome::targets(store, &model));
+        match crate::chrome::apply(session, &targets, reassert) {
+            Ok(committed) => committed,
+            Err(error) => {
+                eprintln!("srtop: window commands not published: {error}");
+                false
+            }
+        }
+    }
+
+    /// Applies an Update Interval preset (PX-073-G14): the interval field
+    /// is given the preset's text and applied, exactly as typing it and
+    /// Apply interval do, so the same bounds and the same refusal apply.
+    pub fn apply_interval_preset(
+        &mut self,
+        session: &Session,
+        milliseconds: u64,
+    ) -> Result<(), SessionError> {
+        self.set_interval_input(session, &milliseconds.to_string())?;
+        // A refusal is stated on the sampling status, as for a typed value.
+        let _refused = self.apply_interval(session)?;
+        Ok(())
+    }
+
+    /// Puts the interval field back to the interval in force: what
+    /// cancelling the Update Interval sheet leaves (PX-073-G14).
+    pub fn reset_interval_input(&mut self, session: &Session) -> Result<(), SessionError> {
+        let current = self.sampling.interval().as_millis().to_string();
+        self.set_interval_input(session, &current)?;
+        Ok(())
+    }
+
+    /// One control of the Customize Layout sheet (PX-073-G14): the layout
+    /// action of the row the server holds as selected, through the path the
+    /// shell's own layout button takes. Nothing without a selected row or
+    /// for a control that does not apply to it.
+    pub fn customize(
+        &mut self,
+        session: &Session,
+        arrange: crate::chrome::Arrange,
+    ) -> Result<(), SessionError> {
+        let selected = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| dashboard.customizing().1);
+        let Some(action) = selected.and_then(|item| item.action(arrange)) else {
+            return Ok(());
+        };
+        self.layout_action(session, action)
+    }
+
+    /// Restore Defaults in the Customize Layout sheet: the shown list's
+    /// own restore action.
+    pub fn customize_restore(&mut self, session: &Session) -> Result<(), SessionError> {
+        use crate::chrome::{Action, Section};
+        let section = self
+            .dashboard
+            .as_ref()
+            .map(|dashboard| dashboard.customizing().0)
+            .unwrap_or_default();
+        self.layout_action(
+            session,
+            match section {
+                Section::Meters => Action::Meter(crate::meters::MeterAction::RestoreDefaults),
+                Section::Graphs => Action::Panel(crate::panel_layout::PanelAction::RestoreDefaults),
+                Section::Columns => Action::Column(crate::ColumnAction::RestoreDefaults),
+            },
+        )
+    }
+
+    fn layout_action(
+        &mut self,
+        session: &Session,
+        action: crate::chrome::Action,
+    ) -> Result<(), SessionError> {
+        use crate::chrome::Action;
+        match action {
+            Action::Meter(action) => {
+                self.click_meter(session, action)?;
+            }
+            Action::Panel(action) => {
+                self.click_panel(session, action)?;
+            }
+            Action::Column(action) => {
+                self.click_column(session, action)?;
+            }
+        }
+        Ok(())
     }
 
     /// Applies `change` to the window's own state (PX-073-G16) and brings
@@ -5223,21 +5415,25 @@ impl ProcessView {
             ));
         };
         let now_ms = history.recording().offset_ms(self.clock.now());
-        let parent = crate::dashboard::process_parent(session);
+        let parent = crate::dashboard::page_parent(session, crate::window::Page::History);
         self.history_view = Some(crate::history_view::HistoryView::create(
             session, parent, history, now_ms,
         )?);
-        // In the dashboard's window the long "Showing: Live · …" line is not
-        // shown (PX-073-G16, window-chrome.md §6.3): the Live and History
-        // buttons and the status bar say it.
+        // In the dashboard's window the view is the History page, which has
+        // a tab only while History is chosen (PX-073-G14). The Live and
+        // History buttons are the toolbar's and the View menu's, and the
+        // long "Showing: Live · …" line is not shown (window-chrome.md
+        // §6.3): the controls and the status bar say it.
         if self.dashboard.is_some() {
             session.transaction(|ui| {
+                // The row holds the two buttons and that line.
                 ui.apply_op(&Operation::move_node(
-                    crate::history_view::HISTORY_STATUS,
+                    crate::history_view::HISTORY_MODE_ROW,
                     Some(crate::window::PARKED),
                     None,
                 ))
             })?;
+            self.sync_window(session);
         }
         Ok(())
     }
@@ -5289,6 +5485,9 @@ impl ProcessView {
                 if mode == Mode::Live {
                     self.sync_actions(session);
                 }
+                // The History page has a tab exactly while History is
+                // chosen, and the controls say which is (PX-073-G14).
+                self.sync_window(session);
                 Ok(true)
             }
             Err(error) => {
@@ -5322,7 +5521,11 @@ impl ProcessView {
             return Ok(false);
         }
         match self.publish_history_view(session) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                // The History Time items follow the time buttons.
+                self.sync_window(session);
+                Ok(true)
+            }
             Err(error) => {
                 if let Some(view) = &mut self.history_view {
                     view.restore(before);
@@ -5368,7 +5571,10 @@ impl ProcessView {
             return Ok(false);
         }
         match self.publish_history_view(session) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                self.sync_window(session);
+                Ok(true)
+            }
             Err(error) => {
                 if let Some(view) = &mut self.history_view {
                     view.restore(before);
@@ -5417,11 +5623,13 @@ impl ProcessView {
                 "the threshold alerts are already installed".to_string(),
             ));
         }
-        let parent = crate::dashboard::process_parent(session);
+        let parent = crate::dashboard::page_parent(session, crate::window::Page::Alerts);
         self.alerts_view = Some(crate::alerts_view::AlertsView::create(
             session, parent, &alerts,
         )?);
         self.alerts = Some(alerts);
+        // The Alerts page has a tab from now on (PX-073-G14).
+        self.sync_window(session);
         Ok(())
     }
 
@@ -5490,10 +5698,12 @@ impl ProcessView {
                 "the explanations need the process history (--process-history)".to_string(),
             ));
         };
-        let parent = crate::dashboard::process_parent(session);
+        let parent = crate::dashboard::page_parent(session, crate::window::Page::Explanations);
         self.explain_view = Some(crate::explain_view::ExplainView::create(
             session, parent, history, guide,
         )?);
+        // The Explanations page has a tab from now on (PX-073-G14).
+        self.sync_window(session);
         Ok(())
     }
 

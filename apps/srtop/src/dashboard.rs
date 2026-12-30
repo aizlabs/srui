@@ -79,6 +79,7 @@ use srui_sdk::{
 use srui_semantic_tree::{SemanticStore, StoreError};
 use srui_sessiond::{Session, SessionError};
 
+use crate::chrome::{self, Item, Section, Sheet};
 use crate::disks::DeviceKey;
 use crate::history::{History, ProcessSeries};
 use crate::network::{Identity, InterfaceKey};
@@ -105,13 +106,16 @@ pub const DRILL_GRAPH: NodeId = NodeId::new(180);
 pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
 /// Every node the dashboard adds to the shell (PX-073-G16): 20 of the four
 /// cards, 2 of the CPU history graph, 19 panel layout controls and the
-/// collapsed container (all in 156–201), and [`window::NODE_COUNT`] of
-/// [`crate::window`] (230–331). `the_dashboard_adds_exactly_its_node_count`
-/// measures it on the store.
-pub const NODE_COUNT: usize = 20 + 2 + 19 + window::NODE_COUNT;
-/// The panel layout controls (PX-073-G03): a `Column` on the temporary
-/// Commands page, of one `Row` per panel (its Show/Hide, Move earlier and
-/// Move later buttons), in panel order, then Restore default panels.
+/// collapsed container (all in 156–201), [`window::NODE_COUNT`] of
+/// [`crate::window`] (230–330) and [`chrome::NODE_COUNT`] of
+/// [`crate::chrome`] (332 on): the toolbar, the menus and the sheets.
+/// `the_dashboard_adds_exactly_its_node_count` measures it on the store.
+pub const NODE_COUNT: usize = 20 + 2 + 19 + window::NODE_COUNT + chrome::NODE_COUNT;
+/// The panel layout controls (PX-073-G03): a `Column` of one `Row` per panel
+/// (its Show/Hide, Move earlier and Move later buttons), in panel order,
+/// then Restore default panels. Not shown since PX-073-G14
+/// ([`window::PARKED`]): the View menu's Graphs items and the Customize
+/// Layout sheet take their state and call their handler.
 pub const PANEL_LAYOUT: NodeId = NodeId::new(183);
 /// The first panel's controls `Row`; each panel has one ([`Panel::controls`]).
 const PANEL_CONTROL_ROW_BASE: u64 = 184;
@@ -154,6 +158,7 @@ pub fn is_dashboard_node(node: NodeId) -> bool {
     ((PANEL_BASE..=DRILL_FALLBACK.get()).contains(&id) && !retired_toggle)
         || (PANEL_LAYOUT.get()..=PANELS_HIDDEN.get()).contains(&id)
         || (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id)
+        || (chrome::FIRST_NODE.get()..=chrome::LAST_NODE.get()).contains(&id)
 }
 
 /// Every panel layout button and the action it takes (PX-073-G03): each
@@ -180,19 +185,6 @@ pub const PANEL_BUTTONS: [(NodeId, PanelAction); 13] = [
     (PANEL_EARLIER_NETWORK, PanelAction::Earlier(Panel::Network)),
     (PANEL_LATER_NETWORK, PanelAction::Later(Panel::Network)),
     (PANELS_RESTORE, PanelAction::RestoreDefaults),
-];
-
-/// The focus shortcuts of the device tables (PX-073-G03; PX-016-G01's
-/// grammar, `primary` required for a printable key): each only moves local
-/// focus to its table and sends nothing (§22.5), so it does something only
-/// while its page is shown. Set while the dashboard is installed, so srtop
-/// without `--dashboard` publishes the shortcuts it always did. One node
-/// carries one shortcut, so Command-L ([`crate::LIST_SHORTCUT`]) stays on
-/// the process table or tree; PX-073-G14 turns all three into menu commands
-/// that select the page.
-pub const DEVICE_TABLE_SHORTCUTS: [(NodeId, &str); 2] = [
-    (crate::disks::DISK_TABLE, "primary+alt+i"),
-    (crate::network::NETWORK_TABLE, "primary+alt+n"),
 ];
 
 /// The first model the dashboard's graphs use; each graph takes
@@ -237,6 +229,8 @@ pub const HISTORY_RESERVE_BYTES: usize = 458_752;
 /// The narrowest a card asks to be, in points: a layout hint (§10). Four
 /// cards and their spacing fit a 760-point window.
 const CARD_MIN_WIDTH: f64 = 150.0;
+/// The greatest width of the Find field, in points: a layout hint (§10).
+const FIND_FIELD_WIDTH: f64 = 360.0;
 /// The least width an inspector keeps, in points: a layout hint (§10) the
 /// `Split` holds its pane to. The divider is the client's.
 const INSPECTOR_MIN_WIDTH: f64 = 240.0;
@@ -931,8 +925,18 @@ pub struct Dashboard {
     filter_bar_shown: bool,
     /// The page a client last reported shown, which the status bar follows.
     page: Page,
-    /// Which About dialog is presented, if any.
-    about: Option<Panel>,
+    /// The sheet presented, if any: a window presents one at a time.
+    sheet: Option<Sheet>,
+    /// The Customize Layout sheet's list and its selected row.
+    section: Section,
+    selected: Option<Item>,
+    /// The rows of the Customize Layout sheet's list as published.
+    customize: Vec<(Item, [String; 3])>,
+    /// Whether a request was confirmed since the Terminate sheet opened:
+    /// its Cancel then reads Done.
+    terminate_done: bool,
+    /// Whether the History page had a tab at the last publication.
+    history_shown: bool,
     /// The window texts and states as published ([`Self::publish_window`]).
     window: std::collections::BTreeMap<(NodeId, PropertyRef), Value>,
 }
@@ -956,14 +960,23 @@ impl Drill {
     }
 }
 
-/// The node controls installed after the dashboard are created under: the
-/// temporary Commands page once the dashboard is installed (PX-073-G16; the
-/// saved views, the Live/History view, the alerts and the explanations have
-/// no place in the approved regions until PX-073-G14), the shell's column
-/// otherwise.
+/// The node controls installed after the dashboard are created under: once
+/// the dashboard is installed, [`window::PARKED`], which is never shown (the
+/// toolbar, the menus and the sheets offer what they do, PX-073-G14); the
+/// shell's column otherwise.
 pub fn process_parent(session: &Session) -> NodeId {
     if is_installed(session) {
-        window::COMMANDS
+        window::PARKED
+    } else {
+        crate::COLUMN
+    }
+}
+
+/// The node a read-only view installed after the dashboard is created
+/// under: its own page of the window, or the shell's column without one.
+pub fn page_parent(session: &Session, page: Page) -> NodeId {
+    if is_installed(session) {
+        page.node()
     } else {
         crate::COLUMN
     }
@@ -974,11 +987,11 @@ pub fn is_installed(session: &Session) -> bool {
     session.with_store(|store| store.get_node(window::PAGES).is_some())
 }
 
-/// The shell nodes the approved window does not show, moved into
-/// [`window::PARKED`]: the title text (the window's title is the
-/// application's), the PX-070 summary's sentences (the meter line is the
-/// list), its layout status and the process history's long line (the
-/// History group's help says it).
+/// The shell nodes the approved window does not show and gives no other
+/// place, moved into [`window::PARKED`] first: the title text (the window's
+/// title is the application's), the PX-070 summary's sentences (the meter
+/// line is the list), its layout status and the process history's long line
+/// (the History group's help says it). The shell's command rows follow them.
 const PARKED_NODES: [NodeId; 4] = [
     crate::HEADING,
     crate::summary::SUMMARY,
@@ -1046,7 +1059,12 @@ impl Dashboard {
             inspector_shown: true,
             filter_bar_shown: false,
             page: Page::Processes,
-            about: None,
+            sheet: None,
+            section: Section::default(),
+            selected: None,
+            customize: Vec::new(),
+            terminate_done: false,
+            history_shown: false,
             window: std::collections::BTreeMap::new(),
         };
         let mut staged = dashboard.clone();
@@ -1388,7 +1406,6 @@ impl Dashboard {
             window::PAGE_PROCESSES,
             vec![spacing(SpacingRole::Normal)],
         ));
-        operations.push(move_to(crate::FILTER_INPUT, window::FIND_ROW));
         operations.push(node(
             window::FIND_SPACER,
             TypeRef::SPACER,
@@ -1403,6 +1420,12 @@ impl Dashboard {
         ] {
             operations.push(move_to(control, window::FIND_ROW));
         }
+        // The Find field keeps a field's width beside its buttons now that
+        // the filter field is the toolbar's (PX-073-G14): a layout hint.
+        operations.push(Column::op_set_maximum_size_for(
+            crate::SEARCH_INPUT,
+            srui_sdk::Size::new(FIND_FIELD_WIDTH, f64::from(u16::MAX)),
+        ));
         operations.push(Operation::set_property(
             crate::SEARCH_PREVIOUS,
             PropertyRef::ICON,
@@ -1554,6 +1577,18 @@ impl Dashboard {
             vec![spacing(SpacingRole::Normal)],
         ));
         operations.push(move_to(crate::TAG_TOGGLE, window::INSPECTOR_ACTIONS));
+        // Terminate… opens the Terminate sheet: collapsed until the action
+        // controls exist, and then enabled exactly when Prepare is.
+        operations.push(node(
+            window::INSPECTOR_TERMINATE,
+            TypeRef::BUTTON,
+            window::INSPECTOR_ACTIONS,
+            vec![
+                label("Terminate…"),
+                (PropertyRef::ENABLED, Value::Bool(false)),
+                hidden.clone(),
+            ],
+        ));
 
         // Disks and Network: one status line, and the table beside the
         // inspector of the selected device.
@@ -1658,49 +1693,41 @@ impl Dashboard {
                 srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
             ));
         }
-        for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
-            operations.push(Operation::set_property(
-                table,
-                PropertyRef::SHORTCUT,
-                shortcut,
+        // History, Alerts and Explanations: pages that have a tab only
+        // while there is something on them (the Live/History view while
+        // History is chosen; the alerts and the explanations where srtop
+        // was started with them). Each holds its view's own nodes.
+        for page in [Page::History, Page::Alerts, Page::Explanations] {
+            operations.push(node(
+                page.node(),
+                TypeRef::COLUMN,
+                window::PAGES,
+                vec![
+                    label(page.title()),
+                    spacing(SpacingRole::Tight),
+                    fill.clone(),
+                    hidden.clone(),
+                ],
             ));
         }
-
-        // The temporary Commands page: every command the approved regions
-        // have no place for, in the order the shell had them.
+        // What the window does not show, and the hidden panels' container:
+        // a page that never has a tab. A collapsed page is never shown and
+        // sizes nothing, where a collapsed child of the shell's column would
+        // hold that column to its longest line.
         operations.push(node(
-            window::PAGE_COMMANDS,
-            TypeRef::SPLIT,
-            window::PAGES,
-            vec![
-                label(Page::Commands.title()),
-                (PropertyRef::SPLIT_AXIS, enum_value(SplitAxis::SideBySide)),
-            ],
-        ));
-        operations.push(node(
-            window::COMMANDS_PANE,
-            TypeRef::SCROLL,
-            window::PAGE_COMMANDS,
-            vec![grow.clone()],
-        ));
-        operations.push(node(
-            window::COMMANDS,
+            window::PARKED,
             TypeRef::COLUMN,
-            window::COMMANDS_PANE,
-            vec![
-                label(window::COMMANDS_TITLE),
-                spacing(SpacingRole::Normal),
-                fill.clone(),
-            ],
+            window::PAGES,
+            vec![label("Not shown in this window"), hidden.clone()],
         ));
+        for parked in PARKED_NODES {
+            operations.push(move_to(parked, window::PARKED));
+        }
         operations.push(node(
-            window::COMMANDS_HEADING,
-            TypeRef::TEXT,
-            window::COMMANDS,
-            vec![
-                (PropertyRef::TEXT, Value::from(window::COMMANDS_TITLE)),
-                (PropertyRef::ROLE, enum_value(TextRole::Heading)),
-            ],
+            PANELS_HIDDEN,
+            TypeRef::COLUMN,
+            window::PARKED,
+            vec![label("Hidden panels"), hidden.clone()],
         ));
 
         // 4. The status bar.
@@ -1729,26 +1756,6 @@ impl Dashboard {
             window::STATUS_RIGHT,
             window::STATUS_BAR,
             TextRole::Status,
-        ));
-
-        // What the window does not show, and the hidden panels' container:
-        // collapsed, at the foot of the Commands page's column. Not under
-        // the shell's column: a client holds a filled column to the width of
-        // every child, a collapsed one's long lines included.
-        operations.push(node(
-            window::PARKED,
-            TypeRef::COLUMN,
-            window::COMMANDS,
-            vec![label("Not shown in this window"), hidden.clone()],
-        ));
-        for parked in PARKED_NODES {
-            operations.push(move_to(parked, window::PARKED));
-        }
-        operations.push(node(
-            PANELS_HIDDEN,
-            TypeRef::COLUMN,
-            window::PARKED,
-            vec![label("Hidden panels"), hidden.clone()],
         ));
 
         // The About dialogs: each card's explanation, and under it the
@@ -1787,14 +1794,26 @@ impl Dashboard {
             };
             if let Some(paragraphs) = paragraphs {
                 operations.push(move_to(paragraphs, about.dialog));
+                // A sheet is as wide as its longest line unless the line
+                // has a width to wrap at (§10).
+                for line in ui.children_of(paragraphs).unwrap_or_default() {
+                    if ui.get_node(*line).map(|node| node.node_type) == Some(TypeRef::TEXT) {
+                        operations.push(chrome::sheet_text_width(*line));
+                    }
+                }
             }
+            operations.push(chrome::sheet_text_width(about.text));
+            operations.push(chrome::sheet_width(about.dialog));
             operations.push(node(
                 about.done,
                 TypeRef::BUTTON,
                 about.dialog,
                 vec![
                     label("Done"),
-                    (PropertyRef::SHORTCUT, Value::from("return")),
+                    (
+                        PropertyRef::SHORTCUT,
+                        Value::from(srui_sdk::Dialog::DEFAULT_SHORTCUT),
+                    ),
                 ],
             ));
         }
@@ -1802,9 +1821,10 @@ impl Dashboard {
         for operation in &operations {
             ui.apply_op(operation)?;
         }
-        // The panel layout controls (PX-073-G03) and the inspector toggle,
-        // then everything else the shell's column still holds, on the
-        // Commands page in the order it was.
+        // Everything else the shell's column still holds is a command row
+        // or a status line the toolbar, the menus and the sheets replace:
+        // not shown, in the order it was, and then the panel layout
+        // controls (PX-073-G03).
         let placed = |node: &NodeId| {
             PARKED_NODES.contains(node)
                 || [
@@ -1818,24 +1838,47 @@ impl Dashboard {
                 .contains(node)
         };
         for node in shell.iter().filter(|node| !placed(node)) {
-            ui.apply_op(&move_to(*node, window::COMMANDS))?;
+            ui.apply_op(&move_to(*node, window::PARKED))?;
         }
         let layout = PanelLayout::default();
         for operation in create_layout_controls(&layout) {
             ui.apply_op(&operation)?;
         }
-        ui.apply_op(&node(
-            window::INSPECTOR_TOGGLE,
-            TypeRef::BUTTON,
-            window::COMMANDS,
-            vec![
-                label(inspector_toggle_label(true)),
-                help(
-                    "Hides the inspector beside the table of every page, or shows it again. \
-                     Changes nothing on the host.",
-                ),
-            ],
+        // The toolbar, the menus and the sheets (PX-073-G14). Each command's
+        // shortcut moves to its menu item first: a shortcut has one node.
+        for (_, control, _) in chrome::SHORTCUTS {
+            let held = ui
+                .get_node(control)
+                .is_some_and(|node| node.has_property(PropertyRef::SHORTCUT));
+            if held {
+                ui.apply_op(&Operation::clear_property(control, PropertyRef::SHORTCUT))?;
+            }
+        }
+        for operation in chrome::create_operations() {
+            ui.apply_op(&operation)?;
+        }
+        // The fields keep their node, handler and text: the filter field is
+        // the toolbar's search field, and the interval field with its status
+        // line is the Update Interval sheet's.
+        ui.apply_op(&Operation::set_property(
+            crate::FILTER_INPUT,
+            PropertyRef::ROLE,
+            enum_value(srui_sdk::InputRole::Search),
         ))?;
+        ui.apply_op(&move_to(crate::FILTER_INPUT, chrome::TOOLBAR))?;
+        for (index, line) in [crate::INTERVAL_INPUT, crate::SAMPLING_STATUS]
+            .into_iter()
+            .enumerate()
+        {
+            // Under the sheet's first line, above its buttons.
+            ui.apply_op(&Operation::move_node(
+                line,
+                Some(chrome::INTERVAL),
+                Some(index + 1),
+            ))?;
+        }
+        ui.apply_op(&chrome::sheet_text_width(crate::SAMPLING_STATUS))?;
+        ui.apply_op(&chrome::sheet_text_width(chrome::TERMINATE_TARGET))?;
         // The Processes page is shown first.
         Tabs::new(window::PAGES).select_page(ui, window::PAGE_PROCESSES)?;
 
@@ -3425,8 +3468,8 @@ fn net_total(network: &NetFigure, receive: bool) -> Reading {
     }
 }
 
-/// The operations that create the panel layout controls (PX-073-G03) at the
-/// end of the temporary Commands page: [`PANEL_LAYOUT`], one `Row` per panel in
+/// The operations that create the panel layout controls (PX-073-G03) in
+/// [`window::PARKED`]: [`PANEL_LAYOUT`], one `Row` per panel in
 /// `layout`'s order with its Show/Hide, Move earlier and Move later
 /// buttons, then Restore default panels; every label and enablement
 /// `layout`'s.
@@ -3450,7 +3493,7 @@ fn create_layout_controls(layout: &PanelLayout) -> Vec<Operation> {
     let mut operations = vec![Operation::create_node(
         PANEL_LAYOUT,
         TypeRef::COLUMN,
-        Some(window::COMMANDS),
+        Some(window::PARKED),
         None,
         [
             (PropertyRef::LABEL, Value::from("Panel layout")),
@@ -3820,11 +3863,12 @@ fn graphs_toggle_label(shown: bool) -> &'static str {
     }
 }
 
+/// The View menu's item for the pages' inspectors: what choosing it does.
 fn inspector_toggle_label(shown: bool) -> &'static str {
     if shown {
-        "Hide inspector"
+        "Hide Inspector"
     } else {
-        "Show inspector"
+        "Show Inspector"
     }
 }
 
@@ -3985,6 +4029,59 @@ fn meter_line_order(chrome: &Chrome) -> Vec<NodeId> {
         .collect()
 }
 
+/// The model operations that bring the Customize Layout sheet's list from
+/// `published` to `rows`: an update where the same items are in the same
+/// order, otherwise every row deleted and inserted again (at most six).
+fn customize_operations(
+    published: &[(Item, [String; 3])],
+    rows: &[(Item, [String; 3])],
+) -> Vec<Operation> {
+    if published == rows {
+        return Vec::new();
+    }
+    let item = |(item, cells): &(Item, [String; 3])| {
+        srui_sdk::ModelItem::with_value(
+            item.item(),
+            Value::List(
+                cells
+                    .iter()
+                    .map(|cell| Value::from(cell.as_str()))
+                    .collect(),
+            ),
+        )
+    };
+    let same_order = published.len() == rows.len()
+        && published.iter().zip(rows).all(|(was, now)| was.0 == now.0);
+    if same_order {
+        let changed: Vec<_> = published
+            .iter()
+            .zip(rows)
+            .filter(|(was, now)| was != now)
+            .map(|(_, now)| item(now))
+            .collect();
+        return vec![Operation::model_update(
+            chrome::CUSTOMIZE_MODEL,
+            None,
+            changed,
+        )];
+    }
+    let mut operations = Vec::new();
+    if !published.is_empty() {
+        operations.push(Operation::model_delete_items(
+            chrome::CUSTOMIZE_MODEL,
+            published.iter().map(|(item, _)| item.item()),
+        ));
+    }
+    if !rows.is_empty() {
+        operations.push(Operation::model_insert(
+            chrome::CUSTOMIZE_MODEL,
+            0,
+            rows.iter().map(item),
+        ));
+    }
+    operations
+}
+
 /// A change to the window's own state ([`Dashboard::update_window`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowChange {
@@ -3998,8 +4095,18 @@ pub enum WindowChange {
     FilterBar(bool),
     /// The page a client reported shown.
     Page(Page),
-    /// Present a card's About dialog, or dismiss the one presented.
-    About(Option<Panel>),
+    /// Show a page: what a menu command asks for. Refused for a page that
+    /// has no tab.
+    ShowPage(Page),
+    /// Present a sheet, or dismiss the one presented. Presenting one while
+    /// another is presented changes nothing: a window presents one sheet.
+    Sheet(Option<Sheet>),
+    /// The list the Customize Layout sheet shows.
+    Section(Section),
+    /// The row selected in the Customize Layout sheet's list.
+    Select(Option<Item>),
+    /// A request was confirmed in the Terminate sheet.
+    TerminateDone,
 }
 
 impl Dashboard {
@@ -4022,9 +4129,25 @@ impl Dashboard {
         self.page
     }
 
+    /// The sheet presented, if any.
+    pub fn sheet(&self) -> Option<Sheet> {
+        self.sheet
+    }
+
     /// The card whose About dialog is presented, if any.
     pub fn about(&self) -> Option<Panel> {
-        self.about
+        match self.sheet {
+            Some(Sheet::About(panel)) => Some(panel),
+            _ => None,
+        }
+    }
+
+    /// The list the Customize Layout sheet shows, and its selected row.
+    pub fn customizing(&self) -> (Section, Option<Item>) {
+        (
+            self.section,
+            self.selected.filter(|item| item.section() == self.section),
+        )
     }
 
     /// Applies `change` to the window's state and brings every window text
@@ -4049,11 +4172,37 @@ impl Dashboard {
             WindowChange::Graphs(shown) => staged.graphs_shown = shown,
             WindowChange::Inspector(shown) => staged.inspector_shown = shown,
             WindowChange::FilterBar(shown) => staged.filter_bar_shown = shown,
-            WindowChange::Page(page) => staged.page = page,
+            WindowChange::Page(page) | WindowChange::ShowPage(page) => {
+                if !staged.has_tab(page, chrome) {
+                    return Ok(false);
+                }
+                staged.page = page;
+            }
             // One sheet at a time (the stores refuse a second presented
-            // Dialog): a card's is presented only while none is.
-            WindowChange::About(Some(_)) if staged.about.is_some() => return Ok(false),
-            WindowChange::About(panel) => staged.about = panel,
+            // Dialog): one is presented only while none is.
+            WindowChange::Sheet(Some(_)) if staged.sheet.is_some() => return Ok(false),
+            WindowChange::Sheet(sheet) => {
+                if sheet == Some(Sheet::Terminate) {
+                    staged.terminate_done = false;
+                }
+                staged.sheet = sheet;
+            }
+            WindowChange::Section(section) => staged.section = section,
+            WindowChange::Select(item) => staged.selected = item,
+            WindowChange::TerminateDone => staged.terminate_done = true,
+        }
+        // History has a tab only while it is chosen: choosing it shows its
+        // page, and leaving it shows the processes again.
+        if chrome.history_shown != staged.history_shown {
+            staged.history_shown = chrome.history_shown;
+            staged.page = if chrome.history_shown {
+                Page::History
+            } else {
+                Page::Processes
+            };
+        }
+        if !staged.has_tab(staged.page, chrome) {
+            staged.page = Page::Processes;
         }
         let operations = staged.window_operations(system, chrome);
         let order = meter_line_order(chrome);
@@ -4062,17 +4211,67 @@ impl Dashboard {
                 .children_of(window::METER_LINE)
                 .is_some_and(|children| children == order.as_slice())
         });
-        if operations.is_empty() && ordered {
+        let rows = staged.customize_rows(chrome);
+        let list = customize_operations(&staged.customize, &rows);
+        // The commands follow in the same commit (PX-073-G14): what the
+        // shell's controls and this window say now.
+        let model = staged.commands(chrome);
+        let commands = session
+            .with_store(|store| chrome::operations(store, &chrome::targets(store, &model), None));
+        if operations.is_empty() && ordered && list.is_empty() && commands.is_empty() {
             return Ok(false);
         }
+        let selected = staged.customizing().1;
         session.transaction(|ui| {
-            for operation in &operations {
+            for operation in operations.iter().chain(&list).chain(&commands) {
                 ui.apply_op(operation)?;
+            }
+            // The rows were replaced: the selected one is selected again.
+            if let Some(item) = selected.filter(|_| !list.is_empty()) {
+                if rows.iter().any(|(row, _)| *row == item) {
+                    ui.promote_selection(chrome::CUSTOMIZE_TABLE, item.item())?;
+                }
             }
             place(ui, window::METER_LINE, &order)
         })?;
+        staged.customize = rows;
         *self = staged;
         Ok(true)
+    }
+
+    /// What the toolbar, the menus and the sheets read that is not in the
+    /// store: the view's part, and this window's.
+    pub fn commands(&self, chrome: &Chrome) -> chrome::Model {
+        let (section, selected) = self.customizing();
+        chrome::Model {
+            section,
+            selected,
+            name_use: match self.sheet {
+                Some(Sheet::ViewName(name_use)) => Some(name_use),
+                _ => None,
+            },
+            ..chrome.commands.clone()
+        }
+    }
+
+    /// Whether `page` has a tab now.
+    fn has_tab(&self, page: Page, chrome: &Chrome) -> bool {
+        match page {
+            Page::Processes | Page::Disks | Page::Network => true,
+            Page::History => chrome.history_shown,
+            Page::Alerts => chrome.alerts,
+            Page::Explanations => chrome.explanations,
+        }
+    }
+
+    /// The rows of the Customize Layout sheet's list: the shown section's.
+    fn customize_rows(&self, chrome: &Chrome) -> Vec<(Item, [String; 3])> {
+        chrome
+            .customize
+            .iter()
+            .filter(|(item, _)| item.section() == self.section)
+            .cloned()
+            .collect()
     }
 
     /// The `SET_PROPERTY`s that bring the window from what it last published
@@ -4211,6 +4410,7 @@ impl Dashboard {
 
         // The Find row, the filter bar and the inspectors.
         targets.push(text(window::FIND_COUNT, &chrome.find_count));
+        targets.push(text(chrome::FILTER_BAR_STATUS, &chrome.filter_bar_status));
         targets.push((
             window::FILTER_BAR,
             PropertyRef::VISIBILITY,
@@ -4234,11 +4434,42 @@ impl Dashboard {
                 collapsed(self.inspector_shown),
             ));
         }
+        // The three Graphs controls and the two Inspector controls say the
+        // same thing in the commit that changes it (window-chrome.md §10
+        // check 5), and so do the filter bar's two.
+        targets.push((chrome::TB_GRAPHS, PropertyRef::VALUE, Value::Bool(shown)));
         targets.push((
-            window::INSPECTOR_TOGGLE,
+            chrome::MV_GRAPHS,
+            PropertyRef::LABEL,
+            Value::from(if shown { "Hide Graphs" } else { "Show Graphs" }),
+        ));
+        targets.push((
+            chrome::TB_INSPECTOR,
+            PropertyRef::VALUE,
+            Value::Bool(self.inspector_shown),
+        ));
+        targets.push((
+            chrome::MV_INSPECTOR,
             PropertyRef::LABEL,
             Value::from(inspector_toggle_label(self.inspector_shown)),
         ));
+        targets.push((
+            chrome::MP_FILTER_BAR,
+            PropertyRef::LABEL,
+            Value::from(if self.filter_bar_shown {
+                "Hide Filter Bar"
+            } else {
+                "Show Filter Bar"
+            }),
+        ));
+        // A page has a tab before it is selected.
+        for page in [Page::History, Page::Alerts, Page::Explanations] {
+            targets.push((
+                page.node(),
+                PropertyRef::VISIBILITY,
+                collapsed(self.has_tab(page, chrome)),
+            ));
+        }
         targets.push((
             window::PAGES,
             PropertyRef::VALUE,
@@ -4289,7 +4520,9 @@ impl Dashboard {
         let left = match self.page {
             Page::Disks => listed(0, "device", "devices"),
             Page::Network => listed(1, "interface", "interfaces"),
-            Page::Processes | Page::Commands => chrome.processes_status.clone(),
+            Page::Processes | Page::History | Page::Alerts | Page::Explanations => {
+                chrome.processes_status.clone()
+            }
         };
         targets.push(text(window::STATUS_LEFT, &left));
         targets.push(text(window::STATUS_RIGHT, &chrome.sampled));
@@ -4302,17 +4535,50 @@ impl Dashboard {
                 TextRole::Status
             }),
         ));
-        for panel in Panel::ALL {
+        // The sheets: the one presented, and what it says of itself. A
+        // sheet is dismissed before another is presented.
+        let mut sheets: Vec<NodeId> = Vec::new();
+        for sheet in Sheet::ALL {
+            if !sheets.contains(&sheet.node()) {
+                sheets.push(sheet.node());
+            }
+        }
+        let presented = self.sheet.map(Sheet::node);
+        sheets.sort_by_key(|node| Some(*node) == presented);
+        for node in sheets {
             targets.push((
-                window::about(panel).dialog,
+                node,
                 PropertyRef::VISIBILITY,
-                enum_value(if self.about == Some(panel) {
+                enum_value(if Some(node) == presented {
                     Visibility::Visible
                 } else {
                     Visibility::Hidden
                 }),
             ));
         }
+        if let Some(Sheet::ViewName(name_use)) = self.sheet {
+            targets.push((
+                chrome::VIEW_NAME,
+                PropertyRef::LABEL,
+                Value::from(name_use.title()),
+            ));
+            targets.push(text(chrome::VIEW_NAME_HEADING, name_use.title()));
+        }
+        targets.push((
+            chrome::CUSTOMIZE_SECTION,
+            PropertyRef::VALUE,
+            Value::ItemId(self.section.item()),
+        ));
+        targets.push(text(chrome::TERMINATE_TARGET, &chrome.terminate_target));
+        targets.push((
+            chrome::TERMINATE_CANCEL,
+            PropertyRef::LABEL,
+            Value::from(if self.terminate_done {
+                "Done"
+            } else {
+                "Cancel"
+            }),
+        ));
         targets
     }
 

@@ -636,7 +636,7 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
         assert_eq!(h.parent(node), Some(window::PARKED), "{node}");
     }
     assert_eq!(h.parent(METER_GROUPS), Some(SUMMARY));
-    assert_eq!(h.parent(window::PARKED), Some(window::COMMANDS));
+    assert_eq!(h.parent(window::PARKED), Some(window::PAGES));
     h.session.with_store(|store| {
         assert_eq!(
             store
@@ -646,30 +646,17 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
             Some(&collapsed)
         );
     });
-    // The commands the approved regions have no place for yet are on the
-    // temporary Commands page; the panel layout controls (PX-073-G03) and
-    // the inspector button close it.
+    // The shell's command rows are not shown either (PX-073-G14): the
+    // toolbar, the menus and the sheets offer what they do. The panel layout
+    // controls (PX-073-G03) are with them.
     for node in [
         STATUS,
         SAMPLING_ROW,
         srui_process_explorer::METER_CONTROLS_ROW,
         PANEL_LAYOUT,
     ] {
-        assert_eq!(h.parent(node), Some(window::COMMANDS), "{node}");
+        assert_eq!(h.parent(node), Some(window::PARKED), "{node}");
     }
-    h.session.with_store(|store| {
-        let commands = store.children_of(window::COMMANDS).unwrap();
-        assert_eq!(
-            commands[..2],
-            [window::COMMANDS_HEADING, window::PARKED],
-            "{commands:?}"
-        );
-        assert_eq!(
-            commands[commands.len() - 2..],
-            [PANEL_LAYOUT, window::INSPECTOR_TOGGLE],
-            "{commands:?}"
-        );
-    });
     // The paragraphs that explained a panel are its card's About dialog's
     // (window-chrome.md §6.3).
     for (panel, paragraphs) in [
@@ -685,7 +672,12 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
     }
     // The process region is the Processes page, the table and inspector
     // included.
-    for node in [FILTER_INPUT, TABLE, INSPECTOR] {
+    assert_eq!(
+        h.parent(FILTER_INPUT),
+        Some(srui_process_explorer::chrome::TOOLBAR),
+        "the filter field is the toolbar's search field (PX-073-G14)"
+    );
+    for node in [TABLE, INSPECTOR] {
         let mut parent = h.parent(node);
         while let Some(p) = parent.filter(|p| *p != window::PAGE_PROCESSES) {
             parent = h.parent(p);

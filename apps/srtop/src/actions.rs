@@ -1167,6 +1167,9 @@ pub struct ActionGate {
     target: Option<Refusal>,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
+    /// The width a confirmation's question wraps at, where the controls
+    /// are in a sheet (PX-073-G14): a layout hint (§10).
+    question_width: Option<f64>,
     published: Option<ActionsView>,
     /// The slot of the panel this gate last committed to the store.
     shown: Option<u32>,
@@ -1221,6 +1224,7 @@ impl ActionGate {
             hold: None,
             target: None,
             parent: None,
+            question_width: None,
             published: None,
             shown: None,
             observation_window: DEFAULT_OBSERVATION_WINDOW,
@@ -2039,6 +2043,14 @@ impl ActionGate {
         }
     }
 
+    /// Has every confirmation's question wrap at `width` points, above its
+    /// Confirm button: for controls created in a sheet, which is otherwise
+    /// as wide as its longest line (PX-073-G14). Call it before
+    /// [`Self::create_controls`].
+    pub fn wrap_questions_at(&mut self, width: f64) {
+        self.question_width = Some(width);
+    }
+
     /// Creates the fixed action controls under `parent`, in one transaction,
     /// as this gate's state calls for. Confirmation panels are created under
     /// the same parent, after them, as intents are prepared.
@@ -2049,6 +2061,7 @@ impl ActionGate {
     ) -> Result<(), SessionError> {
         let view = self.view();
         let base = self.panel_base;
+        let width = self.question_width;
         let prepare_label = self.prepare_label();
         session.transaction(|ui| {
             Row::builder(ACTIONS_ROW)
@@ -2087,7 +2100,7 @@ impl ActionGate {
                 .role(TextRole::Status)
                 .create(ui)?;
             if let Some(panel) = &view.panel {
-                create_panel(ui, parent, base, panel)?;
+                create_panel(ui, parent, base, panel, width)?;
             }
             Ok(())
         })?;
@@ -2219,7 +2232,7 @@ impl ActionGate {
                         ui.delete(PanelIds::at(base, was.slot).row)?;
                     }
                     if let Some(now) = now {
-                        create_panel(ui, parent, base, now)?;
+                        create_panel(ui, parent, base, now, self.question_width)?;
                     }
                 }
             }
@@ -2257,17 +2270,33 @@ fn create_panel(
     parent: NodeId,
     base: u64,
     panel: &PanelView,
+    question_width: Option<f64>,
 ) -> Result<(), srui_semantic_tree::StoreError> {
     let ids = PanelIds::at(base, panel.slot);
-    Row::builder(ids.row)
-        .parent(parent)
-        .spacing_role(SpacingRole::Normal)
-        .create(ui)?;
+    // In a sheet the question is above its Confirm button, so the two never
+    // add up to more than the sheet's width.
+    if question_width.is_some() {
+        srui_sdk::Column::builder(ids.row)
+            .parent(parent)
+            .spacing_role(SpacingRole::Normal)
+            .create(ui)?;
+    } else {
+        Row::builder(ids.row)
+            .parent(parent)
+            .spacing_role(SpacingRole::Normal)
+            .create(ui)?;
+    }
     Text::builder(ids.question)
         .parent(ids.row)
         .text(panel.question.as_str())
         .role(TextRole::Warning)
         .create(ui)?;
+    if let Some(width) = question_width {
+        ui.apply_op(&srui_sdk::Column::op_set_maximum_size_for(
+            ids.question,
+            srui_sdk::Size::new(width, f64::from(u16::MAX)),
+        ))?;
+    }
     Button::builder(ids.confirm)
         .parent(ids.row)
         .label(panel.confirm_label.as_str())

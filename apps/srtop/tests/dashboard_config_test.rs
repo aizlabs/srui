@@ -28,9 +28,8 @@
 //! Every settings file lives in a fresh temporary directory.
 
 use srui_process_explorer::dashboard::{
-    is_dashboard_node, DeviceRef, Panel, Presentation, DEVICE_TABLE_SHORTCUTS, FIRST_MODEL, GRAPHS,
-    MAX_EXPANDED_DEVICES, MODELS_PER_GRAPH, PANELS_HIDDEN, PANELS_RESTORE, PANEL_BUTTONS,
-    PANEL_LAYOUT,
+    is_dashboard_node, DeviceRef, Panel, Presentation, FIRST_MODEL, GRAPHS, MAX_EXPANDED_DEVICES,
+    MODELS_PER_GRAPH, PANELS_HIDDEN, PANELS_RESTORE, PANEL_BUTTONS, PANEL_LAYOUT,
 };
 use srui_process_explorer::disks::{DISKS, DISK_MODEL, DISK_TABLE};
 use srui_process_explorer::history::{History, HistoryConfig, Recording, RecordingId};
@@ -505,7 +504,10 @@ impl Explorer {
 
     /// A layout change committed after `revision`: the layout's one
     /// transaction, then at most one more of the window's own texts (the
-    /// device inspectors' lines follow the devices now shown; PX-073-G16).
+    /// device inspectors' lines follow the devices now shown; PX-073-G16)
+    /// and of the commands that mirror the layout's controls (the View
+    /// menu's Graphs items, the Customize Layout sheet's list; PX-073-G14):
+    /// scalar properties and that list's rows, nothing structural.
     /// Returns the layout transaction's operations.
     fn layout_transaction(&self, revision: u64, what: &str) -> Vec<Operation> {
         let mut transactions = self.transactions_since(revision);
@@ -515,13 +517,22 @@ impl Explorer {
             transactions.len()
         );
         for op in transactions.get(1).into_iter().flatten() {
+            let chrome = |id: &NodeId| {
+                (srui_process_explorer::chrome::FIRST_NODE.get()
+                    ..=srui_process_explorer::chrome::LAST_NODE.get())
+                    .contains(&id.get())
+            };
             assert!(
-                matches!(
-                    op,
-                    Operation::SetProperty { id, property, .. }
-                        if is_window_node(*id) && *property == srui_sdk::TEXT
-                ),
-                "{what}: only the window's texts follow the layout's transaction: {op:?}"
+                match op {
+                    Operation::SetProperty { id, property, .. } =>
+                        (is_window_node(*id) && *property == srui_sdk::TEXT) || chrome(id),
+                    Operation::ModelDelete { id, .. }
+                    | Operation::ModelInsert { id, .. }
+                    | Operation::ModelUpdate { id, .. } =>
+                        *id == srui_process_explorer::chrome::CUSTOMIZE_MODEL,
+                    _ => false,
+                },
+                "{what}: only the window's texts and commands follow the layout's transaction: {op:?}"
             );
         }
         transactions.swap_remove(0)
@@ -746,10 +757,11 @@ fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_not
     e.refresh_at(SECOND);
     let layout = PanelLayout::default();
     assert_eq!(e.layout(), layout);
-    // The controls are on the Commands page until PX-073-G14; the hidden
-    // panels' container is parked, collapsed; the disk and network
-    // sections' paragraphs are their cards' About dialogs'.
-    assert!(e.children(window::COMMANDS).contains(&PANEL_LAYOUT));
+    // The controls are not shown (PX-073-G14: the View menu's Graphs items
+    // and the Customize Layout sheet take their state and call their
+    // handlers); the hidden panels' container is with them, collapsed; the
+    // disk and network sections' paragraphs are their cards' About dialogs'.
+    assert!(e.children(window::PARKED).contains(&PANEL_LAYOUT));
     assert!(e.children(window::PARKED).contains(&PANELS_HIDDEN));
     assert_eq!(
         e.property(PANELS_HIDDEN, PropertyRef::VISIBILITY),
@@ -805,13 +817,28 @@ fn the_layout_controls_are_standard_buttons_disabled_where_they_would_change_not
         assert_eq!(e.children(panel.ids().body), [panel.ids().graph]);
         assert!(e.device_series(panel).is_empty(), "{panel:?}");
     }
-    for (table, shortcut) in DEVICE_TABLE_SHORTCUTS {
+    // Each device table takes a single selection. Its shortcut is its
+    // page's View menu command now (PX-073-G14): a shortcut has one node,
+    // and a table's own could only focus a table that is shown.
+    for (table, command, shortcut) in [
+        (
+            DISK_TABLE,
+            srui_process_explorer::chrome::MV_DISKS,
+            "primary+alt+i",
+        ),
+        (
+            NETWORK_TABLE,
+            srui_process_explorer::chrome::MV_NETWORK,
+            "primary+alt+n",
+        ),
+    ] {
         assert_eq!(
             e.property(table, PropertyRef::SELECTION_MODE),
             Some(Value::from(EnumToken::from(SelectionMode::Single)))
         );
+        assert_eq!(e.property(table, PropertyRef::SHORTCUT), None);
         assert_eq!(
-            e.property(table, PropertyRef::SHORTCUT),
+            e.property(command, PropertyRef::SHORTCUT),
             Some(Value::String(shortcut.into()))
         );
     }
@@ -858,7 +885,7 @@ fn without_the_dashboard_the_shell_is_unchanged() {
         ] {
             assert!(store.get_node(node).is_none(), "{node:?}");
         }
-        for (table, _) in DEVICE_TABLE_SHORTCUTS {
+        for table in [DISK_TABLE, NETWORK_TABLE] {
             let table = store.get_node(table).unwrap();
             assert_eq!(table.get_property(PropertyRef::SHORTCUT), None);
             assert_eq!(table.get_property(PropertyRef::SELECTION_MODE), None);
@@ -1901,7 +1928,9 @@ fn idle_samples_resend_no_unchanged_control() {
     controls.extend([
         PANEL_LAYOUT,
         window::GRAPHS_TOGGLE,
-        window::INSPECTOR_TOGGLE,
+        srui_process_explorer::chrome::TB_GRAPHS,
+        srui_process_explorer::chrome::TB_INSPECTOR,
+        srui_process_explorer::chrome::MV_INSPECTOR,
         window::FILTER_BAR_TOGGLE,
         window::FILTER_BAR_DONE,
     ]);

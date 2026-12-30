@@ -41,10 +41,10 @@ use srui_process_explorer::window::{self, Page};
 use srui_process_explorer::{
     install_actions, install_dashboard, install_history_view, install_inspector,
     install_meter_handlers, install_owner_handlers, install_search_handlers, install_tag_handlers,
-    saved_views, ACTION_CANCEL, ACTION_PREPARE, COLUMN, FILTER_INPUT, HEADING, INSPECTOR,
-    INSPECTOR_COMMAND, INSPECTOR_HISTORY, METERS_STATUS, METER_TOGGLE_CPU, MODEL, OWNER_INPUT,
-    OWNER_MINE, PID_GO, PID_INPUT, PID_SET_INPUT, SEARCH_INPUT, SEARCH_NEXT, SEARCH_PREVIOUS,
-    SHELL_NODE_COUNT, STATUS, TABLE, TAG_TOGGLE, TREE,
+    saved_views, ACTION_CANCEL, ACTION_PREPARE, COLUMN, HEADING, INSPECTOR, INSPECTOR_COMMAND,
+    INSPECTOR_HISTORY, METERS_STATUS, METER_TOGGLE_CPU, MODEL, OWNER_INPUT, OWNER_MINE, PID_GO,
+    PID_INPUT, PID_SET_INPUT, SEARCH_INPUT, SEARCH_NEXT, SEARCH_PREVIOUS, SHELL_NODE_COUNT, STATUS,
+    TABLE, TAG_TOGGLE, TREE,
 };
 use srui_sdk::{
     EnumToken, Icon, ItemId, ModelId, NodeId, Operation, PropertyRef, SplitAxis, TypeRef, Value,
@@ -315,14 +315,22 @@ impl Explorer {
             .collect()
     }
 
-    /// The nodes of the approved regions: everything but the temporary
-    /// Commands page, the parked shell nodes and the About dialogs.
+    /// The nodes of the window's content: everything under the shell's
+    /// column but what is never shown ([`window::PARKED`]) and the sheets.
     fn in_approved_regions(&self, node: NodeId) -> bool {
-        !self.under(node, window::PAGE_COMMANDS)
+        self.under(node, COLUMN)
             && !self.under(node, window::PARKED)
-            && Panel::ALL
-                .iter()
-                .all(|panel| !self.under(node, window::about(*panel).dialog))
+            && !self
+                .children(COLUMN)
+                .into_iter()
+                .any(|child| self.kind(child) == TypeRef::DIALOG && self.under(node, child))
+            // A collection's context menu is no part of its content.
+            && ![
+                srui_process_explorer::chrome::CM_TABLE,
+                srui_process_explorer::chrome::CM_TREE,
+            ]
+            .into_iter()
+            .any(|menu| self.under(node, menu))
     }
 }
 
@@ -361,9 +369,9 @@ fn is_structural(operation: &Operation) -> bool {
 fn the_regions_are_section_4s_in_order_with_its_node_types() {
     let e = Explorer::start();
     // Top to bottom under the shell's column: the meter line, the graph
-    // band, the pages and the status bar; then the About dialogs, which are
-    // not laid out. What the window does not show is collapsed at the foot
-    // of the Commands page.
+    // band, the pages and the status bar; then the sheets, which are not
+    // laid out: the four About dialogs and PX-073-G14's four. What the
+    // window does not show is a page that never has a tab.
     let regions = e.children(COLUMN);
     assert_eq!(
         regions[..4],
@@ -375,10 +383,23 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         ]
     );
     assert_eq!(
-        regions[4..],
+        regions[4..8],
         Panel::ALL.map(|panel| window::about(panel).dialog)
     );
-    assert_eq!(e.parent(window::PARKED), Some(window::COMMANDS));
+    assert_eq!(
+        regions[8..],
+        [
+            srui_process_explorer::chrome::CUSTOMIZE,
+            srui_process_explorer::chrome::TERMINATE,
+            srui_process_explorer::chrome::VIEW_NAME,
+            srui_process_explorer::chrome::INTERVAL,
+        ]
+    );
+    for sheet in &regions[4..] {
+        assert_eq!(e.kind(*sheet), TypeRef::DIALOG);
+        assert!(!e.shown(*sheet), "{sheet:?} is not presented");
+    }
+    assert_eq!(e.parent(window::PARKED), Some(window::PAGES));
     for (node, kind) in [
         (window::METER_LINE, TypeRef::ROW),
         (window::GRAPH_BAND, TypeRef::ROW),
@@ -504,16 +525,29 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         "{network}"
     );
 
-    // The pages: Processes, Disks, Network, and the temporary Commands page.
+    // The pages: Processes, Disks and Network; History, which has a tab
+    // only while History is chosen; Alerts and Explanations, which have
+    // none here; and what the window never shows.
     assert_eq!(
         e.children(window::PAGES),
         [
             window::PAGE_PROCESSES,
             window::PAGE_DISKS,
             window::PAGE_NETWORK,
-            window::PAGE_COMMANDS,
+            window::PAGE_HISTORY,
+            window::PAGE_ALERTS,
+            window::PAGE_EXPLANATIONS,
+            window::PARKED,
         ]
     );
+    for page in [
+        window::PAGE_HISTORY,
+        window::PAGE_ALERTS,
+        window::PAGE_EXPLANATIONS,
+        window::PARKED,
+    ] {
+        assert_eq!(e.property(page, PropertyRef::VISIBILITY), collapsed());
+    }
     for page in Page::ALL {
         assert_eq!(
             e.label(page.node()),
@@ -536,7 +570,6 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(
         e.children(window::FIND_ROW),
         [
-            FILTER_INPUT,
             window::FIND_SPACER,
             window::FIND_COUNT,
             SEARCH_INPUT,
@@ -567,6 +600,7 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             PID_GO,
             OWNER_INPUT,
             PID_SET_INPUT,
+            srui_process_explorer::chrome::FILTER_BAR_STATUS,
             window::FILTER_BAR_SPACER,
             window::FILTER_BAR_DONE,
         ]
@@ -585,7 +619,7 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(e.children(window::PROCESS_INSPECTOR), [INSPECTOR]);
     // The inspector: identity and totals, the command line, History (two
     // graphs on one time axis, each with one value axis), then Tag and
-    // Terminate… with the two action status lines under them.
+    // Terminate…, which opens the Terminate sheet (PX-073-G14).
     let inspector = e.children(INSPECTOR);
     let at = |node: NodeId| {
         inspector
@@ -595,7 +629,11 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     };
     assert!(at(INSPECTOR_COMMAND) < at(window::HISTORY_GROUP));
     assert!(at(window::HISTORY_GROUP) < at(window::INSPECTOR_ACTIONS));
-    assert!(at(window::INSPECTOR_ACTIONS) < at(srui_process_explorer::ACTIONS_ROW));
+    assert_eq!(
+        *inspector.last().unwrap(),
+        window::INSPECTOR_ACTIONS,
+        "{inspector:?}"
+    );
     assert_eq!(
         e.children(window::HISTORY_GROUP),
         [
@@ -614,13 +652,23 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     );
     assert_eq!(
         e.children(window::INSPECTOR_ACTIONS),
-        [TAG_TOGGLE, ACTION_PREPARE]
+        [TAG_TOGGLE, window::INSPECTOR_TERMINATE]
     );
+    // The action controls themselves are the Terminate sheet's: the two
+    // status lines, and Prepare as its default button beside its Cancel.
     assert_eq!(
-        e.children(srui_process_explorer::ACTIONS_ROW),
+        e.children(srui_process_explorer::chrome::TERMINATE_BODY),
         [
             srui_process_explorer::ACTIONS_STATUS,
             srui_process_explorer::ACTIONS_OBSERVED
+        ]
+    );
+    assert_eq!(
+        e.children(srui_process_explorer::chrome::TERMINATE_BUTTONS),
+        [
+            srui_process_explorer::chrome::TERMINATE_SPACER,
+            srui_process_explorer::chrome::TERMINATE_CANCEL,
+            ACTION_PREPARE,
         ]
     );
     // Disks and Network: one status line, and the table beside its inspector.
@@ -677,10 +725,11 @@ fn the_dashboard_adds_exactly_its_node_count() {
     assert_eq!(
         added.len(),
         NODE_COUNT,
-        "dashboard.md §7 as PX-073-G16 restates it"
+        "dashboard.md §7 as PX-073-G14 restates it"
     );
-    assert_eq!(window::NODE_COUNT, 102);
-    assert_eq!(NODE_COUNT, 143);
+    assert_eq!(window::NODE_COUNT, 101);
+    assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 148);
+    assert_eq!(NODE_COUNT, 290);
     // Every node of the window's range exists: none is reserved and unused.
     for id in window::FIRST_NODE.get()..=window::LAST_NODE.get() {
         assert!(nodes.contains(&NodeId::new(id)), "node {id} exists");
@@ -1029,14 +1078,15 @@ fn no_visible_text_is_long_and_each_explanation_is_help_and_in_an_about_dialog()
         .help(window::HISTORY_GROUP)
         .starts_with("Process history: recording "));
     // "Showing: Live · …": removed.
-    assert_eq!(
-        e.parent(srui_process_explorer::history_view::HISTORY_STATUS),
-        Some(window::PARKED)
-    );
+    assert!(e.under(
+        srui_process_explorer::history_view::HISTORY_STATUS,
+        window::PARKED
+    ));
     // The title text is the window's own title, and is not repeated.
     assert_eq!(e.parent(HEADING), Some(window::PARKED));
-    // The source's own status line has no place in the approved regions yet.
-    assert!(e.under(STATUS, window::PAGE_COMMANDS));
+    // The source's own status line is not shown: the status bar names the
+    // source and says when its collector fails.
+    assert!(e.under(STATUS, window::PARKED));
     // Every labelled group of the approved regions that explains itself
     // does so as help.
     for group in [
@@ -1174,7 +1224,7 @@ fn every_time_names_utc() {
 }
 
 #[test]
-fn the_content_buttons_are_the_designs_and_every_other_is_on_the_commands_page() {
+fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
     let e = Explorer::start();
     let buttons: Vec<NodeId> = e
         .nodes()
@@ -1189,7 +1239,19 @@ fn the_content_buttons_are_the_designs_and_every_other_is_on_the_commands_page()
     approved.sort();
     // Graphs; one info button per card; Previous and Next beside the Find
     // field; Go and Done in the filter bar; the inspector's Tag and
-    // Terminate… (window-chrome.md §10 check 1, for the layout's regions).
+    // Terminate…; History's recorded-time and comparison buttons on its
+    // page (window-chrome.md §10 check 1).
+    use srui_process_explorer::history_view::{
+        COMPARE_CLEAR, COMPARE_MARK, HISTORY_EARLIER, HISTORY_LATER, HISTORY_NEWEST, HISTORY_OLDEST,
+    };
+    let history = [
+        HISTORY_OLDEST,
+        HISTORY_EARLIER,
+        HISTORY_LATER,
+        HISTORY_NEWEST,
+        COMPARE_MARK,
+        COMPARE_CLEAR,
+    ];
     let mut expected = vec![
         window::GRAPHS_TOGGLE,
         SEARCH_PREVIOUS,
@@ -1197,59 +1259,65 @@ fn the_content_buttons_are_the_designs_and_every_other_is_on_the_commands_page()
         PID_GO,
         window::FILTER_BAR_DONE,
         TAG_TOGGLE,
-        ACTION_PREPARE,
+        window::INSPECTOR_TERMINATE,
     ];
     expected.extend(Panel::ALL.map(|panel| window::card(panel).info));
+    expected.extend(history);
     expected.sort();
     assert_eq!(approved, expected);
-    // Nine are shown with the filter bar hidden and four cards shown.
-    assert_eq!(approved.iter().filter(|node| e.shown(**node)).count(), 9);
-    // Every other button is on the temporary Commands page, or an About
-    // dialog's Done.
-    let done: Vec<NodeId> = Panel::ALL.map(|panel| window::about(panel).done).to_vec();
-    let mut commands = 0;
+    // Nine are shown with the filter bar hidden, four cards shown and Live
+    // chosen.
+    let shown: Vec<NodeId> = approved
+        .iter()
+        .copied()
+        .filter(|node| e.shown(*node))
+        .collect();
+    assert_eq!(shown.len(), 9, "{shown:?}");
+    assert!(history.iter().all(|node| !shown.contains(node)));
+    // No other button is in the content: each is a toolbar item, a menu
+    // item, a sheet's, or one of the shell's, which is never shown.
     for button in &buttons {
-        if expected.contains(button) || done.contains(button) {
+        if expected.contains(button) {
             continue;
         }
+        let chrome = [
+            srui_process_explorer::chrome::TOOLBAR,
+            srui_process_explorer::chrome::MENU_VIEW,
+            srui_process_explorer::chrome::MENU_PROCESS,
+            srui_process_explorer::chrome::CM_TABLE,
+            srui_process_explorer::chrome::CM_TREE,
+        ]
+        .into_iter()
+        .any(|root| e.under(*button, root));
         assert!(
-            e.under(*button, window::COMMANDS),
-            "{button:?} ({}) is on the Commands page",
+            chrome || !e.shown(*button),
+            "{button:?} ({}) is shown in the content",
             e.label(*button)
         );
-        commands += 1;
     }
-    assert!(commands > 50, "{commands} commands wait for PX-073-G14");
-    for moved in [ACTION_CANCEL, window::INSPECTOR_TOGGLE, PANEL_LAYOUT] {
-        assert!(e.under(moved, window::COMMANDS), "{moved:?}");
+    for parked in [ACTION_CANCEL, PANEL_LAYOUT, PANELS_HIDDEN] {
+        assert!(e.under(parked, window::PARKED), "{parked:?}");
     }
-    assert_eq!(e.parent(PANELS_HIDDEN), Some(window::PARKED));
-    // The page names itself, as its heading and to assistive technology.
-    assert_eq!(e.text(window::COMMANDS_HEADING), window::COMMANDS_TITLE);
-    assert_eq!(e.label(window::COMMANDS), window::COMMANDS_TITLE);
-    assert_eq!(e.label(window::PAGE_COMMANDS), "Commands");
-    assert_eq!(e.kind(window::PAGE_COMMANDS), TypeRef::SPLIT);
-    assert_eq!(e.children(window::PAGE_COMMANDS), [window::COMMANDS_PANE]);
-    assert_eq!(e.kind(window::COMMANDS_PANE), TypeRef::SCROLL);
-    assert_eq!(e.children(window::COMMANDS_PANE), [window::COMMANDS]);
-    // Commands keep their shortcuts and are not semantically hidden. The
-    // generic client dispatches them only while the Commands page is shown
-    // (PX-016-G03 refuses the shortcut of a control on a page that is not).
-    for (node, shortcut) in srui_process_explorer::KEYBOARD_SHORTCUTS {
+    // A focus shortcut stays on its field or collection; a command's is on
+    // its menu item, and no shell control keeps one.
+    for (node, shortcut) in srui_process_explorer::chrome::FOCUS_SHORTCUTS {
         assert_eq!(
             e.property(node, PropertyRef::SHORTCUT),
             Some(Value::String(shortcut.into())),
             "{node:?}"
         );
-        assert!(
-            e.shown(node) || node == srui_process_explorer::TREE,
-            "{node:?}"
-        );
+        assert!(e.shown(node), "{node:?}");
     }
-    for (table, shortcut) in srui_process_explorer::dashboard::DEVICE_TABLE_SHORTCUTS {
+    for (item, control, shortcut) in srui_process_explorer::chrome::SHORTCUTS {
         assert_eq!(
-            e.property(table, PropertyRef::SHORTCUT),
-            Some(Value::String(shortcut.into()))
+            e.property(item, PropertyRef::SHORTCUT),
+            Some(Value::String(shortcut.into())),
+            "{item:?}"
+        );
+        assert_eq!(
+            e.property(control, PropertyRef::SHORTCUT),
+            None,
+            "{control:?}"
         );
     }
 }
@@ -1350,9 +1418,10 @@ fn the_graphs_state_and_the_inspector_are_part_of_a_saved_view() {
     assert!(shown.graphs && shown.inspector);
     e.click(window::GRAPHS_TOGGLE);
     let revision = e.session.current_revision();
-    e.click(window::INSPECTOR_TOGGLE);
-    // Hiding the inspector is three visibility sets and the button's label,
-    // in one transaction: nothing created, deleted or moved.
+    e.click(srui_process_explorer::chrome::MV_INSPECTOR);
+    // Hiding the inspector is three visibility sets, the toolbar toggle's
+    // value and the menu item's title, in one transaction: nothing created,
+    // deleted or moved.
     let transactions = e.transactions_since(revision);
     assert_eq!(transactions.len(), 1);
     assert!(transactions[0]
@@ -1361,7 +1430,17 @@ fn the_graphs_state_and_the_inspector_are_part_of_a_saved_view() {
     for inspector in inspectors {
         assert_eq!(e.property(inspector, PropertyRef::VISIBILITY), collapsed());
     }
-    assert_eq!(e.label(window::INSPECTOR_TOGGLE), "Show inspector");
+    assert_eq!(
+        e.label(srui_process_explorer::chrome::MV_INSPECTOR),
+        "Show Inspector"
+    );
+    assert_eq!(
+        e.property(
+            srui_process_explorer::chrome::TB_INSPECTOR,
+            PropertyRef::VALUE
+        ),
+        Some(Value::Bool(false))
+    );
     let hidden = saved_views::capture(&lock_view(&e.view), name());
     assert!(!hidden.graphs && !hidden.inspector);
 

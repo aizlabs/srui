@@ -116,7 +116,8 @@ public enum ShortcutDispatchRefusal: Equatable, Sendable {
 ///
 /// Every Surface window's content view asks this router first (`SurfaceContentView`). A match is
 /// dispatched only when the window is key, the first responder holds no marked text, and the
-/// node and its ancestors are enabled and visible in the committed semantic state, and exactly
+/// node and its ancestors are enabled and visible in the committed semantic state, the node is
+/// not on a Tabs page other than the shown one, and exactly
 /// one bound node in the window matches (two would be `.ambiguous`, never a silent pick). A refused
 /// match returns `false`, so the event continues to the main menu and the first responder
 /// unchanged.
@@ -184,7 +185,20 @@ public final class ShortcutRouter {
             }
             current = checked.parentID.flatMap { store.getNode($0) }
         }
+        // A Tabs page that is not shown keeps its views in the window (§22.5), and switching
+        // tabs is local, so the semantic walk above never sees it.
+        if Self.isOnHiddenTabsPage(handle.view) { return .hidden }
         return nil
+    }
+
+    /// Whether `view` sits on a Tabs page other than the shown one.
+    static func isOnHiddenTabsPage(_ view: NSView) -> Bool {
+        var current = view.superview
+        while let checked = current {
+            if let page = checked as? TabsPageView, page.isHidden { return true }
+            current = checked.superview
+        }
+        return false
     }
 
     private func dispatch(_ handle: RenderHandle, in window: NSWindow) -> Bool {

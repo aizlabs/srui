@@ -1,0 +1,84 @@
+{
+  "name": "menu_item_moved_in_rejected",
+  "description": "MOVE_NODE of a node that is not a menu item into a Menu is refused with menu_item_not_admitted (§4 inv. 13, §13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.3",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Column",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {}
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 20,
+          "node_type": "Menu",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {
+            "label": "View"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "TextInput",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "label": "Filter"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "label",
+        "value": "Find"
+      },
+      {
+        "type": "MOVE_NODE",
+        "node_id": 3,
+        "new_parent_id": 20,
+        "new_child_index": null
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "menu_item_not_admitted",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

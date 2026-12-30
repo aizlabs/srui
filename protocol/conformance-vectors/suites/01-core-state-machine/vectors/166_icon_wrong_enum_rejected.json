@@ -1,0 +1,81 @@
+{
+  "name": "icon_wrong_enum_rejected",
+  "description": "Another enum's token is not an Icon, whatever node holds it: the value is checked before the node type (§4 inv. 13).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.3",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Column",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {}
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Text",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "text": "Status"
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "text",
+        "value": "Ready"
+      },
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 3,
+        "properties": [
+          {
+            "property": "icon",
+            "value": {
+              "enum": "SplitAxis",
+              "value": "stacked"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "invalid_icon",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

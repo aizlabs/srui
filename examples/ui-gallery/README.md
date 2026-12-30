@@ -46,8 +46,14 @@ this process owns.
 ### What you should see
 
 - The Blue Marble photograph, decoded locally from bytes that arrived as 16 KiB resource chunks.
-- Eight sections: hero, typography, controls, layout, collections, choices and dialogs, protocol
-  inspector, connection.
+- A native window toolbar: Pause, Refresh, a Live/History mode control, Tag, Terminate…,
+  a saved-view control, Graphs and Inspector toggles, and a Filter search field.
+- Two menus in the menu bar while the window is key, `View` and `Process`, and a context menu
+  on the "Subsystem limits" table (Control-click or right-click a row).
+- A status line under the scene row that names the last toolbar, menu, context-menu or icon
+  event the server committed. It stays in view while the sections scroll.
+- Nine sections: hero, typography, controls, layout, collections, choices and dialogs, icons,
+  protocol inspector, connection.
 - `Next Scene` / `Previous Scene` / `Reset` / `Auto Play` driving mutations **in place** — the
   window is never remounted, the scroll position never jumps.
 - Every button press, toggle, row selection, choice, and tab switch appearing in the protocol
@@ -59,7 +65,7 @@ this process owns.
 
 ## Support matrix
 
-### Rendered by the gallery (22 node types)
+### Rendered by the gallery (24 node types)
 
 | Category | Node types | Where |
 | --- | --- | --- |
@@ -68,13 +74,14 @@ this process owns.
 | Controls | `Button`, `Toggle`, `TextInput`, `TextArea`, `Progress` | controls section |
 | Collections | `List`, `Table`, `Tree` | collections + inspector sections |
 | Choices and dialogs | `ChoiceGroup`, `Select`, `Tabs`, `Dialog` | choices and dialogs section |
+| Window shell | `Toolbar`, `Menu` | window toolbar, menu bar, context menu of the collections table |
 
 `tests/gallery_test.rs::initial_graph_contains_every_supported_node_type` asserts this list is
 exactly what the initial graph instantiates — no more, no less.
 
 ### Deliberately absent
 
-`Slider`, `NumberInput`, `Toolbar`, `Menu`.
+`Slider`, `NumberInput`.
 
 These exist in `protocol/registry.yaml` but `ControlFactory` throws `unsupportedNodeType` for
 them. `Split` is renderable since PX-070-G02 but this gallery does not show it yet. Creating any
@@ -104,6 +111,87 @@ client would apply those in place too (§23, PX-073-G11: a created `Dialog` is p
 deleted one ended without touching the window), but a kept node keeps what was typed in it. The
 status line under the button reports the last choice, page,
 row, or dialog action the server committed, so a screenshot proves the round trip.
+
+### Window shell and icons (PX-016-G02)
+
+The window's command strips are ordinary nodes. A `Toolbar` and the menu-bar `Menu`s are direct
+children of the root `Surface`, beside the content column; a `Menu` under a `Table` is that
+table's context menu. Their items are `Button`s (commands), `Toggle`s (check items and toolbar
+toggles), `Separator`s, nested `Menu`s (submenus), choice controls, a search `TextInput` and a
+`Spacer` (flexible space). Node ids 900–999; the Icons section is 1000–1099.
+
+```text
+Surface 1
+├─ Column 2                      content: scene row 3, status line 960, scroll view 4
+├─ Toolbar 900 "Gallery toolbar"
+│  ├─ Button 901      "Pause"       icon pause    ("Resume" / resume while paused)
+│  ├─ Button 902      "Refresh"     icon refresh  (disabled while paused)
+│  ├─ ChoiceGroup 903 "Mode"        Live | History
+│  ├─ Spacer 904                    flexible space
+│  ├─ Button 905      "Tag"         icon tag
+│  ├─ Button 906      "Terminate…"  icon stop
+│  ├─ Select 907      "Saved view"  Default | Busy processes | My processes
+│  ├─ Toggle 908      "Graphs"      icon top_pane
+│  ├─ Toggle 909      "Inspector"   icon trailing_sidebar
+│  └─ TextInput 910   "Filter"      role search, placeholder "Filter", shortcut primary+alt+f
+├─ Menu 920 "View"
+│  ├─ Button 921    "Pause Updates"   shortcut primary+alt+p  ("Resume Updates" while paused)
+│  ├─ Button 922    "Refresh Now"     shortcut primary+r      (disabled while paused)
+│  ├─ Separator 923
+│  ├─ Toggle 924    "Live"            one of many with 925
+│  ├─ Toggle 925    "History"
+│  ├─ Separator 926
+│  ├─ Toggle 927    "Show Graphs"     independent
+│  ├─ Toggle 928    "Show Inspector"  independent
+│  ├─ Separator 929
+│  └─ Menu 930      "Update Interval"
+│     ├─ Toggle 931 "1 second"        one of many
+│     ├─ Toggle 932 "2 seconds"       (checked at baseline)
+│     └─ Toggle 933 "5 seconds"
+└─ Menu 940 "Process"
+   ├─ Button 941    "Tag Selected"    shortcut primary+shift+t, disabled until a table row is selected
+   └─ Button 942    "Terminate…"
+
+Table 520 "Subsystem limits" (collections section)
+└─ Menu 950 "Row actions"        context menu
+   ├─ Button 951    "Tag"
+   ├─ Button 952    "Show Info"
+   ├─ Separator 953
+   └─ Button 954    "Terminate…"
+```
+
+| Action | Server reaction, in one transaction |
+| --- | --- |
+| Pause (toolbar button or `View → Pause Updates`) | the button's `label` and `icon` swap to Resume / `resume`, the menu command's `label` to "Resume Updates", and both Refresh items get `enabled: false`; activating either again swaps everything back |
+| `Live` / `History` check item | the chosen item's `value` becomes `true`, the other's `false`, and the toolbar `ChoiceGroup` selects the same mode, whatever value the client reported |
+| Toolbar `ChoiceGroup` "Mode" | its `value` is committed and the two menu check items follow |
+| `Update Interval` check item | exactly that item stays checked |
+| Graphs / Inspector (toolbar toggle or `View` check item) | the reported `value` is committed to both nodes |
+| Toolbar `Select` "Saved view" | the reported item id becomes its `value` |
+| Toolbar "Filter" | `Session` commits the edit as the field's `value` |
+| Tag, Show Info, Terminate… (toolbar, `Process` menu, context menu) | reported only; the line names the selected row of the table |
+| Selecting a row of the "Subsystem limits" table | `Process → Tag Selected` gets `enabled: true`; clearing the selection disables it again |
+
+A command offered twice shares one handler and one state, and that state is the graph itself:
+`shell.rs` keeps nothing beside it. One-of-many among check items is the server's rule; a menu
+item reports only its own `VALUE_CHANGED`. Every reaction is `SET_PROPERTY` on nodes that already
+exist, so a title, an icon, a check mark or an enabled state changes without rebuilding a menu or
+the toolbar (§23).
+
+Shortcuts are unique within the window, so a command that stands in a menu and in the toolbar
+carries its shortcut on the menu item only. None is a combination macOS reserves.
+
+The status line (node 960) reads, for example, `Toolbar · Pause activated · updates paused ·
+event 7` or `View menu · Mode → History · event 8`: where the item stands, the item, its new
+value, and the client's event sequence, so two identical actions in a row still read as two and
+one click reads as exactly one event.
+
+The **Icons** section shows the `icon` of a `Button` or `Toggle` in content: one `Button` per
+value of the registry's `Icon` enum, in registry order (`pause`, `resume`, `refresh`, `tag`,
+`stop`, `top_pane`, `trailing_sidebar`, `info`, `filter`, `previous`, `next`, `disclosure_open`,
+`disclosure_closed`), then one `Toggle` with the `filter` icon. An icon is drawn in place of the
+title; the `label`, which here is the registry name, stays the tooltip and accessible name. Menu
+items draw no icon.
 
 ### Honest limitations, labelled in the UI
 
@@ -137,7 +225,8 @@ keeps every view it already has (`a_full_scene_cycle_and_reset_restore_the_basel
 
 One exception, by design: the structure scene allocates a **fresh** node id each time it runs.
 `DELETE_NODE` retires an id permanently for the session incarnation, and the store rejects a
-`CREATE_NODE` that resurrects one (§6.2). Ids come from the transient block at 900 and upward.
+`CREATE_NODE` that resurrects one (§6.2). Ids come from the transient block at 10 000 and upward,
+far above every section's block, because that block has no upper bound.
 
 ### Image restoration costs no transfer
 
@@ -215,7 +304,7 @@ working-directory change cannot silently turn the hero image into a placeholder.
 The crate is structured so a new widget is three edits and a test:
 
 1. **`src/ids.rs`** — take the next free id in the owning section's 100-wide block, or the next
-   free block for a whole new section.
+   free block for a whole new section (1100 is the next one; the module header lists them).
 2. **`src/ui.rs`** — extend the section's `build_*` function. Declare a `BASELINE_*` constant for
    any property a scene will mutate, and set that property explicitly at build time: a revert can
    only restore a value the baseline actually set.
@@ -243,9 +332,17 @@ cargo test --manifest-path examples/ui-gallery/Cargo.toml
 
 | Test | Claim |
 | --- | --- |
-| `initial_graph_contains_every_supported_node_type` | all 22 renderer-supported node types appear, and only those |
+| `initial_graph_contains_every_supported_node_type` | all 24 renderer-supported node types appear, and only those |
 | `unsupported_node_types_are_not_advertised` | no unrenderable registry type is ever created, and every registry type is classified |
-| `every_section_and_collection_is_present` | all eight sections in order, the three content models, all eight text roles |
+| `every_section_and_collection_is_present` | all nine sections in order, the three content models, all eight text roles |
+| `the_window_shell_is_published_under_the_root_surface_and_the_table` | one `Toolbar` and two menu-bar `Menu`s under the root `Surface`, a context `Menu` under the table, every item of an admitted kind in order; 34 shell nodes and 19 icon nodes |
+| `gallery_shortcuts_are_unique_and_never_a_reserved_combination` | the six shortcuts of the window are distinct, canonical, and none is reserved by macOS |
+| `the_icons_section_shows_every_icon_value_in_content` | one `Button` per value of the registry's `Icon` enum and one `Toggle` with an icon; a sample's activation is one status line |
+| `activating_pause_swaps_label_and_icon_in_one_transaction` | the toolbar button and the menu command share one state; the swap is six `SET_PROPERTY` in one transaction; a disabled Refresh refuses `ACTIVATE` |
+| `one_of_many_check_items_are_enforced_by_the_server` | choosing a check item of a group checks it and unchecks the rest, also when the client reports `false` |
+| `the_toolbar_and_the_view_menu_stay_in_step` | mode and panes changed in either place are committed to both; a choice the control does not offer is refused |
+| `the_toolbar_filter_commits_its_text_and_reports_it` | the search field is an authoritative editor and keeps the search role |
+| `row_commands_report_one_status_line_and_tag_selected_follows_the_table_selection` | every toolbar, menu and context-menu command names itself and the selected row; Tag Selected is enabled exactly while a table row is selected |
 | `choices_section_shows_all_four_types_in_their_baseline_state` | the two `ChoiceGroup`s, the `Select`, the three-page `Tabs` and the collapsed `Dialog` with its `escape` and `return` buttons |
 | `a_choice_selection_becomes_the_authoritative_value_in_one_transaction` | one `SELECTION_CHANGED` → one transaction that commits `value` and the status line |
 | `a_choice_the_control_does_not_offer_is_refused_and_its_value_is_kept` | a foreign item id never becomes the value; a report without an item id is rejected |
@@ -261,7 +358,7 @@ cargo test --manifest-path examples/ui-gallery/Cargo.toml
 | `model_scene_mutates_and_restores_both_collections` | exact item-id order after insert/update/delete and after revert |
 | `structure_scene_creates_moves_and_deletes_one_transient_node` | create → move → reorder → delete |
 | `transient_node_ids_are_never_reused` | `DELETE_NODE` retires an id permanently |
-| `a_full_scene_cycle_and_reset_restore_the_baseline` | reset restores node identity, toggles, autoplay, selections, choices, the `Tabs` page, the dismissed dialog, and every writable editor value |
+| `a_full_scene_cycle_and_reset_restore_the_baseline` | reset restores node identity, toggles, autoplay, selections, choices, the `Tabs` page, the dismissed dialog, the toolbar and menu state, and every writable editor value |
 | `reaching_a_scene_by_any_route_produces_the_same_graph` | revert-then-apply makes the tour path-independent |
 | `inspector_records_both_directions_and_stays_bounded` | C→S and S→C rows, committed with the change, bounded at 40 rows |
 | `inspector_does_not_describe_its_own_bookkeeping` | no self-referential logging |

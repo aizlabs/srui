@@ -43,7 +43,7 @@ private let controlFactoryRequiredTierTypes: [TypeRef] = [
 ]
 
 private let controlFactoryUnsupportedTypes: [TypeRef] = [
-    .slider, .numberInput, .menu, .toolbar,
+    .slider, .numberInput,
 ]
 
 @MainActor

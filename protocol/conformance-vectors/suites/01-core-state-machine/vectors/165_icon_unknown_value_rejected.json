@@ -1,0 +1,81 @@
+{
+  "name": "icon_unknown_value_rejected",
+  "description": "A value outside Icon (enum 15 value 14) is refused with invalid_icon, never drawn as a guess (§4 inv. 13, §12.1). The decode paths refuse it too (malformed_icon_unknown_value.bin).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.3",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Column",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {}
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 3,
+          "node_type": "Button",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "label": "Pause",
+            "icon": {
+              "enum": "Icon",
+              "value": "pause"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "label",
+        "value": "Resume"
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 3,
+        "property": "icon",
+        "value": {
+          "enum_id": 15,
+          "value_id": 14
+        }
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "rejected",
+    "error_code": "invalid_icon",
+    "failed_op_index": 1,
+    "expected_store_revision": 1,
+    "rollback_verified": true
+  }
+}

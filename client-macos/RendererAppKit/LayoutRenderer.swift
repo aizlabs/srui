@@ -104,16 +104,25 @@ public final class LayoutRenderer {
     /// (PX-073-G11); `nil` outside `applyStructure`.
     private var mountedInPlace: Set<NodeId>?
 
+    /// Where this renderer's menu-bar Menus are shown (PX-016-G02): the process's one menu bar
+    /// unless a caller, such as a test, supplies its own.
+    public let menuBar: ServerMenuBar
+
     public init(
         registry: RenderRegistry = RenderRegistry(),
-        controlFactory: ControlFactory = ControlFactory()
+        controlFactory: ControlFactory = ControlFactory(),
+        menuBar: ServerMenuBar = .shared
     ) {
         self.registry = registry
         self.controlFactory = controlFactory
+        self.menuBar = menuBar
         let router = ShortcutRouter(registry: registry)
         self.shortcutRouter = router
         controlFactory.shortcutKeyEquivalentHandler = { [weak router] event, window in
             router?.handleKeyEquivalent(event, in: window) ?? false
+        }
+        controlFactory.shellItemMayPerform = { [weak router] nodeID in
+            router?.isShownInCommittedState(nodeID) ?? true
         }
     }
 
@@ -153,6 +162,8 @@ public final class LayoutRenderer {
         recalculateKeyViewLoops()
         // A presented Dialog's sheet goes up on the rebuilt window (PX-016-G03).
         reconcileDialogs(in: store)
+        // The rebuilt windows' menu-bar Menus are registered for when each is key (PX-016-G02).
+        reconcileMenuBar()
         let present = Set(registry.allHandles.map(\.nodeID))
         applyPromotedSelections(store: store, explicit: promotedNodeIDs, only: nil)
         applyKeepVisible(store: store, explicit: keepVisibleNodeIDs, only: nil)
@@ -844,7 +855,7 @@ public final class LayoutRenderer {
         sessionWindowStatus = status?.isEmpty == false ? status : nil
         controlFactory.allowsUserSelectionChange = sessionWindowStatus == nil
         controlFactory.allowsEventSendingControls = sessionWindowStatus == nil
-        for handle in registry.allHandles where ControlFactory.holdsActionWhileStale(handle.nodeType) {
+        for handle in registry.allHandles where controlFactory.holdsActionWhileStale(handle) {
             controlFactory.applyEnabledState(to: handle)
         }
         for handle in registry.surfaceHandles {
@@ -928,6 +939,11 @@ public final class LayoutRenderer {
         // A Dialog's view lives in its own sheet window (`DialogRendering.swift`), never in its
         // parent's layout.
         if childHandle.nodeType == .dialog {
+            return
+        }
+        // A Menu, a menu item, the Toolbar and a toolbar item are mounted where their placement
+        // says (`MenuRendering.swift`, `ToolbarRendering.swift`), never in a layout.
+        if attachShellChild(childHandle, node: node, to: parent) {
             return
         }
         let child = childHandle.view
@@ -1214,6 +1230,8 @@ public final class LayoutRenderer {
             handle.view.removeFromSuperview()
             if let window = handle.window {
                 surfaceFrameMemory[handle.nodeID] = window.frame
+                // The window's menus leave the menu bar with it (PX-016-G02).
+                menuBar.removeMenus(for: window)
                 window.close()
             }
         }

@@ -15,6 +15,8 @@ Code-driven suite: no shared fixtures. This suite asserts behaviour against the 
 
 Shortcuts (PX-016-G01): a shortcut is not an event. `conformance_semantic_input_test` and `ShortcutEventIdentityTests` show a Button shortcut produces the same `ACTIVATE` (byte-identical encoding) as a click and a Toggle shortcut the same `VALUE_CHANGED`; a forged event to a disabled node is still refused with `NodeDisabled`. `ShortcutRoutingTests` drives real `NSEvent`s: a disabled, hidden or collapsed node, or a non-key window, gets no event, and a focus shortcut (TextInput, TextArea, Table, RichText) emits none.
 
+Menus and toolbars (PX-016-G02): a menu item and a toolbar item are not new event sources. `MenuToolbarRenderingTests` shows a Menu command send the `ACTIVATE` a content Button sends and a check item the `VALUE_CHANGED` a content Toggle sends, through the same `ActionTrampoline`, exactly once per choice and exactly once per shortcut press: a menu-bar item's key equivalent is fired by the main menu and is not bound in the Surface's `ShortcutRouter`, a context-menu item's is fired by the router, so no key press reaches two paths.
+
 ## Runners
 
 **Rust**

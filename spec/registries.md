@@ -78,17 +78,17 @@ The canonical registry defines 27 node types with `tier` metadata (`required`, `
 Design-doc tier groupings for reference:
 - **Required Tier (§7.3)**: 18 node types including `Surface`, `Row`, `Column`, `Grid`, `Text`, `Button`, `List`, `Table`, and `Tree`.
 - **SHOULD Tier (§7.3)**: 6 node types including `Select`, `ChoiceGroup`, `Slider`, `Tabs`, and `Split`.
-- **Standard Containers & Deferred (§7.2, §7.3)**: `Dialog`, `Menu`, and `Toolbar`.
+- **Standard tier (§7.2, §7.3)**: `Dialog`, and the shell command strips `Menu` and `Toolbar`, which §7.3 allows to be deferred "until the application shell requires them" and which PX-016-G02 promoted from `deferred` when the Process Explorer shell did. No node type is `deferred` now.
 
 > **Admission Rule for Standard Widgets (§7.2)**: A widget belongs in the Standard Profile only if its meaning and state machine are stable across multiple major desktop toolkit families (AppKit, WinUI, GTK, SWT), its behavior is specified without reference to a particular drawing API, and it supports accessibility mapping.
 
 ### 4.2 Common Properties (§7.4, §8)
-The canonical registry defines 37 standard properties in five categories:
+The canonical registry defines 38 standard properties in five categories:
 1. **Identity & Accessibility** (§7.4)
 2. **Common State** (§7.4)
 3. **Content** (§7.4)
 4. **Layout Intent** (§7.4)
-5. **Control-Specific & Semantic Metadata** (§7.7, §8): `presentation_hint`, `action_key`, `columns`, `selection_mode`, `shortcut`, `keep_visible`, `split_axis`, `column_units`, `column_sensitivities`, and the model item properties `tree_depth`, `descendant_count`
+5. **Control-Specific & Semantic Metadata** (§7.7, §8): `presentation_hint`, `action_key`, `columns`, `selection_mode`, `shortcut`, `keep_visible`, `split_axis`, `column_units`, `column_sensitivities`, `icon`, and the model item properties `tree_depth`, `descendant_count`
 
 Each property entry includes `value_type` metadata validated by the registry tool.
 
@@ -147,6 +147,19 @@ Each property entry includes `value_type` metadata validated by the registry too
 - **Stale sessions:** a client whose session cannot carry a report shows `ChoiceGroup`, `Select` and the tab strip as not enabled, like `Button` and `Toggle` (PX-022-G03).
 - **Compatibility:** no capability is negotiated per node type. A client built before this change refuses the four node types (unsupported node type) and a bare `return` or `escape` shortcut (`invalid_shortcut`), explicitly (§4 inv. 13).
 
+**`Menu`, `Toolbar` and `icon` — the window's shell commands (node types 26 and 27, property 38, enum 15 `Icon`; §4 inv. 13, §7.1, §7.2, §7.3, §7.6, §7.7, §22.4, §22.5, §22.8, §23; PX-016-G02, under the person's delegation of 2026-12-30).** `Menu` and `Toolbar` are standard-tier containers with no property and no event of their own; their items are ordinary nodes that emit what they emit in content:
+
+- **Menu placement, by its parent alone:** under a `Surface` that has no parent it is a menu-bar menu of that Surface's window, in child order; under a `Menu` it is a submenu; under a `List`, `Table` or `Tree` it is that collection's context menu, at most one per collection (`context_menu_already_attached`). Any other parent, a nested `Surface` included, or no parent, is refused with `menu_placement_not_admitted`. No property expresses placement.
+- **Menu items:** `Button` is a command (`ACTIVATE`); `Toggle` is a check item, marked while its `value` is `true` (`VALUE_CHANGED`; the server enforces any one-of-many rule itself by committing the other items' values); `Separator` is a separator; `Menu` is a submenu. Any other child is refused with `menu_item_not_admitted`. The `Menu`'s `label` is its title. Each item and each `Menu` honours `label`, `enabled`, `visibility` and `accessible_description`; a command and a check item honour `shortcut`, shown as the item's key equivalent. A menu item draws no `icon`.
+- **Toolbar:** a child of a `Surface` that has no parent, at most one per `Surface` (`toolbar_placement_not_admitted`, `toolbar_already_present`). Its children are its items, in order: `Button`, `Toggle`, `ChoiceGroup`, `Select`, a `TextInput` whose `role` is `InputRole` `search`, and `Spacer`, which is a flexible space. Any other child is refused with `toolbar_item_not_admitted`, and so is setting another `role` on, or clearing the `role` of, a `TextInput` that is a toolbar item. The user cannot customize the toolbar; overflow is the client's.
+- **Where the rules are checked:** on `CREATE_NODE` and `MOVE_NODE`, the node's own placement first (a `Menu`, a `Toolbar`), then what its parent may hold; a `MOVE_NODE` that gives a `Surface` a parent is refused while that `Surface` holds a `Menu` or a `Toolbar` (it would own no window). On `SET_PROPERTY`, `CLEAR_PROPERTY` and `BATCH_PROPERTY_SET` for a toolbar `TextInput`'s `role`. Every refusal discards the whole transaction. Shortcut uniqueness is unchanged: one window, one holder, so a command offered both in a menu and in the toolbar carries its shortcut on one of the two nodes.
+- **`icon`:** one value of the closed `Icon` enum (`pause`, `resume`, `refresh`, `tag`, `stop`, `top_pane`, `trailing_sidebar`, `info`, `filter`, `previous`, `next`, `disclosure_open`, `disclosure_closed`), naming a meaning, never an image or a platform symbol (§7.1). Admitted only on `Button` and `Toggle` (`icon_not_admitted`); a non-enum value, another enum's token or an undefined value id is refused with `invalid_icon` on every decode path (node records, `SET_PROPERTY`, `BATCH_PROPERTY_SET`; vector `malformed_icon_unknown_value.bin`) and again at apply, before admission is checked, as for `split_axis`. A control with an icon draws the icon in place of its title, in a `Toolbar` and in content; its `label` stays its accessible name, becomes its tooltip, and in a `Toolbar` is its title in the overflow menu.
+- **Events (§7.6):** none is added. A click, a menu choice, an overflow-menu choice and a shortcut all produce the node's existing event, once.
+- **Rendering on macOS (§22.4):** a menu-bar `Menu` is merged into the application's main menu right after the client's own Edit menu, only while its window, or a sheet on it, is the key window, and is taken out when the window resigns key, closes or is rebuilt. A context `Menu` is the `menu` of the collection's native view, opened by right-click, Control-click, the keyboard's context-menu key and VoiceOver's show-menu action; a right-click on a row outside the selection selects that row first, through the collection's ordinary selection path (one `SELECTION_CHANGED`). A menu-bar item's key equivalent is fired by the main menu and is not bound in the Surface's shortcut router; a context-menu item's is fired by the router while its window is key. A reserved combination (see `shortcut`) is never an item's key equivalent. The `Toolbar` is an `NSToolbar` in the unified title bar whose items host the node's ordinary control: a toolbar push button, a push-on/push-off button for a `Toggle` (also in content when it has an icon), a segmented control for a `ChoiceGroup` whatever its choices, a pop-up button for a `Select`, an `NSSearchToolbarItem` for the search `TextInput` (its `shortcut` focuses it, expanding it when collapsed), and AppKit's flexible space for a `Spacer`. An item whose `visibility` is `hidden` or `collapsed` is taken out of the toolbar and comes back at its place. The `Icon` values map to SF Symbols (`pause.fill`, `play.fill`, `arrow.clockwise`, `tag`, `xmark.octagon`, `rectangle.topthird.inset.filled`, `sidebar.trailing`, `info.circle`, `line.3.horizontal.decrease`, `chevron.backward`, `chevron.forward`, `chevron.down`, `chevron.forward`).
+- **In place (§23):** a title, check mark, enabled state, visibility, shortcut, description, icon, value and choice list change the existing native item; adding, removing or moving a `Menu`, an item or the `Toolbar` is structural like any node.
+- **Stale sessions:** while the client's session cannot carry a report (PX-022-G02), every server menu command and check item and every toolbar item shows as not enabled and sends nothing, the toolbar's search field included, although a `TextInput` in content stays editable.
+- **Compatibility:** no capability is negotiated per node type. A client built before this change refuses `Menu` and `Toolbar` (unsupported node type) explicitly (§4 inv. 13) and stores the unknown `icon` property id, drawing the label as the title.
+
 **`Split` and `split_axis` — user-resizable panes (node type 25, property 35, enum 13 `SplitAxis`; §4 inv. 13, §7.3, §7.6, §10, §22.4, §22.5, §26; PX-070-G02).** `Split` is a SHOULD-tier container whose children are its panes:
 
 - **Panes:** each child is one pane, in child order. A `Split` holds at most 8 panes (`MAX_SPLIT_PANES`); a `CREATE_NODE` or `MOVE_NODE` that would give it a ninth is refused with `max_split_panes_exceeded` and the whole transaction is discarded. Moving or reordering a pane within its own `Split` adds none. Nested `Split`s count toward the existing `max_tree_depth` limit like any container.
@@ -167,7 +180,7 @@ Each property entry includes `value_type` metadata validated by the registry too
 - **Fallback (§4 inv. 13 optional semantics):** an older client stores an unknown standard property id without refusing it and renders the table unchanged, so it ignores both.
 
 ### 4.3 Standard Enums (§7.5, §7.2, §7.4, §8)
-The canonical registry defines 14 standard enum types with monotonic type IDs ($1 \ldots 14$) and contiguous value IDs within each enum.
+The canonical registry defines 15 standard enum types with monotonic type IDs ($1 \ldots 15$) and contiguous value IDs within each enum.
 On the wire, enum values are represented by `EnumValue(enum_id, value_id)` where `enum_id` references the `StandardEnum` type ID (e.g. `ActionRole = 2`) and `value_id` references the value within that enum (e.g. `destructive = 3`).
 
 Standard enum types:
@@ -185,6 +198,7 @@ Standard enum types:
 12. `ValidationState` (ID 12)
 13. `SplitAxis` (ID 13)
 14. `ColumnSensitivity` (ID 14)
+15. `Icon` (ID 15)
 
 ### 4.4 Standard Events (§7.6, §7.7)
 Semantic and coordinate pointer events are defined with `kind` metadata (`semantic` or `coordinate`) with monotonic IDs ($1 \ldots 11$).

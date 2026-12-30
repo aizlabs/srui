@@ -41,6 +41,8 @@ Fixed binary wire fixtures for cross-language Protobuf conformance checks (§16,
 | `malformed_column_sensitivities_not_a_list.bin` | Protobuf-valid framed `Transaction` setting `column_sensitivities` to a bare `sensitive` token instead of a list; refused during semantic conversion (PX-094-G01; §4 inv. 13) |
 | `malformed_column_units_length_mismatch.bin` | Protobuf-valid framed `Transaction` creating a `Surface` and a `Table` with three `columns` and three `column_units`, then setting `columns` alone to two; it decodes and applying it refuses operation 2 with `column_metadata_length_mismatch`, committing nothing (PX-094-G01; §8, §12.1) |
 | `malformed_split_ninth_pane.bin` | Protobuf-valid framed `Transaction` creating a `Surface`, a `Split` and nine `Text` panes; it decodes (a stateless decoder cannot know a parent's type) and applying it refuses operation 10 with `max_split_panes_exceeded`, committing nothing (PX-070-G02; §26) |
+| `malformed_icon_unknown_value.bin` | Protobuf-valid framed `Transaction` setting `icon` to `Icon` value 14, which the enum does not define; refused during semantic conversion (PX-016-G02; §4 inv. 13) |
+| `malformed_menu_without_placement.bin` | Protobuf-valid framed `Transaction` creating a `Surface`, a `Row` and a `Menu` under the `Row`; it decodes (a stateless decoder cannot know a parent's type) and applying it refuses operation 2 with `menu_placement_not_admitted`, committing nothing (PX-016-G02; §4 inv. 13) |
 
 See `expected.json` for canonical hex and field declarations.
 

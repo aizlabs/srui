@@ -31,7 +31,8 @@ struct WidgetSemanticsConformanceTests {
 
     /// §7.3: exactly the 18 required-tier node types construct, plus the STANDARD- and SHOULD-tier
     /// types this renderer implements (`Split`, PX-070-G02; `Dialog`, `Select`, `ChoiceGroup` and
-    /// `Tabs`, PX-016-G03); everything else is refused outright rather than silently substituted
+    /// `Tabs`, PX-016-G03; `Menu` and `Toolbar`, PX-016-G02); everything else is refused outright
+    /// rather than silently substituted
     /// (§4 inv. 13).
     @Test
     func rendererImplementsExactlyTheRequiredTier() throws {
@@ -51,8 +52,9 @@ struct WidgetSemanticsConformanceTests {
         for nodeType in implementedShouldTier {
             #expect(standardNodeTypesTable.first { TypeRef.standard($0.id) == nodeType }?.tier == "should")
         }
-        // STANDARD-tier types implemented here (`Dialog`; PX-016-G03).
-        let implementedStandardTier: Set<TypeRef> = [.dialog]
+        // STANDARD-tier types implemented here (`Dialog`, PX-016-G03; `Menu` and `Toolbar`,
+        // PX-016-G02, which the registry promoted from `deferred`).
+        let implementedStandardTier: Set<TypeRef> = [.dialog, .menu, .toolbar]
         for nodeType in implementedStandardTier {
             #expect(standardNodeTypesTable.first { TypeRef.standard($0.id) == nodeType }?.tier == "standard")
         }

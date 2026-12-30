@@ -2,11 +2,15 @@
 //!
 //! # Architecture & Design Invariants
 //!
-//! - **Renderer support set**: every node type built here is one the AppKit ControlFactory
-//!   actually renders: the required-tier node types, plus the standard ChoiceGroup, Select, Tabs
-//!   and Dialog (PX-016-G03; §7.2, §7.4, §7.6, §22.4). The remaining optional and deferred
-//!   registry types, including Menu, stay absent because advertising an unrenderable node would
-//!   be exactly the silent degradation §4 inv. 13 forbids.
+//! - **Renderer support set**: every node type built here is one the AppKit renderer actually
+//!   renders: the required-tier node types, the standard ChoiceGroup, Select, Tabs and Dialog
+//!   (PX-016-G03; §7.2, §7.4, §7.6, §22.4), and the standard Menu and Toolbar with the `icon` of
+//!   a Button or Toggle (PX-016-G02; §7.2, §7.3, §22.4). The remaining optional and deferred
+//!   registry types, Slider and NumberInput, stay absent because advertising an unrenderable
+//!   node would be exactly the silent degradation §4 inv. 13 forbids.
+//! - **Window shell**: the Toolbar and the two menu-bar Menus are direct children of the root
+//!   Surface, beside the content column; the context Menu is a child of the collections Table.
+//!   Their items are ordinary Buttons, Toggles, choice controls and a search TextInput.
 //! - **Section builders**: each build function owns one 100-wide id block from crate::ids
 //!   and appends one column to the gallery. Adding a widget means extending one builder, adding
 //!   one scene entry in crate::scenes, and one test.
@@ -131,6 +135,59 @@ pub const BASELINE_PROCESS_ROWS: [(u64, [&str; 3]); 4] = [
     (204, ["RendererDemoApp", "1518", "3.2%"]),
 ];
 
+/// Titles of the toolbar's Pause button and the View menu's Pause command, live and paused. The
+/// command swaps them in place, with the button's icon.
+pub const TOOL_PAUSE_LABEL: &str = "Pause";
+pub const TOOL_RESUME_LABEL: &str = "Resume";
+pub const MENU_PAUSE_LABEL: &str = "Pause Updates";
+pub const MENU_RESUME_LABEL: &str = "Resume Updates";
+
+/// Shortcuts of the window shell. Each is unique within the window, so a command offered by
+/// both a menu and the toolbar carries its shortcut on the menu item only (§7.7). None is a
+/// combination macOS reserves.
+pub const SHORTCUT_PAUSE: &str = "primary+alt+p";
+pub const SHORTCUT_REFRESH: &str = "primary+r";
+pub const SHORTCUT_TAG: &str = "primary+shift+t";
+pub const SHORTCUT_FILTER: &str = "primary+alt+f";
+
+/// Titles of the three one-of-many check items of the Update Interval submenu, in menu order,
+/// parallel to [`ids::MENU_INTERVAL_ITEMS`].
+pub const INTERVAL_TITLES: [&str; 3] = ["1 second", "2 seconds", "5 seconds"];
+/// Index into [`INTERVAL_TITLES`] of the interval checked at baseline.
+pub const BASELINE_INTERVAL: usize = 1;
+
+/// The toolbar's mode `ChoiceGroup` offers [`MODE_CHOICES`] and its `Select` offers
+/// [`VIEW_CHOICES`]; the View menu's Live and History check items stand for the same two modes.
+pub const BASELINE_TOOL_MODE: ItemId = ItemId::new(1);
+pub const BASELINE_TOOL_VIEW: ItemId = ItemId::new(1);
+pub const BASELINE_SHOW_GRAPHS: bool = true;
+pub const BASELINE_SHOW_INSPECTOR: bool = false;
+pub const BASELINE_TOOL_FILTER: &str = "";
+pub const BASELINE_ICON_TOGGLE: bool = false;
+pub const BASELINE_SHELL_STATUS: &str = "No toolbar, menu or icon action yet";
+
+/// One sample per value of the registry's `Icon` enum, in registry order, with the registry
+/// name that labels its button. `tests/gallery_test.rs` checks it against the registry tables,
+/// so a value added to the enum without a sample here fails the build.
+pub const ICON_SAMPLES: [(Icon, &str); 13] = [
+    (Icon::Pause, "pause"),
+    (Icon::Resume, "resume"),
+    (Icon::Refresh, "refresh"),
+    (Icon::Tag, "tag"),
+    (Icon::Stop, "stop"),
+    (Icon::TopPane, "top_pane"),
+    (Icon::TrailingSidebar, "trailing_sidebar"),
+    (Icon::Info, "info"),
+    (Icon::Filter, "filter"),
+    (Icon::Previous, "previous"),
+    (Icon::Next, "next"),
+    (Icon::DisclosureOpen, "disclosure_open"),
+    (Icon::DisclosureClosed, "disclosure_closed"),
+];
+/// Icon and label of the one `Toggle` the Icons section shows.
+pub const ICON_TOGGLE_ICON: Icon = Icon::Filter;
+pub const ICON_TOGGLE_LABEL: &str = "filter toggle";
+
 /// Every node type this gallery instantiates: the AppKit `ControlFactory` support set, except the
 /// SHOULD-tier `Split` (PX-070-G02), which the renderer builds but this gallery does not show.
 pub fn supported_node_types() -> Vec<TypeRef> {
@@ -157,12 +214,14 @@ pub fn supported_node_types() -> Vec<TypeRef> {
         Select::NODE_TYPE,
         Tabs::NODE_TYPE,
         Dialog::NODE_TYPE,
+        Menu::NODE_TYPE,
+        Toolbar::NODE_TYPE,
     ]
 }
 
 /// Registry node types the AppKit renderer cannot build yet, which the gallery must never create.
 pub fn unsupported_node_type_names() -> Vec<&'static str> {
-    vec!["Slider", "NumberInput", "Toolbar", "Menu"]
+    vec!["Slider", "NumberInput"]
 }
 // =============================================================================
 
@@ -184,6 +243,8 @@ pub fn build_initial_ui(
         build_layout(ui)?;
         build_collections(ui)?;
         build_choices(ui)?;
+        build_shell(ui)?;
+        build_icons(ui)?;
         build_inspector(ui, &scene_label)?;
         build_connection(ui)?;
         Ok(ui.operations().to_vec())
@@ -1098,6 +1159,281 @@ fn build_choices(ui: &mut UiTransaction) -> Result<(), StoreError> {
         .action_key(ids::ACTION_DIALOG_SAVE)
         .create(ui)?;
 
+    Ok(())
+}
+
+// =============================================================================
+// Window shell — Toolbar, menu-bar Menus, context Menu (§7.2, §7.3, §7.6, §22.4; PX-016-G02)
+// =============================================================================
+
+/// Builds the window's `Toolbar` and menu-bar `Menu`s under the root `Surface`, the context
+/// `Menu` of the collections `Table`, and the status line that names the last shell event.
+///
+/// Every property a handler later changes is set explicitly, so Reset restores exactly this.
+fn build_shell(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    build_window_toolbar(ui)?;
+    build_view_menu(ui)?;
+    build_process_menu(ui)?;
+    build_context_menu(ui)?;
+
+    // Above the scroll view, under the scene row: in view whatever section is scrolled to.
+    Text::builder(ids::SHELL_STATUS)
+        .parent(ids::ROOT_COLUMN)
+        .child_index(1)
+        .text(BASELINE_SHELL_STATUS)
+        .role(TextRole::Status)
+        .accessible_description(
+            "Most recent toolbar, menu, context-menu or icon event the server committed",
+        )
+        .create(ui)?;
+    Ok(())
+}
+
+fn build_window_toolbar(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    let toolbar = ids::WINDOW_TOOLBAR;
+    Toolbar::builder(toolbar)
+        .parent(ids::SURFACE)
+        .label("Gallery toolbar")
+        .accessible_description("One item of every kind a Toolbar admits")
+        .create(ui)?;
+
+    // A Button or Toggle with an icon draws the icon in place of its title; the label stays its
+    // tooltip and accessible name. The commands also offered by a menu carry no shortcut here:
+    // the menu item holds it.
+    Button::builder(ids::TOOL_PAUSE)
+        .parent(toolbar)
+        .label(TOOL_PAUSE_LABEL)
+        .icon(Icon::Pause)
+        .action_key(ids::ACTION_SHELL_PAUSE)
+        .create(ui)?;
+    Button::builder(ids::TOOL_REFRESH)
+        .parent(toolbar)
+        .label("Refresh")
+        .icon(Icon::Refresh)
+        .enabled(true)
+        .action_key(ids::ACTION_SHELL_REFRESH)
+        .create(ui)?;
+    ChoiceGroup::builder(ids::TOOL_MODE)
+        .parent(toolbar)
+        .label("Mode")
+        .accessible_description("Live or History; in step with the View menu")
+        .choices(choices(&MODE_CHOICES))
+        .selected(BASELINE_TOOL_MODE)
+        .create(ui)?;
+    Spacer::builder(ids::TOOL_SPACER)
+        .parent(toolbar)
+        .create(ui)?;
+    Button::builder(ids::TOOL_TAG)
+        .parent(toolbar)
+        .label("Tag")
+        .icon(Icon::Tag)
+        .action_key(ids::ACTION_SHELL_TAG)
+        .create(ui)?;
+    Button::builder(ids::TOOL_TERMINATE)
+        .parent(toolbar)
+        .label("Terminate\u{2026}")
+        .icon(Icon::Stop)
+        .action_key(ids::ACTION_SHELL_TERMINATE)
+        .create(ui)?;
+    Select::builder(ids::TOOL_VIEW)
+        .parent(toolbar)
+        .label("Saved view")
+        .accessible_description("One of three saved views")
+        .choices(choices(&VIEW_CHOICES))
+        .selected(BASELINE_TOOL_VIEW)
+        .create(ui)?;
+    Toggle::builder(ids::TOOL_GRAPHS)
+        .parent(toolbar)
+        .label("Graphs")
+        .icon(Icon::TopPane)
+        .value(BASELINE_SHOW_GRAPHS)
+        .create(ui)?;
+    Toggle::builder(ids::TOOL_INSPECTOR)
+        .parent(toolbar)
+        .label("Inspector")
+        .icon(Icon::TrailingSidebar)
+        .value(BASELINE_SHOW_INSPECTOR)
+        .create(ui)?;
+    // A TextInput is a toolbar item only with the search role.
+    TextInput::builder(ids::TOOL_FILTER)
+        .parent(toolbar)
+        .label("Filter")
+        .role(InputRole::Search)
+        .value(BASELINE_TOOL_FILTER)
+        .placeholder("Filter")
+        .read_only(false)
+        .validation_state(ValidationState::Valid)
+        .shortcut(SHORTCUT_FILTER)
+        .create(ui)?;
+    Ok(())
+}
+
+fn build_view_menu(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    let menu = ids::MENU_VIEW;
+    Menu::builder(menu)
+        .parent(ids::SURFACE)
+        .label("View")
+        .create(ui)?;
+
+    // Commands: a Button is a command item.
+    Button::builder(ids::MENU_VIEW_PAUSE)
+        .parent(menu)
+        .label(MENU_PAUSE_LABEL)
+        .shortcut(SHORTCUT_PAUSE)
+        .action_key(ids::ACTION_SHELL_PAUSE)
+        .create(ui)?;
+    Button::builder(ids::MENU_VIEW_REFRESH)
+        .parent(menu)
+        .label("Refresh Now")
+        .shortcut(SHORTCUT_REFRESH)
+        .enabled(true)
+        .action_key(ids::ACTION_SHELL_REFRESH)
+        .create(ui)?;
+    Separator::builder(ids::MENU_VIEW_SEPARATOR_MODE)
+        .parent(menu)
+        .create(ui)?;
+
+    // One of many: a Toggle is a check item, and the server keeps exactly one of these checked.
+    for ((item, title), node) in MODE_CHOICES.into_iter().zip(ids::MENU_VIEW_MODE_ITEMS) {
+        Toggle::builder(node)
+            .parent(menu)
+            .label(title)
+            .value(ItemId::new(item) == BASELINE_TOOL_MODE)
+            .create(ui)?;
+    }
+    Separator::builder(ids::MENU_VIEW_SEPARATOR_PANES)
+        .parent(menu)
+        .create(ui)?;
+
+    // Independent check items.
+    Toggle::builder(ids::MENU_VIEW_GRAPHS)
+        .parent(menu)
+        .label("Show Graphs")
+        .value(BASELINE_SHOW_GRAPHS)
+        .create(ui)?;
+    Toggle::builder(ids::MENU_VIEW_INSPECTOR)
+        .parent(menu)
+        .label("Show Inspector")
+        .value(BASELINE_SHOW_INSPECTOR)
+        .create(ui)?;
+    Separator::builder(ids::MENU_VIEW_SEPARATOR_INTERVAL)
+        .parent(menu)
+        .create(ui)?;
+
+    // A Menu under a Menu is a submenu.
+    Menu::builder(ids::MENU_INTERVAL)
+        .parent(menu)
+        .label("Update Interval")
+        .create(ui)?;
+    for (index, (node, title)) in ids::MENU_INTERVAL_ITEMS
+        .into_iter()
+        .zip(INTERVAL_TITLES)
+        .enumerate()
+    {
+        Toggle::builder(node)
+            .parent(ids::MENU_INTERVAL)
+            .label(title)
+            .value(index == BASELINE_INTERVAL)
+            .create(ui)?;
+    }
+    Ok(())
+}
+
+fn build_process_menu(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    Menu::builder(ids::MENU_PROCESS)
+        .parent(ids::SURFACE)
+        .label("Process")
+        .create(ui)?;
+    // Disabled until the collections Table reports a selected row; the handler of that
+    // SELECTION_CHANGED enables it in place.
+    Button::builder(ids::MENU_PROCESS_TAG)
+        .parent(ids::MENU_PROCESS)
+        .label("Tag Selected")
+        .shortcut(SHORTCUT_TAG)
+        .enabled(false)
+        .accessible_description("Enabled while a row of the Subsystem limits table is selected")
+        .action_key(ids::ACTION_SHELL_TAG)
+        .create(ui)?;
+    Button::builder(ids::MENU_PROCESS_TERMINATE)
+        .parent(ids::MENU_PROCESS)
+        .label("Terminate\u{2026}")
+        .action_key(ids::ACTION_SHELL_TERMINATE)
+        .create(ui)?;
+    Ok(())
+}
+
+/// A `Menu` under a `Table` is that table's context menu.
+fn build_context_menu(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    let menu = ids::CONTEXT_MENU;
+    Menu::builder(menu)
+        .parent(ids::TABLE)
+        .label("Row actions")
+        .accessible_description("Context menu of the Subsystem limits table")
+        .create(ui)?;
+    Button::builder(ids::CONTEXT_TAG)
+        .parent(menu)
+        .label("Tag")
+        .action_key(ids::ACTION_SHELL_TAG)
+        .create(ui)?;
+    Button::builder(ids::CONTEXT_INFO)
+        .parent(menu)
+        .label("Show Info")
+        .action_key(ids::ACTION_SHELL_INFO)
+        .create(ui)?;
+    Separator::builder(ids::CONTEXT_SEPARATOR)
+        .parent(menu)
+        .create(ui)?;
+    Button::builder(ids::CONTEXT_TERMINATE)
+        .parent(menu)
+        .label("Terminate\u{2026}")
+        .action_key(ids::ACTION_SHELL_TERMINATE)
+        .create(ui)?;
+    Ok(())
+}
+
+// =============================================================================
+// Icons — the icon of a Button or Toggle in content (§7.2, §7.4, §22.4; PX-016-G02)
+// =============================================================================
+
+fn build_icons(ui: &mut UiTransaction) -> Result<(), StoreError> {
+    open_section(
+        ui,
+        ids::ICON_COLUMN,
+        ids::ICON_HEADING,
+        ids::ICON_SEPARATOR,
+        "Icons \u{b7} The icon of a Button or Toggle",
+    )?;
+
+    Row::builder(ids::ICON_ROW)
+        .parent(ids::ICON_COLUMN)
+        .spacing_role(SpacingRole::Tight)
+        .accessible_description("One button per value of the Icon enum, then a toggle")
+        .create(ui)?;
+    for (node, (icon, name)) in ids::ICON_BUTTONS.into_iter().zip(ICON_SAMPLES) {
+        Button::builder(node)
+            .parent(ids::ICON_ROW)
+            .label(name)
+            .icon(icon)
+            .create(ui)?;
+    }
+    Toggle::builder(ids::ICON_TOGGLE)
+        .parent(ids::ICON_ROW)
+        .label(ICON_TOGGLE_LABEL)
+        .icon(ICON_TOGGLE_ICON)
+        .value(BASELINE_ICON_TOGGLE)
+        .create(ui)?;
+
+    let names: Vec<&str> = ICON_SAMPLES.iter().map(|(_, name)| *name).collect();
+    Text::builder(ids::ICON_CAPTION)
+        .parent(ids::ICON_COLUMN)
+        .text(format!(
+            "{} \u{2014} one Button per value of the Icon enum, in this order, then a Toggle \
+             with the filter icon. An icon is drawn in place of the title; the label stays the \
+             tooltip and accessible name.",
+            names.join(" \u{b7} ")
+        ))
+        .role(TextRole::Caption)
+        .create(ui)?;
     Ok(())
 }
 

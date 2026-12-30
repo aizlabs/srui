@@ -31,8 +31,8 @@ public let standardNodeTypesTable: [(id: UInt32, name: String, tier: String)] = 
     (23, "NumberInput", "should"),
     (24, "Tabs", "should"),
     (25, "Split", "should"),
-    (26, "Menu", "deferred"),
-    (27, "Toolbar", "deferred"),
+    (26, "Menu", "standard"),
+    (27, "Toolbar", "standard"),
 ]
 
 /// Returns the intrinsic standard events emitted by a standard node type.
@@ -98,6 +98,7 @@ public let standardPropertiesTable: [(id: UInt32, name: String)] = [
     (35, "split_axis"),
     (36, "column_units"),
     (37, "column_sensitivities"),
+    (38, "icon"),
 ]
 
 /// Runtime value kinds declared by the standard property registry.
@@ -154,6 +155,7 @@ public func standardPropertyValueType(_ property: PropertyRef) -> StandardProper
     case 35: return .enumToken
     case 36: return .list
     case 37: return .list
+    case 38: return .enumToken
     default: return nil
     }
 }
@@ -203,6 +205,7 @@ public let standardEnumsTable: [(id: UInt32, name: String)] = [
     (12, "ValidationState"),
     (13, "SplitAxis"),
     (14, "ColumnSensitivity"),
+    (15, "Icon"),
 ]
 
 // MARK: - Lookup Functions
@@ -316,6 +319,7 @@ public func lookupStandardProperty(_ name: String) -> UInt32? {
     case "split_axis": return 35
     case "column_units": return 36
     case "column_sensitivities": return 37
+    case "icon": return 38
     default: return nil
     }
 }
@@ -359,6 +363,7 @@ public func lookupStandardPropertyName(_ id: UInt32) -> String? {
     case 35: return "split_axis"
     case 36: return "column_units"
     case 37: return "column_sensitivities"
+    case 38: return "icon"
     default: return nil
     }
 }
@@ -463,6 +468,7 @@ public func lookupStandardEnum(_ name: String) -> UInt32? {
     case "ValidationState": return 12
     case "SplitAxis": return 13
     case "ColumnSensitivity": return 14
+    case "Icon": return 15
     default: return nil
     }
 }
@@ -483,6 +489,7 @@ public func lookupStandardEnumName(_ id: UInt32) -> String? {
     case 12: return "ValidationState"
     case 13: return "SplitAxis"
     case 14: return "ColumnSensitivity"
+    case 15: return "Icon"
     default: return nil
     }
 }
@@ -600,6 +607,23 @@ public func lookupStandardEnumValue(enumID: UInt32, valueName: String) -> UInt32
         case "sensitive": return 2
         default: return nil
         }
+    case 15:
+        switch valueName {
+        case "pause": return 1
+        case "resume": return 2
+        case "refresh": return 3
+        case "tag": return 4
+        case "stop": return 5
+        case "top_pane": return 6
+        case "trailing_sidebar": return 7
+        case "info": return 8
+        case "filter": return 9
+        case "previous": return 10
+        case "next": return 11
+        case "disclosure_open": return 12
+        case "disclosure_closed": return 13
+        default: return nil
+        }
     default: return nil
     }
 }
@@ -657,6 +681,19 @@ public func lookupStandardEnumValueName(enumID: UInt32, valueID: UInt32) -> Stri
     case (13, 2): return "stacked"
     case (14, 1): return "public"
     case (14, 2): return "sensitive"
+    case (15, 1): return "pause"
+    case (15, 2): return "resume"
+    case (15, 3): return "refresh"
+    case (15, 4): return "tag"
+    case (15, 5): return "stop"
+    case (15, 6): return "top_pane"
+    case (15, 7): return "trailing_sidebar"
+    case (15, 8): return "info"
+    case (15, 9): return "filter"
+    case (15, 10): return "previous"
+    case (15, 11): return "next"
+    case (15, 12): return "disclosure_open"
+    case (15, 13): return "disclosure_closed"
     default: return nil
     }
 }
@@ -772,6 +809,23 @@ public func resolveStandardEnumValue(enumName: String, valueName: String) -> Enu
         switch valueName {
         case "public": return EnumToken(enumID: 14, valueID: 1)
         case "sensitive": return EnumToken(enumID: 14, valueID: 2)
+        default: return nil
+        }
+    case "Icon", "EnumIcon":
+        switch valueName {
+        case "pause": return EnumToken(enumID: 15, valueID: 1)
+        case "resume": return EnumToken(enumID: 15, valueID: 2)
+        case "refresh": return EnumToken(enumID: 15, valueID: 3)
+        case "tag": return EnumToken(enumID: 15, valueID: 4)
+        case "stop": return EnumToken(enumID: 15, valueID: 5)
+        case "top_pane": return EnumToken(enumID: 15, valueID: 6)
+        case "trailing_sidebar": return EnumToken(enumID: 15, valueID: 7)
+        case "info": return EnumToken(enumID: 15, valueID: 8)
+        case "filter": return EnumToken(enumID: 15, valueID: 9)
+        case "previous": return EnumToken(enumID: 15, valueID: 10)
+        case "next": return EnumToken(enumID: 15, valueID: 11)
+        case "disclosure_open": return EnumToken(enumID: 15, valueID: 12)
+        case "disclosure_closed": return EnumToken(enumID: 15, valueID: 13)
         default: return nil
         }
     default: return nil
@@ -937,6 +991,8 @@ extension PropertyRef {
     public static let COLUMN_UNITS = PropertyRef.standard(36)
     public static let columnSensitivities = PropertyRef.standard(37)
     public static let COLUMN_SENSITIVITIES = PropertyRef.standard(37)
+    public static let icon = PropertyRef.standard(38)
+    public static let ICON = PropertyRef.standard(38)
 }
 
 // MARK: - Standard EnumToken Constants
@@ -1044,6 +1100,32 @@ extension EnumToken {
     public static let COLUMN_SENSITIVITY_PUBLIC = EnumToken(enumID: 14, valueID: 1)
     public static let columnSensitivitySensitive = EnumToken(enumID: 14, valueID: 2)
     public static let COLUMN_SENSITIVITY_SENSITIVE = EnumToken(enumID: 14, valueID: 2)
+    public static let iconPause = EnumToken(enumID: 15, valueID: 1)
+    public static let ICON_PAUSE = EnumToken(enumID: 15, valueID: 1)
+    public static let iconResume = EnumToken(enumID: 15, valueID: 2)
+    public static let ICON_RESUME = EnumToken(enumID: 15, valueID: 2)
+    public static let iconRefresh = EnumToken(enumID: 15, valueID: 3)
+    public static let ICON_REFRESH = EnumToken(enumID: 15, valueID: 3)
+    public static let iconTag = EnumToken(enumID: 15, valueID: 4)
+    public static let ICON_TAG = EnumToken(enumID: 15, valueID: 4)
+    public static let iconStop = EnumToken(enumID: 15, valueID: 5)
+    public static let ICON_STOP = EnumToken(enumID: 15, valueID: 5)
+    public static let iconTopPane = EnumToken(enumID: 15, valueID: 6)
+    public static let ICON_TOP_PANE = EnumToken(enumID: 15, valueID: 6)
+    public static let iconTrailingSidebar = EnumToken(enumID: 15, valueID: 7)
+    public static let ICON_TRAILING_SIDEBAR = EnumToken(enumID: 15, valueID: 7)
+    public static let iconInfo = EnumToken(enumID: 15, valueID: 8)
+    public static let ICON_INFO = EnumToken(enumID: 15, valueID: 8)
+    public static let iconFilter = EnumToken(enumID: 15, valueID: 9)
+    public static let ICON_FILTER = EnumToken(enumID: 15, valueID: 9)
+    public static let iconPrevious = EnumToken(enumID: 15, valueID: 10)
+    public static let ICON_PREVIOUS = EnumToken(enumID: 15, valueID: 10)
+    public static let iconNext = EnumToken(enumID: 15, valueID: 11)
+    public static let ICON_NEXT = EnumToken(enumID: 15, valueID: 11)
+    public static let iconDisclosureOpen = EnumToken(enumID: 15, valueID: 12)
+    public static let ICON_DISCLOSURE_OPEN = EnumToken(enumID: 15, valueID: 12)
+    public static let iconDisclosureClosed = EnumToken(enumID: 15, valueID: 13)
+    public static let ICON_DISCLOSURE_CLOSED = EnumToken(enumID: 15, valueID: 13)
 }
 
 // MARK: - Typed Standard Enums
@@ -1291,6 +1373,33 @@ public enum StandardColumnSensitivity: UInt32, CaseIterable, Sendable {
 
     public init?(enumToken: EnumToken) {
         guard enumToken.enumID == 14 else { return nil }
+        self.init(rawValue: enumToken.valueID)
+    }
+}
+
+public enum StandardIcon: UInt32, CaseIterable, Sendable {
+    case pause = 1
+    case resume = 2
+    case refresh = 3
+    case tag = 4
+    case stop = 5
+    case topPane = 6
+    case trailingSidebar = 7
+    case info = 8
+    case filter = 9
+    case previous = 10
+    case next = 11
+    case disclosureOpen = 12
+    case disclosureClosed = 13
+
+    public static let standardEnumID: UInt32 = 15
+
+    public var enumToken: EnumToken {
+        EnumToken(enumID: 15, valueID: self.rawValue)
+    }
+
+    public init?(enumToken: EnumToken) {
+        guard enumToken.enumID == 15 else { return nil }
         self.init(rawValue: enumToken.valueID)
     }
 }

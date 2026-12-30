@@ -48,6 +48,33 @@ public struct RenderAccessibilityMetadata: Equatable, Sendable {
     }
 }
 
+/// Where a node stands in its window's shell (PX-016-G02; `SemanticModel/Shell.swift`).
+public enum ShellPlacement: Equatable, Sendable {
+    /// A Menu node, placed by its parent: a menu-bar menu, a submenu or a context menu. `nil`
+    /// when the parent is unknown to the factory (a handle built without its store).
+    case menu(MenuPlacement?)
+    /// A command (Button), check item (Toggle) or Separator of a Menu. `inMenuBar` says whether
+    /// the outermost Menu above it is a menu-bar menu, whose key equivalents the main menu fires,
+    /// or a context menu, whose key equivalents the `ShortcutRouter` fires.
+    case menuItem(inMenuBar: Bool)
+    /// The Toolbar node.
+    case toolbar
+    /// An item of the Toolbar: its control lives in an `NSToolbarItem`, not in the content.
+    case toolbarItem
+
+    /// Whether the node is an item of a Menu.
+    public var isMenuItem: Bool {
+        if case .menuItem = self { return true }
+        return false
+    }
+
+    /// Whether the node is a Menu.
+    public var isMenu: Bool {
+        if case .menu = self { return true }
+        return false
+    }
+}
+
 /// Retained AppKit representation associated with one semantic node (§22.3).
 @MainActor
 public final class RenderHandle {
@@ -79,6 +106,34 @@ public final class RenderHandle {
     public internal(set) var dialogKey: ShortcutNamedKey?
     /// Whether a Button's `role` is the primary action, whose key equivalent is Return.
     var isPrimaryAction = false
+
+    /// Where the node stands in its window's shell, when it is not ordinary content
+    /// (PX-016-G02): a Menu, a menu item, the Toolbar or a toolbar item. `nil` for content.
+    public internal(set) var shellPlacement: ShellPlacement?
+    /// The native menu of a Menu node; its children are this menu's items.
+    public internal(set) var menu: NSMenu?
+    /// The native item of a menu item node, and of a Menu node the item that opens its menu (in
+    /// the menu bar or in its parent Menu).
+    public internal(set) var menuItem: NSMenuItem?
+    /// The native key equivalent a menu item shows for its `shortcut`. A menu-bar item is fired
+    /// by the main menu and has no `shortcutBinding`; a context-menu item has both.
+    public internal(set) var menuKeyEquivalent: AppKitShortcutBinding?
+    /// The native toolbar item hosting a toolbar item node's control, once attached. `nil` for a
+    /// Spacer, which is AppKit's own flexible space.
+    public internal(set) var toolbarItem: NSToolbarItem?
+    /// The controller of the Toolbar a toolbar item node belongs to.
+    weak var toolbarController: ToolbarController?
+    /// The node's `icon`, when it holds one (PX-016-G02); the control then draws it in place of
+    /// its title.
+    public internal(set) var icon: StandardIcon?
+    /// The `role` token the node holds, kept so a Toggle that becomes a push button with its
+    /// `icon` takes the bezel its role calls for.
+    var roleToken: EnumToken?
+    /// Whether the node's `visibility` is `hidden` or `collapsed`.
+    var isSemanticallyHidden = false
+    /// Whether a Toggle is drawn as a push-on/push-off button (it has an icon, or is a toolbar
+    /// item) rather than as a checkbox.
+    var isPushToggle = false
 
     internal var propertyConstraints: [PropertyRef: [NSLayoutConstraint]] = [:]
 

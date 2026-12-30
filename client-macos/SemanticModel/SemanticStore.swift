@@ -38,6 +38,16 @@
 // `escape` are admitted only on a Button inside a Dialog and are unique within the nearest one
 // (also checked on MOVE_NODE). Same rules, order and codes as the Rust store.
 //
+// The shell command strips and the `icon` of an action control (§4 inv. 13, §7.2, §22.4;
+// `Shell.swift`; PX-016-G02): a Menu stands under a Surface that has no parent (a menu-bar menu),
+// a Menu (a submenu) or a List, Table or Tree (its one context menu) and holds only Button,
+// Toggle, Separator and Menu; a Toolbar stands under a Surface that has no parent, one per
+// Surface, and holds only Button, Toggle, ChoiceGroup, Select, Spacer and a TextInput whose `role`
+// is search (CREATE_NODE and MOVE_NODE, and every operation that changes such a TextInput's
+// `role`). `icon` must be a value of `Icon` and is admitted only on Button and Toggle
+// (CREATE_NODE, SET_PROPERTY, BATCH_PROPERTY_SET; value first, then type). Same rules, order and
+// codes as the Rust store.
+//
 // Per-column metadata of a Table or Tree (§4 inv. 13, §8, §26; `ColumnMetadata.swift`):
 // `column_units` and `column_sensitivities` must parse and are admitted on no other node type
 // (CREATE_NODE, SET_PROPERTY, BATCH_PROPERTY_SET; value first, then type), and
@@ -494,6 +504,24 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
     /// A commit set or cleared `columns` but not `column_units` or `column_sensitivities`, which
     /// the node still holds (§4 inv. 13, §8, §12.1).
     case columnMetadataNotRestated(nodeID: NodeId, property: String)
+    /// An `icon` value is not a value of `Icon` (§4 inv. 13; PX-016-G02).
+    case invalidIcon(nodeID: NodeId, reason: String)
+    /// An `icon` was set on a node type other than Button or Toggle (§4 inv. 13).
+    case iconNotAdmitted(nodeID: NodeId, nodeType: TypeRef)
+    /// A Menu would stand where no placement applies: its parent is not a Surface without a
+    /// parent, a Menu, or a List, Table or Tree, or it has none (§4 inv. 13).
+    case menuPlacementNotAdmitted(nodeID: NodeId, parent: NodeId?)
+    /// A Menu would hold a child that is not a Button, Toggle, Separator or Menu.
+    case menuItemNotAdmitted(nodeID: NodeId, nodeType: TypeRef, menu: NodeId)
+    /// A List, Table or Tree that has a context Menu would gain a second one.
+    case contextMenuAlreadyAttached(nodeID: NodeId, existing: NodeId, host: NodeId)
+    /// A Toolbar would stand anywhere but directly under a Surface that has no parent.
+    case toolbarPlacementNotAdmitted(nodeID: NodeId, parent: NodeId?)
+    /// A Surface that has a Toolbar would gain a second one.
+    case toolbarAlreadyPresent(nodeID: NodeId, existing: NodeId)
+    /// A Toolbar would hold a child that is not a Button, Toggle, ChoiceGroup, Select, Spacer or a
+    /// TextInput whose `role` is InputRole search.
+    case toolbarItemNotAdmitted(nodeID: NodeId, nodeType: TypeRef, toolbar: NodeId)
     /// A model item's `tree_depth` reaches the configured `maxModelTreeDepth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     case maxModelTreeDepthExceeded(modelID: ModelId, index: UInt64, limit: Int, treeDepth: UInt64)
@@ -585,6 +613,30 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
             return "\(property) on node \(nodeID) has \(length) entries but columns has \(columns)"
         case .columnMetadataNotRestated(let nodeID, let property):
             return "columns on node \(nodeID) changed but \(property) was not set or cleared in the same commit"
+        case .invalidIcon(let nodeID, let reason):
+            return "invalid icon on node \(nodeID): \(reason)"
+        case .iconNotAdmitted(let nodeID, let nodeType):
+            return "node \(nodeID) of type \(nodeType) does not admit icon; only a Button or Toggle does"
+        case .menuPlacementNotAdmitted(let nodeID, let parent):
+            let rule = "a Menu belongs under a Surface that has no parent, a Menu, or a List, Table or Tree"
+            if let parent {
+                return "menu \(nodeID) cannot stand under node \(parent): \(rule)"
+            }
+            return "menu \(nodeID) has no parent: \(rule)"
+        case .menuItemNotAdmitted(let nodeID, let nodeType, let menu):
+            return "node \(nodeID) of type \(nodeType) is not a menu item of menu \(menu); only a Button, Toggle, Separator or Menu is"
+        case .contextMenuAlreadyAttached(let nodeID, let existing, let host):
+            return "menu \(nodeID) cannot be the context menu of node \(host), which already has menu \(existing)"
+        case .toolbarPlacementNotAdmitted(let nodeID, let parent):
+            let rule = "a Toolbar belongs directly under a Surface that has no parent"
+            if let parent {
+                return "toolbar \(nodeID) cannot stand under node \(parent): \(rule)"
+            }
+            return "toolbar \(nodeID) has no parent: \(rule)"
+        case .toolbarAlreadyPresent(let nodeID, let existing):
+            return "toolbar \(nodeID) cannot join a Surface that already has toolbar \(existing)"
+        case .toolbarItemNotAdmitted(let nodeID, let nodeType, let toolbar):
+            return "node \(nodeID) of type \(nodeType) is not a toolbar item of toolbar \(toolbar); only a Button, Toggle, ChoiceGroup, Select, Spacer or a TextInput with the search role is"
         case .maxModelTreeDepthExceeded(let modelID, let index, let limit, let treeDepth):
             return "model tree depth limit exceeded: item at index \(index) of model \(modelID) has tree_depth \(treeDepth), but max_model_tree_depth is \(limit) levels"
         case .invalidModelTree(let modelID, let index, let violation):
@@ -637,6 +689,14 @@ public enum StoreError: Error, Equatable, Sendable, CustomStringConvertible {
         case .columnMetadataNotAdmitted: return "column_metadata_not_admitted"
         case .columnMetadataLengthMismatch: return "column_metadata_length_mismatch"
         case .columnMetadataNotRestated: return "column_metadata_not_restated"
+        case .invalidIcon: return "invalid_icon"
+        case .iconNotAdmitted: return "icon_not_admitted"
+        case .menuPlacementNotAdmitted: return "menu_placement_not_admitted"
+        case .menuItemNotAdmitted: return "menu_item_not_admitted"
+        case .contextMenuAlreadyAttached: return "context_menu_already_attached"
+        case .toolbarPlacementNotAdmitted: return "toolbar_placement_not_admitted"
+        case .toolbarAlreadyPresent: return "toolbar_already_present"
+        case .toolbarItemNotAdmitted: return "toolbar_item_not_admitted"
         case .maxModelTreeDepthExceeded: return "max_model_tree_depth_exceeded"
         case .invalidModelTree(_, _, let violation): return violation.conformanceCode
         case .operationError: return "operation_error"
@@ -1197,10 +1257,11 @@ public struct SemanticStore: Equatable, Sendable {
     ///
     /// Extension properties remain registry-defined and are validated by their negotiated handler.
     private func validatePropertyValueType(property: PropertyRef, value: Value) throws {
-        // `shortcut` and `split_axis` have their own validators, which also check the value
-        // kind, so they report `invalid_shortcut` / `invalid_split_axis` exactly as the Rust store
-        // does (§4 inv. 13).
-        guard property != .shortcut, property != .splitAxis, !isColumnMetadataProperty(property),
+        // `shortcut`, `split_axis` and `icon` have their own validators, which also check the
+        // value kind, so they report `invalid_shortcut` / `invalid_split_axis` / `invalid_icon`
+        // exactly as the Rust store does (§4 inv. 13).
+        guard property != .shortcut, property != .splitAxis, property != .icon,
+              !isColumnMetadataProperty(property),
               let expected = standardPropertyValueType(property), expected != .any else {
             return
         }
@@ -1286,6 +1347,104 @@ public struct SemanticStore: Equatable, Sendable {
         }
         guard isSplit(nodeType) else {
             throw StoreError.splitAxisNotAdmitted(nodeID: nodeID, nodeType: nodeType)
+        }
+    }
+
+    /// Validates one `icon` value, then the node type's admission (§4 inv. 13; PX-016-G02). Same
+    /// order as `split_axis` and as the Rust store. Any other property is accepted.
+    private func validateIconValue(
+        nodeID: NodeId,
+        nodeType: TypeRef,
+        property: PropertyRef,
+        value: Value
+    ) throws {
+        guard property == .icon else { return }
+        if case .failure(let error) = parseIcon(value) {
+            throw StoreError.invalidIcon(nodeID: nodeID, reason: error.description)
+        }
+        guard admitsIcon(nodeType) else {
+            throw StoreError.iconNotAdmitted(nodeID: nodeID, nodeType: nodeType)
+        }
+    }
+
+    /// Shell placement of a node of `nodeType`, holding `role`, as a child of `parentID`
+    /// (§4 inv. 13; `Shell.swift`): first where the node itself may stand (a Menu, a Toolbar),
+    /// then what its parent may hold (a Menu's or a Toolbar's items). Used by CREATE_NODE and,
+    /// with the node already in the store, by MOVE_NODE. Same order as the Rust store.
+    private func checkShellPlacement(
+        id: NodeId,
+        nodeType: TypeRef,
+        role: Value?,
+        parentID: NodeId?
+    ) throws {
+        let parent = parentID.flatMap { nodes[$0] }
+        // Another child of `parent`, other than `id`, of a type `matches` accepts.
+        func sibling(_ parent: Node, _ matches: (TypeRef) -> Bool) -> NodeId? {
+            parent.orderedChildren.first { child in
+                child != id && (nodes[child].map { matches($0.nodeType) } ?? false)
+            }
+        }
+        if isMenu(nodeType) {
+            let placement = parent.flatMap {
+                menuPlacement(parentType: $0.nodeType, parentIsRoot: $0.parentID == nil)
+            }
+            guard let placement else {
+                throw StoreError.menuPlacementNotAdmitted(nodeID: id, parent: parentID)
+            }
+            if placement == .context, let parent, let existing = sibling(parent, isMenu) {
+                throw StoreError.contextMenuAlreadyAttached(
+                    nodeID: id, existing: existing, host: parent.id
+                )
+            }
+        }
+        if isToolbar(nodeType) {
+            guard let parent, parent.nodeType == .surface, parent.parentID == nil else {
+                throw StoreError.toolbarPlacementNotAdmitted(nodeID: id, parent: parentID)
+            }
+            if let existing = sibling(parent, isToolbar) {
+                throw StoreError.toolbarAlreadyPresent(nodeID: id, existing: existing)
+            }
+        }
+        if let parent {
+            if isMenu(parent.nodeType), !admitsMenuItem(nodeType) {
+                throw StoreError.menuItemNotAdmitted(nodeID: id, nodeType: nodeType, menu: parent.id)
+            }
+            if isToolbar(parent.nodeType), !admitsToolbarItem(nodeType, role: role) {
+                throw StoreError.toolbarItemNotAdmitted(
+                    nodeID: id, nodeType: nodeType, toolbar: parent.id
+                )
+            }
+        }
+    }
+
+    /// Refuses a `role` the node `id` would hold when it is a Toolbar's item and the `role` would
+    /// stop it being one: a toolbar TextInput keeps the search role.
+    private func checkToolbarItemRole(id: NodeId, role: Value?) throws {
+        guard let node = nodes[id], let toolbar = node.parentID,
+              let parent = nodes[toolbar], isToolbar(parent.nodeType),
+              !admitsToolbarItem(node.nodeType, role: role) else { return }
+        throw StoreError.toolbarItemNotAdmitted(
+            nodeID: id, nodeType: node.nodeType, toolbar: toolbar
+        )
+    }
+
+    /// Shell checks for a MOVE_NODE that would re-parent `id` under `newParentID`: the moved
+    /// node's own placement, and, for a Surface that gains a parent, that it carries no menu-bar
+    /// Menu and no Toolbar, which only a Surface without a parent has.
+    private func checkMoveKeepsShellPlacements(id: NodeId, newParentID: NodeId?) throws {
+        guard let node = nodes[id] else { return }
+        try checkShellPlacement(
+            id: id, nodeType: node.nodeType, role: node.properties[.role], parentID: newParentID
+        )
+        guard node.nodeType == .surface, newParentID != nil else { return }
+        for child in node.orderedChildren {
+            guard let childType = nodes[child]?.nodeType else { continue }
+            if isMenu(childType) {
+                throw StoreError.menuPlacementNotAdmitted(nodeID: child, parent: id)
+            }
+            if isToolbar(childType) {
+                throw StoreError.toolbarPlacementNotAdmitted(nodeID: child, parent: id)
+            }
         }
     }
 
@@ -1624,6 +1783,7 @@ public struct SemanticStore: Equatable, Sendable {
             try validateColumnMetadataValue(
                 nodeID: id, nodeType: nodeType, property: prop, value: val
             )
+            try validateIconValue(nodeID: id, nodeType: nodeType, property: prop, value: val)
         }
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: id, nodeType: nodeType, value: val)
@@ -1639,6 +1799,13 @@ public struct SemanticStore: Equatable, Sendable {
            dialogIsPresented(visibility: properties.last(where: { $0.0 == .visibility })?.1) {
             try checkSinglePresentedDialog(nodeID: id, anchor: pid)
         }
+        // §4 inv. 13: a Menu and a Toolbar stand only where they are placed, and hold only items.
+        try checkShellPlacement(
+            id: id,
+            nodeType: nodeType,
+            role: properties.last(where: { $0.0 == .role })?.1,
+            parentID: parentID
+        )
 
         // 5. Validate insertion index bounds
         if let pid = parentID {
@@ -1787,6 +1954,12 @@ public struct SemanticStore: Equatable, Sendable {
         try validateColumnMetadataValue(
             nodeID: nodeID, nodeType: node.nodeType, property: property, value: value
         )
+        try validateIconValue(
+            nodeID: nodeID, nodeType: node.nodeType, property: property, value: value
+        )
+        if property == .role {
+            try checkToolbarItemRole(id: nodeID, role: value)
+        }
         if property == .value {
             try validateCollectionSelection(
                 nodeID: nodeID,
@@ -1832,6 +2005,10 @@ public struct SemanticStore: Equatable, Sendable {
         if property == .visibility, isDialog(node.nodeType),
            !dialogIsPresented(visibility: node.properties[.visibility]) {
             try checkSinglePresentedDialog(nodeID: nodeID, anchor: nodeID)
+        }
+        // Clearing `role` takes the search role from a toolbar TextInput.
+        if property == .role {
+            try checkToolbarItemRole(id: nodeID, role: nil)
         }
         if property == .selectionMode {
             try validateCollectionSelection(
@@ -1891,6 +2068,9 @@ public struct SemanticStore: Equatable, Sendable {
             try validateColumnMetadataValue(
                 nodeID: nodeID, nodeType: node.nodeType, property: prop, value: val
             )
+            try validateIconValue(
+                nodeID: nodeID, nodeType: node.nodeType, property: prop, value: val
+            )
         }
         for (prop, val) in properties where prop == .shortcut {
             try validateShortcutValue(nodeID: nodeID, nodeType: node.nodeType, value: val)
@@ -1904,6 +2084,9 @@ public struct SemanticStore: Equatable, Sendable {
         if let visibility = properties.last(where: { $0.0 == .visibility })?.1,
            isDialog(node.nodeType), dialogIsPresented(visibility: visibility) {
             try checkSinglePresentedDialog(nodeID: nodeID, anchor: nodeID)
+        }
+        if let role = properties.last(where: { $0.0 == .role })?.1 {
+            try checkToolbarItemRole(id: nodeID, role: role)
         }
         for (prop, val) in properties {
             nodes[nodeID]?.properties[prop] = val
@@ -2002,6 +2185,8 @@ public struct SemanticStore: Equatable, Sendable {
         try checkMoveKeepsShortcutsUnique(id: nodeID, newParentID: newParentID)
         // At most one presented Dialog in the destination tree.
         try checkMoveKeepsOneDialog(id: nodeID, newParentID: newParentID)
+        // A Menu and a Toolbar keep an admitted placement, and their parents only items.
+        try checkMoveKeepsShellPlacements(id: nodeID, newParentID: newParentID)
 
         // 4. Remove from old location
         if let oldPID = oldParentID {

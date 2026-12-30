@@ -1,0 +1,215 @@
+{
+  "name": "context_menu_on_each_collection_success",
+  "description": "A Menu under a List, Table or Tree is that collection's context menu, with the same item kinds as a menu-bar menu (§7.2).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.3",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Column",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {}
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 5,
+          "node_type": "Table",
+          "parent_id": 2,
+          "child_index": null,
+          "properties": {
+            "label": "Processes",
+            "items": [
+              "one",
+              "two"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "CREATE_NODE",
+        "node_id": 50,
+        "node_type": "Menu",
+        "parent_id": 5,
+        "child_index": null,
+        "properties": {
+          "label": "Process"
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 51,
+        "node_type": "Button",
+        "parent_id": 50,
+        "child_index": null,
+        "properties": {
+          "label": "Tag"
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 52,
+        "node_type": "Separator",
+        "parent_id": 50,
+        "child_index": null,
+        "properties": {}
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 53,
+        "node_type": "Menu",
+        "parent_id": 50,
+        "child_index": null,
+        "properties": {
+          "label": "Signal"
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 54,
+        "node_type": "Toggle",
+        "parent_id": 53,
+        "child_index": null,
+        "properties": {
+          "label": "Dry run",
+          "value": true
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 6,
+        "node_type": "List",
+        "parent_id": 2,
+        "child_index": null,
+        "properties": {
+          "items": [
+            "a"
+          ]
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 60,
+        "node_type": "Menu",
+        "parent_id": 6,
+        "child_index": null,
+        "properties": {}
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 7,
+        "node_type": "Tree",
+        "parent_id": 2,
+        "child_index": null,
+        "properties": {
+          "items": [
+            "a"
+          ]
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 70,
+        "node_type": "Menu",
+        "parent_id": 7,
+        "child_index": null,
+        "properties": {}
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 2,
+    "store_state": {
+      "node_count": 12,
+      "roots": [
+        1
+      ],
+      "nodes": {
+        "5": {
+          "node_id": 5,
+          "node_type": "Table",
+          "parent_id": 2,
+          "ordered_children": [
+            50
+          ],
+          "properties": {
+            "label": "Processes",
+            "items": [
+              "one",
+              "two"
+            ]
+          }
+        },
+        "50": {
+          "node_id": 50,
+          "node_type": "Menu",
+          "parent_id": 5,
+          "ordered_children": [
+            51,
+            52,
+            53
+          ],
+          "properties": {
+            "label": "Process"
+          }
+        },
+        "53": {
+          "node_id": 53,
+          "node_type": "Menu",
+          "parent_id": 50,
+          "ordered_children": [
+            54
+          ],
+          "properties": {
+            "label": "Signal"
+          }
+        },
+        "60": {
+          "node_id": 60,
+          "node_type": "Menu",
+          "parent_id": 6,
+          "ordered_children": [],
+          "properties": {}
+        },
+        "70": {
+          "node_id": 70,
+          "node_type": "Menu",
+          "parent_id": 7,
+          "ordered_children": [],
+          "properties": {}
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

@@ -186,6 +186,42 @@ pub enum StoreError {
         node_id: NodeId,
         property: &'static str,
     },
+    /// An `icon` value is not a value of `Icon` (§4 inv. 13; PX-016-G02).
+    InvalidIcon { node_id: NodeId, reason: String },
+    /// An `icon` was set on a node type other than `Button` or `Toggle` (§4 inv. 13).
+    IconNotAdmitted { node_id: NodeId, node_type: TypeRef },
+    /// A `Menu` would stand where no placement applies: its parent is not a `Surface` without a
+    /// parent, a `Menu`, or a `List`, `Table` or `Tree`, or it has none (§4 inv. 13).
+    MenuPlacementNotAdmitted {
+        node_id: NodeId,
+        parent: Option<NodeId>,
+    },
+    /// A `Menu` would hold a child that is not a `Button`, `Toggle`, `Separator` or `Menu`.
+    MenuItemNotAdmitted {
+        node_id: NodeId,
+        node_type: TypeRef,
+        menu: NodeId,
+    },
+    /// A `List`, `Table` or `Tree` that has a context `Menu` would gain a second one.
+    ContextMenuAlreadyAttached {
+        node_id: NodeId,
+        existing: NodeId,
+        host: NodeId,
+    },
+    /// A `Toolbar` would stand anywhere but directly under a `Surface` that has no parent.
+    ToolbarPlacementNotAdmitted {
+        node_id: NodeId,
+        parent: Option<NodeId>,
+    },
+    /// A `Surface` that has a `Toolbar` would gain a second one.
+    ToolbarAlreadyPresent { node_id: NodeId, existing: NodeId },
+    /// A `Toolbar` would hold a child that is not a `Button`, `Toggle`, `ChoiceGroup`, `Select`,
+    /// `Spacer` or a `TextInput` whose `role` is `InputRole` `search`.
+    ToolbarItemNotAdmitted {
+        node_id: NodeId,
+        node_type: TypeRef,
+        toolbar: NodeId,
+    },
     /// A model item's `tree_depth` reaches the configured `max_model_tree_depth`, which counts
     /// levels, so `tree_depth` must stay below it (§8, §26).
     MaxModelTreeDepthExceeded {
@@ -386,6 +422,70 @@ impl fmt::Display for StoreError {
                 "columns on node {} changed but {} was not set or cleared in the same commit",
                 node_id, property
             ),
+            Self::InvalidIcon { node_id, reason } => {
+                write!(f, "invalid icon on node {}: {}", node_id, reason)
+            }
+            Self::IconNotAdmitted { node_id, node_type } => write!(
+                f,
+                "node {} of type {} does not admit icon; only a Button or Toggle does",
+                node_id, node_type
+            ),
+            Self::MenuPlacementNotAdmitted { node_id, parent } => match parent {
+                Some(parent) => write!(
+                    f,
+                    "menu {} cannot stand under node {}: a Menu belongs under a Surface that has no parent, a Menu, or a List, Table or Tree",
+                    node_id, parent
+                ),
+                None => write!(
+                    f,
+                    "menu {} has no parent: a Menu belongs under a Surface that has no parent, a Menu, or a List, Table or Tree",
+                    node_id
+                ),
+            },
+            Self::MenuItemNotAdmitted {
+                node_id,
+                node_type,
+                menu,
+            } => write!(
+                f,
+                "node {} of type {} is not a menu item of menu {}; only a Button, Toggle, Separator or Menu is",
+                node_id, node_type, menu
+            ),
+            Self::ContextMenuAlreadyAttached {
+                node_id,
+                existing,
+                host,
+            } => write!(
+                f,
+                "menu {} cannot be the context menu of node {}, which already has menu {}",
+                node_id, host, existing
+            ),
+            Self::ToolbarPlacementNotAdmitted { node_id, parent } => match parent {
+                Some(parent) => write!(
+                    f,
+                    "toolbar {} cannot stand under node {}: a Toolbar belongs directly under a Surface that has no parent",
+                    node_id, parent
+                ),
+                None => write!(
+                    f,
+                    "toolbar {} has no parent: a Toolbar belongs directly under a Surface that has no parent",
+                    node_id
+                ),
+            },
+            Self::ToolbarAlreadyPresent { node_id, existing } => write!(
+                f,
+                "toolbar {} cannot join a Surface that already has toolbar {}",
+                node_id, existing
+            ),
+            Self::ToolbarItemNotAdmitted {
+                node_id,
+                node_type,
+                toolbar,
+            } => write!(
+                f,
+                "node {} of type {} is not a toolbar item of toolbar {}; only a Button, Toggle, ChoiceGroup, Select, Spacer or a TextInput with the search role is",
+                node_id, node_type, toolbar
+            ),
             Self::MaxModelTreeDepthExceeded {
                 model_id,
                 index,
@@ -456,6 +556,14 @@ impl StoreError {
             Self::ColumnMetadataNotAdmitted { .. } => "column_metadata_not_admitted",
             Self::ColumnMetadataLengthMismatch { .. } => "column_metadata_length_mismatch",
             Self::ColumnMetadataNotRestated { .. } => "column_metadata_not_restated",
+            Self::InvalidIcon { .. } => "invalid_icon",
+            Self::IconNotAdmitted { .. } => "icon_not_admitted",
+            Self::MenuPlacementNotAdmitted { .. } => "menu_placement_not_admitted",
+            Self::MenuItemNotAdmitted { .. } => "menu_item_not_admitted",
+            Self::ContextMenuAlreadyAttached { .. } => "context_menu_already_attached",
+            Self::ToolbarPlacementNotAdmitted { .. } => "toolbar_placement_not_admitted",
+            Self::ToolbarAlreadyPresent { .. } => "toolbar_already_present",
+            Self::ToolbarItemNotAdmitted { .. } => "toolbar_item_not_admitted",
             Self::MaxModelTreeDepthExceeded { .. } => "max_model_tree_depth_exceeded",
             Self::InvalidModelTree { violation, .. } => violation.conformance_code(),
             Self::OperationError(_) => "operation_error",

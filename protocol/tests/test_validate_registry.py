@@ -332,6 +332,9 @@ def test_expected_json_matches_fixtures_and_registry() -> None:
         "malformed_column_sensitivities_unknown_value",
         "malformed_column_sensitivities_not_a_list",
         "malformed_column_units_length_mismatch",
+        # PX-016-G02: an unknown `icon` value (decode) and a Menu where no placement applies (apply).
+        "malformed_icon_unknown_value",
+        "malformed_menu_without_placement",
     }
     assert required_malformed <= malformed.keys()
 

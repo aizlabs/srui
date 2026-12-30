@@ -50,6 +50,16 @@
 //! `CLEAR_PROPERTY` and `BATCH_PROPERTY_SET`). At most one `Dialog` of a tree is presented, and
 //! the dialog keys `return` and `escape` are admitted only on a `Button` inside a `Dialog` and
 //! are unique within the nearest one (also checked on `MOVE_NODE`).
+//!
+//! The shell command strips and the `icon` of an action control (§4 inv. 13, §7.2, §22.4;
+//! [`crate::shell`]): a `Menu` stands under a `Surface` that has no parent (a menu-bar menu),
+//! a `Menu` (a submenu) or a `List`, `Table` or `Tree` (its one context menu) and holds only
+//! `Button`, `Toggle`, `Separator` and `Menu`; a `Toolbar` stands under a `Surface` that has no
+//! parent, one per `Surface`, and holds only `Button`, `Toggle`, `ChoiceGroup`, `Select`,
+//! `Spacer` and a `TextInput` whose `role` is `search` (checked on `CREATE_NODE` and
+//! `MOVE_NODE`, and on every operation that changes such a `TextInput`'s `role`). `icon` must be
+//! a value of `Icon` and is admitted only on `Button` and `Toggle` (checked on `CREATE_NODE`,
+//! `SET_PROPERTY` and `BATCH_PROPERTY_SET`, value first, then type).
 
 pub mod error;
 pub mod limits;
@@ -70,6 +80,10 @@ use crate::columns::{
 use crate::dialog::{dialog_is_presented, is_dialog, is_dialog_key_value};
 use crate::ids::{ItemId, ModelId, NodeId, PropertyRef, StandardSelectionMode, TypeRef};
 use crate::model::{Model, ModelItem};
+use crate::shell::{
+    admits_icon, admits_menu_item, admits_toolbar_item, is_menu, is_toolbar, menu_placement,
+    parse_icon, MenuPlacement,
+};
 use crate::shortcut::{shortcut_behavior, Shortcut, ShortcutError};
 use crate::split::{is_split, parse_split_axis, MAX_SPLIT_PANES};
 use crate::transaction::{Operation, Revision};
@@ -208,6 +222,27 @@ fn validate_split_axis_value(
     })?;
     if !is_split(node_type) {
         return Err(StoreError::SplitAxisNotAdmitted { node_id, node_type });
+    }
+    Ok(())
+}
+
+/// Validates one `icon` value, then the node type's admission (§4 inv. 13; PX-016-G02). Same
+/// order as `split_axis`, and as the Swift replica. Any other property is accepted.
+fn validate_icon_value(
+    node_id: NodeId,
+    node_type: TypeRef,
+    prop: PropertyRef,
+    value: &Value,
+) -> Result<(), StoreError> {
+    if prop != PropertyRef::ICON {
+        return Ok(());
+    }
+    parse_icon(value).map_err(|e| StoreError::InvalidIcon {
+        node_id,
+        reason: e.to_string(),
+    })?;
+    if !admits_icon(node_type) {
+        return Err(StoreError::IconNotAdmitted { node_id, node_type });
     }
     Ok(())
 }
@@ -607,6 +642,152 @@ impl SemanticStore {
         }
     }
 
+    /// Shell placement of a node of `node_type`, holding `role`, as a child of `parent_id`
+    /// (§4 inv. 13; [`crate::shell`]): first where the node itself may stand (a `Menu`, a
+    /// `Toolbar`), then what its parent may hold (a `Menu`'s or a `Toolbar`'s items). Used by
+    /// `CREATE_NODE` and, with the node already in the store, by `MOVE_NODE`.
+    fn check_shell_placement(
+        &self,
+        id: NodeId,
+        node_type: TypeRef,
+        role: Option<&Value>,
+        parent_id: Option<NodeId>,
+    ) -> Result<(), StoreError> {
+        let parent = parent_id.and_then(|pid| self.nodes.get(&pid).map(|node| (pid, node)));
+        // Another child of `parent`, other than `id`, of a type `matches` accepts.
+        let sibling = |parent: &Node, matches: fn(TypeRef) -> bool| {
+            parent.ordered_children.iter().copied().find(|child| {
+                *child != id
+                    && self
+                        .nodes
+                        .get(child)
+                        .is_some_and(|node| matches(node.node_type))
+            })
+        };
+        if is_menu(node_type) {
+            let placement = parent
+                .and_then(|(_, node)| menu_placement(node.node_type, node.parent_id.is_none()));
+            match (placement, parent) {
+                (Some(MenuPlacement::Context), Some((host, node))) => {
+                    if let Some(existing) = sibling(node, is_menu) {
+                        return Err(StoreError::ContextMenuAlreadyAttached {
+                            node_id: id,
+                            existing,
+                            host,
+                        });
+                    }
+                }
+                (Some(_), _) => {}
+                (None, _) => {
+                    return Err(StoreError::MenuPlacementNotAdmitted {
+                        node_id: id,
+                        parent: parent_id,
+                    })
+                }
+            }
+        }
+        if is_toolbar(node_type) {
+            match parent {
+                Some((_, node))
+                    if node.node_type == TypeRef::SURFACE && node.parent_id.is_none() =>
+                {
+                    if let Some(existing) = sibling(node, is_toolbar) {
+                        return Err(StoreError::ToolbarAlreadyPresent {
+                            node_id: id,
+                            existing,
+                        });
+                    }
+                }
+                _ => {
+                    return Err(StoreError::ToolbarPlacementNotAdmitted {
+                        node_id: id,
+                        parent: parent_id,
+                    })
+                }
+            }
+        }
+        if let Some((pid, node)) = parent {
+            if is_menu(node.node_type) && !admits_menu_item(node_type) {
+                return Err(StoreError::MenuItemNotAdmitted {
+                    node_id: id,
+                    node_type,
+                    menu: pid,
+                });
+            }
+            if is_toolbar(node.node_type) && !admits_toolbar_item(node_type, role) {
+                return Err(StoreError::ToolbarItemNotAdmitted {
+                    node_id: id,
+                    node_type,
+                    toolbar: pid,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a `role` the node `id` would hold when it is a `Toolbar`'s item and the `role`
+    /// would stop it being one: a toolbar `TextInput` keeps the `search` role.
+    fn check_toolbar_item_role(&self, id: NodeId, role: Option<&Value>) -> Result<(), StoreError> {
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(());
+        };
+        let Some(toolbar) = node.parent_id else {
+            return Ok(());
+        };
+        let in_toolbar = self
+            .nodes
+            .get(&toolbar)
+            .is_some_and(|parent| is_toolbar(parent.node_type));
+        if in_toolbar && !admits_toolbar_item(node.node_type, role) {
+            return Err(StoreError::ToolbarItemNotAdmitted {
+                node_id: id,
+                node_type: node.node_type,
+                toolbar,
+            });
+        }
+        Ok(())
+    }
+
+    /// Shell checks for a MOVE_NODE that would re-parent `id` under `new_parent_id`: the moved
+    /// node's own placement, and, for a `Surface` that gains a parent, that it carries no
+    /// menu-bar `Menu` and no `Toolbar`, which only a `Surface` without a parent has.
+    fn check_move_keeps_shell_placements(
+        &self,
+        id: NodeId,
+        new_parent_id: Option<NodeId>,
+    ) -> Result<(), StoreError> {
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(());
+        };
+        self.check_shell_placement(
+            id,
+            node.node_type,
+            node.get_property(PropertyRef::ROLE),
+            new_parent_id,
+        )?;
+        if node.node_type != TypeRef::SURFACE || new_parent_id.is_none() {
+            return Ok(());
+        }
+        for child in &node.ordered_children {
+            let Some(child_type) = self.nodes.get(child).map(|n| n.node_type) else {
+                continue;
+            };
+            if is_menu(child_type) {
+                return Err(StoreError::MenuPlacementNotAdmitted {
+                    node_id: *child,
+                    parent: Some(id),
+                });
+            }
+            if is_toolbar(child_type) {
+                return Err(StoreError::ToolbarPlacementNotAdmitted {
+                    node_id: *child,
+                    parent: Some(id),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses `value` for `node_id` (inside `scope`) when another node of the scope holds it.
     fn check_shortcut_unique(
         &self,
@@ -779,6 +960,7 @@ impl SemanticStore {
                 validate_split_axis_value(id, node_type, val)?;
             }
             validate_column_metadata_value(id, node_type, *prop, val)?;
+            validate_icon_value(id, node_type, *prop, val)?;
         }
         for (prop, val) in &prop_list {
             if *prop == PropertyRef::SHORTCUT {
@@ -798,6 +980,13 @@ impl SemanticStore {
                 self.check_single_presented_dialog(id, pid)?;
             }
         }
+        // §4 inv. 13: a Menu and a Toolbar stand only where they are placed, and hold only items.
+        self.check_shell_placement(
+            id,
+            node_type,
+            last_assigned(&prop_list, PropertyRef::ROLE),
+            parent_id,
+        )?;
 
         // 5. Validate insertion index if parent specified
         if let Some(pid) = parent_id {
@@ -969,6 +1158,17 @@ impl SemanticStore {
                 .node_type;
             validate_column_metadata_value(id, node_type, prop, &val)?;
         }
+        if prop == PropertyRef::ICON {
+            let node_type = self
+                .nodes
+                .get(&id)
+                .ok_or(StoreError::NodeNotFound(id))?
+                .node_type;
+            validate_icon_value(id, node_type, prop, &val)?;
+        }
+        if prop == PropertyRef::ROLE {
+            self.check_toolbar_item_role(id, Some(&val))?;
+        }
         let node = self
             .nodes
             .get_mut(&id)
@@ -1004,6 +1204,10 @@ impl SemanticStore {
             {
                 self.check_single_presented_dialog(id, id)?;
             }
+        }
+        // Clearing `role` takes the search role from a toolbar TextInput.
+        if prop == PropertyRef::ROLE {
+            self.check_toolbar_item_role(id, None)?;
         }
         let node = self
             .nodes
@@ -1049,6 +1253,7 @@ impl SemanticStore {
                     validate_split_axis_value(id, node.node_type, val)?;
                 }
                 validate_column_metadata_value(id, node.node_type, *prop, val)?;
+                validate_icon_value(id, node.node_type, *prop, val)?;
             }
             for (prop, val) in &prop_list {
                 if *prop == PropertyRef::SHORTCUT {
@@ -1066,6 +1271,9 @@ impl SemanticStore {
                 if is_dialog(node.node_type) && dialog_is_presented(Some(visibility)) {
                     self.check_single_presented_dialog(id, id)?;
                 }
+            }
+            if let Some(role) = last_assigned(&prop_list, PropertyRef::ROLE) {
+                self.check_toolbar_item_role(id, Some(role))?;
             }
         }
 
@@ -1175,6 +1383,8 @@ impl SemanticStore {
         self.check_move_keeps_shortcuts_unique(id, new_parent_id)?;
         // At most one presented Dialog in the destination tree.
         self.check_move_keeps_one_dialog(id, new_parent_id)?;
+        // A Menu and a Toolbar keep an admitted placement, and their parents only items.
+        self.check_move_keeps_shell_placements(id, new_parent_id)?;
 
         // 4. Remove from old location
         match old_parent_id {

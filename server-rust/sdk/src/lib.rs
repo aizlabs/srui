@@ -19,6 +19,12 @@
 //! one of at a time, with its `return` and `escape` Buttons. Their `SELECTION_CHANGED` reports
 //! are read by [`ChoiceSelection`] and [`TabsPageSelection`], and every invalid configuration is
 //! refused with a [`StoreError`] (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03).
+//! [`Menu`] and [`Toolbar`] build the standard shell command strips: a `Menu` is placed by its
+//! parent ([`MenuPlacement`]: a window's menu bar, a submenu, or a collection's context menu) and
+//! holds `Button`, `Toggle`, `Separator` and `Menu` items; a `Toolbar` is the one strip of a
+//! window. `Button` and `Toggle` name a semantic [`Icon`] through `icon`/`set_icon`/`clear_icon`.
+//! The rules are `srui_semantic_tree`'s and every refusal is the store's [`StoreError`]
+//! (§4 inv. 13, §7.2, §7.3, §22.4; PX-016-G02).
 //! `Table` and `Tree` declare per-column units ([`ColumnUnit`]) and sensitivity
 //! ([`ColumnSensitivity`]) through `column_units`/`column_sensitivities` builders and
 //! `set_`/`clear_` methods, lists parallel to `columns` that the store checks (§4 inv. 13, §8).
@@ -69,6 +75,12 @@ pub use srui_semantic_tree::{
 
 // Per-column metadata of a Table or Tree (§8)
 pub use srui_semantic_tree::{column_metadata, ColumnMetadata, ColumnUnit};
+
+// The shell rules the Menu, Toolbar and icon widgets reuse (§7.2, §7.3, §22.4; PX-016-G02)
+pub use srui_semantic_tree::{
+    admits_icon, admits_menu_item, admits_toolbar_item, is_context_menu_host, is_search_role,
+    menu_placement, parse_icon, IconError, MenuPlacement, ICON_ENUM_ID,
+};
 
 // Resource CAS API (§14)
 pub use srui_resources::{
@@ -126,6 +138,8 @@ pub const SELECTION_MODE: PropertyRef = PropertyRef::SELECTION_MODE;
 pub const KEEP_VISIBLE: PropertyRef = PropertyRef::KEEP_VISIBLE;
 /// Property reference for `split_axis`, the pane axis of a `Split` (§10, §22.4).
 pub const SPLIT_AXIS: PropertyRef = PropertyRef::SPLIT_AXIS;
+/// Property reference for `icon`, the semantic icon of a `Button` or `Toggle` (§7.4, §22.4).
+pub const ICON: PropertyRef = PropertyRef::ICON;
 /// Property reference for `column_units`, per-column units of a `Table` or `Tree` (§8).
 pub const COLUMN_UNITS: PropertyRef = PropertyRef::COLUMN_UNITS;
 /// Property reference for `column_sensitivities`, per-column sensitivity of a `Table` or `Tree`

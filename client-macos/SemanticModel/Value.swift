@@ -153,6 +153,8 @@ public enum ValueConversionError: Error, Hashable, Equatable, Sendable, CustomSt
     case invalidColumnUnits(String)
     /// A standard `column_sensitivities` value that is not a list of ColumnSensitivity values.
     case invalidColumnSensitivities(String)
+    /// A standard `icon` value outside the `Icon` enum (§4 inv. 13; PX-016-G02).
+    case invalidIcon(String)
 
     public var description: String {
         switch self {
@@ -170,6 +172,8 @@ public enum ValueConversionError: Error, Hashable, Equatable, Sendable, CustomSt
             return "invalid column_units: \(reason)"
         case .invalidColumnSensitivities(let reason):
             return "invalid column_sensitivities: \(reason)"
+        case .invalidIcon(let reason):
+            return "invalid icon: \(reason)"
         }
     }
 }

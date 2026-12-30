@@ -93,6 +93,7 @@ enum StandardProperty {
   PROPERTY_SPLIT_AXIS = 35;
   PROPERTY_COLUMN_UNITS = 36;
   PROPERTY_COLUMN_SENSITIVITIES = 37;
+  PROPERTY_ICON = 38;
 }
 
 enum TextRole {
@@ -202,6 +203,23 @@ enum ColumnSensitivity {
   COLUMN_SENSITIVITY_SENSITIVE = 2;
 }
 
+enum Icon {
+  ICON_UNSPECIFIED = 0;
+  ICON_PAUSE = 1;
+  ICON_RESUME = 2;
+  ICON_REFRESH = 3;
+  ICON_TAG = 4;
+  ICON_STOP = 5;
+  ICON_TOP_PANE = 6;
+  ICON_TRAILING_SIDEBAR = 7;
+  ICON_INFO = 8;
+  ICON_FILTER = 9;
+  ICON_PREVIOUS = 10;
+  ICON_NEXT = 11;
+  ICON_DISCLOSURE_OPEN = 12;
+  ICON_DISCLOSURE_CLOSED = 13;
+}
+
 enum StandardEvent {
   EVENT_UNSPECIFIED = 0;
   // Semantic Events (§7.6)
@@ -235,6 +253,7 @@ enum StandardEnum {
   ENUM_VALIDATION_STATE = 12;
   ENUM_SPLIT_AXIS = 13;
   ENUM_COLUMN_SENSITIVITY = 14;
+  ENUM_ICON = 15;
 }
 
 enum StandardOperation {

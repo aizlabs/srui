@@ -18,6 +18,8 @@ pub enum ValueConversionError {
     /// A standard `column_sensitivities` value that is not a list of `ColumnSensitivity` values
     /// (§4 inv. 13).
     InvalidColumnSensitivities(String),
+    /// A standard `icon` property value outside the `Icon` enum (§4 inv. 13; PX-016-G02).
+    InvalidIcon(String),
 }
 
 impl fmt::Display for ValueConversionError {
@@ -36,6 +38,7 @@ impl fmt::Display for ValueConversionError {
             Self::InvalidColumnSensitivities(msg) => {
                 write!(f, "invalid column_sensitivities: {}", msg)
             }
+            Self::InvalidIcon(msg) => write!(f, "invalid icon: {}", msg),
         }
     }
 }
@@ -95,15 +98,32 @@ pub fn validate_decoded_column_metadata(
     })
 }
 
-/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
-/// `column_sensitivities` (§4 inv. 13, §26).
+/// Decode-time check of the standard `icon` property (§4 inv. 13; PX-016-G02).
+///
+/// Called on the same wire paths as [`validate_decoded_shortcut`], so a value outside `Icon`
+/// never reaches a store. The store repeats it, plus node-type admission, at apply.
+pub fn validate_decoded_icon(
+    property: PropertyRef,
+    value: &Value,
+) -> Result<(), ValueConversionError> {
+    if property != PropertyRef::ICON {
+        return Ok(());
+    }
+    crate::shell::parse_icon(value)
+        .map(|_| ())
+        .map_err(|e| ValueConversionError::InvalidIcon(e.to_string()))
+}
+
+/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units`,
+/// `column_sensitivities` and `icon` (§4 inv. 13, §26).
 pub fn validate_decoded_property(
     property: PropertyRef,
     value: &Value,
 ) -> Result<(), ValueConversionError> {
     validate_decoded_shortcut(property, value)?;
     validate_decoded_split_axis(property, value)?;
-    validate_decoded_column_metadata(property, value)
+    validate_decoded_column_metadata(property, value)?;
+    validate_decoded_icon(property, value)
 }
 
 // In-Memory -> Wire Proto (borrowed: avoids cloning the full domain Value tree)

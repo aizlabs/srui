@@ -63,6 +63,8 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
     case invalidColumnUnits(String)
     /// A standard `column_sensitivities` value is not a list of ColumnSensitivity values.
     case invalidColumnSensitivities(String)
+    /// A standard `icon` value is outside the `Icon` enum (§4 inv. 13; PX-016-G02).
+    case invalidIcon(String)
     /// General protocol decoding error.
     case custom(String)
 
@@ -104,6 +106,8 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
             return "invalid column_units: \(reason)"
         case .invalidColumnSensitivities(let reason):
             return "invalid column_sensitivities: \(reason)"
+        case .invalidIcon(let reason):
+            return "invalid icon: \(reason)"
         case .custom(let msg):
             return "Protocol error: \(msg)"
         }
@@ -130,6 +134,7 @@ public enum ProtocolDecodeError: Error, Equatable, Sendable, CustomStringConvert
         case .invalidSplitAxis: return "invalid_split_axis"
         case .invalidColumnUnits: return "invalid_column_units"
         case .invalidColumnSensitivities: return "invalid_column_sensitivities"
+        case .invalidIcon: return "invalid_icon"
         case .custom: return "custom_error"
         }
     }
@@ -631,12 +636,23 @@ public struct ProtocolDecoder: Sendable {
             : ProtocolDecodeError.invalidColumnSensitivities(reason)
     }
 
-    /// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
-    /// `column_sensitivities`.
+    /// Decode-time check of the standard `icon` property (§4 inv. 13; PX-016-G02), on the same
+    /// paths as `checkDecodedShortcut` and mirroring the Rust `validate_decoded_icon`. The store
+    /// repeats it and adds node-type admission at apply.
+    static func checkDecodedIcon(_ property: PropertyRef, _ value: Value) throws {
+        guard property == .icon else { return }
+        if case .failure(let error) = parseIcon(value) {
+            throw ProtocolDecodeError.invalidIcon(error.description)
+        }
+    }
+
+    /// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units`,
+    /// `column_sensitivities` and `icon`.
     static func checkDecodedStandardProperty(_ property: PropertyRef, _ value: Value) throws {
         try checkDecodedShortcut(property, value)
         try checkDecodedSplitAxis(property, value)
         try checkDecodedColumnMetadata(property, value)
+        try checkDecodedIcon(property, value)
     }
 
     // MARK: - Encode Operations (§16)

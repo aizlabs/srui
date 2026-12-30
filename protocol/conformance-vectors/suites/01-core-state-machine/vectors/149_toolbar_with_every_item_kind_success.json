@@ -1,0 +1,291 @@
+{
+  "name": "toolbar_with_every_item_kind_success",
+  "description": "A Toolbar under a Surface that has no parent holds Button, Toggle, ChoiceGroup, Select, a TextInput whose role is search, and Spacer (a flexible space), in order; an item's label, icon, value and enabled state change by ordinary property operations (§7.2, §7.6).",
+  "spec_sections": [
+    "§4 inv. 13",
+    "§7.2",
+    "§7.3",
+    "§7.6",
+    "§12.1",
+    "§22.4"
+  ],
+  "initial_revision": 0,
+  "setup_transactions": [
+    {
+      "base_revision": 0,
+      "new_revision": 1,
+      "operations": [
+        {
+          "type": "CREATE_NODE",
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "child_index": null,
+          "properties": {
+            "label": "Window"
+          }
+        },
+        {
+          "type": "CREATE_NODE",
+          "node_id": 2,
+          "node_type": "Column",
+          "parent_id": 1,
+          "child_index": null,
+          "properties": {}
+        }
+      ]
+    }
+  ],
+  "transaction": {
+    "base_revision": 1,
+    "new_revision": 2,
+    "operations": [
+      {
+        "type": "CREATE_NODE",
+        "node_id": 10,
+        "node_type": "Toolbar",
+        "parent_id": 1,
+        "child_index": null,
+        "properties": {}
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 11,
+        "node_type": "Button",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {
+          "label": "Pause",
+          "icon": {
+            "enum": "Icon",
+            "value": "pause"
+          },
+          "shortcut": "primary+alt+p"
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 12,
+        "node_type": "Toggle",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {
+          "label": "Graphs",
+          "icon": {
+            "enum": "Icon",
+            "value": "top_pane"
+          },
+          "value": true
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 13,
+        "node_type": "ChoiceGroup",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {
+          "label": "Mode",
+          "items": [
+            [
+              {
+                "item_id": 1
+              },
+              "Live"
+            ],
+            [
+              {
+                "item_id": 2
+              },
+              "History"
+            ]
+          ],
+          "value": {
+            "item_id": 1
+          }
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 14,
+        "node_type": "Spacer",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {}
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 15,
+        "node_type": "Select",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {
+          "label": "Saved view",
+          "items": [
+            [
+              {
+                "item_id": 10
+              },
+              "Default"
+            ]
+          ],
+          "value": {
+            "item_id": 10
+          }
+        }
+      },
+      {
+        "type": "CREATE_NODE",
+        "node_id": 16,
+        "node_type": "TextInput",
+        "parent_id": 10,
+        "child_index": null,
+        "properties": {
+          "label": "Filter",
+          "role": {
+            "enum": "InputRole",
+            "value": "search"
+          },
+          "shortcut": "primary+alt+f"
+        }
+      },
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 11,
+        "properties": [
+          {
+            "property": "label",
+            "value": "Resume"
+          },
+          {
+            "property": "icon",
+            "value": {
+              "enum": "Icon",
+              "value": "resume"
+            }
+          }
+        ]
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 12,
+        "property": "value",
+        "value": false
+      },
+      {
+        "type": "SET_PROPERTY",
+        "node_id": 16,
+        "property": "placeholder",
+        "value": "Filter"
+      },
+      {
+        "type": "BATCH_PROPERTY_SET",
+        "node_id": 16,
+        "properties": [
+          {
+            "property": "role",
+            "value": {
+              "enum": "InputRole",
+              "value": "search"
+            }
+          },
+          {
+            "property": "enabled",
+            "value": false
+          }
+        ]
+      }
+    ]
+  },
+  "expected_outcome": {
+    "status": "success",
+    "committed_revision": 2,
+    "store_state": {
+      "node_count": 9,
+      "roots": [
+        1
+      ],
+      "nodes": {
+        "1": {
+          "node_id": 1,
+          "node_type": "Surface",
+          "parent_id": null,
+          "ordered_children": [
+            2,
+            10
+          ],
+          "properties": {
+            "label": "Window"
+          }
+        },
+        "10": {
+          "node_id": 10,
+          "node_type": "Toolbar",
+          "parent_id": 1,
+          "ordered_children": [
+            11,
+            12,
+            13,
+            14,
+            15,
+            16
+          ],
+          "properties": {}
+        },
+        "11": {
+          "node_id": 11,
+          "node_type": "Button",
+          "parent_id": 10,
+          "ordered_children": [],
+          "properties": {
+            "label": "Resume",
+            "icon": {
+              "enum": "Icon",
+              "value": "resume"
+            },
+            "shortcut": "primary+alt+p"
+          }
+        },
+        "12": {
+          "node_id": 12,
+          "node_type": "Toggle",
+          "parent_id": 10,
+          "ordered_children": [],
+          "properties": {
+            "label": "Graphs",
+            "icon": {
+              "enum": "Icon",
+              "value": "top_pane"
+            },
+            "value": false
+          }
+        },
+        "14": {
+          "node_id": 14,
+          "node_type": "Spacer",
+          "parent_id": 10,
+          "ordered_children": [],
+          "properties": {}
+        },
+        "16": {
+          "node_id": 16,
+          "node_type": "TextInput",
+          "parent_id": 10,
+          "ordered_children": [],
+          "properties": {
+            "label": "Filter",
+            "role": {
+              "enum": "InputRole",
+              "value": "search"
+            },
+            "shortcut": "primary+alt+f",
+            "placeholder": "Filter",
+            "enabled": false
+          }
+        }
+      },
+      "model_count": 0,
+      "models": {}
+    }
+  }
+}

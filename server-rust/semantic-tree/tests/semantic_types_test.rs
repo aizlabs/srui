@@ -409,8 +409,15 @@ fn test_standard_registry_lookups() {
         PropertyRef::COLUMN_SENSITIVITIES
     );
     assert_eq!(PropertyRef::COLUMN_SENSITIVITIES, PropertyRef::standard(37));
-    assert_eq!(STANDARD_PROPERTIES.len(), 37);
-    assert_eq!(STANDARD_ENUMS.len(), 14);
+    assert_eq!(
+        resolve_standard_property("icon").unwrap(),
+        PropertyRef::ICON
+    );
+    assert_eq!(PropertyRef::ICON, PropertyRef::standard(38));
+    assert_eq!(STANDARD_PROPERTIES.len(), 38);
+    assert_eq!(STANDARD_ENUMS.len(), 15);
+    assert_eq!(EnumToken::ICON_PAUSE, EnumToken::new(15, 1));
+    assert_eq!(EnumToken::ICON_DISCLOSURE_CLOSED, EnumToken::new(15, 13));
 
     // Check all 27 standard node types round-trip with their names
     for (id, name) in STANDARD_NODE_TYPES {

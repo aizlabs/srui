@@ -154,6 +154,8 @@ public final class SemanticScrollView: NSScrollView {
     /// table or another scroll view with everything it holds).
     private static func isContainer(_ view: NSView) -> Bool {
         LayoutRenderer.isContainerView(view) || view is SplitPaneView
+            // Tabs hold their pages in two wrappers; a hidden page is skipped by the walk.
+            || view is TabsPageAreaView || view is TabsPageView
     }
 
     private func makeCapture() -> Capture? {

@@ -551,6 +551,40 @@ struct ContainerStructureContinuityTests {
         #expect(abs(L.offset(of: shown, in: scrollView) - 12) < 1)
     }
 
+    /// A Scroll that holds Tabs anchors on a control inside the shown page, not on the page area,
+    /// whose own top does not move when content inside the page goes.
+    @Test
+    func aScrollAroundTabsKeepsWhatTheShownPageShows() async throws {
+        let scroll = NodeId(20), column = NodeId(21), tabs = NodeId(22), shownPage = NodeId(23)
+        func line(_ page: NodeId, _ index: Int) -> NodeId { NodeId(page.value * 100 + UInt64(index)) }
+        var ops: [L.Op] = [
+            L.node(Self.surface, .surface, nil),
+            L.node(scroll, .scroll, Self.surface),
+            L.node(column, .column, scroll),
+            L.node(tabs, .tabs, column),
+            Self.page(shownPage, "Shown", parent: tabs),
+        ]
+        for index in 0..<60 {
+            ops.append(L.node(line(shownPage, index), .text, shownPage, [(.text, .string("line \(index)"))]))
+        }
+        let h = try L.Harness(ops, size: NSSize(width: 640, height: 300))
+        defer { h.tearDown() }
+        let scrollView = try h.scroll(scroll)
+        let shown = try h.view(line(shownPage, 40))
+        L.userScroll(scrollView, placing: shown, at: 12)
+        h.layout()
+        #expect(abs(L.offset(of: shown, in: scrollView) - 12) < 1)
+
+        // Two lines above are deleted and ten are collapsed, all inside the shown page.
+        try h.commit([.deleteNode(id: line(shownPage, 14)), .deleteNode(id: line(shownPage, 15))]
+            + (0..<10).map {
+                .setProperty(id: line(shownPage, $0), property: .visibility, value: .enumToken(.visibilityCollapsed))
+            })
+        h.layout()
+        #expect(abs(L.offset(of: shown, in: scrollView) - 12) < 1,
+                "line 40 is \(L.offset(of: shown, in: scrollView)) pt below the Scroll's top, was 12")
+    }
+
     @Test
     func choiceControlsAreTheSameViewsWithTheUsersChoiceAcrossStructuralCommits() throws {
         let h = try Self.harness(Self.tree())

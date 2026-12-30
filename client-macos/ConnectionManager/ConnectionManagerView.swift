@@ -105,11 +105,13 @@ private struct SavedConnectionRow: View {
                         .textSelection(.enabled)
                 }
                 if let lostConnection {
+                    // Wrapped, never cut mid-word (PX-073-G06 checklist run 2, item 14): the
+                    // reason is a sentence a person has to act on, so it takes the lines it needs.
                     Text("Connection lost: \(lostConnection)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
+                        .lineLimit(6)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .help(lostConnection)
                 }

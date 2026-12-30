@@ -139,6 +139,14 @@ impl ProcessState {
         })
     }
 
+    /// The state as an inspector's subtitle says it (PX-073-G15: "PID 4410 ·
+    /// running"): the meaning alone where the code has one, since the code
+    /// stays in the details sentence; the code and that it is unrecognized
+    /// otherwise.
+    fn word(self) -> String {
+        self.meaning().map_or_else(|| self.text(), str::to_string)
+    }
+
     fn text(self) -> String {
         match self.meaning() {
             Some(meaning) => format!("{} ({meaning})", self.code()),
@@ -874,6 +882,101 @@ impl Inspector {
         }
     }
 
+    /// The selected process as a head and label/value rows (PX-073-G15): its
+    /// name; its PID with its state; and its owner, parent, start time, CPU
+    /// share and resident memory. The same facts [`Self::view`] states in
+    /// sentences, from the same row and details; a value that was not read
+    /// is the word that says why, never a blank or a zero. `None` with no
+    /// process selected.
+    pub(crate) fn summary(
+        &self,
+        rows: &[Row],
+        unfiltered: &[Row],
+        names: &AccountNames,
+        last_seen: &LastSeen,
+    ) -> Option<crate::window::ProcessSummary> {
+        let Selection::Process(selected) = &self.selection else {
+            return None;
+        };
+        let item = selected.row.item_id;
+        let shown = rows.iter().find(|row| row.item_id == item);
+        let kept = shown.or_else(|| unfiltered.iter().find(|row| row.item_id == item));
+        let tombstone = match kept {
+            Some(_) => None,
+            None => last_seen.get(&selected.row.key),
+        };
+        let row = kept
+            .or(tombstone.map(|tombstone| &tombstone.row))
+            .unwrap_or(&selected.row);
+        let subject = crate::threads::thread_subject(row).unwrap_or_else(|| pid_text(&row.key.pid));
+        // What was read of the state, the parent and the start time, or the
+        // one word for why nothing was.
+        let read = |details: &ProcessDetails| {
+            let state = match &details.state {
+                Observed::Known(state) => state.word(),
+                Observed::Missing(reason) => format!("state {}", reason.describe()),
+            };
+            let parent = match &details.parent {
+                Observed::Known(0) => "none (started by the kernel)".to_string(),
+                Observed::Known(pid) => format!("PID {pid}"),
+                Observed::Missing(reason) => reason.describe().to_string(),
+            };
+            let started = match &details.started {
+                Observed::Known(started) => started.text(),
+                Observed::Missing(reason) => reason.describe().to_string(),
+            };
+            (state, parent, started)
+        };
+        let unread = |state: &str, why: &str| (state.to_string(), why.to_string(), why.to_string());
+        // A target that left the list, exited or is not shown is explained
+        // by the status line under the head, in today's words.
+        let live = kept.is_some() && shown.is_some() && selected.details != Details::Ended;
+        let (state, parent, started) = if !live {
+            match tombstone.and_then(|tombstone| tombstone.details.as_ref()) {
+                Some(details) => {
+                    let (_, parent, started) = read(details);
+                    ("no longer listed".to_string(), parent, started)
+                }
+                None if kept.is_some() && shown.is_none() => unread("not shown", "not shown"),
+                None => unread("no longer listed", "not read"),
+            }
+        } else {
+            match &selected.details {
+                Details::Read(details) => read(details),
+                Details::Loading => unread("loading details", "loading"),
+                Details::Deferred => {
+                    unread("details not read while paused", "not read while paused")
+                }
+                Details::NotProvided => unread("state not provided", "not provided"),
+                Details::Unreadable(MissingReason::Denied) => {
+                    unread("state: permission denied", "permission denied")
+                }
+                Details::Unreadable(_) | Details::Ended => {
+                    unread("state unavailable", "unavailable")
+                }
+            }
+        };
+        let cpu = cell_text(row, ProcessField::Cpu);
+        // The process table's CPU column counts 100% as one CPU.
+        let cpu = if cpu.ends_with('%') {
+            format!("{cpu} of one CPU")
+        } else {
+            cpu
+        };
+        Some(crate::window::ProcessSummary {
+            title: row.display_name.as_str().to_string(),
+            subtitle: format!("{subject} · {state}"),
+            fields: [
+                owner_text(&row.owner, names),
+                parent,
+                started,
+                cpu,
+                cell_text(row, ProcessField::Resident),
+            ],
+            noted: !live,
+        })
+    }
+
     /// The four lines for a client that holds `rows`, out of the server-side
     /// collection `unfiltered`. A target that left the collection is
     /// described from its tombstone in `last_seen` (PX-021).
@@ -1027,6 +1130,16 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subtitle_says_the_state_as_a_word() {
+        let state = |code| ProcessState::from_code(code).expect("a printable code");
+        assert_eq!(state(b'R').word(), "running");
+        assert_eq!(state(b'Z').word(), "zombie");
+        assert_eq!(state(b'R').text(), "R (running)");
+        // A code the manual does not document is never a blank.
+        assert_eq!(state(b'q').word(), "q (unrecognized state)");
+    }
 
     #[test]
     fn every_documented_state_is_named_and_any_other_code_is_unrecognized() {

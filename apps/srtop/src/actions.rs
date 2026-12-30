@@ -241,6 +241,10 @@ pub const TERMINATE_DESCRIPTION: &str =
 pub const CONFIRM_DESCRIPTION: &str =
     "Confirms the prepared request for the process it names, which the server checks again first.";
 pub const CANCEL_LABEL: &str = "Cancel";
+/// A confirmation's Confirm button in a sheet's button row, where the
+/// question above it names the process (PX-073-G15).
+pub const SHEET_CONFIRM_DRY_RUN: &str = "Confirm Dry Run";
+pub const SHEET_CONFIRM_TERMINATE: &str = "Terminate";
 pub const CANCEL_DESCRIPTION: &str = "Discards the prepared request without acting on it.";
 pub const READ_ONLY_STATUS: &str =
     "Read-only: this server refuses every process action; nothing can be prepared or sent";
@@ -1170,6 +1174,9 @@ pub struct ActionGate {
     /// The width a confirmation's question wraps at, where the controls
     /// are in a sheet (PX-073-G14): a layout hint (§10).
     question_width: Option<f64>,
+    /// Where a confirmation's Confirm button is created when not beside its
+    /// question: a sheet's button row (PX-073-G15).
+    confirm_parent: Option<NodeId>,
     published: Option<ActionsView>,
     /// The slot of the panel this gate last committed to the store.
     shown: Option<u32>,
@@ -1225,6 +1232,7 @@ impl ActionGate {
             target: None,
             parent: None,
             question_width: None,
+            confirm_parent: None,
             published: None,
             shown: None,
             observation_window: DEFAULT_OBSERVATION_WINDOW,
@@ -1890,6 +1898,14 @@ impl ActionGate {
     }
 
     fn confirm_label(&self, intent: &ActionIntent) -> String {
+        // In a sheet's button row the question above it names the process;
+        // the button says what it does (PX-073-G15).
+        if self.confirm_parent.is_some() {
+            return match self.mode {
+                ActionMode::DryRun | ActionMode::ReadOnly => SHEET_CONFIRM_DRY_RUN.to_string(),
+                ActionMode::Terminate => SHEET_CONFIRM_TERMINATE.to_string(),
+            };
+        }
         match self.mode {
             ActionMode::DryRun | ActionMode::ReadOnly => {
                 format!("Confirm dry run: {}", intent.subject())
@@ -2043,12 +2059,16 @@ impl ActionGate {
         }
     }
 
-    /// Has every confirmation's question wrap at `width` points, above its
-    /// Confirm button: for controls created in a sheet, which is otherwise
-    /// as wide as its longest line (PX-073-G14). Call it before
-    /// [`Self::create_controls`].
-    pub fn wrap_questions_at(&mut self, width: f64) {
+    /// Places every confirmation in a sheet (PX-073-G14, PX-073-G15): its
+    /// question wraps at `width` points, where a sheet is otherwise as wide
+    /// as its longest line, and its Confirm button is created under
+    /// `confirm_parent`, the sheet's button row, rather than beside the
+    /// question. The button is the panel's own: the same node, bound to the
+    /// same slot's handler, created and deleted with its question. Call it
+    /// before [`Self::create_controls`].
+    pub fn place_in_sheet(&mut self, width: f64, confirm_parent: NodeId) {
         self.question_width = Some(width);
+        self.confirm_parent = Some(confirm_parent);
     }
 
     /// Creates the fixed action controls under `parent`, in one transaction,
@@ -2062,6 +2082,7 @@ impl ActionGate {
         let view = self.view();
         let base = self.panel_base;
         let width = self.question_width;
+        let confirm_parent = self.confirm_parent;
         let prepare_label = self.prepare_label();
         session.transaction(|ui| {
             Row::builder(ACTIONS_ROW)
@@ -2100,7 +2121,7 @@ impl ActionGate {
                 .role(TextRole::Status)
                 .create(ui)?;
             if let Some(panel) = &view.panel {
-                create_panel(ui, parent, base, panel, width)?;
+                create_panel(ui, parent, base, panel, width, confirm_parent)?;
             }
             Ok(())
         })?;
@@ -2229,10 +2250,26 @@ impl ActionGate {
                     // Another intent, or none: the old panel goes, with its
                     // button, and a new one gets fresh node IDs.
                     if let Some(was) = was {
-                        ui.delete(PanelIds::at(base, was.slot).row)?;
+                        let ids = PanelIds::at(base, was.slot);
+                        // A Confirm button placed apart from its question
+                        // goes with it.
+                        let apart = ui
+                            .get_node(ids.confirm)
+                            .is_some_and(|confirm| confirm.parent_id != Some(ids.row));
+                        if apart {
+                            ui.delete(ids.confirm)?;
+                        }
+                        ui.delete(ids.row)?;
                     }
                     if let Some(now) = now {
-                        create_panel(ui, parent, base, now, self.question_width)?;
+                        create_panel(
+                            ui,
+                            parent,
+                            base,
+                            now,
+                            self.question_width,
+                            self.confirm_parent,
+                        )?;
                     }
                 }
             }
@@ -2271,6 +2308,7 @@ fn create_panel(
     base: u64,
     panel: &PanelView,
     question_width: Option<f64>,
+    confirm_parent: Option<NodeId>,
 ) -> Result<(), srui_semantic_tree::StoreError> {
     let ids = PanelIds::at(base, panel.slot);
     // In a sheet the question is above its Confirm button, so the two never
@@ -2298,7 +2336,7 @@ fn create_panel(
         ))?;
     }
     Button::builder(ids.confirm)
-        .parent(ids.row)
+        .parent(confirm_parent.unwrap_or(ids.row))
         .label(panel.confirm_label.as_str())
         .accessible_description(CONFIRM_DESCRIPTION)
         .create(ui)?;

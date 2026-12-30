@@ -760,6 +760,8 @@ pub struct ProcessView {
     /// (PX-028): set by [`crate::install_actions`]. Lock order is always this
     /// view, then the gate.
     actions: Option<crate::actions::SharedActions>,
+    /// The gate's mode, read when it is attached.
+    action_mode: Option<crate::actions::ActionMode>,
     /// How many samples this view has applied since the first (PX-031), so
     /// the gate can tell a scan sampled after a request from one that may
     /// have been taken before it.
@@ -1127,6 +1129,7 @@ impl ProcessView {
                 confirmed_at: snapshot.sampled_at.0,
                 unconfirmed_since: HashMap::new(),
                 actions: None,
+                action_mode: None,
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1486,6 +1489,9 @@ impl ProcessView {
     ) {
         let mut view = lock_view(view);
         view.actions = Some(Arc::clone(gate));
+        // Read once: a gate's mode never changes (the Terminate sheet's
+        // wording, PX-073-G15).
+        view.action_mode = Some(crate::actions::lock_actions(gate).mode());
         view.sync_actions(session);
     }
 
@@ -5151,9 +5157,36 @@ impl ProcessView {
             history_shown: self.inspecting_history(),
             alerts: self.alerts_view.is_some(),
             explanations: self.explain_view.is_some(),
-            terminate_target: match self.inspector.selected_row() {
-                Some(row) => history_subject(row),
-                None => "No process selected".to_string(),
+            terminate_target: self.terminate_title(),
+            terminate_note: self.terminate_note(),
+            inspector: self.inspector.summary(
+                &self.rows,
+                &self.unfiltered_rows,
+                self.owner.names(),
+                &self.last_seen,
+            ),
+            tagged: self
+                .inspector
+                .selected_row()
+                .map(|row| self.tags.is_tagged(&row.key)),
+            any_tagged: self.tags.tagged() > 0,
+            history_values: match self.inspector.selected_row() {
+                Some(selected) => {
+                    // The row as the table shows it now, or as last held.
+                    let row = self
+                        .unfiltered_rows
+                        .iter()
+                        .find(|row| row.item_id == selected.item_id)
+                        .unwrap_or(selected);
+                    [ProcessField::Cpu, ProcessField::Resident].map(|field| {
+                        match &row.cells[field.index()] {
+                            Value::String(text) => text.clone(),
+                            Value::UnsignedInt(value) => value.to_string(),
+                            _ => String::new(),
+                        }
+                    })
+                }
+                None => [String::new(), String::new()],
             },
             customize: self.customize_rows(),
             commands: self.chrome_model(),
@@ -5165,6 +5198,46 @@ impl ProcessView {
                     .to_string(),
             },
         }
+    }
+
+    /// The Terminate sheet's title (PX-073-G15): what the sheet asks, of
+    /// the process the server resolved as selected.
+    fn terminate_title(&self) -> String {
+        use crate::actions::ActionMode;
+        let Some(row) = self.inspector.selected_row() else {
+            return "No process selected".to_string();
+        };
+        let name = crate::bounded(row.display_name.as_str(), 48);
+        let pid = match &row.key.pid {
+            crate::source::Observed::Known(pid) => format!("PID {pid}"),
+            crate::source::Observed::Missing(_) => "PID unknown".to_string(),
+        };
+        match self.action_mode() {
+            Some(ActionMode::Terminate) => format!("Terminate {name} ({pid})?"),
+            _ => format!("Dry run: terminate {name} ({pid})?"),
+        }
+    }
+
+    /// The Terminate sheet's one body line: what Prepare and Confirm do in
+    /// this instance's action mode.
+    fn terminate_note(&self) -> String {
+        use crate::actions::ActionMode;
+        match self.action_mode() {
+            Some(ActionMode::Terminate) => "Prepare checks this process and shows the exact \
+                 request. Nothing is sent until you confirm it."
+                .to_string(),
+            Some(ActionMode::DryRun) => "A dry run comes first: it shows the signal and the \
+                 exact process it would reach. Nothing is sent."
+                .to_string(),
+            Some(ActionMode::ReadOnly) | None => {
+                "This instance is read-only: no request can be prepared.".to_string()
+            }
+        }
+    }
+
+    /// The action gate's mode, once the action controls are attached.
+    fn action_mode(&self) -> Option<crate::actions::ActionMode> {
+        self.action_mode
     }
 
     /// The rows of the Customize Layout sheet's three lists (PX-073-G14),
@@ -5228,6 +5301,9 @@ impl ProcessView {
                 .history_view
                 .as_ref()
                 .map(|view| view.mode() == crate::history_view::Mode::History),
+            columns: self.columns.fields().to_vec(),
+            tree: self.mode == ViewMode::Tree,
+            any_tagged: self.tags.tagged() > 0,
             ..crate::chrome::Model::default()
         }
     }

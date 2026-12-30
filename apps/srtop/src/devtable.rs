@@ -86,11 +86,48 @@ pub struct Target<K> {
 /// selected device.
 pub const INSPECTOR_COLUMNS: usize = 2;
 
-/// `target` without each row's last [`INSPECTOR_COLUMNS`] cells.
+/// What a device table's cell says in the dashboard's window where the
+/// kernel reports no such figure for the device.
+pub const NOT_REPORTED_CELL: &str = "—";
+/// What the dash means: added to each device table's help in the window.
+pub const NOT_REPORTED_HELP: &str =
+    " A dash is a figure this kernel does not report for the device; it is never zero.";
+
+/// What a window's table shows in place of the cell `text`, where that is
+/// shorter: a dash for a figure the kernel does not report, and `Not added`
+/// without its reason.
+pub fn window_cell(text: &str) -> Option<&'static str> {
+    if text == crate::diskio::NOT_REPORTED {
+        Some(NOT_REPORTED_CELL)
+    } else if text.starts_with(NOT_ADDED_REASONED) {
+        Some(NOT_ADDED_CELL)
+    } else {
+        None
+    }
+}
+
+/// `target` without each row's last [`INSPECTOR_COLUMNS`] cells, and with a
+/// dash where a figure is not reported.
+/// A device that is not added to the host total, in a window's table, and
+/// what its full cell starts with (`diskio::counted_text`, `netio`'s).
+pub const NOT_ADDED_CELL: &str = "Not added";
+const NOT_ADDED_REASONED: &str = "Not added (";
+
 pub fn without_inspector_columns<K>(mut target: Target<K>) -> Target<K> {
     for (_, value) in &mut target.rows {
         if let Value::List(cells) = value {
             cells.truncate(cells.len().saturating_sub(INSPECTOR_COLUMNS));
+            // A figure the kernel does not report is a dash in a narrow
+            // column (PX-073-G15); the table's help says what a dash is.
+            // And whether a device is in the host total is its two words:
+            // the reason is in the inspector's line for the selected row.
+            for cell in cells.iter_mut() {
+                if let Value::String(text) = cell {
+                    if let Some(short) = window_cell(text) {
+                        *cell = Value::from(short);
+                    }
+                }
+            }
         }
     }
     target
@@ -557,4 +594,23 @@ pub(crate) fn longest_increasing(values: &[usize]) -> Vec<usize> {
     }
     run.reverse();
     run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_table_shortens_only_the_two_long_cells() {
+        assert_eq!(window_cell(crate::diskio::NOT_REPORTED), Some("\u{2014}"));
+        assert_eq!(
+            window_cell(&crate::diskio::counted_text(
+                &crate::diskio::Counted::NotAdded("partition: counted on its disk")
+            )),
+            Some("Not added")
+        );
+        for kept in ["Added", "Unknown", "0 B/s", "Not added", "", "nvme0n1"] {
+            assert_eq!(window_cell(kept), None, "{kept}");
+        }
+    }
 }

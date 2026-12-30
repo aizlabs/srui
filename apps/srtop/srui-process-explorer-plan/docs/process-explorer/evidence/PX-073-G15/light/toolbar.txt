@@ -1,0 +1,19 @@
+1. #332 "Pause" enabled; item HostedToolbarItem, control HoverFeedbackButton; tooltip "Pause"
+2. #333 "Refresh" enabled; item HostedToolbarItem, control HoverFeedbackButton; tooltip "Refresh"
+3. #334 "Live or History" enabled; item HostedToolbarItem, control SemanticChoiceGroupView; tooltip "Live or History
+Live shows the latest scan. History shows what the process history recorded at a chosen time, on its own page; every process action is off while it is shown."
+4. #335 "Whose processes" enabled; item HostedToolbarItem, control SemanticChoiceGroupView; tooltip "Whose processes
+My processes shows only the processes of the account this server runs as. All users shows every process this server can see."
+5. flexible space
+6. #337 "Tag" enabled; item HostedToolbarItem, control HoverFeedbackButton; tooltip "Tag
+Tags the selected process, or untags it when it is tagged. Tags are kept on the server for this process instance, never for its PID, and survive sorting and filtering; they change no process."
+7. #338 "Terminate…" enabled; item HostedToolbarItem, control HoverFeedbackButton; tooltip "Terminate…
+Checks the process selected in the table on the server and prepares a dry-run request for it alone. Nothing is sent to any process."
+8. #339 "Saved view" enabled; item HostedToolbarItem, control SemanticSelectButton; tooltip "Saved view
+Applies a saved view: its columns, sort, filters, table or tree, thread controls, meters and graphs. It changes no process."
+9. #340 "Graphs" enabled; item HostedToolbarItem, control SizeReportingCheckbox; tooltip "Graphs
+Shows or hides the graphs of CPU, memory, disk and network activity. Changes nothing on the host and keeps every graph's history."
+10. #341 "Inspector" enabled; item HostedToolbarItem, control SizeReportingCheckbox; tooltip "Inspector
+Shows or hides the inspector beside the table of every page. Changes nothing on the host."
+11. #26 "Filter processes" enabled; item NSSearchToolbarItem, control NSSearchField; tooltip "Filter processes (⌥⌘F)
+Filters visible table rows on the server by process name or available command text. Separate OR terms with |."

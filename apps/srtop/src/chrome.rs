@@ -770,6 +770,19 @@ pub fn create_operations() -> Vec<Operation> {
     };
     let icon = |icon: Icon| (PropertyRef::ICON, enum_value(icon));
     let off = (PropertyRef::VALUE, Value::Bool(false));
+    // A toolbar item's importance is its place in the overflow order
+    // (PX-073-G15): where the toolbar is too narrow, Tag, Terminate… and the
+    // saved view pop-up go to the overflow menu first, and Pause, Refresh,
+    // Live | History and the two toggles stay; the filter field stays as a
+    // search field does.
+    let kept = (
+        PropertyRef::ROLE,
+        enum_value(srui_sdk::Importance::Emphasized),
+    );
+    let first_out = (
+        PropertyRef::ROLE,
+        enum_value(srui_sdk::Importance::DeEmphasized),
+    );
 
     // The toolbar.
     node(
@@ -782,13 +795,13 @@ pub fn create_operations() -> Vec<Operation> {
         TB_PAUSE,
         TypeRef::BUTTON,
         TOOLBAR,
-        vec![label("Pause"), icon(Icon::Pause)],
+        vec![label("Pause"), icon(Icon::Pause), kept.clone()],
     );
     node(
         TB_REFRESH,
         TypeRef::BUTTON,
         TOOLBAR,
-        vec![label("Refresh"), icon(Icon::Refresh)],
+        vec![label("Refresh"), icon(Icon::Refresh), kept.clone()],
     );
     node(
         TB_MODE,
@@ -799,6 +812,7 @@ pub fn create_operations() -> Vec<Operation> {
             help(MODE_DESCRIPTION),
             choices(&[(MODE_LIVE, "Live"), (MODE_HISTORY, "History")]),
             (PropertyRef::VALUE, Value::ItemId(MODE_LIVE)),
+            kept.clone(),
         ],
     );
     node(
@@ -816,19 +830,23 @@ pub fn create_operations() -> Vec<Operation> {
         TB_TAG,
         TypeRef::BUTTON,
         TOOLBAR,
-        vec![label("Tag"), icon(Icon::Tag)],
+        vec![label("Tag"), icon(Icon::Tag), first_out.clone()],
     );
     node(
         TB_TERMINATE,
         TypeRef::BUTTON,
         TOOLBAR,
-        vec![label("Terminate…"), icon(Icon::Stop)],
+        vec![label("Terminate…"), icon(Icon::Stop), first_out.clone()],
     );
     node(
         TB_SAVED_VIEW,
         TypeRef::SELECT,
         TOOLBAR,
-        vec![label("Saved view"), help(SAVED_VIEW_DESCRIPTION)],
+        vec![
+            label("Saved view"),
+            help(SAVED_VIEW_DESCRIPTION),
+            first_out.clone(),
+        ],
     );
     node(
         TB_GRAPHS,
@@ -839,6 +857,7 @@ pub fn create_operations() -> Vec<Operation> {
             help(TB_GRAPHS_DESCRIPTION),
             icon(Icon::TopPane),
             (PropertyRef::VALUE, Value::Bool(true)),
+            kept.clone(),
         ],
     );
     node(
@@ -850,6 +869,7 @@ pub fn create_operations() -> Vec<Operation> {
             help(TB_INSPECTOR_DESCRIPTION),
             icon(Icon::TrailingSidebar),
             (PropertyRef::VALUE, Value::Bool(true)),
+            kept.clone(),
         ],
     );
 
@@ -1539,6 +1559,12 @@ pub struct Model {
     pub selected: Option<Item>,
     /// What the view-name sheet's Save does.
     pub name_use: Option<NameUse>,
+    /// The process list's columns, in order.
+    pub columns: Vec<ProcessField>,
+    /// Whether the tree shows the processes.
+    pub tree: bool,
+    /// Whether any process is tagged.
+    pub any_tagged: bool,
 }
 
 /// One property a chrome node should hold: `None` is no such property.
@@ -1780,6 +1806,90 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         shell.enabled(model.section.restore()),
     ));
 
+    // The process list's headings (PX-073-G15): each column's short name,
+    // with the direction on the sort key, where the shell's say the unit in
+    // words (`CPU (100% = 1 CPU)`; the inspector and About the CPU figures
+    // say that now). The tag column is named only while something is
+    // tagged: unnamed and empty, a client gives it no width.
+    let sorted = |field: ProcessField| {
+        crate::SORT_BUTTONS
+            .iter()
+            .find(|(_, sorted)| *sorted == field)
+            .map(|(button, _)| shell.label(*button))
+            .and_then(|title| title.chars().last())
+            .filter(|arrow| *arrow == '↑' || *arrow == '↓')
+    };
+    let mut headings: Vec<Value> = model
+        .columns
+        .iter()
+        .map(|field| {
+            Value::String(match sorted(*field) {
+                Some(arrow) => format!("{} {arrow}", field.button_name()),
+                None => field.button_name().to_string(),
+            })
+        })
+        .collect();
+    headings.push(Value::from(if model.any_tagged {
+        crate::tags::TAG_HEADING
+    } else {
+        ""
+    }));
+    let listed = |node: NodeId| {
+        shell
+            .0
+            .get_node(node)
+            .and_then(|node| node.get_property(PropertyRef::COLUMNS))
+            .and_then(|columns| match columns {
+                Value::List(columns) => Some(columns.len()),
+                _ => None,
+            })
+    };
+    // Only where the shell's own list has as many columns: its units and
+    // sensitivities are per column.
+    if listed(crate::TABLE) == Some(headings.len()) {
+        targets.push((
+            crate::TABLE,
+            PropertyRef::COLUMNS,
+            Some(Value::List(headings.clone())),
+        ));
+    }
+    headings.push(Value::from(crate::tree::PARENT_HEADING));
+    if listed(crate::TREE) == Some(headings.len()) {
+        targets.push((
+            crate::TREE,
+            PropertyRef::COLUMNS,
+            Some(Value::List(headings)),
+        ));
+    }
+
+    // The Terminate sheet shows the observation line only while a sent
+    // request is being watched.
+    if let Some(observed) = shell.string(crate::ACTIONS_OBSERVED, PropertyRef::TEXT) {
+        targets.push(shown(
+            crate::ACTIONS_OBSERVED,
+            observed != crate::actions::OBSERVED_IDLE,
+        ));
+    }
+    // And the status line only once it says more than the sheet's own
+    // line does: a refusal, a prepared request, an outcome.
+    if let Some(status) = shell.string(crate::ACTIONS_STATUS, PropertyRef::TEXT) {
+        let idle = [
+            crate::actions::DRY_RUN_STATUS,
+            crate::actions::TERMINATE_STATUS,
+            crate::actions::READ_ONLY_STATUS,
+        ]
+        .contains(&status.as_str());
+        targets.push(shown(crate::ACTIONS_STATUS, !idle));
+    }
+    // In the Terminate sheet, Prepare gives its place to a prepared
+    // request's Confirm button: the button row holds Cancel and one action.
+    if shell.exists(crate::ACTION_PREPARE) {
+        targets.push(shown(
+            crate::ACTION_PREPARE,
+            !shell.enabled(crate::ACTION_CANCEL),
+        ));
+    }
+
     // The view-name sheet's Save is the shell's Save as new view or Rename
     // active view.
     let name_use = model.name_use.unwrap_or(NameUse::Save);
@@ -1926,8 +2036,27 @@ pub fn operations(
                 }
             }
         }
+        // A collection's headings change with its per-column lists in one
+        // operation: the store holds the three to each other (PX-094).
+        let headings = changed
+            .iter()
+            .find(|target| target.1 == PropertyRef::COLUMNS)
+            .and_then(|target| target.2.clone());
+        let renamed = headings.is_some();
+        if let Some(headings) = headings {
+            let mut together = vec![(PropertyRef::COLUMNS, headings)];
+            for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+                if let Some(value) = held.get_property(property) {
+                    together.push((property, value.clone()));
+                }
+            }
+            operations.push(Operation::batch_property_set(*id, together));
+        }
         for (_, property, value) in changed {
             if replaced && (*property == PropertyRef::ITEMS || *property == PropertyRef::VALUE) {
+                continue;
+            }
+            if renamed && *property == PropertyRef::COLUMNS {
                 continue;
             }
             match value {

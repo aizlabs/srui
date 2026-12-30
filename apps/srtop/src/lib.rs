@@ -1998,7 +1998,7 @@ pub fn install_actions(
         // request through the same function and closes the sheet.
         let window = dashboard::is_installed(session);
         let parent = if window {
-            gate.wrap_questions_at(chrome::SHEET_TEXT_WIDTH);
+            gate.place_in_sheet(chrome::SHEET_TEXT_WIDTH, chrome::TERMINATE_BUTTONS);
             chrome::TERMINATE_BODY
         } else {
             COLUMN

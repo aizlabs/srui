@@ -431,17 +431,28 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         [
             window::GRAPHS_TOGGLE,
             window::GRAPHS_LABEL,
+            window::METER_CPU_LABEL,
             window::METER_CPU_TEXT,
             window::METER_CPU_BAR,
+            window::METER_MEMORY_LABEL,
             window::METER_MEMORY_TEXT,
             window::METER_MEMORY_BAR,
+            window::METER_SWAP_LABEL,
             window::METER_SWAP,
+            window::METER_LOAD_LABEL,
             window::METER_LOAD,
             window::METER_UPTIME,
             window::METER_PROCESSES,
+            window::METER_DISK_LABEL,
             window::METER_DISK,
+            window::METER_NETWORK_LABEL,
             window::METER_NETWORK,
         ]
+    );
+    // The disclosure is a chevron without a bezel (PX-073-G15).
+    assert_eq!(
+        e.property(window::GRAPHS_TOGGLE, PropertyRef::ROLE),
+        Some(Value::from(EnumToken::from(srui_sdk::ActionRole::Quiet)))
     );
     assert_eq!(e.kind(window::GRAPHS_TOGGLE), TypeRef::BUTTON);
     assert_eq!(
@@ -461,16 +472,41 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             Some(Value::Float64(fraction)) if fraction > 0.0 && fraction < 1.0
         ));
     }
-    assert_eq!(e.text(window::METER_CPU_TEXT), "CPU 25.6%");
-    assert!(e
-        .text(window::METER_MEMORY_TEXT)
-        .starts_with("Memory 2.9 GiB of 7.4 GiB"));
-    assert_eq!(e.text(window::METER_SWAP), "Swap none");
-    assert!(e.text(window::METER_LOAD).starts_with("Load 0."));
-    assert!(e
-        .text(window::METER_UPTIME)
-        .starts_with("Uptime 1 h 53 min"));
-    assert_eq!(e.text(window::METER_PROCESSES), "Processes 36");
+    // A meter is its name, small and secondary, then its value (PX-073-G15).
+    for (name, words, value, figure) in [
+        (
+            window::METER_CPU_LABEL,
+            "CPU",
+            window::METER_CPU_TEXT,
+            "25.6%",
+        ),
+        (
+            window::METER_MEMORY_LABEL,
+            "Memory",
+            window::METER_MEMORY_TEXT,
+            "2.9 GiB of 7.4 GiB",
+        ),
+        (window::METER_SWAP_LABEL, "Swap", window::METER_SWAP, "none"),
+    ] {
+        assert_eq!(e.text(name), words);
+        assert_eq!(
+            e.property(name, PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(srui_sdk::TextRole::Caption)))
+        );
+        assert_eq!(e.text(value), figure);
+        assert!(e.shown(name) && e.shown(value));
+    }
+    assert_eq!(e.text(window::METER_LOAD_LABEL), "Load");
+    assert!(e.text(window::METER_LOAD).starts_with("0."));
+    // Uptime and the process count are the status bar's: four meters fit
+    // one line of a 760-point window.
+    for line in [window::METER_UPTIME, window::METER_PROCESSES] {
+        assert!(!e.shown(line));
+    }
+    assert!(e.text(window::STATUS_RIGHT).ends_with(" · up 1 h 53 min"));
+    assert!(e.text(window::STATUS_LEFT).starts_with("36 processes"));
+    assert_eq!(e.text(window::METER_DISK_LABEL), "");
+    assert_eq!(e.text(window::METER_NETWORK_LABEL), "");
     // While the graphs are shown the rates are the cards', not the line's.
     assert_eq!(e.text(window::METER_DISK), "");
     assert_eq!(e.text(window::METER_NETWORK), "");
@@ -487,9 +523,32 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         let (ids, card) = (panel.ids(), window::card(panel));
         assert_eq!(e.kind(ids.column), TypeRef::COLUMN);
         assert_eq!(e.label(ids.column), window::card_name(panel));
+        // A card (PX-073-G15): a labelled group a client draws with a
+        // background and a border. CPU has a headline row, the figure and
+        // a caption; Memory, Disk and Network have two series, leave the
+        // headline to their graph's key and keep their figures line unshown.
         assert_eq!(
-            e.children(ids.column),
-            [card.header, card.figures, ids.body]
+            e.property(ids.column, PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(
+                srui_sdk::Importance::Emphasized
+            )))
+        );
+        match panel {
+            Panel::Cpu => assert_eq!(
+                e.children(ids.column),
+                [card.header, window::CARD_CPU_HEADLINE, ids.body]
+            ),
+            _ => {
+                assert_eq!(
+                    e.children(ids.column),
+                    [card.header, card.figures, ids.body]
+                );
+                assert!(!e.shown(card.figures));
+            }
+        }
+        assert_eq!(
+            e.property(card.info, PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(srui_sdk::ActionRole::Quiet)))
         );
         assert_eq!(
             e.children(card.header),
@@ -508,22 +567,27 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         assert_eq!(e.kind(ids.fallback), TypeRef::TABLE);
     }
     assert_eq!(
-        e.text(window::card(Panel::Cpu).figures),
-        "25.6% of 4 logical CPUs"
+        e.children(window::CARD_CPU_HEADLINE),
+        [window::card(Panel::Cpu).figures, window::CARD_CPU_CAPTION]
     );
-    assert!(e
-        .text(window::card(Panel::Memory).figures)
-        .ends_with("swap none"));
-    let disk = e.text(window::card(Panel::Disk).figures);
-    assert!(
-        disk.starts_with("Read ") && disk.contains(" · Written ") && disk.ends_with("/s"),
-        "{disk}"
-    );
-    let network = e.text(window::card(Panel::Network).figures);
-    assert!(
-        network.starts_with("In ") && network.contains(" · Out ") && network.ends_with("/s"),
-        "{network}"
-    );
+    assert_eq!(e.text(window::card(Panel::Cpu).figures), "25.6%");
+    assert_eq!(e.text(window::CARD_CPU_CAPTION), "of 4 logical CPUs");
+    // The other cards' figures are their graphs' own keys: each series is
+    // named in one word, and the graph's summary states the figures.
+    for (panel, words) in [
+        (Panel::Memory, ["Used ", "Swap "]),
+        (Panel::Disk, ["Read ", "Written "]),
+        (Panel::Network, ["In ", "Out "]),
+    ] {
+        assert_eq!(e.text(window::card(panel).figures), "");
+        let summary = match e.property(panel.ids().graph, PropertyRef::VALUE_DESCRIPTION) {
+            Some(Value::String(summary)) => summary,
+            other => panic!("{other:?}"),
+        };
+        for word in words {
+            assert!(summary.contains(word), "{summary}");
+        }
+    }
 
     // The pages: Processes, Disks and Network; History, which has a tab
     // only while History is chosen; Alerts and Explanations, which have
@@ -638,9 +702,9 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         e.children(window::HISTORY_GROUP),
         [
             window::HISTORY_HEADING,
-            window::HISTORY_CPU_LABEL,
+            window::HISTORY_CPU_ROW,
             DRILL_GRAPH,
-            window::HISTORY_RESIDENT_LABEL,
+            window::HISTORY_RESIDENT_ROW,
             window::DRILL_RESIDENT_GRAPH,
             window::HISTORY_CAPTION,
         ]
@@ -709,7 +773,7 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(e.text(window::STATUS_LEFT), "36 processes · none selected");
     assert_eq!(
         e.text(window::STATUS_RIGHT),
-        "Sampled 2026-12-30 00:27:02 UTC · every 1 s · fake-host-v1"
+        "Sampled 2026-12-30 00:27:02 UTC · every 1 s · fake-host-v1 · up 1 h 53 min"
     );
 }
 
@@ -729,7 +793,8 @@ fn the_dashboard_adds_exactly_its_node_count() {
     );
     assert_eq!(window::NODE_COUNT, 101);
     assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 148);
-    assert_eq!(NODE_COUNT, 290);
+    assert_eq!(window::VISUAL_NODE_COUNT, 36);
+    assert_eq!(NODE_COUNT, 326);
     // Every node of the window's range exists: none is reserved and unused.
     for id in window::FIRST_NODE.get()..=window::LAST_NODE.get() {
         assert!(nodes.contains(&NodeId::new(id)), "node {id} exists");
@@ -785,13 +850,15 @@ fn hiding_the_graphs_is_one_visibility_set_and_moves_the_rates_to_the_meter_line
     );
     // No current figure is lost: the meter line carries the two rates.
     let disk = e.text(window::METER_DISK);
+    assert_eq!(e.text(window::METER_DISK_LABEL), "Disk");
     assert!(
-        disk.starts_with("Disk ") && disk.contains(" read · ") && disk.ends_with(" written"),
+        disk.contains(" read · ") && disk.ends_with(" written"),
         "{disk}"
     );
     let network = e.text(window::METER_NETWORK);
+    assert_eq!(e.text(window::METER_NETWORK_LABEL), "Network");
     assert!(
-        network.starts_with("Network ") && network.contains(" in · ") && network.ends_with(" out"),
+        network.contains(" in · ") && network.ends_with(" out"),
         "{network}"
     );
     assert!(lock_view(&e.view)
@@ -1478,5 +1545,213 @@ fn the_graphs_state_and_the_inspector_are_part_of_a_saved_view() {
         collapsed()
     );
     assert_eq!(e.label(window::GRAPHS_TOGGLE), "Show graphs");
-    assert!(e.text(window::METER_DISK).starts_with("Disk "));
+    assert_eq!(e.text(window::METER_DISK_LABEL), "Disk");
+    assert!(e.text(window::METER_DISK).ends_with(" written"));
+}
+
+/// PX-073-G15: the process inspector is a head (the name; the PID with its
+/// state) and label/value rows, not sentences; its own status line shows
+/// only while it says more; the Tag button says what it would do.
+#[test]
+fn the_inspector_is_a_head_and_label_value_rows() {
+    use srui_process_explorer::{
+        INSPECTOR_DETAILS, INSPECTOR_METRICS, INSPECTOR_PROCESS, INSPECTOR_STATUS,
+    };
+    let mut e = Explorer::start();
+    // Nothing selected: the status line says so, and there is no head.
+    for node in [
+        window::INSPECTOR_TITLE,
+        window::INSPECTOR_SUBTITLE,
+        window::INSPECTOR_FIELDS,
+    ] {
+        assert!(!e.shown(node), "{node:?}");
+    }
+    assert!(e.shown(INSPECTOR_STATUS));
+    assert_eq!(e.label(TAG_TOGGLE), "Tag");
+    assert_eq!(
+        e.children(INSPECTOR)[..4],
+        [
+            window::INSPECTOR_TITLE,
+            window::INSPECTOR_SUBTITLE,
+            INSPECTOR_STATUS,
+            window::INSPECTOR_FIELDS,
+        ]
+    );
+    // The shell's three sentences are not shown: the rows state them.
+    for sentence in [INSPECTOR_PROCESS, INSPECTOR_DETAILS, INSPECTOR_METRICS] {
+        assert!(e.under(sentence, window::PARKED));
+    }
+    e.select_process(4410);
+    assert_eq!(e.text(window::INSPECTOR_TITLE), "rdash-busy");
+    assert_eq!(
+        e.property(window::INSPECTOR_TITLE, PropertyRef::ROLE),
+        Some(Value::from(EnumToken::from(srui_sdk::TextRole::Heading)))
+    );
+    // The fixture provides no details: the state is a word, never a blank.
+    assert_eq!(
+        e.text(window::INSPECTOR_SUBTITLE),
+        "PID 4410 · state not provided"
+    );
+    assert!(e.shown(window::INSPECTOR_FIELDS) && !e.shown(INSPECTOR_STATUS));
+    let rows: Vec<(String, String)> = (0..window::INSPECTOR_FIELD_LABELS.len())
+        .map(|index| {
+            let field = window::inspector_field(index);
+            assert_eq!(e.children(field.row), [field.label, field.value]);
+            assert_eq!(
+                e.property(field.label, PropertyRef::ROLE),
+                Some(Value::from(EnumToken::from(srui_sdk::TextRole::Caption)))
+            );
+            (e.text(field.label), e.text(field.value))
+        })
+        .collect();
+    let rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(label, value)| (label.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(rows[0], ("Owner", "UID 1001 (srui)"));
+    assert_eq!(rows[1], ("Parent", "not provided"));
+    assert_eq!(rows[2], ("Started", "not provided"));
+    assert_eq!(rows[3].0, "CPU");
+    // The table's CPU column counts 100% as one CPU, and says so here.
+    assert!(rows[3].1.ends_with("% of one CPU"), "{}", rows[3].1);
+    assert_eq!(rows[4], ("Resident", "3.1 MiB"));
+    assert_eq!(rows[5], ("Tags", "None"));
+    // Each history graph's newest value is beside its caption.
+    assert_eq!(
+        e.children(window::HISTORY_CPU_ROW),
+        [
+            window::HISTORY_CPU_LABEL,
+            window::HISTORY_CPU_SPACER,
+            window::HISTORY_CPU_VALUE,
+        ]
+    );
+    assert!(e.text(window::HISTORY_CPU_VALUE).ends_with('%'));
+    assert_eq!(e.text(window::HISTORY_RESIDENT_VALUE), "3.1 MiB");
+    // A secondary group: a client draws its graphs plain.
+    assert_eq!(
+        e.property(window::HISTORY_GROUP, PropertyRef::ROLE),
+        Some(Value::from(EnumToken::from(
+            srui_sdk::Importance::DeEmphasized
+        )))
+    );
+    // Tagged: the row says so, the button offers the opposite, and the
+    // table names its tag column, which it does not while nothing is tagged.
+    let columns = |e: &Explorer| match e.property(TABLE, PropertyRef::COLUMNS) {
+        Some(Value::List(columns)) => columns
+            .into_iter()
+            .map(|column| column.as_string().unwrap_or_default().to_string())
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU", ""]);
+    e.click(TAG_TOGGLE);
+    assert_eq!(e.text(window::inspector_field(5).value), "Tagged");
+    assert_eq!(e.label(TAG_TOGGLE), "Untag");
+    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU", "Tag"]);
+    e.click(TAG_TOGGLE);
+    assert_eq!(e.label(TAG_TOGGLE), "Tag");
+    assert_eq!(columns(&e)[4], "");
+    // The sort key's heading carries the direction.
+    e.send(
+        srui_process_explorer::chrome::MV_SORT_CPU,
+        VALUE_CHANGED,
+        vec![(PropertyRef::VALUE, Value::Bool(true))],
+    );
+    let headed = columns(&e);
+    assert!(headed[3] == "CPU ↓" || headed[3] == "CPU ↑", "{headed:?}");
+    assert_eq!(headed[..3], ["PID", "Name", "Resident"]);
+    // The per-column lists still have one entry per heading.
+    for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+        assert!(matches!(
+            e.property(TABLE, property),
+            Some(Value::List(entries)) if entries.len() == 5
+        ));
+    }
+}
+
+/// PX-073-G15: what the window asks of a client's generic rules, by role and
+/// hint only: the margins and the first size, the toolbar's overflow order,
+/// and a dash for a figure a device does not report.
+#[test]
+fn the_window_states_its_look_in_roles_and_hints() {
+    use srui_process_explorer::chrome::*;
+    let e = Explorer::start();
+    assert_eq!(
+        e.property(srui_process_explorer::SURFACE, PropertyRef::PADDING_ROLE),
+        Some(Value::from(EnumToken::from(srui_sdk::PaddingRole::Relaxed)))
+    );
+    assert_eq!(
+        e.property(COLUMN, PropertyRef::SPACING_ROLE),
+        Some(Value::from(EnumToken::from(srui_sdk::SpacingRole::Tight)))
+    );
+    assert_eq!(
+        e.property(srui_process_explorer::SURFACE, PropertyRef::PREFERRED_SIZE),
+        Some(Value::Size(srui_sdk::Size::new(1280.0, 800.0)))
+    );
+    // The filter bar's fields are fields, not thirds of the window.
+    for (field, width) in [
+        (srui_process_explorer::PID_INPUT, 96.0),
+        (srui_process_explorer::OWNER_INPUT, 170.0),
+        (srui_process_explorer::PID_SET_INPUT, 250.0),
+    ] {
+        assert_eq!(
+            e.property(field, PropertyRef::MAXIMUM_SIZE),
+            Some(Value::Size(srui_sdk::Size::new(width, f64::from(u16::MAX)))),
+            "{field:?}"
+        );
+    }
+    let role = |node: NodeId| e.property(node, PropertyRef::ROLE);
+    let (kept, first_out) = (
+        Some(Value::from(EnumToken::from(
+            srui_sdk::Importance::Emphasized,
+        ))),
+        Some(Value::from(EnumToken::from(
+            srui_sdk::Importance::DeEmphasized,
+        ))),
+    );
+    for item in [TB_PAUSE, TB_REFRESH, TB_MODE, TB_GRAPHS, TB_INSPECTOR] {
+        assert_eq!(role(item), kept, "{item:?} stays in a narrow toolbar");
+    }
+    for item in [TB_TAG, TB_TERMINATE, TB_SAVED_VIEW] {
+        assert_eq!(role(item), first_out, "{item:?} overflows first");
+    }
+    assert_eq!(role(TB_SCOPE), None);
+    // Short placeholders; what a field does is its label.
+    for (field, words) in [
+        (SEARCH_INPUT, "Find"),
+        (srui_process_explorer::FILTER_INPUT, "Filter"),
+    ] {
+        assert_eq!(
+            e.property(field, PropertyRef::PLACEHOLDER),
+            Some(Value::from(words))
+        );
+    }
+    // No device cell says "Not reported": it is a dash, and the table's
+    // help says what a dash is.
+    let cells = |model: ModelId| -> Vec<String> {
+        e.session.with_store(|store| {
+            store
+                .get_model(model)
+                .unwrap()
+                .items
+                .values()
+                .flat_map(|item| match &item.value {
+                    Value::List(cells) => cells.clone(),
+                    _ => Vec::new(),
+                })
+                .filter_map(|cell| cell.as_string().map(str::to_string))
+                .collect()
+        })
+    };
+    for (model, table) in [(DISK_MODEL, DISK_TABLE), (NETWORK_MODEL, NETWORK_TABLE)] {
+        assert!(
+            cells(model).iter().all(|cell| cell != "Not reported"),
+            "{table:?}"
+        );
+        assert!(e.help(table).contains("A dash is a figure"));
+    }
+    assert!(
+        cells(DISK_MODEL).iter().any(|cell| cell == "—"),
+        "the fixture has one"
+    );
 }

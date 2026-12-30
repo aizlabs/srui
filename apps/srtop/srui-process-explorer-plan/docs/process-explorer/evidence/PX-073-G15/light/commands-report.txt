@@ -1,0 +1,19 @@
+toolbar: 11 items in order [332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 26]; search field is node 26's
+content area buttons reachable in the accessibility tree: 9 [231, 44, 45, 246, 250, 254, 258, 79, 328]
+menus: 16 key equivalents ["⌥⌘P", "⌘R", "⌥⌘U", "⌘T", "⇧⌘F", "⌘1", "⌘2", "⌘3", "⌘4", "⌥⌘R", "⌥⌘I", "⌥⌘N", "⌘G", "⇧⌘G", "⇧⌘T", "⇧⌘D"]; ⌘R, ⌘4 and ⇧⌘T each sent one event for nodes 344, 380 and 432 through the main menu
+focus shortcuts ["⌥⌘F", "⌘F", "⌘L", "⌘I"] each moved keyboard focus to nodes [26, 43, 5, 60] and sent nothing
+graphs hidden by the disclosure button: button "Show graphs", toolbar toggle off, menu item "Show Graphs"
+graphs shown by the toolbar toggle: button "Hide graphs", toolbar toggle on, menu item "Hide Graphs"
+graphs hidden by the View menu's command: button "Show graphs", toolbar toggle off, menu item "Show Graphs"
+graphs shown by the toolbar toggle: button "Hide graphs", toolbar toggle on, menu item "Hide Graphs"
+inspector hidden by the toolbar toggle: toolbar toggle off, menu item "Show Inspector"
+inspector shown by the View menu's command: toolbar toggle on, menu item "Hide Inspector"
+sheet Customize Layout: content 440.0 x 363.0 pt; sheet window 440.0 x 363.0 pt
+sheet Terminate: content 460.0 x 159.0 pt; sheet window 460.0 x 159.0 pt
+Terminate, prepared: Confirm "Confirm Dry Run" enabled true, key equivalent ""; Prepare Dry Run hidden true
+sheet Terminate, prepared: content 460.0 x 227.0 pt; sheet window 460.0 x 227.0 pt
+sheet view name: content 440.0 x 165.0 pt; sheet window 440.0 x 165.0 pt
+sheet Update Interval: content 440.0 x 165.0 pt; sheet window 440.0 x 165.0 pt
+sheet About the CPU figures: content 460.0 x 158.0 pt; sheet window 460.0 x 158.0 pt
+stale: 74 menu items and 10 toolbar items not enabled, a click and ⌘R sent nothing; live again 54 menu items enabled as published
+asked for 760 x 560: window 760.0 x 560.0 pt; the toolbar shows 6 of its 11 items: ["Pause", "Refresh", "Live or History", "Graphs", "Inspector", "Filter processes"]

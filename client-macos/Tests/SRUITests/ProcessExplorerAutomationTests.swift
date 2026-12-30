@@ -1025,8 +1025,8 @@ extension ProcessExplorerShellTests {
     fileprivate static let dashboardDrillGraphID = NodeId(180)
     /// The four cards' graphs, in default order, each with the aggregate series it always records.
     fileprivate static let dashboardCardGraphs: [(id: NodeId, series: [String])] = [
-        (NodeId(160), ["CPU busy"]), (NodeId(166), ["Memory used", "Swap used"]),
-        (NodeId(172), ["Disk read", "Disk write"]), (NodeId(178), ["Receive", "Transmit"]),
+        (NodeId(160), ["CPU busy"]), (NodeId(166), ["Used", "Swap"]),
+        (NodeId(172), ["Read", "Written"]), (NodeId(178), ["In", "Out"]),
     ]
     /// The History page (PX-091's view): a page of the window with a tab only while History is
     /// chosen (PX-073-G14; before it, node 264 was the temporary Commands page).
@@ -1198,7 +1198,7 @@ extension ProcessExplorerShellTests {
             // Processes page's are the ones PX-073-G02's `clippingCheck` reads there).
             var pages: [(name: String, page: NodeId, split: NodeId, panes: Int, nodes: [(String, UInt64)])] = [
                 ("processes", Self.windowProcessesPageID, Self.windowProcessSplitID, 2, [
-                    ("inspector process line", 56), ("inspector details", 58), ("inspector metrics", 59),
+                    ("inspector title", 487), ("inspector subtitle", 488), ("inspector rows", 489),
                     ("history caption", 281), ("inspector Tag", 79), ("inspector Terminate…", 328),
                     ("CPU history graph", 180), ("resident memory history graph", 329), ("process table", 5),
                 ]),
@@ -1578,14 +1578,10 @@ extension ProcessExplorerShellTests {
                 + "texts \(textStops.compactMap(nodeID(of:))), graphs \(graphStops.compactMap(nodeID(of:)))")
             #expect(scrollBarStops.isEmpty, "a scroll bar is a tab stop")
             #expect(textStops.isEmpty, "texts that are tab stops: \(textStops.compactMap(nodeID(of:)))")
-            // window-chrome.md §7 and §10 check 6 say no graph is a stop. The generic client's native
-            // graph is one: `MetricsGraphView` (RendererAppKit/MetricsRendering.swift) accepts first
-            // responder and overrides `canBecomeKeyView` to true, so that the arrow keys step through
-            // its samples (PX-073). srtop cannot change that, so it is recorded as a known issue of
-            // the client until the design or the client changes; this fails once no graph is a stop.
-            withKnownIssue("every native graph is a tab stop: MetricsGraphView.canBecomeKeyView is true (window-chrome.md §7, §10 check 6)") {
-                #expect(graphStops.isEmpty, "graphs that are tab stops: \(graphStops.compactMap(nodeID(of:)))")
-            }
+            // No graph is a tab stop (window-chrome.md §7, §10 check 6; PX-073-G15): a graph takes
+            // keyboard focus by a click or an accessibility focus, and its arrow keys then step
+            // through its samples, but Tab passes it.
+            #expect(graphStops.isEmpty, "graphs that are tab stops: \(graphStops.compactMap(nodeID(of:)))")
 
             // ⌥⌘I and ⌥⌘N: the key equivalents of Show Disks and Show Network. Each shows its page
             // (the server sets the pages' `value`), whose device table is in that page's key-view
@@ -1786,9 +1782,12 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
                 (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
             }
-            // A 700-point-high window has room to spare at this width, so a figure that wraps
-            // onto another line between two samples does not change the window's least height.
-            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 700))
+            // 1100 by 580: wide enough that each card's key stays on one line with three cards
+            // or four, so hiding a card changes no card's height and the inspector's pane keeps
+            // its height; and short enough that the inspector still has to scroll by more than
+            // the 60 points below once the graphs are hidden and its pane has their height too
+            // (a document that fits its pane cannot stay scrolled).
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1100, height: 580))
             let number = window.windowNumber
             let frame = window.frame
             let panes = split.panes
@@ -2479,6 +2478,16 @@ extension ProcessExplorerShellTests {
             @MainActor func view(_ id: NodeId) throws -> NSView {
                 try #require(registry.view(for: id), "#\(id.value) is mounted")
             }
+            var report: [String] = []
+            // The window as it opens, nothing selected: the Surface's `preferred_size` (1280 by
+            // 800 of content) capped to the screen, under the title bar and toolbar (PX-073-G15).
+            window.contentView?.layoutSubtreeIfNeeded()
+            let opened = window.frame.size, openedContent = window.contentView?.bounds.size ?? .zero
+            #expect(openedContent.width <= 1280.5 && openedContent.height <= 800.5, "the window opens no larger than asked: \(openedContent)")
+            report.append("opens at \(opened.width) x \(opened.height) pt (content \(openedContent.width) x \(openedContent.height) pt)")
+            if let note = try Self.captureWindowImage(window, name: "window-default-nothing-selected") {
+                print("PX-073-G15 image: \(note)")
+            }
             // Select the busy worker: the inspector and both history graphs follow it.
             // A native selection, as a click makes it: the highlight is the client's own.
             let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
@@ -2493,7 +2502,6 @@ extension ProcessExplorerShellTests {
             }
             // A few more samples, so the graphs have a trace to show.
             try await Task.sleep(for: .seconds(6))
-            var report: [String] = []
             let tabs = try #require(try view(Self.windowPagesID) as? SemanticTabsView)
             @MainActor func show(_ page: NodeId) async throws {
                 let index = try #require(tabs.tabPageIDs.firstIndex(of: page))
@@ -2564,11 +2572,11 @@ extension ProcessExplorerShellTests {
                 let beside = inspectorPane.convert(inspectorPane.bounds, to: nil)
                 #expect(beside.minX >= processes.maxX - 0.5, "the inspector is right of the table: \(line)")
                 if size.width <= 760 || got.width <= 760.5 {
-                    // With the toolbar in the title bar (PX-073-G14) the window's least height at this
-                    // width with the graphs shown is a little over the 560 points asked for: it is the
-                    // height that keeps ten table rows, and it stays within 600. With the graphs
-                    // collapsed the window is 760 by 560 (checked below).
-                    #expect(got.height <= 600.5, "the window's least height at 760 wide with the graphs shown: \(line)")
+                    // window-chrome.md §10 check 9: at 760 by 560, with the toolbar and the graphs
+                    // shown, the window is as small as asked and still shows ten table rows
+                    // (PX-073-G15: one-line meter line and status bar, compact rows, four cards
+                    // on one line).
+                    #expect(got.height <= 560.5, "the window fits 760 by 560 with the graphs shown: \(line)")
                     #expect(cut.isEmpty, "nothing is clipped sideways at 760 wide: \(line)")
                     #expect(rows >= 10, "ten table rows with the graphs shown at 760 wide: \(line)")
                     let least = "760 wide, graphs shown: asked for \(Int(size.height)) pt high, the window's least height is "
@@ -2616,8 +2624,12 @@ extension ProcessExplorerShellTests {
                     #expect(cut.isEmpty, "nothing is clipped sideways at 760 by 560 with the graphs collapsed: \(cut)")
                     report.append("760x560 graphs hidden: window \(fitted.width) x \(fitted.height) pt; clipped sideways: \(cut.isEmpty ? "none" : cut.joined(separator: ", "))")
                 }
-                let rates = [NodeId(241), NodeId(242)].map { inspector.snapshot().node($0)?.text ?? "" }
-                #expect(rates[0].hasPrefix("Disk ") && rates[1].hasPrefix("Network "), "the meter line carries the rates: \(rates)")
+                // Each rate is a label and a value on the meter line (PX-073-G15).
+                let rates = [(NodeId(483), NodeId(241)), (NodeId(484), NodeId(242))].map { name, value in
+                    "\(inspector.snapshot().node(name)?.text ?? "") \(inspector.snapshot().node(value)?.text ?? "")"
+                }
+                #expect(rates[0].hasPrefix("Disk ") && rates[0].hasSuffix(" written")
+                    && rates[1].hasPrefix("Network ") && rates[1].hasSuffix(" out"), "the meter line carries the rates: \(rates)")
                 report.append("\(name) graphs hidden: table rows in view \(collapsedRows) (were \(shownRows)); meter line \(rates)")
                 if let note = try Self.captureWindowImage(window, name: "window-\(name)-graphs-collapsed") {
                     print("PX-073-G16 image: \(note)")
@@ -3295,7 +3307,7 @@ extension ProcessExplorerShellTests {
         // prepared request's confirmation in the same sheet; Cancel discards it.
         try Self.chooseMenuItem(client, NodeId(436))
         sheet = try await presented("Terminate", NodeId(459))
-        #expect(inspector.snapshot().node(NodeId(460))?.text == "PID 4410 · rdash-busy")
+        #expect(inspector.snapshot().node(NodeId(460))?.text == "Dry run: terminate rdash-busy (PID 4410)?")
         let prepare = try button(NodeId(84))
         #expect(prepare.window === sheet && prepare.isEnabled && prepare.title == "Prepare Dry Run", "\(prepare.title)")
         try expectDialogKeys("Terminate", sheet, [(NodeId(84), "return"), (NodeId(464), "escape")])
@@ -3306,11 +3318,17 @@ extension ProcessExplorerShellTests {
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a prepared request with its Confirm in the sheet") {
             actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)")
                 && ProcessExplorerShellTests.panelConfirm(registry, 0)?.window === sheet
+                // Prepare gives its place to Confirm while the request waits (PX-073-G15): the
+                // button row is Cancel and one action, and Return confirms nothing.
+                && prepare.isHiddenOrHasHiddenAncestor
         }
+        #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.superview === prepare.superview,
+                "Confirm is in the sheet's button row")
+        #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.keyEquivalent != "\r", "Return does not confirm")
         // What Return and the sheet's buttons offer while the prepared request waits: recorded.
         let confirm = ProcessExplorerShellTests.panelConfirm(registry, 0)
-        note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true); Prepare Dry Run enabled "
-            + "\(prepare.isEnabled); the sheet's default button is \"\((sheet.defaultButtonCell?.controlView as? NSButton)?.title ?? "none")\"")
+        note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true), key equivalent "
+            + "\"\(confirm?.keyEquivalent ?? "")\"; Prepare Dry Run hidden \(prepare.isHiddenOrHasHiddenAncestor)")
         try expectWidth("Terminate, prepared", sheet)
         try capture(sheet, "sheet-terminate-prepared")
         try await dismiss("Terminate", NodeId(459), by: NodeId(464))
@@ -3423,6 +3441,13 @@ extension ProcessExplorerShellTests {
     ) throws -> String? {
         guard let directory = ProcessInfo.processInfo.environment[variable] else { return nil }
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        // `PX073_CAPTURE_APPEARANCE=dark` (or `light`) draws the window in that appearance,
+        // whatever this Mac's is: every colour the renderer uses is resolved at draw time.
+        switch ProcessInfo.processInfo.environment["PX073_CAPTURE_APPEARANCE"] {
+        case "dark": window.appearance = NSAppearance(named: .darkAqua)
+        case "light": window.appearance = NSAppearance(named: .aqua)
+        default: break
+        }
         window.contentView?.layoutSubtreeIfNeeded()
         window.display()
         let path = "\(directory)/\(name).png"
@@ -3432,22 +3457,7 @@ extension ProcessExplorerShellTests {
         }
         frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
-        var note = "\(path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, the window's own drawing)"
-        if ProcessInfo.processInfo.environment["PX073G16_SCREENCAPTURE"] != nil {
-            NSApplication.shared.setActivationPolicy(.accessory)
-            window.orderBack(nil)
-            CATransaction.flush()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-            let serverPath = "\(directory)/\(name)-screencapture.png"
-            let capture = Process()
-            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), serverPath]
-            capture.standardOutput = FileHandle.nullDevice
-            capture.standardError = FileHandle.nullDevice
-            try capture.run()
-            capture.waitUntilExit()
-            note += "; \(serverPath) (screencapture -l \(window.windowNumber), exit \(capture.terminationStatus))"
-        }
+        let note = "\(path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, the window's own drawing)"
         return note
     }
 

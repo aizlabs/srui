@@ -125,6 +125,103 @@ const _: () = assert!(
         && LAST_NODE.get() < crate::actions::PANEL_RANGE_START
 );
 
+/// The nodes of the visual pass (PX-073-G15), after [`crate::chrome`]'s: a
+/// label beside each compact meter's value, the CPU card's headline row, the process inspector's title, subtitle and label/value
+/// rows, the current value beside each history graph's caption, and the
+/// Terminate sheet's one body line.
+pub const METER_CPU_LABEL: NodeId = NodeId::new(479);
+pub const METER_MEMORY_LABEL: NodeId = NodeId::new(480);
+pub const METER_SWAP_LABEL: NodeId = NodeId::new(481);
+pub const METER_LOAD_LABEL: NodeId = NodeId::new(482);
+pub const METER_DISK_LABEL: NodeId = NodeId::new(483);
+pub const METER_NETWORK_LABEL: NodeId = NodeId::new(484);
+/// The CPU card's headline: the figure, large, and beside it a small
+/// caption saying of what (`26.1%` `of 4 logical CPUs`). The other cards
+/// have several series, so their headline is their graph's own key.
+pub const CARD_CPU_HEADLINE: NodeId = NodeId::new(485);
+pub const CARD_CPU_CAPTION: NodeId = NodeId::new(486);
+/// The process inspector's head: the selected process's name, and its PID
+/// with its state.
+pub const INSPECTOR_TITLE: NodeId = NodeId::new(487);
+pub const INSPECTOR_SUBTITLE: NodeId = NodeId::new(488);
+/// The label/value rows: Owner, Parent, Started, CPU, Resident, Tags.
+pub const INSPECTOR_FIELDS: NodeId = NodeId::new(489);
+const INSPECTOR_FIELD_BASE: u64 = 490;
+/// How many label/value rows the inspector has, and their labels.
+pub const INSPECTOR_FIELD_LABELS: [&str; 6] =
+    ["Owner", "Parent", "Started", "CPU", "Resident", "Tags"];
+/// Each history graph's caption row: its caption, and at the right the
+/// newest value.
+pub const HISTORY_CPU_ROW: NodeId = NodeId::new(508);
+pub const HISTORY_CPU_SPACER: NodeId = NodeId::new(509);
+pub const HISTORY_CPU_VALUE: NodeId = NodeId::new(510);
+pub const HISTORY_RESIDENT_ROW: NodeId = NodeId::new(511);
+pub const HISTORY_RESIDENT_SPACER: NodeId = NodeId::new(512);
+pub const HISTORY_RESIDENT_VALUE: NodeId = NodeId::new(513);
+/// The Terminate sheet's one body line.
+pub const TERMINATE_NOTE: NodeId = NodeId::new(514);
+/// The first and last node of the visual pass's range, and how many.
+pub const FIRST_VISUAL_NODE: NodeId = METER_CPU_LABEL;
+pub const LAST_VISUAL_NODE: NodeId = TERMINATE_NOTE;
+pub const VISUAL_NODE_COUNT: usize =
+    (LAST_VISUAL_NODE.get() - FIRST_VISUAL_NODE.get() + 1) as usize;
+const _: () = assert!(
+    FIRST_VISUAL_NODE.get() == crate::chrome::LAST_NODE.get() + 1
+        && INSPECTOR_FIELD_BASE + 3 * INSPECTOR_FIELD_LABELS.len() as u64 == HISTORY_CPU_ROW.get()
+);
+
+/// One label/value row of the process inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldIds {
+    pub row: NodeId,
+    pub label: NodeId,
+    pub value: NodeId,
+}
+
+/// The `index`th label/value row ([`INSPECTOR_FIELD_LABELS`]).
+pub const fn inspector_field(index: usize) -> FieldIds {
+    let base = INSPECTOR_FIELD_BASE + 3 * index as u64;
+    FieldIds {
+        row: NodeId::new(base),
+        label: NodeId::new(base + 1),
+        value: NodeId::new(base + 2),
+    }
+}
+
+/// The label node beside a compact meter's value, for the meters the meter
+/// line shows.
+pub const fn meter_label(meter: Meter) -> Option<NodeId> {
+    match meter {
+        Meter::Cpu => Some(METER_CPU_LABEL),
+        Meter::Memory => Some(METER_MEMORY_LABEL),
+        Meter::Swap => Some(METER_SWAP_LABEL),
+        Meter::Load => Some(METER_LOAD_LABEL),
+        Meter::Uptime | Meter::Processes => None,
+    }
+}
+
+/// A meter phrase's value alone: `CPU 26.1%` is `26.1%`.
+pub fn meter_value(phrase: &str) -> &str {
+    phrase.split_once(' ').map_or("", |(_, value)| value)
+}
+
+/// What the process inspector's head and label/value rows say of the
+/// selected process ([`crate::inspector::Inspector::summary`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcessSummary {
+    /// The process's name.
+    pub title: String,
+    /// `PID 4410 · running`.
+    pub subtitle: String,
+    /// The values of [`INSPECTOR_FIELD_LABELS`] but the last: Owner, Parent,
+    /// Started, CPU, Resident.
+    pub fields: [String; 5],
+    /// Whether the inspector's own status line says more than the head
+    /// does (an exit, a record no longer kept, a row not shown) and so is
+    /// shown under it.
+    pub noted: bool,
+}
+
 /// The window nodes one graph card adds to its panel's column: the `Row` of
 /// its name and its info button, and its current figures. The time axis's
 /// ends are the graph's own.
@@ -561,6 +658,8 @@ pub struct Chrome {
     /// The process the Terminate sheet is about: the selected one's name
     /// and PID, or that none is selected.
     pub terminate_target: String,
+    /// The Terminate sheet's one body line: what Prepare does.
+    pub terminate_note: String,
     /// The rows of the Customize Layout sheet's lists, every section's in
     /// its layout's order: the item's name, whether it is shown, and a
     /// meter's style.
@@ -572,6 +671,16 @@ pub struct Chrome {
     /// The filter bar's status line: what the search says, or nothing while
     /// nothing is searched.
     pub filter_bar_status: String,
+    /// The selected process for the inspector's head and rows; `None` with
+    /// no process selected.
+    pub inspector: Option<ProcessSummary>,
+    /// The selected process's tag state for the Tags row and the Tag button:
+    /// `None` with nothing selected.
+    pub tagged: Option<bool>,
+    /// Whether any process is tagged: the table shows its Tag column then.
+    pub any_tagged: bool,
+    /// The newest value of the selected process's two history series.
+    pub history_values: [String; 2],
 }
 
 #[cfg(test)]

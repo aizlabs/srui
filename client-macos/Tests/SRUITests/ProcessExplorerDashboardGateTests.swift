@@ -521,8 +521,9 @@ final class GateTap: Transport, @unchecked Sendable {
     /// `apps/srtop/src/dashboard.rs`): the cards, the CPU history graph, the panel layout controls
     /// and the collapsed container (156...201), the window's regions (230...330, PX-073-G16) and
     /// the window's commands: its toolbar, menus and sheets (331...478, `chrome::FIRST_NODE` to
-    /// `chrome::LAST_NODE`, PX-073-G14).
-    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...330, 331...478]
+    /// `chrome::LAST_NODE`, PX-073-G14), and the visual pass's labels, heads and rows (479...514,
+    /// `window::FIRST_VISUAL_NODE` to `window::LAST_VISUAL_NODE`, PX-073-G15).
+    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...330, 331...478, 479...514]
     static func isDashboardNode(_ node: UInt64) -> Bool { dashboardNodeRanges.contains { $0.contains(node) } }
     /// The dashboard's models: eight graphs of twenty models each from model 16 (`FIRST_MODEL`,
     /// `GRAPHS`, `MODELS_PER_GRAPH`): the four cards', the process history's two, and the Disks and
@@ -1615,7 +1616,7 @@ struct ProcessExplorerDashboardGateTests {
             }
         }
         // The card's aggregate series and the page inspector's device series, by label (the labels
-        // of the two graphs never coincide: `Disk read` and `read nvme0n1`).
+        // of the two graphs never coincide: `Read` and `read nvme0n1`).
         func diskSeries() -> [String: [GatePoint]] {
             GateSeries.read(session, GateSeries.diskGraph).merging(GateSeries.read(session, GateSeries.diskDeviceGraph)) { card, _ in card }
         }
@@ -1634,7 +1635,7 @@ struct ProcessExplorerDashboardGateTests {
                 guard let first = points.first, first.value == 0 else { continue }
                 let words = label.split(separator: " ").map(String.init)
                 let device = words.count > 1 && words[0] != "Disk" ? words.last : nil
-                let index = (label.hasPrefix("read ") || label == "Disk read" || label.hasPrefix("rx ") || label == "Receive") ? 0 : 1
+                let index = (label.hasPrefix("read ") || label == "Read" || label.hasPrefix("rx ") || label == "In") ? 0 : 1
                 let counter: (GateSample) -> Double? = { sample in
                     let table = panel == "disk" ? sample.disk : sample.net
                     let scale = panel == "disk" ? 512.0 : 1.0
@@ -1733,13 +1734,13 @@ struct ProcessExplorerDashboardGateTests {
         }
         if let diskEnd {
             compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
-            compare(diskAccumulator.points("Disk write"), from: diskStart, to: diskEnd, what: "Disk write (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+            compare(diskAccumulator.points("Written"), from: diskStart, to: diskEnd, what: "Written (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
         }
         if config.peer != nil {
             if let netEnd {
                 compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
                 compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
-                compare(netAccumulator.points("Receive"), from: netStart, to: netEnd, what: "Receive (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
+                compare(netAccumulator.points("In"), from: netStart, to: netEnd, what: "In (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
             }
         } else {
             rateNotes.append("network transfer not run: no peer box")

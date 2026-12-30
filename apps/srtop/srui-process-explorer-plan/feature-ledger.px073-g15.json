@@ -1,0 +1,196 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G15",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "the visual pass of srtop's dashboard window (window-chrome.md sections 4, 10 and 11): roles, alignments, size hints and figure formats on the published tree, and generic presentation rules in the AppKit client keyed to roles, properties and registry values only (D1 §§10, 22, 23); no protocol, registry or node-type change, no geometry or colour on the wire, no new command, collector or metric",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "WC": "docs/process-explorer/design/window-chrome.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G15-001",
+   "feature": "The window states its look in standard roles and hints, never geometry: the Surface asks for 1280 by 800 points of content (preferred_size) with relaxed padding and its regions a tight step apart; each card is a labelled Column with Importance emphasized and normal padding; the History and Activity groups are Importance de_emphasized; the Graphs disclosure and the cards' info buttons are quiet; toolbar items carry Importance (Pause, Refresh, Live | History and the two toggles emphasized; Tag, Terminate… and the saved-view Select de_emphasized); the Find field and the filter bar's three fields carry maximum_size widths.",
+   "scope": "apps/srtop/src/dashboard.rs Dashboard::create; apps/srtop/src/chrome.rs create_operations; apps/srtop/tests/window_layout_test.rs the_window_states_its_look_in_roles_and_hints",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-002",
+   "feature": "The meter line is one line at 760 points wide with the graphs shown: per shown meter a caption label and a body value (CPU and Memory with a bar, Swap, Load). Uptime and the process count are stated by the status bar instead (the right side ends with the uptime while the Uptime meter is shown). With the graphs hidden the line also states the Disk and Network rates, as text changes of nodes that are always shown, so hiding the graphs is still one visibility set.",
+   "scope": "apps/srtop/src/dashboard.rs Dashboard::create, window_targets; apps/srtop/src/window.rs meter_label, meter_value; apps/srtop/tests/window_layout_test.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-003",
+   "feature": "Each card names its figures: CPU as a headline figure with a caption (26.1%, of 4 logical CPUs); Memory, Disk and Network through their graph's key, whose series are labelled Used and Swap, Read and Written, In and Out, so each figure stands beside its series' colour and no card needs a legend.",
+   "scope": "apps/srtop/src/dashboard.rs Aggregate::label, Dashboard::create, window_targets; apps/srtop/tests/dashboard_test.rs; apps/srtop/tests/window_layout_test.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-004",
+   "feature": "The process inspector is a head and rows: the process's name as a heading, 'PID n · state' as a caption (the state as a word; a state that was not read is the word that says why), and Owner, Parent, Started, CPU ('N% of one CPU'), Resident and Tags as caption label and body value rows from the same row and details the shell's sentences state. One status line replaces the head when nothing is selected, the process exited or its row is not shown. Each history graph's caption row ends with its current value. Tag reads Untag while the selected process is tagged.",
+   "scope": "apps/srtop/src/inspector.rs Inspector::summary, ProcessState::word; apps/srtop/src/window.rs ProcessSummary; apps/srtop/src/dashboard.rs window_targets; apps/srtop/tests/window_layout_test.rs the_inspector_is_a_head_and_label_value_rows",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-005",
+   "feature": "The process list's headings in the window are each column's short name with the sort arrow in the sorted column's title (CPU, not 'CPU (100% = 1 CPU)'), and the tag column's heading is empty until a process is tagged; columns, their units and sensitivities are set in one batch. A device table states a figure the kernel does not report as a dash and 'In host total' as Added or Not added; the table's help says what a dash is and the inspector states the reason.",
+   "scope": "apps/srtop/src/chrome.rs targets, operations; apps/srtop/src/devtable.rs window_cell, without_inspector_columns; apps/srtop/tests/window_layout_test.rs; apps/srtop/src/devtable.rs tests",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-006",
+   "feature": "The Terminate sheet opens with a title that names the process and whether it is a dry run, and one body line; its status line is shown once it says more than that line. A prepared request's question is in the sheet's body and its Confirm button (Confirm Dry Run, or Terminate) is created in the button row, right of Cancel, with no shortcut, while Prepare is collapsed: Return never confirms. Cancelling or settling the request deletes the button with its question.",
+   "scope": "apps/srtop/src/actions.rs place_in_sheet, create_panel, confirm_label; apps/srtop/src/chrome.rs targets; apps/srtop/src/refresh.rs terminate_title, terminate_note; apps/srtop/tests/window_commands_test.rs each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-007",
+   "feature": "Wording found by checklist run 2: a process's history summary says 'of one CPU' after a share only, never after a state (CPU paused, CPU stale); the connection manager's 'Connection lost' reason wraps onto the lines it needs and is not cut.",
+   "scope": "apps/srtop/src/dashboard.rs drill_summary; client-macos/ConnectionManager/ConnectionManagerView.swift; apps/srtop/tests/dashboard_test.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-008",
+   "feature": "Generic client, text and colour: status-role Text is 11 pt and secondary; secondary, warning and error text colours are the client's own and measure at least 4.5:1 on the window and card backgrounds in both appearances; a Text's horizontal_alignment aligns its text in its frame; padding_role and spacing_role map to one scale (0, 4, 8, 16) on every container, a Scroll included.",
+   "scope": "client-macos/RendererAppKit/SemanticAppearance.swift; ControlFactory.swift applyRole, applyContainerSpacing, applyContainerPadding; Tests/RendererAppKitTests/SemanticAppearanceTests.swift",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-009",
+   "feature": "Generic client, tables: 22 pt rows with alternating backgrounds; a column is numeric when its column_units entry names a unit or its held cells are numbers, and is then right-aligned in tabular figures, heading included; columns are as wide as their heading and measured cells, the first text column takes the spare width and keeps a readable width when the table is too narrow, and a column with no heading and no content is hidden; nothing is computed once the user sizes a column.",
+   "scope": "client-macos/RendererAppKit/TableRendering.swift; Tests/RendererAppKitTests/TableColumnPresentationTests.swift, ColumnMetadataRenderingTests.swift",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-010",
+   "feature": "Generic client, groups and graphs: a labelled Row or Column with Importance emphasized is drawn as a card; a quiet icon Button or Toggle in content has no bezel; a metrics graph under a group with Importance emphasized or de_emphasized is drawn plain (no value axis, grid labels or legend; several series named in one headline row with their colour and newest figure; time axis ends relative or UTC with the zone, never a local clock) at a natural height that follows the group's Importance, with the mock's series colours, and is not a Tab stop though it takes focus by a click or the accessibility focus.",
+   "scope": "client-macos/RendererAppKit/CardRendering.swift, MetricsRendering.swift, LayoutRenderer.swift applyMetricsGraphContext, HoverFeedbackButton.swift, IconRendering.swift; Tests/RendererAppKitTests/CardAndQuietIconTests.swift, PlainGraphRenderingTests.swift",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-011",
+   "feature": "Generic client, rows and columns: the Texts of a Row's line share a first baseline; a Text is told the exact width it is placed at; a line never ends with a caption Text whose value starts the next line; no child of a padded Column is wider than the Column less its padding; a TextInput's least width gives way to a narrower maximum_size hint; a Tabs page's content ends inside its page and fills it only when it can stretch.",
+   "scope": "client-macos/RendererAppKit/WrappingRowRendering.swift, LayoutRenderer.swift reconcileFillConstraints, ControlFactory.swift, TabsRendering.swift; Tests/RendererAppKitTests/RowBaselineAndLineHeightTests.swift, PaddedColumnTextTests.swift, TextInputWidthHintTests.swift, TabsPageHeightTests.swift",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G15-012",
+   "feature": "Generic client, windows, sheets and toolbars: a Surface's preferred_size is the content size its window opens with, capped to the screen, never a constraint; the frame the user gives a window is kept per saved connection and Surface node and restored when it reopens (a remount's remembered frame first, then the stored frame, then the hint); Escape in a sheet with no Escape button activates its Return button; a toolbar item's Importance is its overflow priority.",
+   "scope": "client-macos/RendererAppKit/LayoutRenderer.swift placeWindow, SurfaceFramePersistence.swift, DialogRendering.swift, ToolbarRendering.swift; client-macos/ConnectionManager/ConnectionManager.swift; Tests/RendererAppKitTests/WindowFramePlacementTests.swift, SheetEscapeAndToolbarPriorityTests.swift",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G15",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G15.md"
+   ]
+  }
+ ]
+}

@@ -1653,7 +1653,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     );
     // With the saved views' 15 nodes, the action controls' 5 and the
     // Live/History view's 16, none of which the dashboard creates.
-    assert_eq!(NODE_COUNT, 290);
+    assert_eq!(NODE_COUNT, 326);
     assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 + 16);
 }
 
@@ -2136,27 +2136,56 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     let before = e.effect();
     e.click(TB_TERMINATE);
     assert_eq!(presented(&e), [Sheet::Terminate]);
-    assert_eq!(e.text(TERMINATE_TARGET), "PID 4410 · rdash-busy");
+    assert_eq!(
+        e.text(TERMINATE_TARGET),
+        "Dry run: terminate rdash-busy (PID 4410)?"
+    );
+    assert!(e
+        .text(window::TERMINATE_NOTE)
+        .starts_with("A dry run comes first"));
     assert_eq!(e.label(ACTION_PREPARE), PREPARE_TITLE);
     assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
+    // The idle status line says what the note above it says: not shown
+    // until it says more (PX-073-G15).
     assert!(e.text(ACTIONS_STATUS).contains("nothing is ever sent"));
+    assert!(!e.shown(ACTIONS_STATUS));
     e.click(ACTION_PREPARE);
+    assert!(e.text(ACTIONS_STATUS).starts_with("Prepared #1"));
+    assert!(e.shown(ACTIONS_STATUS));
     // The confirmation is in the sheet, under the two status lines.
     let body = e.children(TERMINATE_BODY);
     assert_eq!(body[..2], [ACTIONS_STATUS, ACTIONS_OBSERVED]);
     assert_eq!(body.len(), 3, "a prepared request's confirmation: {body:?}");
-    // The question above its Confirm button, so the sheet stays narrow.
+    // The question is in the body and its Confirm button in the button
+    // row, right of Cancel, where Prepare was (PX-073-G15): Prepare gives
+    // its place while a request waits, so Return never confirms.
     assert_eq!(e.kind(body[2]), TypeRef::COLUMN);
     let panel = e.children(body[2]);
+    assert_eq!(panel.len(), 1);
     assert_eq!(e.kind(panel[0]), TypeRef::TEXT);
-    assert_eq!(e.kind(panel[1]), TypeRef::BUTTON);
-    assert!(e.enabled(ACTION_CANCEL));
+    let buttons = e.children(TERMINATE_BUTTONS);
+    assert_eq!(
+        buttons[..3],
+        [TERMINATE_SPACER, TERMINATE_CANCEL, ACTION_PREPARE]
+    );
+    assert_eq!(buttons.len(), 4, "{buttons:?}");
+    assert_eq!(e.kind(buttons[3]), TypeRef::BUTTON);
+    assert_eq!(e.label(buttons[3]), "Confirm Dry Run");
+    // The question in the body names the process.
+    assert!(e.text(panel[0]).contains("PID 4410"));
+    assert_eq!(e.property(buttons[3], PropertyRef::SHORTCUT), None);
+    assert!(!e.shown(ACTION_PREPARE) && e.enabled(ACTION_CANCEL));
     e.click(TERMINATE_CANCEL);
     assert!(presented(&e).is_empty());
     assert_eq!(
         e.children(TERMINATE_BODY).len(),
         2,
         "the request was discarded"
+    );
+    assert_eq!(e.children(TERMINATE_BUTTONS).len(), 3, "and its Confirm");
+    assert_eq!(
+        e.property(ACTION_PREPARE, PropertyRef::VISIBILITY),
+        visible()
     );
     // What stays is today's own line saying a request was cancelled, as
     // the shell's Cancel leaves it; nothing else changed.
@@ -2175,7 +2204,7 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     // Cancel reads Done.
     e.click(MP_TERMINATE);
     e.click(ACTION_PREPARE);
-    let confirm = e.children(e.children(TERMINATE_BODY)[2])[1];
+    let confirm = e.children(TERMINATE_BUTTONS)[3];
     e.click(confirm);
     assert_eq!(presented(&e), [Sheet::Terminate]);
     assert_eq!(e.label(TERMINATE_CANCEL), "Done");
@@ -2555,7 +2584,9 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
             for property in [PropertyRef::ENABLED, PropertyRef::VALUE, PropertyRef::LABEL] {
                 // The Terminate sheet's default button has the sheet's title
                 // for it.
-                if node == ACTION_PREPARE && property == PropertyRef::LABEL {
+                // And the inspector's Tag button says Tag or Untag.
+                if (node == ACTION_PREPARE || node == TAG_TOGGLE) && property == PropertyRef::LABEL
+                {
                     continue;
                 }
                 assert_eq!(

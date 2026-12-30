@@ -748,9 +748,9 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
             store.children_of(window::HISTORY_GROUP).unwrap(),
             [
                 window::HISTORY_HEADING,
-                window::HISTORY_CPU_LABEL,
+                window::HISTORY_CPU_ROW,
                 DRILL_GRAPH,
-                window::HISTORY_RESIDENT_LABEL,
+                window::HISTORY_RESIDENT_ROW,
                 DRILL_RESIDENT_GRAPH,
                 window::HISTORY_CAPTION,
             ]
@@ -849,7 +849,7 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
         cpu[0].1
     );
     let memory = h.series(Panel::Memory.ids().graph);
-    assert_eq!(memory[1].0, "Swap used");
+    assert_eq!(memory[1].0, "Swap");
     assert_eq!(
         memory[1].1,
         vec![
@@ -876,7 +876,7 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
         ]
     );
     let network = h.series(Panel::Network.ids().graph);
-    assert_eq!(network[1].0, "Transmit");
+    assert_eq!(network[1].0, "Out");
     assert!(matches!(network[1].1[0], (1000, Reading::Sample(_))));
     assert_eq!(network[1].1[1], (2 * SECOND, gap(GapReason::NotProvided)));
     // No fallback row of a gap reads as a number, and the units are named.
@@ -903,16 +903,13 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
     }
     // The summaries state the figures, time, interval and window in words.
     let summary = h.description(Panel::Memory.ids().graph);
-    assert!(
-        summary.starts_with("Memory and swap: Memory used 3."),
-        "{summary}"
-    );
-    assert!(summary.contains("Swap used unconfigured"), "{summary}");
+    assert!(summary.starts_with("Memory and swap: Used 3"), "{summary}");
+    assert!(summary.contains("Swap unconfigured"), "{summary}");
     assert!(summary.contains("UTC, every 1 s; last 15 min"), "{summary}");
     let summary = h.description(Panel::Disk.ids().graph);
     assert_eq!(
         summary.split(", last read").next().unwrap(),
-        "Disk: Disk read denied, Disk write denied"
+        "Disk: Read denied, Written denied"
     );
     // A state that continues (the disks denied at 2 s and again at 4 s, the
     // repeat suppressed) is still read at every sample: the summary states
@@ -979,7 +976,7 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
     assert_eq!(
         h.descriptor(
             Panel::Disk.ids().graph,
-            "Disk read",
+            "Read",
             srui_sdk::metrics::props::INTERVAL_MS
         ),
         Some(Value::UnsignedInt(2000))
@@ -1373,7 +1370,7 @@ fn the_drill_down_summary_follows_the_stale_gaps_the_timer_writes() {
         .unwrap();
     assert!(
         summary.starts_with(&format!(
-            "PID 300 \u{b7} worker: CPU stale of one CPU, resident stale, sampled {} UTC",
+            "PID 300 \u{b7} worker: CPU stale, resident stale, sampled {} UTC",
             srui_sdk::metrics::format_clock(epoch + 2 * SECOND, 0)
         )),
         "{summary}"
@@ -1422,10 +1419,7 @@ fn a_sync_without_a_new_read_keeps_the_drill_downs_stale_gaps() {
     assert_eq!(drill[0].1.last().copied(), stale_at_5, "{drill:?}");
     assert_eq!(drill[1].1.last().copied(), stale_at_5, "{drill:?}");
     let summary = h.description(DRILL_GRAPH);
-    assert!(
-        summary.contains("CPU stale of one CPU, resident stale"),
-        "{summary}"
-    );
+    assert!(summary.contains("CPU stale, resident stale"), "{summary}");
     assert!(summary.contains("every 500 ms"), "{summary}");
     assert_eq!(h.view.dashboard_stale_due(), None, "nothing left to mark");
     // A longer interval keeps the gap, as the host panels keep theirs: it
@@ -1437,7 +1431,7 @@ fn a_sync_without_a_new_read_keeps_the_drill_downs_stale_gaps() {
     );
     let drill = h.drill();
     assert_eq!(drill[0].1.last().copied(), stale_at_5, "{drill:?}");
-    assert!(h.description(DRILL_GRAPH).contains("CPU stale of one CPU"));
+    assert!(h.description(DRILL_GRAPH).contains("CPU stale"));
     assert_eq!(h.view.dashboard_stale_due(), None, "nothing left to mark");
     // A pause keeps it too, before the pause gap.
     h.at(6 * SECOND);
@@ -1527,10 +1521,7 @@ fn a_full_drill_down_with_a_stale_gap_still_adopts_an_interval() {
     assert_eq!(after, before, "exactly what the incremental writes left");
     assert_eq!(after[0].1.len(), 900);
     let summary = h.description(DRILL_GRAPH);
-    assert!(
-        summary.contains("CPU stale of one CPU, resident stale"),
-        "{summary}"
-    );
+    assert!(summary.contains("CPU stale, resident stale"), "{summary}");
     assert!(summary.contains("every 250 ms"), "{summary}");
 }
 
@@ -1743,7 +1734,7 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
     // compact text.
     let summary = h.description(Panel::Disk.ids().graph);
     assert!(
-        summary.starts_with("Disk: Disk read not sampled yet, Disk write not sampled yet"),
+        summary.starts_with("Disk: Read not sampled yet, Written not sampled yet"),
         "{summary}"
     );
     h.refresh_at(SECOND);

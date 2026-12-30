@@ -110,7 +110,8 @@ pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
 /// [`crate::window`] (230–330) and [`chrome::NODE_COUNT`] of
 /// [`crate::chrome`] (332 on): the toolbar, the menus and the sheets.
 /// `the_dashboard_adds_exactly_its_node_count` measures it on the store.
-pub const NODE_COUNT: usize = 20 + 2 + 19 + window::NODE_COUNT + chrome::NODE_COUNT;
+pub const NODE_COUNT: usize =
+    20 + 2 + 19 + window::NODE_COUNT + chrome::NODE_COUNT + window::VISUAL_NODE_COUNT;
 /// The panel layout controls (PX-073-G03): a `Column` of one `Row` per panel
 /// (its Show/Hide, Move earlier and Move later buttons), in panel order,
 /// then Restore default panels. Not shown since PX-073-G14
@@ -159,6 +160,7 @@ pub fn is_dashboard_node(node: NodeId) -> bool {
         || (PANEL_LAYOUT.get()..=PANELS_HIDDEN.get()).contains(&id)
         || (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id)
         || (chrome::FIRST_NODE.get()..=chrome::LAST_NODE.get()).contains(&id)
+        || (window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get()).contains(&id)
 }
 
 /// Every panel layout button and the action it takes (PX-073-G03): each
@@ -230,7 +232,18 @@ pub const HISTORY_RESERVE_BYTES: usize = 458_752;
 /// cards and their spacing fit a 760-point window.
 const CARD_MIN_WIDTH: f64 = 150.0;
 /// The greatest width of the Find field, in points: a layout hint (§10).
-const FIND_FIELD_WIDTH: f64 = 360.0;
+const FIND_FIELD_WIDTH: f64 = 200.0;
+/// The most the filter bar's fields are wide, in points: a PID, an account
+/// name or UID, and a list of PIDs (each fits its placeholder).
+pub const FILTER_PID_WIDTH: f64 = 96.0;
+pub const FILTER_OWNER_WIDTH: f64 = 170.0;
+pub const FILTER_PID_SET_WIDTH: f64 = 250.0;
+/// The window's first content size, in points: a hint (§10) a client caps to
+/// its screen; the user's own frame, once there is one, wins.
+const WINDOW_WIDTH: f64 = 1280.0;
+const WINDOW_HEIGHT: f64 = 800.0;
+/// The width of the inspector's label column, in points: a layout hint.
+const FIELD_LABEL_WIDTH: f64 = 64.0;
 /// The least width an inspector keeps, in points: a layout hint (§10) the
 /// `Split` holds its pane to. The divider is the client's.
 const INSPECTOR_MIN_WIDTH: f64 = 240.0;
@@ -238,9 +251,9 @@ const INSPECTOR_MIN_WIDTH: f64 = 240.0;
 /// of the page (the inspector about 340 points of a 1728-point window).
 const TABLE_SHARE: f64 = 4.0;
 /// The height a page's table keeps, at least, in points: a layout hint
-/// (§10) for a header of up to 28 points and ten rows of 24 (the AppKit
-/// table's 22-point row and its 2-point spacing), and the 2-point bezel.
-const PROCESS_TABLE_MIN_HEIGHT: f64 = 28.0 + 10.0 * 24.0 + 2.0;
+/// (§10) for a header of up to 28 points and ten of the generic client's
+/// compact 22-point rows (PX-073-G15), and the 2-point bezel.
+const PROCESS_TABLE_MIN_HEIGHT: f64 = 28.0 + 10.0 * 22.0 + 2.0;
 /// The rows a graph's Standard Widget fallback table keeps in view, at
 /// least, for a client without the metrics profile (PX-073-G08): enough to
 /// read a busy/idle phase. Checklist run 1 found three.
@@ -487,12 +500,14 @@ impl Aggregate {
     pub fn label(self) -> &'static str {
         match self {
             Self::CpuBusy => "CPU busy",
-            Self::MemoryUsed => "Memory used",
-            Self::SwapUsed => "Swap used",
-            Self::DiskRead => "Disk read",
-            Self::DiskWrite => "Disk write",
-            Self::NetReceive => "Receive",
-            Self::NetTransmit => "Transmit",
+            Self::MemoryUsed => "Used",
+            Self::SwapUsed => "Swap",
+            // One word: a card's graph names each series beside its figure
+            // (PX-073-G15), and the card says Disk or Network.
+            Self::DiskRead => "Read",
+            Self::DiskWrite => "Written",
+            Self::NetReceive => "In",
+            Self::NetTransmit => "Out",
         }
     }
 
@@ -1206,9 +1221,16 @@ impl Dashboard {
             )
         };
         let move_to = |node: NodeId, parent: NodeId| Operation::move_node(node, Some(parent), None);
-        // The regions fill the window, edge to edge, with the tight spacing a
-        // 560-point window needs to keep ten table rows under the graphs.
+        // The regions fill the window inside one margin, the scale's relaxed
+        // step, and a tight step apart: a normal step between four regions
+        // costs the height a 560-point window needs for ten table rows
+        // under the graphs (PX-073-G15). The window opens at a size that
+        // shows them: a hint for a client's first frame (§10).
         let mut operations = vec![
+            Column::op_set_preferred_size_for(
+                crate::SURFACE,
+                srui_sdk::Size::new(WINDOW_WIDTH, WINDOW_HEIGHT),
+            ),
             Column::op_set_horizontal_alignment_for(crate::SURFACE, Fill),
             Column::op_set_horizontal_alignment_for(crate::COLUMN, Fill),
             Operation::set_property(
@@ -1224,14 +1246,16 @@ impl Dashboard {
             Operation::set_property(
                 crate::SURFACE,
                 PropertyRef::PADDING_ROLE,
-                enum_value(srui_sdk::PaddingRole::Tight),
+                enum_value(srui_sdk::PaddingRole::Relaxed),
             ),
             Operation::set_property(
                 crate::SURFACE,
                 PropertyRef::SPACING_ROLE,
-                enum_value(SpacingRole::Tight),
+                enum_value(SpacingRole::Normal),
             ),
         ];
+        let quiet = (PropertyRef::ROLE, enum_value(srui_sdk::ActionRole::Quiet));
+        let importance = |role: srui_sdk::Importance| (PropertyRef::ROLE, enum_value(role));
 
         // 1. The meter line.
         operations.push(node(
@@ -1252,6 +1276,8 @@ impl Dashboard {
                 label(graphs_toggle_label(true)),
                 help(window::GRAPHS_DESCRIPTION),
                 (PropertyRef::ICON, enum_value(Icon::DisclosureOpen)),
+                // A small chevron without a bezel.
+                quiet.clone(),
             ],
         ));
         operations.push(node(
@@ -1263,24 +1289,49 @@ impl Dashboard {
                 (PropertyRef::ROLE, enum_value(TextRole::Body)),
             ],
         ));
-        for (line, bar, name) in [
+        // A meter is its name, small and secondary, then its value, and for
+        // CPU and memory a small bar.
+        let caption = |id: NodeId, parent: NodeId, words: &str| {
+            node(
+                id,
+                TypeRef::TEXT,
+                parent,
+                vec![
+                    (PropertyRef::TEXT, Value::from(words)),
+                    (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                ],
+            )
+        };
+        for (name, line, bar, described) in [
             (
+                window::METER_CPU_LABEL,
                 window::METER_CPU_TEXT,
-                window::METER_CPU_BAR,
+                Some(window::METER_CPU_BAR),
                 "CPU busy share",
             ),
             (
+                window::METER_MEMORY_LABEL,
                 window::METER_MEMORY_TEXT,
-                window::METER_MEMORY_BAR,
+                Some(window::METER_MEMORY_BAR),
                 "Memory used share",
             ),
+            (window::METER_SWAP_LABEL, window::METER_SWAP, None, ""),
+            (window::METER_LOAD_LABEL, window::METER_LOAD, None, ""),
         ] {
+            let words = match name {
+                window::METER_CPU_LABEL => "CPU",
+                window::METER_MEMORY_LABEL => "Memory",
+                window::METER_SWAP_LABEL => "Swap",
+                _ => "Load",
+            };
+            operations.push(caption(name, window::METER_LINE, words));
             operations.push(text(line, window::METER_LINE, TextRole::Body));
+            let Some(bar) = bar else { continue };
             operations.push(node(
                 bar,
                 TypeRef::PROGRESS,
                 window::METER_LINE,
-                vec![label(name), hidden.clone()],
+                vec![label(described), hidden.clone()],
             ));
             // A small bar beside its figure: a layout hint (§10).
             operations.push(Column::op_set_minimum_size_for(
@@ -1292,14 +1343,31 @@ impl Dashboard {
                 srui_sdk::Size::new(METER_BAR_WIDTH, f64::from(u16::MAX)),
             ));
         }
-        for line in [
-            window::METER_SWAP,
-            window::METER_LOAD,
-            window::METER_UPTIME,
-            window::METER_PROCESSES,
-            window::METER_DISK,
-            window::METER_NETWORK,
+        // Uptime and the process count are the status bar's (PX-073-G15):
+        // the meter line stays one line in a 760-point window. Their nodes
+        // stay, never shown.
+        for line in [window::METER_UPTIME, window::METER_PROCESSES] {
+            operations.push(node(
+                line,
+                TypeRef::TEXT,
+                window::METER_LINE,
+                vec![
+                    (PropertyRef::TEXT, Value::from("")),
+                    (PropertyRef::ROLE, enum_value(TextRole::Body)),
+                    hidden.clone(),
+                ],
+            ));
+        }
+        // The disk and network rates, while the graphs are collapsed.
+        for (name, line, words) in [
+            (window::METER_DISK_LABEL, window::METER_DISK, "Disk"),
+            (
+                window::METER_NETWORK_LABEL,
+                window::METER_NETWORK,
+                "Network",
+            ),
         ] {
+            operations.push(caption(name, window::METER_LINE, words));
             operations.push(text(line, window::METER_LINE, TextRole::Body));
         }
 
@@ -1312,6 +1380,11 @@ impl Dashboard {
                 label("Graphs"),
                 help(window::GRAPH_BAND_DESCRIPTION),
                 spacing(SpacingRole::Normal),
+                // Cards of one height, whatever each holds.
+                (
+                    PropertyRef::VERTICAL_ALIGNMENT,
+                    enum_value(srui_sdk::VerticalAlignment::Fill),
+                ),
             ],
         ));
         for panel in Panel::ALL {
@@ -1327,12 +1400,21 @@ impl Dashboard {
                     spacing(SpacingRole::Tight),
                     grow.clone(),
                     fill.clone(),
+                    // A card: a labelled group a client draws with a
+                    // background, a border and this padding, and whose graph
+                    // it draws plain (PX-073-G15).
+                    importance(srui_sdk::Importance::Emphasized),
+                    (
+                        PropertyRef::PADDING_ROLE,
+                        enum_value(srui_sdk::PaddingRole::Normal),
+                    ),
                 ],
             ));
             operations.push(Column::op_set_minimum_size_for(
                 ids.column,
                 srui_sdk::Size::new(CARD_MIN_WIDTH, 0.0),
             ));
+
             operations.push(node(
                 card.header,
                 TypeRef::ROW,
@@ -1365,9 +1447,46 @@ impl Dashboard {
                     ),
                     help("Opens what this card's figures mean and how they are measured."),
                     (PropertyRef::ICON, enum_value(Icon::Info)),
+                    quiet.clone(),
                 ],
             ));
-            operations.push(text(card.figures, ids.column, TextRole::Body));
+            // The headline. CPU has one series: its figure, large, with a
+            // small caption saying of what. Memory, Disk and Network have
+            // two, so their headline is the graph's own key (colour, name,
+            // value), which a Text cannot draw; their figures line keeps
+            // its node, empty and not shown.
+            match panel {
+                Panel::Cpu => {
+                    operations.push(node(
+                        window::CARD_CPU_HEADLINE,
+                        TypeRef::ROW,
+                        ids.column,
+                        vec![spacing(SpacingRole::Tight)],
+                    ));
+                    operations.push(text(
+                        card.figures,
+                        window::CARD_CPU_HEADLINE,
+                        TextRole::Heading,
+                    ));
+                    operations.push(caption(
+                        window::CARD_CPU_CAPTION,
+                        window::CARD_CPU_HEADLINE,
+                        "",
+                    ));
+                }
+                Panel::Memory | Panel::Disk | Panel::Network => {
+                    operations.push(node(
+                        card.figures,
+                        TypeRef::TEXT,
+                        ids.column,
+                        vec![
+                            (PropertyRef::TEXT, Value::from("")),
+                            (PropertyRef::ROLE, enum_value(TextRole::Body)),
+                            hidden.clone(),
+                        ],
+                    ));
+                }
+            }
             // The graph and its fallback table are created under the body.
             operations.push(node(
                 ids.body,
@@ -1426,6 +1545,17 @@ impl Dashboard {
             crate::SEARCH_INPUT,
             srui_sdk::Size::new(FIND_FIELD_WIDTH, f64::from(u16::MAX)),
         ));
+        // Short placeholders: what each field does is its label and help.
+        for (field, words) in [
+            (crate::SEARCH_INPUT, "Find"),
+            (crate::FILTER_INPUT, "Filter"),
+        ] {
+            operations.push(Operation::set_property(
+                field,
+                PropertyRef::PLACEHOLDER,
+                words,
+            ));
+        }
         operations.push(Operation::set_property(
             crate::SEARCH_PREVIOUS,
             PropertyRef::ICON,
@@ -1467,6 +1597,18 @@ impl Dashboard {
             crate::PID_SET_INPUT,
         ] {
             operations.push(move_to(control, window::FILTER_BAR));
+        }
+        // Each field is as wide as what is typed into it, not a third of the
+        // window (PX-073-G15): layout hints, like the Find field's.
+        for (field, width) in [
+            (crate::PID_INPUT, FILTER_PID_WIDTH),
+            (crate::OWNER_INPUT, FILTER_OWNER_WIDTH),
+            (crate::PID_SET_INPUT, FILTER_PID_SET_WIDTH),
+        ] {
+            operations.push(Column::op_set_maximum_size_for(
+                field,
+                srui_sdk::Size::new(width, f64::from(u16::MAX)),
+            ));
         }
         operations.push(node(
             window::FILTER_BAR_SPACER,
@@ -1520,14 +1662,90 @@ impl Dashboard {
             srui_sdk::Size::new(INSPECTOR_MIN_WIDTH, 0.0),
         ));
         operations.push(move_to(crate::INSPECTOR, window::PROCESS_INSPECTOR));
+        // The inspector's lines stand off the divider and the window's edge.
+        operations.push(Operation::set_property(
+            crate::INSPECTOR,
+            PropertyRef::PADDING_ROLE,
+            enum_value(srui_sdk::PaddingRole::Normal),
+        ));
         operations.push(Operation::set_property(
             crate::INSPECTOR,
             PropertyRef::LABEL,
             "Selected process",
         ));
-        // The inspector, top to bottom: the four lines, the command line,
-        // History (two graphs on one time axis), then Tag (and, with
-        // `--actions`, Terminate…).
+        // The inspector, top to bottom (PX-073-G15): the process's name and
+        // its PID with its state; the inspector's own status line, shown
+        // only while it says more than they do (an exit, a row not shown);
+        // the label/value rows; the command line; History (two plain graphs
+        // on one time axis, each with its newest value beside its caption);
+        // then Tag and, with `--actions`, Terminate…. The shell's three
+        // sentences are not shown: the rows state what they state.
+        let head = |id: NodeId, role: TextRole, index: usize| {
+            Operation::create_node(
+                id,
+                TypeRef::TEXT,
+                Some(crate::INSPECTOR),
+                Some(index),
+                vec![
+                    (PropertyRef::TEXT, Value::from("")),
+                    (PropertyRef::ROLE, enum_value(role)),
+                    hidden.clone(),
+                ],
+            )
+        };
+        operations.push(head(window::INSPECTOR_TITLE, TextRole::Heading, 0));
+        operations.push(head(window::INSPECTOR_SUBTITLE, TextRole::Caption, 1));
+        // After the status line, before the command line.
+        operations.push(Operation::create_node(
+            window::INSPECTOR_FIELDS,
+            TypeRef::COLUMN,
+            Some(crate::INSPECTOR),
+            Some(3),
+            vec![
+                label("Details"),
+                spacing(SpacingRole::Tight),
+                fill.clone(),
+                hidden.clone(),
+            ],
+        ));
+        for (index, words) in window::INSPECTOR_FIELD_LABELS.into_iter().enumerate() {
+            let field = window::inspector_field(index);
+            operations.push(node(
+                field.row,
+                TypeRef::ROW,
+                window::INSPECTOR_FIELDS,
+                vec![
+                    spacing(SpacingRole::Normal),
+                    (
+                        PropertyRef::VERTICAL_ALIGNMENT,
+                        enum_value(srui_sdk::VerticalAlignment::Top),
+                    ),
+                ],
+            ));
+            operations.push(node(
+                field.label,
+                TypeRef::TEXT,
+                field.row,
+                vec![
+                    (PropertyRef::TEXT, Value::from(words)),
+                    (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                    (
+                        PropertyRef::HORIZONTAL_ALIGNMENT,
+                        enum_value(srui_sdk::HorizontalAlignment::Trailing),
+                    ),
+                ],
+            ));
+            // One column of labels, right-aligned to their values.
+            operations.push(Column::op_set_minimum_size_for(
+                field.label,
+                srui_sdk::Size::new(FIELD_LABEL_WIDTH, 0.0),
+            ));
+            operations.push(Column::op_set_maximum_size_for(
+                field.label,
+                srui_sdk::Size::new(FIELD_LABEL_WIDTH, f64::from(u16::MAX)),
+            ));
+            operations.push(text(field.value, field.row, TextRole::Body));
+        }
         operations.push(node(
             window::HISTORY_GROUP,
             TypeRef::COLUMN,
@@ -1536,40 +1754,42 @@ impl Dashboard {
                 label(window::HISTORY_HEADING_TEXT),
                 spacing(SpacingRole::Tight),
                 fill.clone(),
+                // A secondary group: its graphs are plain trend lines.
+                importance(srui_sdk::Importance::DeEmphasized),
             ],
         ));
-        for (line, words, role) in [
+        operations.push(caption(
+            window::HISTORY_HEADING,
+            window::HISTORY_GROUP,
+            window::HISTORY_HEADING_TEXT,
+        ));
+        for (row, line, words, spacer, value) in [
             (
-                window::HISTORY_HEADING,
-                window::HISTORY_HEADING_TEXT,
-                TextRole::Heading,
-            ),
-            (
+                window::HISTORY_CPU_ROW,
                 window::HISTORY_CPU_LABEL,
                 window::HISTORY_CPU_TEXT,
-                TextRole::Caption,
+                window::HISTORY_CPU_SPACER,
+                window::HISTORY_CPU_VALUE,
             ),
             (
+                window::HISTORY_RESIDENT_ROW,
                 window::HISTORY_RESIDENT_LABEL,
                 window::HISTORY_RESIDENT_TEXT,
-                TextRole::Caption,
+                window::HISTORY_RESIDENT_SPACER,
+                window::HISTORY_RESIDENT_VALUE,
             ),
         ] {
             operations.push(node(
-                line,
-                TypeRef::TEXT,
+                row,
+                TypeRef::ROW,
                 window::HISTORY_GROUP,
-                vec![
-                    (PropertyRef::TEXT, Value::from(words)),
-                    (PropertyRef::ROLE, enum_value(role)),
-                ],
+                vec![spacing(SpacingRole::Tight)],
             ));
+            operations.push(caption(line, row, words));
+            operations.push(node(spacer, TypeRef::SPACER, row, vec![grow.clone()]));
+            operations.push(text(value, row, TextRole::Body));
         }
-        operations.push(text(
-            window::HISTORY_CAPTION,
-            window::HISTORY_GROUP,
-            TextRole::Caption,
-        ));
+        operations.push(caption(window::HISTORY_CAPTION, window::HISTORY_GROUP, ""));
         operations.push(node(
             window::INSPECTOR_ACTIONS,
             TypeRef::ROW,
@@ -1652,6 +1872,10 @@ impl Dashboard {
                     help(device_inspector_description(panel)),
                     spacing(SpacingRole::Tight),
                     fill.clone(),
+                    (
+                        PropertyRef::PADDING_ROLE,
+                        enum_value(srui_sdk::PaddingRole::Normal),
+                    ),
                 ],
             ));
             operations.push(text(page.name, page.column, TextRole::Heading));
@@ -1662,17 +1886,14 @@ impl Dashboard {
                 page.activity,
                 TypeRef::COLUMN,
                 page.column,
-                vec![label("Activity"), spacing(SpacingRole::Tight), fill.clone()],
-            ));
-            operations.push(node(
-                page.heading,
-                TypeRef::TEXT,
-                page.activity,
                 vec![
-                    (PropertyRef::TEXT, Value::from("Activity")),
-                    (PropertyRef::ROLE, enum_value(TextRole::Heading)),
+                    label("Activity"),
+                    spacing(SpacingRole::Tight),
+                    fill.clone(),
+                    importance(srui_sdk::Importance::DeEmphasized),
                 ],
             ));
+            operations.push(caption(page.heading, page.activity, "Activity"));
             operations.push(text(page.figures, page.activity, TextRole::Body));
             // A device is selected in its table for its page's inspector,
             // and each table has a focus shortcut (PX-073-G03). The
@@ -1687,6 +1908,18 @@ impl Dashboard {
                 table,
                 PropertyRef::GROW,
                 TABLE_SHARE,
+            ));
+            // What a dash in a cell is (`devtable::NOT_REPORTED_CELL`).
+            let described = ui
+                .get_node(table)
+                .and_then(|node| node.get_property(PropertyRef::ACCESSIBLE_DESCRIPTION))
+                .and_then(Value::as_string)
+                .unwrap_or_default()
+                .to_string();
+            operations.push(Operation::set_property(
+                table,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                format!("{described}{}", crate::devtable::NOT_REPORTED_HELP),
             ));
             operations.push(Column::op_set_minimum_size_for(
                 table,
@@ -1722,6 +1955,14 @@ impl Dashboard {
         ));
         for parked in PARKED_NODES {
             operations.push(move_to(parked, window::PARKED));
+        }
+        // The inspector's three sentences: its rows state what they state.
+        for sentence in [
+            crate::INSPECTOR_PROCESS,
+            crate::INSPECTOR_DETAILS,
+            crate::INSPECTOR_METRICS,
+        ] {
+            operations.push(move_to(sentence, window::PARKED));
         }
         operations.push(node(
             PANELS_HIDDEN,
@@ -1879,6 +2120,18 @@ impl Dashboard {
         }
         ui.apply_op(&chrome::sheet_text_width(crate::SAMPLING_STATUS))?;
         ui.apply_op(&chrome::sheet_text_width(chrome::TERMINATE_TARGET))?;
+        // The Terminate sheet's one body line, under its title.
+        ui.apply_op(&Operation::create_node(
+            window::TERMINATE_NOTE,
+            TypeRef::TEXT,
+            Some(chrome::TERMINATE),
+            Some(1),
+            vec![
+                (PropertyRef::TEXT, Value::from("")),
+                (PropertyRef::ROLE, enum_value(TextRole::Body)),
+            ],
+        ))?;
+        ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_NOTE))?;
         // The Processes page is shown first.
         Tabs::new(window::PAGES).select_page(ui, window::PAGE_PROCESSES)?;
 
@@ -1950,7 +2203,7 @@ impl Dashboard {
             secondary_axis: None,
             utc_offset_seconds: 0,
         };
-        let index = after(m, window::HISTORY_CPU_LABEL);
+        let index = after(m, window::HISTORY_CPU_ROW);
         let graph = m.create_graph(spec(
             "Selected process CPU history",
             GraphIds::sequential(
@@ -1962,7 +2215,7 @@ impl Dashboard {
             Unit::Percent,
         ))?;
         hint_fallback_height(m, DRILL_FALLBACK)?;
-        let index = after(m, window::HISTORY_RESIDENT_LABEL);
+        let index = after(m, window::HISTORY_RESIDENT_ROW);
         let resident_graph = m.create_graph(spec(
             "Selected process resident memory history",
             GraphIds::sequential(
@@ -3833,10 +4086,15 @@ fn drill_summary(
     } else {
         ""
     };
+    // A share is "of one CPU"; a state (paused, stale, warming up) is not
+    // (checklist run 2 read "CPU paused of one CPU").
+    let cpu = match figures[ProcessSeries::CpuShare.index()] {
+        Some(Reading::Sample(_)) => format!("{} of one CPU", figure(ProcessSeries::CpuShare)),
+        _ => figure(ProcessSeries::CpuShare),
+    };
     cut(
         &format!(
-            "{subject}: CPU {} of one CPU, resident {}{sampled}, every {}; recorded since {} UTC in recording {}{ended}",
-            figure(ProcessSeries::CpuShare),
+            "{subject}: CPU {cpu}, resident {}{sampled}, every {}; recorded since {} UTC in recording {}{ended}",
             figure(ProcessSeries::Resident),
             interval_text(interval_ms),
             format_clock(epoch.saturating_add(entry.since_ms()), 0),
@@ -4012,20 +4270,31 @@ fn cell_text(cell: &Value) -> String {
 /// shown meters in the meter layout's order, the hidden ones, and the disk
 /// and network rates.
 fn meter_line_order(chrome: &Chrome) -> Vec<NodeId> {
+    use crate::meters::Meter;
+    let nodes = |meter: Meter| {
+        window::meter_label(meter)
+            .into_iter()
+            .chain(window::meter_nodes(meter).iter().copied())
+    };
     let shown: Vec<NodeId> = chrome
         .meters
         .iter()
-        .flat_map(|(meter, _)| window::meter_nodes(*meter).iter().copied())
+        .flat_map(|(meter, _)| nodes(*meter))
         .collect();
     let hidden = crate::meters::METERS
         .into_iter()
-        .flat_map(|meter| window::meter_nodes(meter).iter().copied())
+        .flat_map(nodes)
         .filter(|node| !shown.contains(node));
     [window::GRAPHS_TOGGLE, window::GRAPHS_LABEL]
         .into_iter()
         .chain(shown.iter().copied())
         .chain(hidden)
-        .chain([window::METER_DISK, window::METER_NETWORK])
+        .chain([
+            window::METER_DISK_LABEL,
+            window::METER_DISK,
+            window::METER_NETWORK_LABEL,
+            window::METER_NETWORK,
+        ])
         .collect()
 }
 
@@ -4323,33 +4592,34 @@ impl Dashboard {
             collapsed(shown),
         ));
 
-        // The compact meters: the meter layout's shown meters, each one phrase.
+        // The compact meters: the meter layout's shown meters, each its name
+        // and its value. Uptime and the process count are the status bar's.
         let cpu = window::cpu_figure(system);
         let memory = window::memory_figure(system);
         let swap = window::swap_figure(system);
-        for meter in crate::meters::METERS {
-            let placed = chrome.meters.iter().any(|(shown, _)| *shown == meter);
-            targets.push((
-                window::meter_nodes(meter)[0],
-                PropertyRef::VISIBILITY,
-                collapsed(placed),
-            ));
-        }
-        for (meter, line, bar, figure) in [
-            (
-                Meter::Cpu,
-                window::METER_CPU_TEXT,
-                window::METER_CPU_BAR,
-                &cpu,
-            ),
+        let load = window::load_text(system);
+        let shows = |meter: Meter| chrome.meters.iter().any(|(shown, _)| *shown == meter);
+        for (meter, value, phrase) in [
+            (Meter::Cpu, window::METER_CPU_TEXT, cpu.text.as_str()),
             (
                 Meter::Memory,
                 window::METER_MEMORY_TEXT,
-                window::METER_MEMORY_BAR,
-                &memory,
+                memory.text.as_str(),
             ),
+            (Meter::Swap, window::METER_SWAP, swap.text.as_str()),
+            (Meter::Load, window::METER_LOAD, load.as_str()),
         ] {
-            targets.push(text(line, &figure.text));
+            let placed = shows(meter);
+            if let Some(name) = window::meter_label(meter) {
+                targets.push((name, PropertyRef::VISIBILITY, collapsed(placed)));
+            }
+            targets.push((value, PropertyRef::VISIBILITY, collapsed(placed)));
+            targets.push(text(value, window::meter_value(phrase)));
+        }
+        for (meter, bar, figure) in [
+            (Meter::Cpu, window::METER_CPU_BAR, &cpu),
+            (Meter::Memory, window::METER_MEMORY_BAR, &memory),
+        ] {
             let as_bar = chrome
                 .meters
                 .iter()
@@ -4369,10 +4639,6 @@ impl Dashboard {
                 Value::String(visible(&figure.figure)),
             ));
         }
-        targets.push(text(window::METER_SWAP, &swap.text));
-        targets.push(text(window::METER_LOAD, &window::load_text(system)));
-        targets.push(text(window::METER_UPTIME, &window::uptime_text(system)));
-        targets.push(text(window::METER_PROCESSES, &chrome.processes));
 
         // The cards' current figures; the disk and network rates are on the
         // meter line too while the band is collapsed.
@@ -4384,29 +4650,92 @@ impl Dashboard {
         };
         let (read, written) = (rate(Aggregate::DiskRead), rate(Aggregate::DiskWrite));
         let (received, sent) = (rate(Aggregate::NetReceive), rate(Aggregate::NetTransmit));
-        targets.push(text(window::card(Panel::Cpu).figures, &cpu.figure));
-        targets.push(text(
-            window::card(Panel::Memory).figures,
-            &format!("{} · {}", memory.figure, swap.figure),
-        ));
-        targets.push(text(
-            window::card(Panel::Disk).figures,
-            &format!("Read {read} · Written {written}"),
-        ));
-        targets.push(text(
-            window::card(Panel::Network).figures,
-            &format!("In {received} · Out {sent}"),
-        ));
-        let (disk_line, network_line) = if shown {
-            (String::new(), String::new())
-        } else {
-            (
-                format!("Disk {read} read · {written} written"),
-                format!("Network {received} in · {sent} out"),
-            )
+        // A card's headline: the figure, and in a caption what it is of.
+        let (cpu_figure, cpu_of) = match cpu.figure.split_once(" of ") {
+            Some((figure, of)) => (figure.to_string(), format!("of {of}")),
+            None => (cpu.figure.clone(), String::new()),
         };
-        targets.push(text(window::METER_DISK, &disk_line));
-        targets.push(text(window::METER_NETWORK, &network_line));
+        targets.push(text(window::card(Panel::Cpu).figures, &cpu_figure));
+        targets.push(text(window::CARD_CPU_CAPTION, &cpu_of));
+        // The other cards' figures are their graph's key and its
+        // accessibility value. Their figures line stays empty: a client
+        // holds a column to the width of every child, a collapsed one's
+        // text included, and four cards have to fit one line.
+        for panel in [Panel::Memory, Panel::Disk, Panel::Network] {
+            targets.push(text(window::card(panel).figures, ""));
+        }
+        // While the band is collapsed the meter line states the two rates.
+        for (name, value, words) in [
+            (
+                window::METER_DISK_LABEL,
+                window::METER_DISK,
+                format!("{read} read · {written} written"),
+            ),
+            (
+                window::METER_NETWORK_LABEL,
+                window::METER_NETWORK,
+                format!("{received} in · {sent} out"),
+            ),
+        ] {
+            // Texts, not visibilities: showing or hiding the graphs sets one
+            // node's visibility (window-chrome.md §10 check 5), and an empty
+            // Text takes no room on the line.
+            let named = match name {
+                window::METER_DISK_LABEL => "Disk",
+                _ => "Network",
+            };
+            targets.push(text(name, if shown { "" } else { named }));
+            targets.push(text(value, if shown { "" } else { words.as_str() }));
+        }
+
+        // The process inspector's head and rows.
+        let summary = chrome.inspector.as_ref();
+        for node in [
+            window::INSPECTOR_TITLE,
+            window::INSPECTOR_SUBTITLE,
+            window::INSPECTOR_FIELDS,
+        ] {
+            targets.push((node, PropertyRef::VISIBILITY, collapsed(summary.is_some())));
+        }
+        // The inspector's status line says what the head cannot: nothing is
+        // selected, the process exited, its row is not shown.
+        targets.push((
+            crate::INSPECTOR_STATUS,
+            PropertyRef::VISIBILITY,
+            collapsed(summary.is_none_or(|summary| summary.noted)),
+        ));
+        let blank = window::ProcessSummary::default();
+        let summary = summary.unwrap_or(&blank);
+        targets.push(text(window::INSPECTOR_TITLE, &summary.title));
+        targets.push(text(window::INSPECTOR_SUBTITLE, &summary.subtitle));
+        let tags = match chrome.tagged {
+            Some(true) => "Tagged",
+            Some(false) => "None",
+            None => "",
+        };
+        for (index, value) in summary
+            .fields
+            .iter()
+            .map(String::as_str)
+            .chain([tags])
+            .enumerate()
+        {
+            targets.push(text(window::inspector_field(index).value, value));
+        }
+        targets.push((
+            crate::TAG_TOGGLE,
+            PropertyRef::LABEL,
+            Value::from(if chrome.tagged == Some(true) {
+                "Untag"
+            } else {
+                "Tag"
+            }),
+        ));
+        targets.push(text(window::HISTORY_CPU_VALUE, &chrome.history_values[0]));
+        targets.push(text(
+            window::HISTORY_RESIDENT_VALUE,
+            &chrome.history_values[1],
+        ));
 
         // The Find row, the filter bar and the inspectors.
         targets.push(text(window::FIND_COUNT, &chrome.find_count));
@@ -4525,7 +4854,15 @@ impl Dashboard {
             }
         };
         targets.push(text(window::STATUS_LEFT, &left));
-        targets.push(text(window::STATUS_RIGHT, &chrome.sampled));
+        // The right side also says how long the host has been up, while
+        // the Uptime meter is shown: its place since the meter line holds
+        // four meters (PX-073-G15).
+        let mut right = chrome.sampled.clone();
+        if shows(Meter::Uptime) {
+            let uptime = window::uptime_text(system);
+            right.push_str(&format!(" · up {}", window::meter_value(&uptime)));
+        }
+        targets.push(text(window::STATUS_RIGHT, &right));
         targets.push((
             window::STATUS_RIGHT,
             PropertyRef::ROLE,
@@ -4570,6 +4907,7 @@ impl Dashboard {
             Value::ItemId(self.section.item()),
         ));
         targets.push(text(chrome::TERMINATE_TARGET, &chrome.terminate_target));
+        targets.push(text(window::TERMINATE_NOTE, &chrome.terminate_note));
         targets.push((
             chrome::TERMINATE_CANCEL,
             PropertyRef::LABEL,

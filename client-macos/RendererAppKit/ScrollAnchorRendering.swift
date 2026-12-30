@@ -65,6 +65,10 @@ public final class SemanticScrollView: NSScrollView {
 
     private var capture: Capture?
     private var isRestoring = false
+    /// A pending capture taken along when the view left its window. A structural commit that
+    /// changes this Scroll's place among its siblings (or an ancestor's) takes the view out and
+    /// puts it back at once; back in the same window, it still has to be put where it was.
+    private var carried: (capture: Capture, window: ObjectIdentifier)?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -91,13 +95,24 @@ public final class SemanticScrollView: NSScrollView {
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
+        if let capture, let window, anchorHost != nil {
+            carried = (capture, ObjectIdentifier(window))
+        }
         anchorHost?.unregister(self)
         capture = nil
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        anchorHost?.register(self)
+        // Out of every window: what was carried waits for the window it comes back to.
+        guard let window, let host = anchorHost else { return }
+        host.register(self)
+        // Only in the window it left: in another one the capture's frames are not this Scroll's.
+        if let carried, capture == nil, carried.window == ObjectIdentifier(window) {
+            capture = carried.capture
+            window.contentView?.needsLayout = true
+        }
+        carried = nil
     }
 
     /// A resize of the Scroll (the window resized, a divider moved, a sibling pane collapsed) can
@@ -144,6 +159,8 @@ public final class SemanticScrollView: NSScrollView {
     /// table or another scroll view with everything it holds).
     private static func isContainer(_ view: NSView) -> Bool {
         LayoutRenderer.isContainerView(view) || view is SplitPaneView
+            // Tabs hold their pages in two wrappers; a hidden page is skipped by the walk.
+            || view is TabsPageAreaView || view is TabsPageView
     }
 
     private func makeCapture() -> Capture? {

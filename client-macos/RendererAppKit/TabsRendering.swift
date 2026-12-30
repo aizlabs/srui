@@ -53,6 +53,10 @@ public final class TabsPageView: NSView {
     }
 }
 
+/// The area under the tab strip that holds every page, the shown one and the hidden ones.
+@MainActor
+final class TabsPageAreaView: NSView {}
+
 /// A Tabs container: a native tab strip (`NSSegmentedControl`) above its pages.
 @MainActor
 public final class SemanticTabsView: NSView {
@@ -67,7 +71,7 @@ public final class SemanticTabsView: NSView {
 
     /// The tab strip. One segment per page that is not collapsed, in page order.
     public let strip = NSSegmentedControl(frame: .zero)
-    private let pageContainer = NSView(frame: .zero)
+    private let pageContainer = TabsPageAreaView(frame: .zero)
     private var pages: [Page] = []
     /// The page the server's `value` or the user's later local change selects.
     private var selectedPageID: NodeId?

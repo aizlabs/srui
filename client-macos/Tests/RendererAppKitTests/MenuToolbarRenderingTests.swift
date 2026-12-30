@@ -805,6 +805,94 @@ struct MenuToolbarRenderingTests {
         #expect(h.table.menu === menu)
     }
 
+    /// A disabled Menu keeps its enabled commands from acting by keyboard too, wherever it stands:
+    /// a context menu (the router's path), a submenu and a menu-bar menu (the main menu's path).
+    @Test
+    func aCommandOfADisabledMenuSendsNothingByItsShortcut() throws {
+        let h = try Harness()
+        h.makeKey(h.window)
+        let tag = try h.key("t", [.command, .shift], keyCode: Self.keyT)
+        let commandR = try h.key("r", [.command], keyCode: Self.keyR)
+        let tree = try h.key("t", [.command], keyCode: Self.keyT)
+        let other = try h.key("o", [.command, .option], keyCode: Self.keyO)
+
+        try h.commit([
+            .setProperty(id: Self.contextMenu, property: .enabled, value: .bool(false)),
+            .setProperty(id: Self.intervalMenu, property: .enabled, value: .bool(false)),
+        ])
+        // AppKit reports an item of a disabled menu as disabled (macOS 26); the refusal is the
+        // committed tree's, so it does not depend on that.
+        let router = h.renderer.shortcutRouter
+        #expect(router.committedRefusal(for: Self.contextTag) == .disabled)
+        #expect(router.committedRefusal(for: Self.otherInterval) == .disabled)
+        #expect(router.committedRefusal(for: Self.refreshNow) == nil)
+        _ = h.press(tag)
+        #expect(h.renderer.shortcutRouter.lastRefusal == .disabled)
+        _ = h.press(other)
+        #expect(h.interactions.isEmpty)
+
+        // The menu above the submenu disabled instead; its check item does not flip either.
+        try h.commit([
+            .clearProperty(id: Self.contextMenu, property: .enabled),
+            .clearProperty(id: Self.intervalMenu, property: .enabled),
+            .setProperty(id: Self.viewMenu, property: .enabled, value: .bool(false)),
+        ])
+        _ = h.press(commandR)
+        _ = h.press(tree)
+        _ = h.press(other)
+        #expect(h.interactions.isEmpty)
+        #expect(h.menuItem(Self.asTree).state == .on)
+
+        try h.commit([.clearProperty(id: Self.viewMenu, property: .enabled)])
+        _ = h.press(tag)
+        _ = h.press(commandR)
+        _ = h.press(other)
+        #expect(h.interactions == [
+            .activate(nodeID: Self.contextTag), .activate(nodeID: Self.refreshNow),
+            .activate(nodeID: Self.otherInterval),
+        ])
+    }
+
+    /// The commands of a context menu act on their collection, so their shortcuts answer only
+    /// while the Tabs page that holds the collection is the shown one.
+    @Test
+    func aContextMenuShortcutAnswersOnlyWhileItsCollectionsTabsPageIsShown() throws {
+        let h = try Harness([
+            .createNode(id: 1, nodeType: .surface),
+            .createNode(id: 2, nodeType: .tabs, parentID: 1, properties: [(.value, .itemID(tabsPageItemID(3)))]),
+            .createNode(id: 3, nodeType: .column, parentID: 2, properties: [(.label, .string("One"))]),
+            .createNode(id: 4, nodeType: .column, parentID: 2, properties: [(.label, .string("Two"))]),
+            .createNode(id: 5, nodeType: .table, parentID: 4, properties: [
+                (.items, .list([.string("one"), .string("two")])),
+                (.selectionMode, .enumToken(.selectionModeSingle)),
+            ]),
+            .createNode(id: 50, nodeType: .menu, parentID: 5, properties: [(.label, .string("Row"))]),
+            .createNode(id: 51, nodeType: .button, parentID: 50, properties: [
+                (.label, .string("Tag")), (.shortcut, .string("primary+shift+t")),
+            ]),
+            .createNode(id: 52, nodeType: .menu, parentID: 50, properties: [(.label, .string("More"))]),
+            .createNode(id: 53, nodeType: .button, parentID: 52, properties: [
+                (.label, .string("Other")), (.shortcut, .string("primary+alt+o")),
+            ]),
+        ])
+        h.makeKey(h.window)
+        let tag = try h.key("t", [.command, .shift], keyCode: Self.keyT)
+        let other = try h.key("o", [.command, .option], keyCode: Self.keyO)
+        for event in [tag, other] {
+            #expect(h.press(event) == (false, false))
+            #expect(h.renderer.shortcutRouter.lastRefusal == .hidden)
+        }
+        #expect(h.interactions.isEmpty)
+
+        // The user's own switch to the page, before any commit.
+        let tabs = try #require(h.view(2) as? SemanticTabsView)
+        tabs.strip.selectedSegment = 1
+        #expect(tabs.strip.sendAction(try #require(tabs.strip.action), to: tabs.strip.target))
+        #expect(h.press(tag) == (true, false))
+        #expect(h.press(other) == (true, false))
+        #expect(h.interactions.suffix(2) == [.activate(nodeID: 51), .activate(nodeID: 53)])
+    }
+
     @Test(arguments: [TypeRef.list, .table, .tree])
     func everyCollectionTypeHostsAContextMenu(host: TypeRef) throws {
         let h = try Harness([

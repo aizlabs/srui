@@ -69,7 +69,9 @@ struct ShellStructureContinuityTests {
     static let contextTag = NodeId(61)
     static let contextSeparator = NodeId(62)
     static let contextTerminate = NodeId(63)
-    static let size = NSSize(width: 820, height: 640)
+    /// Short enough for the CI runner's 768 pt screen: AppKit shrinks a taller window as it is shown,
+    /// and the fresh mount it is compared with is never shown.
+    static let size = NSSize(width: 820, height: 600)
     static let stale = "disconnected — showing data from revision 4 (stale)"
 
     /// Returns once nothing else is waiting for the main actor (three yields in a row come
@@ -675,7 +677,7 @@ struct ShellStructureContinuityTests {
         await Self.whenTheMainActorIsQuiet()
         // Wide enough for every item: AppKit's own overflow, which collapses a search field that
         // has no room and ends its editing, is not what this is about.
-        let f = try Fixture(Self.tree(), size: NSSize(width: 1500, height: 640))
+        let f = try Fixture(Self.tree(), size: NSSize(width: 1500, height: 600))
         defer { f.h.tearDown() }
         let h = f.h
         await Task.yield()

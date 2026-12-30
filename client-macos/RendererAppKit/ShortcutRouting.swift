@@ -165,18 +165,36 @@ public final class ShortcutRouter {
         return root.window
     }
 
-    /// Whether `nodeID` and every node above it is shown (neither `hidden` nor `collapsed`) in
-    /// the committed semantic state. Menu items ask this before acting (`shellItemMayPerform`).
-    public func isShownInCommittedState(_ nodeID: NodeId) -> Bool {
-        var current = store.getNode(nodeID)
-        while let node = current {
-            switch node.getProperty(.visibility)?.asEnumToken {
-            case .visibilityHidden?, .visibilityCollapsed?: return false
+    /// Why the committed semantic state keeps `nodeID` from acting, or `nil`: it is disabled, it
+    /// or a node above it is `hidden` or `collapsed`, a Menu that holds it is disabled, or it sits
+    /// on a Tabs page that is not shown. A menu item asks this too before it acts, whichever path
+    /// chose it (`shellItemMayPerform`).
+    public func committedRefusal(for nodeID: NodeId) -> ShortcutDispatchRefusal? {
+        guard let node = store.getNode(nodeID) else { return .noNativeTarget }
+        if node.getProperty(.enabled)?.asBool == false { return .disabled }
+        var current: Node? = node
+        // The nearest node at or above this one that has a native view: a menu item and its Menus
+        // have none, so a context menu's commands are where their collection is.
+        var placed: Node?
+        while let checked = current {
+            switch checked.getProperty(.visibility)?.asEnumToken {
+            case .visibilityHidden?, .visibilityCollapsed?: return .hidden
             default: break
             }
-            current = node.parentID.flatMap { store.getNode($0) }
+            if checked.nodeType == .menu, checked.getProperty(.enabled)?.asBool == false {
+                return .disabled
+            }
+            if placed == nil, registry.handle(for: checked.id)?.shellPlacement == nil {
+                placed = checked
+            }
+            current = checked.parentID.flatMap { store.getNode($0) }
         }
-        return true
+        // A Tabs page that is not shown keeps its views in the window (§22.5), and switching
+        // tabs is local, so the semantic walk above never sees it.
+        if let placed, let view = registry.view(for: placed.id), Self.isOnHiddenTabsPage(view) {
+            return .hidden
+        }
+        return nil
     }
 
     /// Handles a key equivalent for `window`; `true` when a shortcut was dispatched.
@@ -205,20 +223,7 @@ public final class ShortcutRouter {
         if let client = window.firstResponder as? NSTextInputClient, client.hasMarkedText() {
             return .markedText
         }
-        guard let node = store.getNode(handle.nodeID) else { return .noNativeTarget }
-        if node.getProperty(.enabled)?.asBool == false { return .disabled }
-        var current: Node? = node
-        while let checked = current {
-            switch checked.getProperty(.visibility)?.asEnumToken {
-            case .visibilityHidden?, .visibilityCollapsed?: return .hidden
-            default: break
-            }
-            current = checked.parentID.flatMap { store.getNode($0) }
-        }
-        // A Tabs page that is not shown keeps its views in the window (§22.5), and switching
-        // tabs is local, so the semantic walk above never sees it.
-        if Self.isOnHiddenTabsPage(handle.view) { return .hidden }
-        return nil
+        return committedRefusal(for: handle.nodeID)
     }
 
     /// Whether `view` sits on a Tabs page other than the shown one.

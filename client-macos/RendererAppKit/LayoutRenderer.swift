@@ -331,6 +331,13 @@ public final class LayoutRenderer {
             guard let content = handle.window?.contentView as? SurfaceContentView else { continue }
             content.scrollAnchors.capture(in: content)
         }
+        // A Dialog's sheet is a window of its own, with its own content view and anchor host: a
+        // Scroll in a presented sheet registers there, not with its Surface's window.
+        for handle in registry.allHandles where handle.nodeType == .dialog {
+            guard let controller = controlFactory.dialogController(of: handle), controller.isPresented,
+                  let content = controller.sheet.contentView as? SurfaceContentView else { continue }
+            content.scrollAnchors.capture(in: content)
+        }
     }
 
     // MARK: - Structure in place (PX-073-G11; §23)

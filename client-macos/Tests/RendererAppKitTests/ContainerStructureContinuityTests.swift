@@ -451,6 +451,51 @@ struct ContainerStructureContinuityTests {
     // MARK: - ChoiceGroup and Select
 
     @Test
+    func aScrollInAPresentedSheetKeepsWhatItShowsAcrossACommit() async throws {
+        let dialog = NodeId(70), scroll = NodeId(71), column = NodeId(72)
+        func line(_ index: Int) -> NodeId { NodeId(UInt64(100 + index)) }
+        var ops: [L.Op] = [
+            L.node(L.surface, .surface, nil),
+            L.node(dialog, .dialog, L.surface, [(.label, .string("Details"))]),
+            // A fixed size: nothing below resizes the Scroll, so only the commit's own capture
+            // can keep its place.
+            L.node(scroll, .scroll, dialog, [
+                (.minimumSize, .size(Size(width: 320, height: 200))),
+                (.maximumSize, .size(Size(width: 320, height: 200))),
+            ]),
+            L.node(column, .column, scroll),
+        ]
+        for index in 0..<40 {
+            ops.append(L.node(line(index), .text, column, [(.text, .string("line \(index)"))]))
+        }
+        let h = try L.Harness(ops, size: L.compact, shown: true)
+        defer { h.tearDown() }
+        let window = h.window
+        await Self.settle { window.attachedSheet != nil }
+        h.layout()
+        let sheetScroll = try h.scroll(scroll)
+        #expect(sheetScroll.window === window.attachedSheet)
+        let shown = try h.view(line(30))
+        L.userScroll(sheetScroll, placing: shown, at: 12)
+        h.layout()
+        #expect(abs(L.offset(of: shown, in: sheetScroll) - 12) < 1)
+        let size = sheetScroll.frame.size
+
+        // Ten lines above what is shown collapse: the line that was 12 pt below the top stays.
+        try h.commit((0..<10).map {
+            .setProperty(id: line($0), property: .visibility, value: .enumToken(.visibilityCollapsed))
+        })
+        h.layout()
+        #expect(sheetScroll.frame.size == size, "the Scroll itself did not resize")
+        #expect(abs(L.offset(of: shown, in: sheetScroll) - 12) < 1,
+                "line 30 is \(L.offset(of: shown, in: sheetScroll)) pt below the sheet Scroll's top, was 12")
+        // The same for a structural commit above it.
+        try h.commit([.deleteNode(id: line(12)), .deleteNode(id: line(13))])
+        h.layout()
+        #expect(abs(L.offset(of: shown, in: sheetScroll) - 12) < 1)
+    }
+
+    @Test
     func choiceControlsAreTheSameViewsWithTheUsersChoiceAcrossStructuralCommits() throws {
         let h = try Self.harness(Self.tree())
         defer { h.tearDown() }

@@ -4,9 +4,9 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 
 ## PX-073-G15 — Tune the dashboard's density, spacing and typography to the design
 
-**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-073-G14
-**Read:** D1 §§22, 23; the PX-073-G13 design spec; PX-074 (presentation preferences)
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G14, PX-073-G16
+**Read:** D1 §§22, 23; docs/process-explorer/design/window-chrome.md sections 4, 10 and the sheets in docs/process-explorer/design/window-chrome/; PX-074 (presentation preferences)
 
 ### Standing execution contract
 
@@ -36,7 +36,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 ### Build
 
-Pull forward the part of PX-074 the dashboard needs now: renderer-side spacing, type sizes and weights, row density, section headers and colour roles per the PX-073-G13 spec, applied generically (renderer presentation defaults keyed by semantic role, not srtop-specific styling), with Dynamic Type and contrast behaviour unchanged. PX-074 keeps the user-facing preference controls.
+Make the running window look like the approved mocks (docs/process-explorer/design/window-chrome.md, sheets `mock-c-*`), in light and dark, at 1728 by 1084 and 760 by 560. Generic renderer, each as a semantic rule with no geometry on the wire: a labelled group can be drawn as a card (background, rounded border, padding); tables use alternating row backgrounds, a compact row height and right-aligned figures with tabular digits; status-role text is small and secondary; spacing and padding roles map to one consistent scale; a window's frame is restored when it reopens. srtop: assign the roles, alignments and figure formats the mocks show; graph series colours as in section 10; fix the wording run 2 found ("CPU paused of one CPU", the cut-off Connections error text). Work by looking: run the window on this Mac against the fake, sequence and devbox sources, screenshot it beside each mock, and correct differences in structure, alignment, spacing and legibility until none remains that a person would notice.
 
 ### Out of scope
 
@@ -44,7 +44,7 @@ No user preference UI (PX-074); no server semantics for colour; no custom-drawn 
 
 ### Verification / acceptance criteria
 
-Screenshot review against the G13 mocks at 1728x1084 and 760x560, approved by the person; tests pin the renderer's spacing and font roles per semantic role with reverting mutants; the PX-070-G04 fit tests still pass.
+The six PX-073-G15 checks of docs/process-explorer/design/window-chrome.md section 10. Renderer tests for each generic rule (card, striping, alignment, status text, frame restore) with reverting mutants. Contrast measured at 4.5:1 or better for text in both appearances. Side-by-side screenshots of the running window and each mock, light and dark, both sizes, graphs shown and collapsed, the Disks tab and the filter bar, in the completion note, with the remaining differences listed.
 
 ### Handoff and completion
 

@@ -356,7 +356,11 @@ public final class ControlFactory {
             progress.minValue = 0
             progress.maxValue = 1
             progress.isIndeterminate = false
-            progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+            // A bar's default least width. Below required, so a `maximum_size` hint (§10) can
+            // ask for a narrower bar, such as a compact meter's (PX-073-G16).
+            let leastWidth = progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 150)
+            leastWidth.priority = .defaultHigh
+            leastWidth.isActive = true
             result = (progress, nil, nil, nil)
 
         case .image:
@@ -368,7 +372,8 @@ public final class ControlFactory {
             result = (imageView, nil, nil, nil)
 
         case .scroll:
-            // Keeps what it shows across layout changes (PX-073-G11, `ScrollAnchorRendering.swift`).
+            // Keeps what it shows across layout changes (PX-073-G11, `ScrollAnchorRendering.swift`),
+            // and its content starts at the top (PX-073-G16, `TopAlignedClipView`).
             let scrollView = SemanticScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.hasHorizontalScroller = false
@@ -1336,6 +1341,13 @@ public final class ControlFactory {
 
     /// Identifies the constraints of `minimum_size`, `maximum_size` and `preferred_size`.
     static let sizeHintIdentifier = "srui.size-hint"
+
+    /// A `Scroll`'s clip view: flipped, so its document is placed from the top. AppKit's own
+    /// clip view is not, which puts a short document at the bottom of the scroll view and
+    /// opens a long one scrolled to its end.
+    final class TopAlignedClipView: NSClipView {
+        override var isFlipped: Bool { true }
+    }
 
     /// Whether a Row in a vertical container is a `WrappingRowView` (PX-070-G04). Only tests turn
     /// it off, to render the one-line `NSStackView` row a wrapping row must match whenever it fits

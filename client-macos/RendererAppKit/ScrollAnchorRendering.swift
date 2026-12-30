@@ -68,6 +68,11 @@ public final class SemanticScrollView: NSScrollView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // The content starts at the top (PX-073-G16): a document shorter than the scroll view
+        // sits at its top, and a longer one opens at its first line. AppKit's own clip view is
+        // not flipped, which puts a short document at the foot and opens a long one at its end.
+        // Set before the clip view is observed; the anchoring below reads `isFlipped`.
+        contentView = ControlFactory.TopAlignedClipView(frame: .zero)
         contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self, selector: #selector(clipBoundsDidChange(_:)),

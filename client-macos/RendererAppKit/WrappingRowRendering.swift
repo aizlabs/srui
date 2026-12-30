@@ -116,6 +116,13 @@ public final class WrappingRowView: NSView {
     /// (250), below a Split pane's document width (`SplitPaneView.scrollDocumentFollowPriority`,
     /// 500) and below the fill constraints (999) that hold it at its container's width.
     static let rowCompressionPriority = NSLayoutConstraint.Priority(rawValue: 300)
+    /// Vertical compression resistance of the reported lines' height (PX-073-G16): below the
+    /// priority AppKit holds a window's size at (500). The reported height is the last layout
+    /// pass's, so held any higher it would keep a window from getting shorter even where a
+    /// child may give height up (a graph, whose own resistance is below 500 too). The lines
+    /// still hold the row (999) to what its children need: a control's own height (750) is
+    /// never squeezed.
+    static let linesCompressionPriority = NSLayoutConstraint.Priority(rawValue: 490)
     /// A Text that does not fit stays on its line when the width left there is at least this
     /// share of the row's width and `minimumWrapWidth` (or its whole natural width, when smaller).
     static let minimumWrapShare: CGFloat = 0.4
@@ -154,6 +161,7 @@ public final class WrappingRowView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setContentCompressionResistancePriority(Self.rowCompressionPriority, for: .horizontal)
+        setContentCompressionResistancePriority(Self.linesCompressionPriority, for: .vertical)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
     }
 

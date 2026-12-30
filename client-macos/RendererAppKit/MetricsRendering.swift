@@ -175,7 +175,15 @@ public final class MetricsGraphView: NSView {
         setAccessibilityRole(.group)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .vertical)
+        // The natural height yields before a window refuses to get shorter (PX-073-G16): below
+        // the priority AppKit holds a window's size at (500), so in a short window a graph gives
+        // its height to what must keep its own (a table's rows) down to the mount's least
+        // height, where it draws its compact form.
+        setContentCompressionResistancePriority(Self.heightCompressionPriority, for: .vertical)
     }
+
+    /// Vertical compression resistance of a graph: below `windowSizeStayPut`.
+    static let heightCompressionPriority = NSLayoutConstraint.Priority(rawValue: 480)
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {

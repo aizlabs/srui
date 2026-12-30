@@ -49,6 +49,10 @@ bash scripts/parse-changed-swift.sh                      # syntax-only; no type 
 bash scripts/check-logical-channel-scheduling-imports.sh
 bash scripts/check-test-process-stdio.sh                 # no test may leak the binary's stdio
 bash scripts/run-swift-tests.sh                          # `swift test` under a wedge watchdog
+# CI and the pre-push hook run it as two processes, so the AppKit renderer tests cannot starve
+# the time-bound session and Process Explorer suites on the shared main thread:
+bash scripts/run-swift-tests.sh --skip '^RendererAppKitTests\.'
+bash scripts/run-swift-tests.sh --filter '^RendererAppKitTests\.'
 bash scripts/reap-test-servers.sh --dry-run              # leaked fixture servers and /tmp sockets
 bash scripts/test_reap_test_servers.sh                   # the reaper's selection-rule tests
 bash scripts/test_assert_swift_test_run_complete.sh      # the run-accounting wrapper's exit status

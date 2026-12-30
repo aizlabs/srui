@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G06",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Closing the R-Dashboard gate: the automated rerun of dashboard.md section 11.3 (gate.sh matrix and isolation) on fresh EC2 cloudboxes from the candidate after PX-022-G03, PX-031-G01, PX-070-G03 and PX-073-G05, the harness corrections the live run needed, E3(c)'s warming-up item observed live, the user's default-presentation decision (2026-12-21: the dashboard becomes the package's default presentation once the gate passes) and the person's keyboard and VoiceOver checklist, prepared and pending",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G06-001",
+      "feature": "The live gate's corrections from its first run on real boxes: E4(c) counts a series holding a continuing definitive state (unconfigured, not provided: dashboard.md A10; Swap used on a box with no swap) as current beside a newer sample of its own panel; E3(c)'s first-zero judgement bounds the bytes certainly and possibly in the item's interval (the item stamped after srtop read its counters, up to 0.25 s; a fallback row's second) and reports a false zero only when bytes certainly moved (recorded information; summarize.py's re-judgement at srtop's fitted read lag decides E3(c)'s no zero, dashboard.md A14, the user's decision of 2026-12-21); E3(c)'s reference reads go to the box's tmpfs and are kept beside the run's record; the Disk and Network series E3(c) judges are recorded",
+      "scope": "PX-073-G06/client-macos Tests/SRUITests/DashboardGatePredicates.swift DashboardGateCurrency.seriesCurrent, isDefinitiveOngoing, DashboardGatePredicates.movedBounds, firstZero(bounds:interval:), readBeforeStamp; DashboardGatePredicatesTests.swift; ProcessExplorerDashboardGateTests.swift e3",
+      "source_refs": ["D1", "DB"],
+      "owner": "PX-073-G06",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G06.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G06-002",
+      "feature": "E3(c)'s warming-up item observed live: with the Disk and Network panels and one device's series shown, a one-interval Pause and Resume, and every rate series of both panels begins its new baseline with a warming up gap, never a value or a zero (E3c-warming); srtop's very first read is never in a series because every panel is compact at its first scan",
+      "scope": "PX-073-G06/client-macos Tests/SRUITests/ProcessExplorerDashboardGateTests.swift e3; DashboardGatePredicates.firstAfterPause, warmingUpAfterPause",
+      "source_refs": ["DB"],
+      "owner": "PX-073-G06",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G06.md", "docs/process-explorer/releases/R-Dashboard.md"]
+    },
+    {
+      "feature_id": "SRUI-PX073G06-003",
+      "feature": "The dashboard as the package's default presentation (the user's decision of 2026-12-21, dashboard.md A15; it ships only when the gate closes): the package launcher starts srtop --live-source --dashboard --process-history 900, --no-dashboard starts R1's window (srtop's own flags unchanged); the R1 idle wire re-measured with the dashboard (an unchanged source commits every interval, within the 8 KiB/s bound) and the row ceiling with it (22,659 widest rows)",
+      "scope": "PX-073-G06/apps/srtop/rdash srtop-dashboard-launch.sh, selftest.sh; apps/srtop/r1/README.md; apps/srtop/README.md; apps/srtop/demo/tests/showcase_test.rs the_dashboard_default_sends_bounded_samples_every_interval_on_an_unchanged_source",
+      "source_refs": ["DB"],
+      "owner": "PX-073-G06",
+      "status": "in_progress",
+      "evidence": ["docs/process-explorer/completions/PX-073-G06.md", "docs/process-explorer/releases/R-Dashboard.md"]
+    }
+  ]
+}

@@ -392,6 +392,46 @@ fn the_idle_check_passes_an_unchanged_source_and_refuses_a_changing_one() {
     );
 }
 
+/// PX-073-G06: the package's default presentation is the dashboard (`srtop-dashboard-launch.sh`,
+/// the user's decision of 2026-12-21), so R1's idle wire is re-measured with it. An unchanged fake
+/// source no longer leaves the wire idle: every read appends one item to each series of an
+/// expanded panel and advances its summary's read time (the metrics profile's one item per read),
+/// so the measurement is that traffic, held to dashboard.md section 7's 8 KiB/s bound. The R1
+/// window (`--no-dashboard`, srtop without `--dashboard`) stays an idle wire: the test above.
+#[test]
+fn the_dashboard_default_sends_bounded_samples_every_interval_on_an_unchanged_source() {
+    let window = Duration::from_millis(10_000);
+    let srtop = Srtop::start(&[
+        "--fake-source",
+        "--smoke-fixture",
+        "--dashboard",
+        "--process-history",
+        "900",
+        "--refresh-interval-ms",
+        "1000",
+    ]);
+    let report = idle_report(&srtop, window);
+    let seconds = report.window.as_secs_f64();
+    assert!(report.window >= window);
+    let error = check_idle(&report).unwrap_err();
+    assert!(
+        error.contains("app transactions after the snapshot"),
+        "{error}"
+    );
+    // At least one commit per interval, after the first full one.
+    assert!(
+        report.ui_after_sync as f64 >= seconds.floor() - 1.0,
+        "{} app transactions in {seconds:.1} s",
+        report.ui_after_sync
+    );
+    let rate = report.payload_down_window as f64 / seconds;
+    assert!(rate > 0.0 && rate <= 8192.0, "{rate:.0} B/s");
+    println!(
+        "PX-073-G06 idle wire with the dashboard (local): window {:?}, revision {}, {} app transactions, payload down {} B ({rate:.0} B/s)",
+        report.window, report.sync_revision, report.ui_after_sync, report.payload_down_window
+    );
+}
+
 fn settings() -> Settings {
     Settings {
         interval_ms: 1000,

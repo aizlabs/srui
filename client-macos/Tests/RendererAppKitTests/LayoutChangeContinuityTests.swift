@@ -175,7 +175,7 @@ struct LayoutChangeContinuityTests {
 
     @MainActor
     final class Harness {
-        let renderer = LayoutRenderer()
+        let renderer: LayoutRenderer
         var store = SemanticStore()
         var interactions: [SemanticInteraction] = []
         var rangeRequests = 0
@@ -184,8 +184,14 @@ struct LayoutChangeContinuityTests {
         /// needs to be presented.
         let shown: Bool
 
-        init(_ operations: [Op], size: NSSize, shown: Bool = false, renderer configure: (LayoutRenderer) -> Void = { _ in }) throws {
+        /// `menuBar` is where the tree's menu-bar Menus go (PX-016-G02): a test that looks at the
+        /// main menu gives one with a main menu and a key window of its own.
+        init(
+            _ operations: [Op], size: NSSize, shown: Bool = false, menuBar: ServerMenuBar = ServerMenuBar(),
+            renderer configure: (LayoutRenderer) -> Void = { _ in }
+        ) throws {
             self.shown = shown
+            renderer = LayoutRenderer(menuBar: menuBar)
             for operation in operations {
                 try operation.apply(to: &store)
             }
@@ -330,16 +336,69 @@ struct LayoutChangeContinuityTests {
         return views.compactMap { ids[ObjectIdentifier($0)] }
     }
 
+    /// What a node in its window's shell shows natively (PX-016-G02): a Menu's items in native
+    /// order (`?` for an item no mounted node owns), where a Menu is attached (the menu bar
+    /// registration, its parent Menu, its collection), a menu item's title, mark, state and key
+    /// equivalent, the Toolbar's items as the controller and as `NSToolbar` hold them, and a
+    /// toolbar item's native item. Empty for content.
+    static func shellShape(of handle: RenderHandle, in renderer: LayoutRenderer, items: [ObjectIdentifier: NodeId]) -> String {
+        let registry = renderer.registry
+        var line = ""
+        if let window = handle.window {
+            let bar = renderer.menuBar.menus(for: window).map { items[ObjectIdentifier($0)].map { String($0.value) } ?? "?" }
+            line += " menuBar=\(bar) toolbar=\(window.toolbar != nil) toolbarStyle=\(window.toolbarStyle.rawValue)"
+        }
+        if let table = (handle.view as? NSScrollView)?.documentView as? NSTableView {
+            line += " contextMenu=\(table.menu.flatMap { menu in registry.allHandles.first { $0.menu === menu } }.map { String($0.nodeID.value) } ?? (table.menu == nil ? "none" : "?"))"
+        }
+        guard let placement = handle.shellPlacement else { return line }
+        line += " shell=\(placement)"
+        let parent = handle.parentID.flatMap { registry.handle(for: $0) }
+        if let menu = handle.menu {
+            line += " items=\(menu.items.map { items[ObjectIdentifier($0)].map { String($0.value) } ?? "?" })"
+        }
+        if let item = handle.menuItem {
+            line += " item=\(item.isSeparatorItem ? "separator" : item.title) enabled=\(item.isEnabled) hidden=\(item.isHidden)"
+                + " state=\(item.state.rawValue) key=\(item.keyEquivalent)/\(item.keyEquivalentModifierMask.rawValue)"
+                + " routed=\(handle.shortcutBinding != nil) inParentMenu=\(item.menu != nil && item.menu === parent?.menu)"
+        }
+        if let controller = handle.modelAdapter as? ContextMenuController {
+            line += " attached=\(controller.isAttached)"
+        }
+        if let controller = renderer.controlFactory.toolbarController(of: handle) {
+            line += " onWindow=\(parent?.window?.toolbar === controller.toolbar) visible=\(controller.toolbar.isVisible)"
+                + " entries=\(controller.entries.map(\.nodeID.value)) shown=\(controller.shownNodeIDs.map(\.value))"
+                + " native=\(controller.toolbar.items.map(\.itemIdentifier.rawValue))"
+        }
+        if placement == .toolbarItem {
+            let controller = parent.flatMap { renderer.controlFactory.toolbarController(of: $0) }
+            // Not whether the native item is enabled: AppKit disables a window's toolbar items
+            // while a sheet is up on it.
+            line += " toolbarItem=\(handle.toolbarItem.map { "\(type(of: $0)) \($0.label)" } ?? "none")"
+                + " ofItsToolbar=\(handle.toolbarController != nil && handle.toolbarController === controller)"
+                + " routed=\(handle.shortcutBinding != nil)"
+        }
+        return line
+    }
+
     /// One line per mounted node: its native class, whether it is hidden, and its children in
     /// native order (a Dialog child is in its own sheet, not among them); a Tabs' tabs and shown
-    /// page; with `frames`, also where it is in its window. Whether a Dialog is presented is
-    /// checked against the committed store (`expectDialogsPresentedAsCommitted`).
+    /// page; what a Menu, a menu item, the Toolbar or a toolbar item shows (`shellShape`); with
+    /// `frames`, also where it is in its window. Whether a Dialog is presented is checked against
+    /// the committed store (`expectDialogsPresentedAsCommitted`).
     static func shape(_ renderer: LayoutRenderer, frames: Bool = false) -> [String] {
         let handles = renderer.registry.allHandles
         let ids = Dictionary(uniqueKeysWithValues: handles.map { (ObjectIdentifier($0.view), $0.nodeID) })
+        let items = Dictionary(
+            handles.compactMap { handle in handle.menuItem.map { (ObjectIdentifier($0), handle.nodeID) } }
+        ) { first, _ in first }
         return handles.map { handle in
-            var line = "#\(handle.nodeID.value) \(type(of: handle.view)) hidden=\(handle.view.isHidden) "
+            // Whether a toolbar item's control is hidden is `NSToolbar`'s own business: it hides a
+            // search field it has collapsed or not placed yet.
+            let hidden = handle.shellPlacement == .toolbarItem ? "-" : String(handle.view.isHidden)
+            var line = "#\(handle.nodeID.value) \(type(of: handle.view)) hidden=\(hidden) "
                 + "children=\(nativeChildren(of: handle, ids: ids).map(\.value)) recorded=\(handle.childIDs.map(\.value))"
+            line += shellShape(of: handle, in: renderer, items: items)
             if let tabs = handle.view as? SemanticTabsView {
                 let titles = (0..<tabs.strip.segmentCount).map { tabs.strip.label(forSegment: $0) ?? "" }
                 line += " tabs=\(tabs.tabPageIDs.map(\.value)) titles=\(titles) shown=\(tabs.shownPageID.map { String($0.value) } ?? "none")"
@@ -349,7 +408,9 @@ struct LayoutChangeContinuityTests {
                 let controller = renderer.controlFactory.dialogController(of: handle)
                 line += " in sheet=\(handle.view.window === controller?.sheet)"
             }
-            if frames, handle.nodeType != .surface, handle.view.superview != nil, !handle.view.isHiddenOrHasHiddenAncestor {
+            // A toolbar item's control is placed by `NSToolbar`, in its own time.
+            if frames, handle.nodeType != .surface, handle.shellPlacement == nil,
+               handle.view.superview != nil, !handle.view.isHiddenOrHasHiddenAncestor {
                 let r = SplitRenderingTests.windowRect(handle.view)
                 line += " frame=\(Int(r.minX.rounded())),\(Int(r.minY.rounded())) \(Int(r.width.rounded()))x\(Int(r.height.rounded()))"
             }
@@ -362,7 +423,7 @@ struct LayoutChangeContinuityTests {
     /// `sheetsFitted`, each Dialog the store presents has its sheet sized to its content, as
     /// presenting it does, so the frames inside it can be compared.
     static func freshShape(of store: SemanticStore, size: NSSize?, frames: Bool = false, sheetsFitted: Bool = false) throws -> [String] {
-        let renderer = LayoutRenderer()
+        let renderer = LayoutRenderer(menuBar: ServerMenuBar())
         try renderer.mount(store: store)
         defer {
             for handle in renderer.registry.surfaceHandles { handle.window?.close() }
@@ -545,10 +606,14 @@ struct LayoutChangeContinuityTests {
     /// Whatever a run of structural commits does, the mounted tree is the one a mount of the
     /// committed store gives: 60 random commits (fixed seed) of creates, deletes, moves and
     /// reorders over Rows, Columns, Scrolls, Splits, Grids, Tabs, Dialogs (presented and not; the
-    /// store admits one presented per window) and leaves, the choice controls among them.
+    /// store admits one presented per window) and leaves, the choice controls among them; and
+    /// over the window's shell (PX-016-G02): menu-bar Menus with submenus, a collection's context
+    /// Menu, the Toolbar, and their items, created, deleted, reordered and moved in, out and
+    /// between them (the store refuses what no placement admits).
     @Test
     func randomStructuralCommitsMatchAFreshMount() async throws {
-        var generator = SplitMix64(seed: 0x73_11)
+        // The seed whose run has every kind of tree asserted at the end in most of its rounds.
+        var generator = SplitMix64(seed: 13)
         let h = try Harness([
             Self.node(Self.surface, .surface, nil),
             Self.node(NodeId(2), .column, Self.surface),
@@ -563,6 +628,18 @@ struct LayoutChangeContinuityTests {
             Self.text(NodeId(10), NodeId(8), "b"),
             Self.node(NodeId(11), .dialog, Self.surface),
             Self.text(NodeId(12), NodeId(11), "c"),
+            // A menu-bar Menu with a submenu, a table with a context Menu, and a Toolbar.
+            Self.node(NodeId(20), .menu, Self.surface, [(.label, .string("View"))]),
+            Self.button(NodeId(21), NodeId(20), "Refresh"),
+            Self.node(NodeId(22), .menu, NodeId(20), [(.label, .string("Interval"))]),
+            Self.node(NodeId(23), .toggle, NodeId(22), [(.label, .string("1 s"))]),
+            Self.node(NodeId(24), .separator, NodeId(20)),
+            Self.node(NodeId(30), .table, NodeId(2), [(.items, .list([.string("p0"), .string("p1")]))]),
+            Self.node(NodeId(31), .menu, NodeId(30), [(.label, .string("Process"))]),
+            Self.button(NodeId(32), NodeId(31), "Tag"),
+            Self.node(NodeId(40), .toolbar, Self.surface),
+            Self.button(NodeId(41), NodeId(40), "Pause"),
+            Self.node(NodeId(42), .spacer, NodeId(40)),
         ], size: NSSize(width: 900, height: 700), shown: true)
         defer { h.tearDown() }
         // The mount and its first layout hold the main actor: let waiting work in.
@@ -570,19 +647,66 @@ struct LayoutChangeContinuityTests {
         let window = h.window
         let containers: [TypeRef] = [.column, .row, .scroll, .split, .grid, .tabs, .dialog]
         let leaves: [TypeRef] = [.text, .button, .textInput, .toggle, .separator, .progress, .choiceGroup, .select]
+        let shellItems: [TypeRef] = [.button, .toggle, .separator, .menu, .spacer, .choiceGroup, .select, .textInput]
         var tabsSeen = 0, dialogsPresented = 0
+        // Rounds whose tree held each kind of shell node, and the shell operations applied.
+        var submenusSeen = 0, contextMenusSeen = 0, toolbarsSeen = 0
+        var shellCreates = 0, shellDeletes = 0, shellMoves = 0, shellReorders = 0
         var nextID: UInt64 = 100
         var applied = 0
         for round in 0..<60 {
             var operations: [Op] = []
             var next = h.store
+            // Every third round gives the window back the shell nodes earlier rounds deleted, so
+            // the commits keep having a submenu, a context Menu and a Toolbar to work on: each is
+            // created in place, by the same commit as the round's random operations.
+            if round % 3 == 0 {
+                func type(_ id: NodeId) -> TypeRef? { next.getNode(id)?.nodeType }
+                func children(_ id: NodeId) -> [NodeId] { next.getNode(id)?.orderedChildren ?? [] }
+                func add(_ type: TypeRef, _ parent: NodeId, _ properties: [(PropertyRef, Value)] = []) -> NodeId {
+                    nextID += 1
+                    let operation = Op.createNode(id: NodeId(nextID), nodeType: type, parentID: parent, properties: properties)
+                    var trial = next
+                    if (try? operation.apply(to: &trial)) != nil {
+                        next = trial
+                        operations.append(operation)
+                        shellCreates += type == .table ? 0 : 1
+                    }
+                    return NodeId(nextID)
+                }
+                let top = children(Self.surface)
+                let all = Self.nodeIDs(next).sorted()
+                if !top.contains(where: { menu in type(menu) == .menu && children(menu).contains { type($0) == .menu && !children($0).isEmpty } }) {
+                    let menu = add(.menu, Self.surface, [(.label, .string("m\(nextID)"))])
+                    _ = add(.button, add(.menu, menu, [(.label, .string("s\(nextID)"))]))
+                }
+                if !all.contains(where: { type($0) == .table && children($0).contains { type($0) == .menu } }) {
+                    let table = all.first { type($0) == .table } ?? add(.table, Self.surface)
+                    _ = add(.button, add(.menu, table))
+                }
+                let toolbar = top.first { type($0) == .toolbar } ?? add(.toolbar, Self.surface)
+                if children(toolbar).count < 2 {
+                    _ = add(.button, toolbar, [(.label, .string("b\(nextID)"))])
+                    _ = add(.spacer, toolbar)
+                }
+            }
             for _ in 0..<Int.random(in: 1...4, using: &generator) {
                 let nodes = Self.nodeIDs(next).sorted()
                 let parents = nodes.filter { id in
                     next.getNode(id).map { containers.contains($0.nodeType) || $0.nodeType == .surface } ?? false
                 }
+                // The Menus and the Toolbar, and the nodes that stand in one.
+                func isShell(_ id: NodeId) -> Bool {
+                    next.getNode(id).map { $0.nodeType == .menu || $0.nodeType == .toolbar } ?? false
+                }
+                func isInShell(_ id: NodeId) -> Bool {
+                    isShell(id) || (next.getNode(id)?.parentID).map(isShell) ?? false
+                }
+                let shells = nodes.filter(isShell)
                 let operation: Op
-                switch Int.random(in: 0..<10, using: &generator) {
+                // 0: none; 1 create, 2 delete, 3 move, 4 reorder of or in a Menu or the Toolbar.
+                var shellOperation = 0
+                switch Int.random(in: 0..<16, using: &generator) {
                 case 0..<4:
                     let type = (Bool.random(using: &generator) ? containers : leaves).randomElement(using: &generator)!
                     let parent = parents.randomElement(using: &generator)!
@@ -597,6 +721,7 @@ struct LayoutChangeContinuityTests {
                 case 4..<6:
                     guard let victim = nodes.filter({ $0 != Self.surface }).randomElement(using: &generator) else { continue }
                     operation = .deleteNode(id: victim)
+                    shellOperation = isInShell(victim) ? 2 : 0
                 case 6..<9:
                     guard let moved = nodes.filter({ $0 != Self.surface }).randomElement(using: &generator) else { continue }
                     let parent = parents.randomElement(using: &generator)!
@@ -605,15 +730,68 @@ struct LayoutChangeContinuityTests {
                         id: moved, newParentID: parent,
                         newChildIndex: Bool.random(using: &generator) ? nil : Int.random(in: 0...count, using: &generator)
                     )
-                default:
+                    shellOperation = isInShell(moved) ? 3 : 0
+                case 9:
                     guard let parent = parents.filter({ (next.getNode($0)?.orderedChildren.count ?? 0) > 1 }).randomElement(using: &generator) else { continue }
                     operation = .reorderChildren(parentID: parent, newOrder: next.getNode(parent)!.orderedChildren.shuffled(using: &generator))
+                    shellOperation = parent == Self.surface && next.getNode(parent)!.orderedChildren.contains(where: isShell) ? 4 : 0
+                // The window's shell (PX-016-G02).
+                case 10:
+                    // A Menu in the menu bar, in a Menu or on a table; the Toolbar; a table.
+                    let tables = nodes.filter { next.getNode($0)?.nodeType == .table }
+                    let (type, parent): (TypeRef, NodeId)
+                    switch Int.random(in: 0..<4, using: &generator) {
+                    case 0: (type, parent) = (.toolbar, Self.surface)
+                    case 1: (type, parent) = (.table, parents.randomElement(using: &generator)!)
+                    default: (type, parent) = (.menu, ([Self.surface] + shells + tables).randomElement(using: &generator)!)
+                    }
+                    nextID += 1
+                    operation = .createNode(id: NodeId(nextID), nodeType: type, parentID: parent, properties: [(.label, .string("s\(nextID)"))])
+                    shellOperation = type == .table ? 0 : 1
+                case 11..<13:
+                    // An item of a Menu or of the Toolbar, of any kind either admits.
+                    guard let parent = shells.randomElement(using: &generator) else { continue }
+                    let type = shellItems.randomElement(using: &generator)!
+                    let count = next.getNode(parent)?.orderedChildren.count ?? 0
+                    nextID += 1
+                    operation = .createNode(
+                        id: NodeId(nextID), nodeType: type, parentID: parent,
+                        childIndex: Bool.random(using: &generator) ? nil : Int.random(in: 0...count, using: &generator),
+                        properties: type == .textInput ? [(.role, .enumToken(.inputRoleSearch))]
+                            : type == .button || type == .toggle || type == .menu ? [(.label, .string("i\(nextID)"))] : []
+                    )
+                    shellOperation = 1
+                case 13..<15:
+                    // A node moved into a Menu or the Toolbar, out of one, or within one.
+                    let inside = nodes.filter { $0 != Self.surface && isInShell($0) }
+                    let pool = Bool.random(using: &generator) ? inside : nodes.filter { $0 != Self.surface }
+                    guard let moved = pool.randomElement(using: &generator),
+                          let parent = (Bool.random(using: &generator) ? shells : parents).randomElement(using: &generator) else { continue }
+                    let count = next.getNode(parent)?.orderedChildren.count ?? 0
+                    operation = .moveNode(
+                        id: moved, newParentID: parent,
+                        newChildIndex: Bool.random(using: &generator) ? nil : Int.random(in: 0...count, using: &generator)
+                    )
+                    shellOperation = 3
+                default:
+                    // The items of a Menu or of the Toolbar, or the window's children, in a new order.
+                    guard let parent = (shells + [Self.surface]).filter({ (next.getNode($0)?.orderedChildren.count ?? 0) > 1 }).randomElement(using: &generator) else { continue }
+                    operation = .reorderChildren(parentID: parent, newOrder: next.getNode(parent)!.orderedChildren.shuffled(using: &generator))
+                    shellOperation = 4
                 }
-                // The store refuses what the protocol does (a cycle, a ninth pane, an index past the end).
+                // The store refuses what the protocol does (a cycle, a ninth pane, an index past the
+                // end, a Menu or Toolbar where no placement admits it, a node neither admits as an item).
                 var trial = next
                 if (try? operation.apply(to: &trial)) != nil {
                     next = trial
                     operations.append(operation)
+                    switch shellOperation {
+                    case 1: shellCreates += 1
+                    case 2: shellDeletes += 1
+                    case 3: shellMoves += 1
+                    case 4: shellReorders += 1
+                    default: break
+                    }
                 }
             }
             guard !operations.isEmpty else { continue }
@@ -625,15 +803,34 @@ struct LayoutChangeContinuityTests {
             applied += 1
             #expect(h.window === window, "round \(round): the same NSWindow")
             #expect(Set(h.views.keys) == Self.nodeIDs(next), "round \(round): exactly the committed nodes are mounted after \(operations)")
-            for handle in h.renderer.registry.allHandles {
+            let handles = h.renderer.registry.allHandles
+            for handle in handles {
                 if handle.nodeType == .tabs, handle.childIDs.count > 1 { tabsSeen += 1 }
                 if h.renderer.controlFactory.dialogController(of: handle)?.isPresented == true { dialogsPresented += 1 }
             }
+            // A menu-bar Menu with a submenu that has an item; a context Menu on its table; a
+            // Toolbar on the window with two items or more.
+            if handles.contains(where: { handle in
+                handle.shellPlacement == .menu(.submenu) && !(handle.menu?.items.isEmpty ?? true)
+                    && h.renderer.menuBar.menus(for: window).contains { $0.submenu?.items.contains { $0 === handle.menuItem } == true }
+            }) { submenusSeen += 1 }
+            if handles.contains(where: { ($0.modelAdapter as? ContextMenuController)?.isAttached == true }) { contextMenusSeen += 1 }
+            if handles.contains(where: { handle in
+                h.renderer.controlFactory.toolbarController(of: handle).map { window.toolbar === $0.toolbar && $0.toolbar.items.count > 1 } ?? false
+            }) { toolbarsSeen += 1 }
             try Self.expectSameShape(h, size: nil, "round \(round) after \(operations)")
             await Task.yield()
         }
         #expect(applied > 45, "\(applied) commits applied")
         #expect(tabsSeen > 10 && dialogsPresented > 10, "the trees held Tabs with pages (\(tabsSeen) rounds) and a presented Dialog (\(dialogsPresented) rounds)")
+        #expect(
+            submenusSeen > 10 && contextMenusSeen > 10 && toolbarsSeen > 10,
+            "the trees held a menu-bar Menu with a submenu (\(submenusSeen) rounds), a context Menu (\(contextMenusSeen) rounds) and a Toolbar with items (\(toolbarsSeen) rounds)"
+        )
+        #expect(
+            shellCreates > 10 && shellDeletes > 3 && shellMoves > 5 && shellReorders > 5,
+            "shell operations applied: \(shellCreates) creates, \(shellDeletes) deletes, \(shellMoves) moves, \(shellReorders) reorders"
+        )
         h.layout()
         #expect(h.interactions.isEmpty)
     }

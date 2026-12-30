@@ -330,6 +330,13 @@ public final class LayoutRenderer {
             }
         }
         dialogsNeedFit = []
+        // Each window's menu-bar Menus as a structural commit left them: created, deleted, moved
+        // or in a new order (PX-016-G02). Registered here, with the Dialogs, so a Menu enters the
+        // menu bar with the title and visibility the whole commit gave it; the main menu changes
+        // only if the list of the window that owns it did.
+        if structural {
+            reconcileMenuBar()
+        }
 
         return classifications
     }
@@ -373,6 +380,11 @@ public final class LayoutRenderer {
     ///   and sizes the sheet to it again. A Tabs page is removed, added or attached again like any
     ///   child; the other pages, hidden ones included, keep their views, and the selection stays
     ///   with its page.
+    /// - A Menu and the Toolbar (PX-016-G02) are not in their parent's layout either, and their
+    ///   children are their native items: a created, deleted or moved Menu, Toolbar or item
+    ///   changes the menu bar, a menu, a collection's context menu or the toolbar and no content
+    ///   view, and items that change place are the same native items
+    ///   (`ShellStructureRendering.swift`).
     ///
     /// Keyboard focus that was in a view this takes out of the window returns to that node's
     /// view. Local text is preserved, as across a remount (§22.6), when an editor is rebuilt or
@@ -448,6 +460,9 @@ public final class LayoutRenderer {
             guard let parent = registry.handle(for: parentID), let node = store.getNode(parentID) else { continue }
             affected += placement(of: parent, desired: laidOutChildren(of: node, in: store), without: teardownIDs)
                 .reattached.compactMap { registry.handle(for: $0) }
+            // A toolbar item that changes place leaves its window too, with the field in it.
+            affected += displacedShellItems(of: parent, order: node.orderedChildren)
+                .compactMap { registry.handle(for: $0) }
         }
         let focus = focusedViews(in: affected)
         // The editors whose views leave their window: every one in a torn-down subtree, and a
@@ -491,6 +506,11 @@ public final class LayoutRenderer {
         }
         // The Tab order follows the changed hierarchy (§22.5).
         recalculateKeyViewLoops()
+        // A toolbar item that changed place, or was mounted, is in its window again only once
+        // AppKit has placed the toolbar's items (PX-016-G02); focus can go back to it then.
+        for entry in focus {
+            controlFactory.placeToolbarItems(of: entry.window)
+        }
         restore(focus)
         // A Dialog this commit created is presented on its window; nothing else is touched, and
         // a sheet already up stays up (PX-016-G03). One this commit deleted ended with its handle.
@@ -522,17 +542,31 @@ public final class LayoutRenderer {
         let removed = registry.removeSubtree(rootID: root.nodeID)
         // Sheets end before their content is taken out and before their window closes.
         dismissDialogs(of: removed)
+        // A Menu, a menu item, the Toolbar or a toolbar item leaves its menu, collection, window
+        // or toolbar (PX-016-G02); anything else leaves its parent's view.
+        detachShell(root, from: parent)
         detach(root.view)
         for handle in removed {
-            handle.window?.close()
+            guard let window = handle.window else { continue }
+            // The window's menus leave the menu bar with it (PX-016-G02).
+            menuBar.removeMenus(for: window)
+            window.close()
         }
         parent?.childIDs.removeAll { $0 == root.nodeID }
     }
 
     /// The children of `node` that have a place in its view. A Dialog has none: its view is its
-    /// own sheet's content (`DialogRendering.swift`).
+    /// own sheet's content (`DialogRendering.swift`). Nor has a Menu or the Toolbar, which stand
+    /// in the window's shell, nor any child of one: those are its native items
+    /// (`ShellStructureRendering.swift`, PX-016-G02).
     private func laidOutChildren(of node: Node, in store: SemanticStore) -> [NodeId] {
-        node.orderedChildren.filter { store.getNode($0)?.nodeType != .dialog }
+        if isMenu(node.nodeType) || isToolbar(node.nodeType) {
+            return []
+        }
+        return node.orderedChildren.filter { childID in
+            guard let type = store.getNode(childID)?.nodeType else { return true }
+            return type != .dialog && !isMenu(type) && !isToolbar(type)
+        }
     }
 
     /// The Dialog `nodeID` is, or is inside of, if any.
@@ -605,7 +639,20 @@ public final class LayoutRenderer {
                 tearDownSubtree(stray)
             }
         }
-        // A Dialog child has no place among its siblings' views, so it never makes one move.
+        // A Menu's or the Toolbar's children are its native items (PX-016-G02): the missing ones
+        // are mounted, and the items take the committed order as the same native items.
+        if holdsShellItems(parent) {
+            parent.childIDs = desired
+            var fresh: Set<NodeId> = []
+            for childID in desired where registry.handle(for: childID) == nil {
+                try mount(nodeID: childID, from: store)
+                fresh.insert(childID)
+            }
+            orderShellItems(of: parent, fresh: fresh)
+            return
+        }
+        // A Dialog, a Menu or the Toolbar has no place among its siblings' views, so it never
+        // makes one move.
         let laidOut = laidOutChildren(of: node, in: store)
         let (kept, reattached) = placement(of: parent, desired: laidOut)
         if !reattached.isEmpty || kept < laidOut.count {
@@ -622,7 +669,8 @@ public final class LayoutRenderer {
                 }
             }
         }
-        // A Dialog the commit created is mounted into its own sheet; a mounted one stays as it is.
+        // A Dialog the commit created is mounted into its own sheet, a Menu or the Toolbar where
+        // its placement says; a mounted one stays as it is.
         if laidOut.count != desired.count {
             for childID in desired where registry.handle(for: childID) == nil {
                 try mount(nodeID: childID, from: store)

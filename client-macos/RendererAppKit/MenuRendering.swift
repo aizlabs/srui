@@ -28,6 +28,11 @@
 // `ShortcutRouter`, so one key press reaches one path; a context-menu item is in no main menu, so
 // the router fires it while its window is key. A menu item draws no `icon`.
 //
+// A structural commit is applied in place (PX-073-G11, `ShellStructureRendering.swift`): a created
+// Menu or item is mounted where its placement says, a deleted one leaves its menu, its
+// collection or the menu bar, and items that change place are the same `NSMenuItem`s in a new
+// order. No window, content view or other menu is touched.
+//
 // RendererAppKit is the only AppKit-touching client layer; placement rules are platform-neutral
 // data in SemanticModel/Shell.swift.
 import AppKit
@@ -435,7 +440,10 @@ extension ControlFactory {
 
 extension LayoutRenderer {
     /// Registers each Surface window's menu-bar menus, in child order, with the `ServerMenuBar`,
-    /// which shows them while that window is key. Called after every mount.
+    /// which shows them while that window is key. Called after every mount and, once the whole
+    /// commit is applied, after every structural commit applied in place (PX-073-G11), which may
+    /// have created, deleted or moved one; the main menu is touched only if the list of the
+    /// window that owns it changed.
     func reconcileMenuBar() {
         for surface in registry.surfaceHandles {
             guard let window = surface.window else { continue }

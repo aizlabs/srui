@@ -26,6 +26,12 @@
 // toolbar and put back in its place. While the session is stale every item is not enabled,
 // the search field included (`ControlFactory.holdsActionWhileStale(_:)`).
 //
+// A structural commit is applied in place (PX-073-G11, `ShellStructureRendering.swift`): a created
+// Toolbar is put on its window and a deleted one taken off it; a created item is inserted at its
+// place, a deleted one removed, and items that change place are moved as the same native items,
+// as few of them as the new order allows, so a search field that keeps its place among the others
+// is never taken out of its window.
+//
 // RendererAppKit is the only AppKit-touching client layer; placement rules are platform-neutral
 // data in SemanticModel/Shell.swift.
 import AppKit
@@ -80,6 +86,73 @@ public final class ToolbarController: NSObject, NSToolbarDelegate {
         entries.append(Entry(nodeID: nodeID, identifier: identifier, item: item, overflow: overflow, shown: shown))
         if shown {
             toolbar.insertItem(withItemIdentifier: identifier, at: shownNodeIDs.count - 1)
+        }
+    }
+
+    /// Takes the item of `nodeID` out of the toolbar and forgets it: its node was deleted or moved
+    /// to another parent (PX-073-G11).
+    func remove(nodeID: NodeId) {
+        guard let index = entries.firstIndex(where: { $0.nodeID == nodeID }) else { return }
+        let position = entries[..<index].filter(\.shown).count
+        if entries[index].shown, position < toolbar.items.count {
+            toolbar.removeItem(at: position)
+        }
+        entries.remove(at: index)
+    }
+
+    /// The shown items that giving the entries the document order `order` takes out of the
+    /// toolbar and puts back: as few as the change of order allows, so an item that keeps its
+    /// place among the others, such as a search field being typed in, is never touched. The
+    /// items of `fresh` (just mounted, standing after the others) always count as moved, and an
+    /// item `order` does not name (its node is being removed) does not count at all, so what is
+    /// moved among the items that stay is the same before a commit's nodes are mounted and after.
+    func displaced(by order: [NodeId], fresh: Set<NodeId> = []) -> [NodeId] {
+        var rank: [NodeId: Int] = [:]
+        for (index, nodeID) in order.enumerated() {
+            rank[nodeID] = index
+        }
+        var settled: [NodeId] = []
+        var ranks: [Int] = []
+        var moved: [NodeId] = []
+        for entry in entries where entry.shown {
+            if fresh.contains(entry.nodeID) {
+                moved.append(entry.nodeID)
+            } else if let place = rank[entry.nodeID] {
+                settled.append(entry.nodeID)
+                ranks.append(place)
+            }
+        }
+        let kept = StableOrder.longestIncreasingRun(ranks)
+        for (index, nodeID) in settled.enumerated() where !kept.contains(index) {
+            moved.append(nodeID)
+        }
+        return moved
+    }
+
+    /// Gives the entries the document order `order` (PX-073-G11): only the items
+    /// `displaced(by:fresh:)` names leave the toolbar, and each comes back, the same native item,
+    /// at its place among the shown ones. An item that is not shown only changes place in the
+    /// entries, where `setShown` finds it.
+    func reorder(to order: [NodeId], fresh: Set<NodeId> = []) {
+        let moved = Set(displaced(by: order, fresh: fresh))
+        // Out, the last one first, so the positions before it still hold.
+        var position = entries.count(where: \.shown)
+        for entry in entries.reversed() where entry.shown {
+            position -= 1
+            if moved.contains(entry.nodeID), position < toolbar.items.count {
+                toolbar.removeItem(at: position)
+            }
+        }
+        let byNode = Dictionary(entries.map { ($0.nodeID, $0) }) { first, _ in first }
+        entries = order.compactMap { byNode[$0] }
+        // Back in, the first one first, each among the shown items before it (or last, should
+        // AppKit hold fewer items than are shown).
+        position = 0
+        for entry in entries where entry.shown {
+            if moved.contains(entry.nodeID) {
+                toolbar.insertItem(withItemIdentifier: entry.identifier, at: min(position, toolbar.items.count))
+            }
+            position += 1
         }
     }
 
@@ -269,6 +342,35 @@ extension ControlFactory {
         window.toolbarStyle = .unified
         window.toolbar = controller.toolbar
         controller.toolbar.isVisible = !toolbarHandle.isSemanticallyHidden
+    }
+
+    /// Takes `toolbarHandle`'s toolbar off `surface`'s window: the commit deleted the Toolbar
+    /// (PX-073-G11). A Toolbar that was never shown, because its window had a toolbar already,
+    /// leaves that one alone.
+    func detachToolbar(_ toolbarHandle: RenderHandle, from surface: RenderHandle?) {
+        guard let controller = toolbarController(of: toolbarHandle), let window = surface?.window,
+              window.toolbar === controller.toolbar else { return }
+        window.toolbar = nil
+        // What a window that never had a toolbar has, so a mount of the committed tree agrees.
+        window.toolbarStyle = .automatic
+    }
+
+    /// Has AppKit place `window`'s toolbar items now. `NSToolbar` puts an item that was inserted
+    /// into its view hierarchy at the window's next layout, so the control of an item that
+    /// changed place is in no window until then and could not take the keyboard focus back. Only
+    /// what stands beside the content view in the window's frame view (the title bar, which holds
+    /// the toolbar) is laid out: the content waits for its own pass (§12.2).
+    func placeToolbarItems(of window: NSWindow) {
+        guard let content = window.contentView, let frame = content.superview else { return }
+        for view in frame.subviews where view !== content && !content.isDescendant(of: view) {
+            view.layoutSubtreeIfNeeded()
+        }
+    }
+
+    /// Takes `child`'s native item out of its toolbar: the commit deleted the node or moved it to
+    /// another parent (PX-073-G11).
+    func detachToolbarItem(_ child: RenderHandle) {
+        child.toolbarController?.remove(nodeID: child.nodeID)
     }
 
     /// Hosts `child`'s control in an item of `toolbarHandle`'s toolbar, after the items already

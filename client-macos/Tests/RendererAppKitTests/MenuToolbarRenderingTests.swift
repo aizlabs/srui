@@ -426,19 +426,24 @@ struct MenuToolbarRenderingTests {
         let h = try Harness()
         h.makeKey(h.window)
         let before = h.menuItem(Self.viewMenu)
-        // A structural commit rebuilds the window; the new one is key in its place.
         let old = h.window
-        var next = h.store
-        let added = SemanticModel.Operation.createNode(
-            id: 33, nodeType: .button, parentID: 30, properties: [(.label, .string("Clear All Tags"))]
-        )
-        try added.apply(to: &next)
-        // Whatever window the Surface has is key: none while the old one is torn down.
+        // Whatever window the Surface has is key: none while a remount tears the old one down.
         h.menuBar.keyWindow = { [weak h] in h?.renderer.registry.handle(for: Self.surfaceID)?.window }
-        _ = try h.renderer.apply(
-            transaction: Transaction(baseRevision: h.store.revision, operations: [added]), newStore: next
-        )
-        h.store = next
+        // A structural commit is applied in place (PX-073-G11): the same window, the same menus
+        // in the menu bar, and the created item in its menu.
+        let classifications = try h.commit([
+            .createNode(id: 33, nodeType: .button, parentID: 30, properties: [(.label, .string("Clear All Tags"))]),
+        ])
+        #expect(classifications.contains { $0.isStructureAffecting })
+        #expect(h.window === old)
+        #expect(h.mainTitles == ["SRUI", "File", "Edit", "View", "Process", "Window"])
+        #expect(h.mainMenu.item(at: 3) === before)
+        #expect(h.menuBar.menus(for: old).count == 2)
+        #expect(h.handle(Self.processMenu).menu?.items.map(\.title) == ["Tag Selected", "Terminate…", "Clear All Tags"])
+
+        // A remount (a resume's or a replacement's snapshot, §18) rebuilds the window; the new
+        // one is key in its place and its menus replace the old window's.
+        try h.renderer.mount(store: h.store)
         #expect(h.window !== old)
         h.menuBar.reconcile()
         #expect(h.mainTitles == ["SRUI", "File", "Edit", "View", "Process", "Window"])

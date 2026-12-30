@@ -176,7 +176,9 @@ A command offered twice shares one handler and one state, and that state is the 
 `shell.rs` keeps nothing beside it. One-of-many among check items is the server's rule; a menu
 item reports only its own `VALUE_CHANGED`. Every reaction is `SET_PROPERTY` on nodes that already
 exist, so a title, an icon, a check mark or an enabled state changes without rebuilding a menu or
-the toolbar (§23).
+the toolbar (§23). The client would apply a created, deleted or moved `Menu`, `Toolbar` or item in
+place too (§23, PX-073-G11: the same window, the same menus and toolbar items, the text typed in
+the toolbar's field kept), but the gallery never needs one.
 
 Shortcuts are unique within the window, so a command that stands in a menu and in the toolbar
 carries its shortcut on the menu item only. None is a combination macOS reserves.

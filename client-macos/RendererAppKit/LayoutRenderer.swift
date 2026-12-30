@@ -122,7 +122,7 @@ public final class LayoutRenderer {
             router?.handleKeyEquivalent(event, in: window) ?? false
         }
         controlFactory.shellItemMayPerform = { [weak router] nodeID in
-            router?.isShownInCommittedState(nodeID) ?? true
+            router.map { $0.committedRefusal(for: nodeID) == nil } ?? true
         }
     }
 

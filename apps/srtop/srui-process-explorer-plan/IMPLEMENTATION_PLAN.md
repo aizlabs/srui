@@ -2852,10 +2852,178 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G13 — Specify the Process Explorer window's native chrome and visual design
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-070-G01, PX-073-G04
+**Read:** D1 §§7.2, 7.3, 22, 23; dashboard.md (all); Apple Human Interface Guidelines (windows, toolbars, menus); checklist runs 1 and 2 of PX-073-G06
+
+##### Build
+
+Design prerequisite found by the PX-073-G06 checklist run 2 (docs/process-explorer/evidence/PX-073-G06/checklist-run-2.md). The person's verdict on the dashboard: it looks bad. Every command the shell offers is a visible button in the content (about forty rows of "Hide CPU meter", "Move CPU meter earlier", "Move CPU panel later", "Hide PID column", "Move Name column right" ...) because Menu and Toolbar are deferred and unrendered (D1 §7.3: they "may be deferred until the application shell requires them"; it now does); explanatory prose is printed inline as visible text ("Disk activity, from the sample the freshness line above names: ..."); there is no toolbar, menu, context menu or settings dialog. Write the design before any code, in this order, each step reviewed by the person before the next: (1) inventory: every element the window shows today (generated from the srtop tree), classified as data, status, label, primary action, configuration or explanation; (2) tasks and information architecture: the dashboard.md E1-E4 tasks and their frequency decide what is visible, what is one click away (toolbar), and what is configuration (View menu, context menus, a Customize... dialog), with macOS Activity Monitor and the HIG window, toolbar and menu patterns as references; (3) low-fidelity wireframes: two or three layout alternatives, structure only, at 1728x1084 and 760x560, one chosen; (4) high-fidelity mocks of the chosen layout with native AppKit components, light and dark, with keyboard focus order and VoiceOver reading order annotated; (5) a walkthrough of E1-E4 on the mocks (clicks and keys per task, compared with today). Record the result as a spec in docs/process-explorer/ with a table mapping every current button to its new place, and objective acceptance checks for PX-073-G14 and PX-073-G15 (no configuration button in the content area; every former button reachable by menu, keyboard and VoiceOver; visible text limited to data, status and labels).
+
+##### Out of scope
+
+No code. No new semantics beyond D1 §7.2's Menu and Toolbar. Not full btop or htop visual parity; per-CPU, temperature and GPU panels stay out.
+
+##### Verification / acceptance criteria
+
+Review: the spec covers every current content-area button (a list generated from the srtop tree, each mapped to a menu, toolbar or context-menu place), keyboard and VoiceOver reachability for each, the acceptance checks PX-073-G14 and PX-073-G15 will test, and the E1-E4 walkthrough; the person approved the chosen wireframe and the high-fidelity mocks before PX-016-G02 starts.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G13.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-016-G02 — Render the standard Menu and Toolbar node types natively
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-016-G01, PX-073-G13
+**Read:** D1 §§7.2, 7.3, 12, 22.5, 23, 26, 32; protocol/registry.yaml (Menu id 26, Toolbar id 27); PX-016-G01 completion note
+
+##### Build
+
+Generic prerequisite for PX-073-G14. Menu and Toolbar are registry node types 26 and 27 at tier `deferred`, with no properties and no renderer mapping. Promote them to the tier the shell needs, define the minimal properties and children (Menu: title, items as Button/Toggle/Separator/submenu Menu with the existing `shortcut` property; Toolbar: items as Button, Toggle, TextInput (search/filter), NumberInput; window-level placement) and the events they emit through the existing ACTIVATE/VALUE_CHANGED paths, regenerate Rust and Swift bindings (protocol/generate_proto.sh; semantic-tree build.rs counts), add conformance vectors and manifest counts, and render them in the AppKit renderer: a window's Menu as that window's menu-bar items (NSMenu, updated in place on property changes), context menus attachable to a node, and Toolbar as NSToolbar with in-place item updates, disabled states and accessibility labels. Unknown or unsupported placements fail explicitly (§4 inv. 13).
+
+##### Out of scope
+
+No srtop change (PX-073-G14). No customizable toolbar, no overflow policy beyond AppKit's default, no menu-bar extras, no global shortcuts.
+
+##### Verification / acceptance criteria
+
+Tests: registry/codegen counts and generated files fresh; Rust and Swift conformance vectors for Menu/Toolbar trees and their events; RendererAppKit tests that a Menu becomes NSMenuItems with titles, key equivalents, enabled state and actions that emit the node's event, that property changes update items in place, that a Toolbar becomes NSToolbar items with accessibility labels, and that a context menu opens for its node. Reverting mutants for each.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-016-G02.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G14 — Move Process Explorer's commands into menus, the toolbar and a Customize dialog
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-016-G02, PX-073-G13
+**Read:** D1 §§7, 22; dashboard.md; the PX-073-G13 design spec
+
+##### Build
+
+Apply the PX-073-G13 spec to srtop's shell: Pause/Resume, Refresh, the refresh interval and the filter move to the window's Toolbar; meter, panel and column show/hide/move commands move to View menu submenus, to context menus on the column headers and panel headers, and to a Customize... dialog (the standard Dialog node); the inline explanatory prose becomes help (tooltips and accessibility help) while data, status and short labels stay visible. Keep every command's existing event, handler and server-side validation: only where it is presented changes. Keep keyboard shortcuts (PX-016) and VoiceOver names working, and update the automated T35 tasks (ProcessExplorerDashboardGateTests) and CHECKLIST.md's wording for the new places.
+
+##### Out of scope
+
+No new commands, no change to what a command does, no collection change; visual tuning is PX-073-G15.
+
+##### Verification / acceptance criteria
+
+Tests: no configuration Button remains in the content area (tree walk); each former button's event is reachable from its new menu/toolbar/dialog place and handled identically (table-driven over the G13 mapping); shortcuts unchanged; ProcessExplorerDashboardGateTests' E1-E4 pass. Reverting mutant: putting one button back fails the content-area test. Native: screenshots at 1728x1084 and 760x560 match the G13 mocks.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G14.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G15 — Tune the dashboard's density, spacing and typography to the design
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G14
+**Read:** D1 §§22, 23; the PX-073-G13 design spec; PX-074 (presentation preferences)
+
+##### Build
+
+Pull forward the part of PX-074 the dashboard needs now: renderer-side spacing, type sizes and weights, row density, section headers and colour roles per the PX-073-G13 spec, applied generically (renderer presentation defaults keyed by semantic role, not srtop-specific styling), with Dynamic Type and contrast behaviour unchanged. PX-074 keeps the user-facing preference controls.
+
+##### Out of scope
+
+No user preference UI (PX-074); no server semantics for colour; no custom-drawn controls.
+
+##### Verification / acceptance criteria
+
+Screenshot review against the G13 mocks at 1728x1084 and 760x560, approved by the person; tests pin the renderer's spacing and font roles per semantic role with reverting mutants; the PX-070-G04 fit tests still pass.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G15.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G10 — Name the dashboard's panel rows so VoiceOver never reads a panel's name twice
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G04
+**Read:** D1 §§22, 23; dashboard.md §§4, 11.3 (E1–E4 with VoiceOver); PX-073-G04 completion note
+
+##### Build
+
+Accessibility wording found by the PX-073-G06 checklist run 2 (docs/process-explorer/evidence/PX-073-G06/checklist-run-2.md, item 11 FAIL). With Memory and swap hidden, the dashboard's second panel row is an accessibility group named "Network panel" that holds the panel group "Network panel", so VoiceOver announces the same name twice when moving in, and the outer group is not a panel at all. A row of several panels is named after its panels ("CPU and disk panels"), which reads acceptably. Name panel rows so that no row carries a single panel's own name: either do not expose a one-panel row as its own group (the panel is reached directly), or name every row as a row (for example by position and contents) so a one-panel row reads differently from its panel. Keep PX-073-G04's guarantees: each panel is one named group, and the order and count of panels VoiceOver reaches is unchanged.
+
+##### Out of scope
+
+No change to the panels' own names, contents or order; no protocol or registry change; no new widget.
+
+##### Verification / acceptance criteria
+
+Tests (srtop dashboard tree and RendererAppKit accessibility): for every panel layout reachable by Hide/Show and Move (all four shown, each one hidden, one panel per row), no accessibility group has the same label as its only child group, and each panel group keeps its label. Reverting mutant: restoring the one-panel row's current name fails the test. Native: PX-073-G06 checklist item 11 passes in its next run, with VoiceOver heard by a person.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G10.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G11 — Keep the window and both panes' scroll positions when the dashboard's layout changes
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G07, PX-070-G04
+**Read:** D1 §§12.2, 23; dashboard.md §§4, 7, 11.3 (E1, E2); PX-073-G07 and PX-070-G04 completion notes
+
+##### Build
+
+Generic renderer defects found by the PX-073-G06 checklist run 2 (docs/process-explorer/evidence/PX-073-G06/checklist-run-2.md, items 11 and 16). (a) Pressing "Hide Memory and swap panel" replaced the Process Explorer window (its window identifier changed, same frame), and it and "Restore default panels" reset the panels pane to its top (the meters) and moved the process pane, so the user loses their place after every panel layout change. A layout change is a structural edit of the dashboard's subtree: apply it in place (§23's structure-affecting class rebuilds only the affected subtree), never by recreating the window, and keep each scroll view's visible content where it was, clamped to the new content. (b) After the window was resized to about 760 by 560 points, the process pane was left scrolled so that only the table's header showed (zero rows) until the pane was scrolled: when a pane's content height changes, keep the part the user was looking at (the table's rows) in view rather than an offset that now points past it.
+
+##### Out of scope
+
+No server or protocol change; no change to which panels exist or to their order; no persisted scroll state.
+
+##### Verification / acceptance criteria
+
+Tests (RendererAppKit): hiding, showing, moving a panel and restoring the defaults keep the same NSWindow and the same split-pane views, and each pane's visible rect stays on the same content (clamped); resizing a window from 1617x942 to 760x560 leaves at least one table row visible in the process pane. Reverting mutants for each (a full rebuild on layout change; resetting the clip view's origin). Native: in the next PX-073-G06 checklist run, items 11 and 16 show no window replacement and no scroll jump.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G11.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G12 — Keep keyboard focus and a usable Tab order across reconnects and in the dashboard's panels
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G07, PX-022-G03, PX-073-G14
+**Read:** D1 §§18, 21, 22; dashboard.md §11.3 (E1, E4); PX-016, PX-022-G03 and PX-073-G07 completion notes
+
+##### Build
+
+Keyboard defects found by the PX-073-G06 checklist run 2 (docs/process-explorer/evidence/PX-073-G06/checklist-run-2.md, items 9, 13, 14, 15). (a) Before a transport cut keyboard focus was in the process table; after Connect resumed the session (and after the Session Replaced alert's OK) it sat in the refresh-interval field with its text selected, so the next keystroke would edit the interval: restore focus to the control that had it when it still exists, else to the process table. (b) With Full Keyboard Access, Tab from a panel's device table (Block devices, Network interfaces) never reaches that panel's "Show series of …" button; the order goes Compact Network panel → disk table → scrollbar → network table → scrollbar → filter, and the button is only reached by Shift-Tab past the panel's history graph: put each panel's controls in reading order (Compact, Show series, graph, table) and keep scrollbars out of the key-view loop. (c) While the window is stale, "Prepare dry run: terminate selected" is disabled but its help gives no reason, unlike an exited process ("Unavailable for the selected process: …"): give the stale reason too.
+
+##### Out of scope
+
+No change to what is enabled while stale; no new shortcuts; no protocol change beyond carrying the existing disabled reason.
+
+##### Verification / acceptance criteria
+
+Tests: after a resume and after a replacement, the focused element is the one focused before (or the process table), never a text field that was not focused; the key-view loop of an expanded Disk and Network panel visits Compact, Show series, the graph and the table in that order with no scroller; Prepare's help while stale ends with an "Unavailable …" reason. Reverting mutants for each. Native: the next PX-073-G06 checklist run reaches every item-9 control by Tab and keeps focus in the table at items 14 and 15.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G12.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

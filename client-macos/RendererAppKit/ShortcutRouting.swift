@@ -144,9 +144,39 @@ public final class ShortcutRouter {
         registry.allHandles
             .filter { handle in
                 guard let binding = handle.shortcutBinding, binding.matches(event) else { return false }
-                return handle.view.window === window
+                return self.window(of: handle) === window
             }
             .sorted { $0.nodeID < $1.nodeID }
+    }
+
+    /// The window a bound handle belongs to: its view's, or, for a node that stands in the
+    /// window's shell, the window of its tree's root Surface (PX-016-G02). A context-menu item has
+    /// no view, and a toolbar item's control is in no window while AppKit shows it in the overflow
+    /// menu; both still belong to that window.
+    private func window(of handle: RenderHandle) -> NSWindow? {
+        if let window = handle.view.window {
+            return window
+        }
+        guard handle.shellPlacement != nil else { return nil }
+        var root = handle
+        while let parentID = root.parentID, let parent = registry.handle(for: parentID) {
+            root = parent
+        }
+        return root.window
+    }
+
+    /// Whether `nodeID` and every node above it is shown (neither `hidden` nor `collapsed`) in
+    /// the committed semantic state. Menu items ask this before acting (`shellItemMayPerform`).
+    public func isShownInCommittedState(_ nodeID: NodeId) -> Bool {
+        var current = store.getNode(nodeID)
+        while let node = current {
+            switch node.getProperty(.visibility)?.asEnumToken {
+            case .visibilityHidden?, .visibilityCollapsed?: return false
+            default: break
+            }
+            current = node.parentID.flatMap { store.getNode($0) }
+        }
+        return true
     }
 
     /// Handles a key equivalent for `window`; `true` when a shortcut was dispatched.
@@ -202,6 +232,23 @@ public final class ShortcutRouter {
     }
 
     private func dispatch(_ handle: RenderHandle, in window: NSWindow) -> Bool {
+        if handle.shellPlacement?.isMenuItem == true {
+            // A context-menu item: the action choosing it from the open menu sends (PX-016-G02).
+            guard let item = handle.menuItem, item.isEnabled, let action = item.action else {
+                lastRefusal = .noNativeTarget
+                return false
+            }
+            return NSApp.sendAction(action, to: item.target, from: item)
+        }
+        if let search = handle.toolbarItem as? NSSearchToolbarItem {
+            // A toolbar's search field may be collapsed to its button: AppKit expands and focuses
+            // it. Where it does not take focus (a window that is not key), the field is asked.
+            search.beginSearchInteraction()
+            if search.searchField.currentEditor() == nil {
+                return window.makeFirstResponder(search.searchField)
+            }
+            return true
+        }
         switch ShortcutBehavior(nodeType: handle.nodeType) {
         case .activate?:
             // The same target/action a click sends, so the session builds the identical ACTIVATE.
@@ -281,8 +328,13 @@ extension ControlFactory {
         handle.accessibilityMetadata.shortcut = nil
         handle.dialogKey = nil
         defer {
-            refreshKeyEquivalent(of: handle)
-            refreshShortcutDiscoverability(of: handle)
+            if handle.shellPlacement?.isMenuItem == true {
+                // A menu item shows its shortcut as its key equivalent (PX-016-G02).
+                applyMenuKeyEquivalent(handle.shortcutBinding, to: handle)
+            } else {
+                refreshKeyEquivalent(of: handle)
+                refreshShortcutDiscoverability(of: handle)
+            }
         }
         guard let value else { return }
         let shortcut: Shortcut
@@ -333,15 +385,25 @@ extension ControlFactory {
     func refreshShortcutDiscoverability(of handle: RenderHandle) {
         let metadata = handle.accessibilityMetadata
         let help: String?
+        let name = metadata.label ?? metadata.description
+        var toolTip: String?
         if let shortcut = metadata.shortcut {
             let hint = "Keyboard shortcut \(shortcut)"
             help = metadata.description.map { "\($0). \(hint)" } ?? hint
-            let name = metadata.label ?? metadata.description
-            handle.view.toolTip = name.map { "\($0) (\(shortcut))" } ?? shortcut
+            toolTip = name.map { "\($0) (\(shortcut))" } ?? shortcut
         } else {
             help = metadata.description
-            handle.view.toolTip = nil
+            // A control that draws no title of its own (an icon, a toolbar item) shows its label
+            // as its tooltip (PX-016-G02).
+            toolTip = namesItselfByToolTip(handle) ? name : nil
         }
+        if namesItselfByToolTip(handle), let description = metadata.description,
+           metadata.label != nil, let named = toolTip {
+            // Its description, such as the reason a command is not available, follows the name.
+            toolTip = "\(named)\n\(description)"
+        }
+        handle.view.toolTip = toolTip
+        handle.toolbarItem?.toolTip = toolTip
         handle.view.setAccessibilityHelp(help)
         if let inner = ShortcutRouter.focusTarget(of: handle), inner !== handle.view {
             // The focused editor or collection announces the shortcut too; it carried no help

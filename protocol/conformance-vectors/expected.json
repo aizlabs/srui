@@ -458,6 +458,23 @@
       "expected_error_code": "column_metadata_length_mismatch",
       "failed_op_index": 2,
       "refused_at": "apply"
+    },
+    "malformed_icon_unknown_value": {
+      "file": "malformed_icon_unknown_value.bin",
+      "sha256": "5106ec91654e1759c9c859df43007d25ffb1123608f4e19cd36124a19d19eb87",
+      "hex": "183216080710081a101a0e0802120210261a065204080f100e",
+      "byte_length": 25,
+      "expected_error": "wire transaction error: invalid icon: icon must be a value of Icon (enum 15), got enum 15 value 14"
+    },
+    "malformed_menu_without_placement": {
+      "file": "malformed_menu_without_placement.bin",
+      "sha256": "0b1c2c1efed57f4c04a3371f28e1dae6039d814a5ea6600742b40f669f9e8196",
+      "hex": "3e323c10011a100a0e0a0c08011202100120ffffffff0f1a120a100a0e080212021003180120ffffffff0f1a120a100a0e08031202101a180220ffffffff0f",
+      "byte_length": 63,
+      "expected_error": "operation at index 2 failed: menu NodeId(3) cannot stand under node NodeId(2): a Menu belongs under a Surface that has no parent, a Menu, or a List, Table or Tree",
+      "expected_error_code": "menu_placement_not_admitted",
+      "failed_op_index": 2,
+      "refused_at": "apply"
     }
   }
 }

@@ -20,7 +20,7 @@ struct SemanticInspectorTests {
         let root = try #require(snapshot.node(NodeId(1)))
         #expect(root.index == 0)
         #expect(root.depth == 1)
-        #expect(root.childIDs == [NodeId(2)])
+        #expect(root.childIDs == [NodeId(2), NodeId(5)])
 
         let button = try #require(snapshot.node(NodeId(4)))
         #expect(button.role == TypeRef.button)
@@ -323,7 +323,8 @@ private func makeSource(
     try store.createNode(
         id: NodeId(5),
         nodeType: .menu,
-        parentID: NodeId(2),
+        // A menu-bar menu: a Menu stands under the window-owning Surface (PX-016-G02).
+        parentID: NodeId(1),
         properties: [
             (.label, .string("Commands")),
             (.actionKey, .string("menu.command")),

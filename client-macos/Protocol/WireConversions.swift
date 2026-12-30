@@ -157,12 +157,22 @@ func validateDecodedColumnMetadata(_ property: PropertyRef, _ value: Value) thro
         : ValueConversionError.invalidColumnSensitivities(reason)
 }
 
-/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units` and
-/// `column_sensitivities`.
+/// Refuses a standard `icon` value outside `Icon` on these wire conversions, as `ProtocolDecoder`
+/// and the Rust `validate_decoded_icon` do (§4 inv. 13; PX-016-G02).
+func validateDecodedIcon(_ property: PropertyRef, _ value: Value) throws {
+    guard property == .icon else { return }
+    if case .failure(let error) = parseIcon(value) {
+        throw ValueConversionError.invalidIcon(error.description)
+    }
+}
+
+/// Every decode-time standard-property check: `shortcut`, `split_axis`, `column_units`,
+/// `column_sensitivities` and `icon`.
 func validateDecodedStandardProperty(_ property: PropertyRef, _ value: Value) throws {
     try validateDecodedShortcut(property, value)
     try validateDecodedSplitAxis(property, value)
     try validateDecodedColumnMetadata(property, value)
+    try validateDecodedIcon(property, value)
 }
 
 // MARK: - Property <-> SRUIProperty

@@ -25,6 +25,12 @@
 //!   the `Tabs` report `SELECTION_CHANGED`; the server checks the id against authoritative state
 //!   and commits it as the node's `value`. The `Dialog` stays in the tree and is presented and
 //!   dismissed by a scalar `visibility` commit, never created or deleted.
+//! - **§7.2, §7.3, §7.6, §22.4 Window shell (PX-016-G02)**: the root `Surface` holds one
+//!   `Toolbar` and two menu-bar `Menu`s beside its content, and the collections `Table` holds a
+//!   context `Menu`. Their items are ordinary `Button`s, `Toggle`s, choice controls and a search
+//!   `TextInput`, handled in `shell.rs`: a command offered twice shares one handler and one
+//!   state, a one-of-many group of check items is enforced by the server, and every reaction is
+//!   a scalar commit on nodes that already exist.
 //!
 //! # Locking
 //!
@@ -34,6 +40,7 @@
 
 pub mod ids;
 pub mod scenes;
+mod shell;
 pub mod stats;
 pub mod trace;
 pub mod ui;
@@ -407,6 +414,7 @@ impl GalleryApp {
         Tabs::new(ids::TABS).select_page(ui, ui::BASELINE_TABS_PAGE)?;
         Dialog::new(ids::DIALOG).dismiss(ui)?;
         Text::set_text_for(ui, ids::CHOICE_STATUS, ui::BASELINE_CHOICE_STATUS)?;
+        shell::restore_baseline(ui, state)?;
         for (node, value) in [
             (ids::TOGGLE_AUTOPLAY, ui::BASELINE_AUTOPLAY),
             (ids::TOGGLE_CHECKBOX, ui::BASELINE_TOGGLE_CHECKBOX),
@@ -422,6 +430,7 @@ impl GalleryApp {
             (ids::INPUT_COMMAND, ui::BASELINE_INPUT_COMMAND),
             (ids::INPUT_INVALID, ui::BASELINE_INPUT_INVALID),
             (ids::DIALOG_INPUT, ui::BASELINE_DIALOG_INPUT),
+            (ids::TOOL_FILTER, ui::BASELINE_TOOL_FILTER),
         ] {
             TextInput::set_value_for(ui, node, value)?;
             TextInput::set_validation_state_for(ui, node, ValidationState::Valid)?;
@@ -563,6 +572,8 @@ impl GalleryApp {
                 app.on_dialog_action(action, event)
             });
         }
+
+        self.register_shell_handlers();
     }
 
     fn on_text_edit(
@@ -570,6 +581,20 @@ impl GalleryApp {
         event: &WireEvent,
         committed: &WireTransaction,
     ) -> Result<(), SessionError> {
+        self.instrument_text_edit(event, committed, |_, _| Ok(()))
+    }
+
+    /// Commits the one instrumentation transaction that reports an authoritative `TEXT_EDIT`
+    /// Session already committed; `f` stages whatever else the edit implies into it.
+    fn instrument_text_edit<F>(
+        &self,
+        event: &WireEvent,
+        committed: &WireTransaction,
+        f: F,
+    ) -> Result<(), SessionError>
+    where
+        F: FnOnce(&mut UiTransaction, &mut GalleryState) -> Result<(), StoreError>,
+    {
         let started = Instant::now();
         let transaction = SemanticTransaction::try_from(committed.clone())?;
         let edited_bytes = decode_semantic_event(event)
@@ -583,7 +608,7 @@ impl GalleryApp {
             trigger,
             PriorTransaction::observed(transaction),
             Some(started),
-            |_, _| Ok(()),
+            f,
         )
         .map(|_| ())
     }
@@ -717,6 +742,8 @@ impl GalleryApp {
                 }
             }
             Text::set_text_for(ui, ids::COLL_SELECTION, text)?;
+            // The Process menu's Tag Selected command follows the Table's selection.
+            shell::sync_selection_commands(ui, state)?;
             Ok(())
         })
         .map(|_| ())
@@ -742,6 +769,7 @@ impl GalleryApp {
                 }
             };
             Text::set_text_for(ui, ids::COLL_SELECTION, text)?;
+            shell::sync_selection_commands(ui, state)?;
             Ok(())
         })
         .map(|_| ())

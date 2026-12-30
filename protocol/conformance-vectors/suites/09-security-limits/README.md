@@ -21,6 +21,8 @@ Split (PX-070-G02): at most 8 panes per `Split` (`MAX_SPLIT_PANES`) and a closed
 
 Column units and sensitivity (PX-094-G01): a closed unit set and a closed `ColumnSensitivity` value set, bounded by `max_list_elements` like `columns`. `malformed_column_units_unknown_token.bin` (`bits_per_second`), `malformed_column_units_non_string_entry.bin` (an unsigned integer entry), `malformed_column_sensitivities_unknown_value.bin` (`ColumnSensitivity` value 3) and `malformed_column_sensitivities_not_a_list.bin` (a bare token) are refused on decode by Rust and by both Swift decode paths with the same reason; the offending token is never echoed. `malformed_column_units_length_mismatch.bin` decodes on every path and applying it refuses operation 2, a `columns` change alone, with `column_metadata_length_mismatch`, committing nothing (`column_metadata_test`, `ColumnMetadataStoreTests`).
 
+Menu, Toolbar and `icon` (PX-016-G02): a closed `Icon` value set and closed placement and item rules. `malformed_icon_unknown_value.bin` (`Icon` value 14) is refused on every decode path with the same reason in Rust and Swift; `malformed_menu_without_placement.bin` (a `Menu` under a `Row`) decodes, since a stateless decoder cannot know a parent's type, and is refused at apply with `menu_placement_not_admitted` at operation 2, committing nothing. `shell_test` and `ShellStoreTests` assert both, and that every other decode path (`BATCH_PROPERTY_SET`, `CREATE_NODE`, node records) refuses an `icon` outside `Icon`.
+
 ## Runners
 
 **Rust**

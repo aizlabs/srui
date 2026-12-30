@@ -1,6 +1,8 @@
 //! Strongly-typed widget builders, handles, and property accessors (§7.1–§7.5), including the
 //! standard `ChoiceGroup`, `Select`, `Tabs` ([`choices`]) and `Dialog` ([`primitives`]) node types
-//! (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03).
+//! (§4 inv. 13, §7.2, §7.4, §7.6, §7.7, §22.4; PX-016-G03), and the standard `Menu` and `Toolbar`
+//! ([`shell`]) with the `icon` ([`Icon`]) of a `Button` or `Toggle` ([`buttons`])
+//! (§4 inv. 13, §7.2, §7.3, §22.4; PX-016-G02).
 //!
 //! # Architecture & Design Invariants
 //!
@@ -24,11 +26,11 @@ pub use srui_semantic_tree::{
 // Re-export standard enums with canonical, ergonomic names (§7.4, §7.5)
 pub use srui_semantic_tree::{
     StandardActionRole as ActionRole, StandardColumnSensitivity as ColumnSensitivity,
-    StandardHorizontalAlignment as HorizontalAlignment, StandardImportance as Importance,
-    StandardInputRole as InputRole, StandardPaddingRole as PaddingRole,
-    StandardSelectionMode as SelectionMode, StandardSpacingRole as SpacingRole,
-    StandardSplitAxis as SplitAxis, StandardTextRole as TextRole,
-    StandardTogglePresentationHint as TogglePresentationHint,
+    StandardHorizontalAlignment as HorizontalAlignment, StandardIcon as Icon,
+    StandardImportance as Importance, StandardInputRole as InputRole,
+    StandardPaddingRole as PaddingRole, StandardSelectionMode as SelectionMode,
+    StandardSpacingRole as SpacingRole, StandardSplitAxis as SplitAxis,
+    StandardTextRole as TextRole, StandardTogglePresentationHint as TogglePresentationHint,
     StandardValidationState as ValidationState, StandardVerticalAlignment as VerticalAlignment,
     StandardVisibility as Visibility,
 };
@@ -79,6 +81,7 @@ pub mod collections;
 pub mod inputs;
 pub mod media;
 pub mod primitives;
+pub mod shell;
 pub mod text;
 
 /// Compatibility module re-exporting control widgets.
@@ -95,4 +98,5 @@ pub use collections::*;
 pub use inputs::*;
 pub use media::*;
 pub use primitives::*;
+pub use shell::*;
 pub use text::*;

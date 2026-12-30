@@ -1,4 +1,5 @@
-//! Button and toggle control widget handles and builders (§7.2, §7.3 Required Tier).
+//! Button and toggle control widget handles and builders (§7.2, §7.3 Required Tier), each with
+//! the standard `icon` property ([`Icon`]; §4 inv. 13, §7.2, §7.3, §22.4; PX-016-G02).
 
 use crate::widgets::*;
 use crate::StoreMut;
@@ -143,6 +144,7 @@ impl_shortcut_prop!(
     ButtonBuilder,
     "Keyboard shortcut; the client sends ACTIVATE exactly as a click does (§7.6, §7.7)."
 );
+impl_icon_prop!(Button, ButtonBuilder);
 impl_common_state_props!(Button, ButtonBuilder);
 impl_common_layout_props!(Button, ButtonBuilder);
 
@@ -346,5 +348,6 @@ impl_shortcut_prop!(
     ToggleBuilder,
     "Keyboard shortcut; the client sends VALUE_CHANGED exactly as a click does (§7.6, §7.7)."
 );
+impl_icon_prop!(Toggle, ToggleBuilder);
 impl_common_state_props!(Toggle, ToggleBuilder);
 impl_common_layout_props!(Toggle, ToggleBuilder);

@@ -8,6 +8,10 @@
 //! - **Section ranges**: each section owns one 100-wide block. A new section takes the next free
 //!   block; a new widget inside a section takes the next free id in that block. Ids are never
 //!   reused across sections, so a stale client handle can never alias a different widget.
+//!   Blocks in use: frame 1..99, hero 100, typography 200, controls 300, layout 400, collections
+//!   500, inspector 600, connection 700, choices and dialogs 800, window shell 900 (toolbar,
+//!   menus, context menu; PX-016-G02), icons 1000. The next free block is 1100. Transient nodes
+//!   start at [`TRANSIENT_ID_BASE`], far above every block.
 //! - **§7.7 `action_key` is opaque data**: the keys below are transported as metadata for the
 //!   client and for logs. The server never parses, dispatches, or executes them; every handler is
 //!   bound to a `(NodeId, TypeRef)` pair through [`srui_sessiond::Session::on`].
@@ -277,7 +281,139 @@ pub const DIALOG_CANCEL: NodeId = NodeId::new(844);
 pub const DIALOG_SAVE: NodeId = NodeId::new(845);
 
 // =============================================================================
-// Transient nodes created by scenes (900 and upward)
+// Window shell (900..999) — Toolbar, menu-bar Menus, context Menu (PX-016-G02)
+// =============================================================================
+
+/// The window's `Toolbar`: a direct child of [`SURFACE`], the one a window has. Named apart from
+/// [`TOOLBAR`], which is the scene navigation `Row` inside the content.
+pub const WINDOW_TOOLBAR: NodeId = NodeId::new(900);
+/// `Button`, icon `pause`: "Pause", swapped in place to "Resume" / `resume` while paused.
+pub const TOOL_PAUSE: NodeId = NodeId::new(901);
+/// `Button`, icon `refresh`: "Refresh"; disabled while paused.
+pub const TOOL_REFRESH: NodeId = NodeId::new(902);
+/// Two-choice `ChoiceGroup`: Live or History.
+pub const TOOL_MODE: NodeId = NodeId::new(903);
+/// `Spacer`: the toolbar's flexible space.
+pub const TOOL_SPACER: NodeId = NodeId::new(904);
+/// `Button`, icon `tag`: "Tag".
+pub const TOOL_TAG: NodeId = NodeId::new(905);
+/// `Button`, icon `stop`: "Terminate…".
+pub const TOOL_TERMINATE: NodeId = NodeId::new(906);
+/// `Select`: the saved view.
+pub const TOOL_VIEW: NodeId = NodeId::new(907);
+/// `Toggle`, icon `top_pane`: "Graphs".
+pub const TOOL_GRAPHS: NodeId = NodeId::new(908);
+/// `Toggle`, icon `trailing_sidebar`: "Inspector".
+pub const TOOL_INSPECTOR: NodeId = NodeId::new(909);
+/// Search `TextInput`: "Filter".
+pub const TOOL_FILTER: NodeId = NodeId::new(910);
+/// The items of [`WINDOW_TOOLBAR`], in toolbar order.
+pub const TOOL_ITEMS: [NodeId; 10] = [
+    TOOL_PAUSE,
+    TOOL_REFRESH,
+    TOOL_MODE,
+    TOOL_SPACER,
+    TOOL_TAG,
+    TOOL_TERMINATE,
+    TOOL_VIEW,
+    TOOL_GRAPHS,
+    TOOL_INSPECTOR,
+    TOOL_FILTER,
+];
+
+/// Menu-bar `Menu` "View": a direct child of [`SURFACE`].
+pub const MENU_VIEW: NodeId = NodeId::new(920);
+/// Command "Pause Updates" / "Resume Updates": the same command as [`TOOL_PAUSE`].
+pub const MENU_VIEW_PAUSE: NodeId = NodeId::new(921);
+/// Command "Refresh Now": the same command as [`TOOL_REFRESH`]; disabled while paused.
+pub const MENU_VIEW_REFRESH: NodeId = NodeId::new(922);
+pub const MENU_VIEW_SEPARATOR_MODE: NodeId = NodeId::new(923);
+/// Check item "Live": one of many with [`MENU_VIEW_HISTORY`], in step with [`TOOL_MODE`].
+pub const MENU_VIEW_LIVE: NodeId = NodeId::new(924);
+/// Check item "History": one of many with [`MENU_VIEW_LIVE`], in step with [`TOOL_MODE`].
+pub const MENU_VIEW_HISTORY: NodeId = NodeId::new(925);
+pub const MENU_VIEW_SEPARATOR_PANES: NodeId = NodeId::new(926);
+/// Independent check item "Show Graphs": in step with [`TOOL_GRAPHS`].
+pub const MENU_VIEW_GRAPHS: NodeId = NodeId::new(927);
+/// Independent check item "Show Inspector": in step with [`TOOL_INSPECTOR`].
+pub const MENU_VIEW_INSPECTOR: NodeId = NodeId::new(928);
+pub const MENU_VIEW_SEPARATOR_INTERVAL: NodeId = NodeId::new(929);
+/// Submenu "Update Interval" of [`MENU_VIEW`].
+pub const MENU_INTERVAL: NodeId = NodeId::new(930);
+/// The three one-of-many check items of [`MENU_INTERVAL`], in menu order.
+pub const MENU_INTERVAL_ITEMS: [NodeId; 3] = [NodeId::new(931), NodeId::new(932), NodeId::new(933)];
+/// The one-of-many mode check items, parallel to [`crate::ui::MODE_CHOICES`].
+pub const MENU_VIEW_MODE_ITEMS: [NodeId; 2] = [MENU_VIEW_LIVE, MENU_VIEW_HISTORY];
+/// The items of [`MENU_VIEW`], in menu order.
+pub const MENU_VIEW_ITEMS: [NodeId; 10] = [
+    MENU_VIEW_PAUSE,
+    MENU_VIEW_REFRESH,
+    MENU_VIEW_SEPARATOR_MODE,
+    MENU_VIEW_LIVE,
+    MENU_VIEW_HISTORY,
+    MENU_VIEW_SEPARATOR_PANES,
+    MENU_VIEW_GRAPHS,
+    MENU_VIEW_INSPECTOR,
+    MENU_VIEW_SEPARATOR_INTERVAL,
+    MENU_INTERVAL,
+];
+
+/// Menu-bar `Menu` "Process": a direct child of [`SURFACE`].
+pub const MENU_PROCESS: NodeId = NodeId::new(940);
+/// Command "Tag Selected": disabled until a row of [`TABLE`] is selected.
+pub const MENU_PROCESS_TAG: NodeId = NodeId::new(941);
+/// Command "Terminate…".
+pub const MENU_PROCESS_TERMINATE: NodeId = NodeId::new(942);
+
+/// Context `Menu` of [`TABLE`]: a direct child of that `Table`.
+pub const CONTEXT_MENU: NodeId = NodeId::new(950);
+pub const CONTEXT_TAG: NodeId = NodeId::new(951);
+pub const CONTEXT_INFO: NodeId = NodeId::new(952);
+pub const CONTEXT_SEPARATOR: NodeId = NodeId::new(953);
+pub const CONTEXT_TERMINATE: NodeId = NodeId::new(954);
+/// The items of [`CONTEXT_MENU`], in menu order.
+pub const CONTEXT_ITEMS: [NodeId; 4] = [
+    CONTEXT_TAG,
+    CONTEXT_INFO,
+    CONTEXT_SEPARATOR,
+    CONTEXT_TERMINATE,
+];
+
+/// Names the last toolbar, menu, context-menu or icon event the server committed. It stands in
+/// [`ROOT_COLUMN`] above the scroll view, so it stays in view whatever section is scrolled to.
+pub const SHELL_STATUS: NodeId = NodeId::new(960);
+
+// =============================================================================
+// Icons (1000..1099) — the `icon` of a Button or Toggle in content (PX-016-G02)
+// =============================================================================
+
+pub const ICON_COLUMN: NodeId = NodeId::new(1000);
+pub const ICON_HEADING: NodeId = NodeId::new(1001);
+pub const ICON_SEPARATOR: NodeId = NodeId::new(1002);
+pub const ICON_ROW: NodeId = NodeId::new(1010);
+/// One `Button` per value of the registry's `Icon` enum, in registry order; see
+/// [`crate::ui::ICON_SAMPLES`].
+pub const ICON_BUTTONS: [NodeId; 13] = [
+    NodeId::new(1011),
+    NodeId::new(1012),
+    NodeId::new(1013),
+    NodeId::new(1014),
+    NodeId::new(1015),
+    NodeId::new(1016),
+    NodeId::new(1017),
+    NodeId::new(1018),
+    NodeId::new(1019),
+    NodeId::new(1020),
+    NodeId::new(1021),
+    NodeId::new(1022),
+    NodeId::new(1023),
+];
+/// A `Toggle` that carries an icon.
+pub const ICON_TOGGLE: NodeId = NodeId::new(1030);
+pub const ICON_CAPTION: NodeId = NodeId::new(1031);
+
+// =============================================================================
+// Transient nodes created by scenes (10 000 and upward)
 // =============================================================================
 
 /// First id in the transient block used by scenes that create nodes.
@@ -285,7 +421,11 @@ pub const DIALOG_SAVE: NodeId = NodeId::new(845);
 /// The block grows upward and ids are never reused: `DELETE_NODE` retires a node id permanently
 /// for the session incarnation, and the store rejects a `CREATE_NODE` that resurrects one (§6.2).
 /// A scene that creates a node therefore allocates a fresh id every time it is applied.
-pub const TRANSIENT_ID_BASE: u64 = 900;
+///
+/// It starts far above the section blocks because it has no upper bound: a block placed after it
+/// would be reached by a long enough autoplay run. New sections take the next free 100-wide
+/// block below it.
+pub const TRANSIENT_ID_BASE: u64 = 10_000;
 
 // =============================================================================
 // Models (§8)
@@ -337,3 +477,9 @@ pub const ACTION_TOGGLE_AUTOMATIC: &str = "gallery.toggle.automatic";
 pub const ACTION_DIALOG_OPEN: &str = "gallery.dialog.open";
 pub const ACTION_DIALOG_CANCEL: &str = "gallery.dialog.cancel";
 pub const ACTION_DIALOG_SAVE: &str = "gallery.dialog.save";
+// One key per shell command, shared by every item that offers it (toolbar, menu, context menu).
+pub const ACTION_SHELL_PAUSE: &str = "gallery.shell.pause";
+pub const ACTION_SHELL_REFRESH: &str = "gallery.shell.refresh";
+pub const ACTION_SHELL_TAG: &str = "gallery.shell.tag";
+pub const ACTION_SHELL_INFO: &str = "gallery.shell.info";
+pub const ACTION_SHELL_TERMINATE: &str = "gallery.shell.terminate";

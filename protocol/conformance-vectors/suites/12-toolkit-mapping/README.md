@@ -21,6 +21,8 @@ Split (PX-070-G02): `Split` maps to `NSSplitView` (`SemanticSplitView`): `side_b
 
 ChoiceGroup, Select, Tabs and Dialog (PX-016-G03): `ChoiceGroup` maps to an `NSSegmentedControl` for at most 5 choices whose titles are all at most 20 characters and to a column of radio buttons otherwise (`SemanticChoiceGroupView`, the rule tested at and past both bounds); `Select` to an `NSPopUpButton` (`SemanticSelectButton`); `Tabs` to a segmented tab strip above its pages (`SemanticTabsView`); `Dialog` to a sheet on its window (`DialogSheetController`), with the dialog keys as the native cancel and default key equivalents of their Buttons.
 
+Menu, Toolbar and `icon` (PX-016-G02): `Menu` maps to an `NSMenu` whose items are `NSMenuItem`s (a `Button` a command, a `Toggle` a check item, a `Separator` a separator, a `Menu` a submenu), placed in the main menu (`ServerMenuBar`), as a submenu, or as the `menu` of a collection's `NSTableView`/`NSOutlineView` (`ContextMenuController`). `Toolbar` maps to an `NSToolbar` in the unified title bar (`ToolbarController`) whose items host the node's ordinary control: a toolbar-bezel `NSButton`, a push-on/push-off `NSButton` for a `Toggle`, `SemanticChoiceGroupView` (always segmented), `SemanticSelectButton`, an `NSSearchToolbarItem` for the search-role `TextInput`, and AppKit's flexible space for a `Spacer`. Each `Icon` value maps to one SF Symbol (`AppKitIcon`); the test asserts all 13 exist on this system.
+
 Column units and sensitivity (PX-094-G01) have no toolkit mapping: `NSTableView` and `NSOutlineView` columns are unchanged by them (`ColumnMetadataRenderingTests`).
 
 ## Runners

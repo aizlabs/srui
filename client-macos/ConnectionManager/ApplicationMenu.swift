@@ -15,6 +15,7 @@
 //
 
 import AppKit
+import RendererAppKit
 
 @MainActor
 public enum SRUIApplicationMenu {
@@ -94,6 +95,8 @@ public enum SRUIApplicationMenu {
             editMenu.addItem(item)
         }
         let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        // Server-published menus are merged right after this one (PX-016-G02, `ServerMenuBar`).
+        editMenuItem.identifier = SRUIMenuBar.editMenuIdentifier
         editMenuItem.submenu = editMenu
         return editMenuItem
     }

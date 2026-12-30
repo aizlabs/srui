@@ -18,7 +18,7 @@
       "status": "active",
       "vectors": {
         "dir": "suites/01-core-state-machine/vectors",
-        "count": 136
+        "count": 166
       },
       "rust": [
         [
@@ -60,6 +60,16 @@
           "srui-semantic-tree",
           "--test",
           "choice_dialog_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "shell_test"
         ]
       ],
       "swift": [
@@ -94,6 +104,14 @@
           "client-macos",
           "--filter",
           "ChoiceDialogStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ShellStoreTests"
         ]
       ]
     },
@@ -178,6 +196,26 @@
           "srui-semantic-tree",
           "--test",
           "choice_dialog_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "shell_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-sdk",
+          "--test",
+          "shell_test"
         ]
       ],
       "swift": [
@@ -276,6 +314,22 @@
           "client-macos",
           "--filter",
           "ChoiceDialogTabsRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ShellStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "MenuToolbarRenderingTests"
         ]
       ],
       "gaps": [
@@ -442,6 +496,14 @@
           "client-macos",
           "--filter",
           "ShortcutEventIdentityTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "MenuToolbarRenderingTests"
         ]
       ],
       "gaps": [
@@ -850,6 +912,16 @@
           "srui-semantic-tree",
           "--test",
           "column_metadata_test"
+        ],
+        [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "server-rust/Cargo.toml",
+          "-p",
+          "srui-semantic-tree",
+          "--test",
+          "shell_test"
         ]
       ],
       "swift": [
@@ -924,6 +996,14 @@
           "client-macos",
           "--filter",
           "ColumnMetadataStoreTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "ShellStoreTests"
         ]
       ]
     },
@@ -1018,6 +1098,14 @@
           "client-macos",
           "--filter",
           "ChoiceDialogTabsRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "MenuToolbarRenderingTests"
         ]
       ],
       "not_applicable": {
@@ -1132,6 +1220,14 @@
           "client-macos",
           "--filter",
           "ChoiceDialogTabsRenderingTests"
+        ],
+        [
+          "swift",
+          "test",
+          "--package-path",
+          "client-macos",
+          "--filter",
+          "MenuToolbarRenderingTests"
         ]
       ],
       "not_applicable": {

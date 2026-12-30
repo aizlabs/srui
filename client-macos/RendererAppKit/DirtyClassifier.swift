@@ -63,7 +63,8 @@ public enum DirtyClassifier {
         property: PropertyRef
     ) -> DirtyClassification {
         switch property {
-        case .role, .presentationHint, .validationState:
+        // `icon` restyles the existing Button or Toggle (PX-016-G02; §23).
+        case .role, .presentationHint, .validationState, .icon:
             return .appearanceRole(nodeID: nodeID, property: property)
 
         case .visibility,

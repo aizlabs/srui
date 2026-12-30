@@ -299,8 +299,8 @@ fn initial_graph_contains_every_supported_node_type() {
     );
     // Surface, Scroll, Column, Row, Grid, Spacer, Separator, Text, RichText, Image, Button,
     // Toggle, TextInput, TextArea, Progress, List, Table, and Tree, plus the standard
-    // ChoiceGroup, Select, Tabs, and Dialog (PX-016-G03).
-    assert_eq!(expected.len(), 22);
+    // ChoiceGroup, Select, Tabs, and Dialog (PX-016-G03), and Menu and Toolbar (PX-016-G02).
+    assert_eq!(expected.len(), 24);
 }
 
 #[test]
@@ -330,8 +330,8 @@ fn unsupported_node_types_are_not_advertised() {
     let unsupported: BTreeSet<&str> = ui::unsupported_node_type_names().into_iter().collect();
     assert_eq!(
         unsupported,
-        BTreeSet::from(["Slider", "NumberInput", "Toolbar", "Menu"]),
-        "the four types the renderer cannot build yet"
+        BTreeSet::from(["Slider", "NumberInput"]),
+        "the two types the renderer cannot build yet"
     );
     for &(local_id, name) in srui_semantic_tree::STANDARD_NODE_TYPES {
         let groups = [
@@ -360,6 +360,11 @@ fn every_section_and_collection_is_present() {
         ids::LAYOUT_COLUMN,
         ids::COLL_COLUMN,
         ids::CHOICE_COLUMN,
+        ids::WINDOW_TOOLBAR,
+        ids::MENU_VIEW,
+        ids::MENU_PROCESS,
+        ids::CONTEXT_MENU,
+        ids::ICON_COLUMN,
         ids::INSPECT_COLUMN,
         ids::CONN_COLUMN,
     ] {
@@ -370,7 +375,7 @@ fn every_section_and_collection_is_present() {
         );
     }
 
-    // Eight sections, in gallery order.
+    // Nine sections, in gallery order.
     assert_eq!(
         app.session().with_store(|store| store
             .children_of(ids::GALLERY_COLUMN)
@@ -382,6 +387,7 @@ fn every_section_and_collection_is_present() {
             ids::LAYOUT_COLUMN,
             ids::COLL_COLUMN,
             ids::CHOICE_COLUMN,
+            ids::ICON_COLUMN,
             ids::INSPECT_COLUMN,
             ids::CONN_COLUMN,
         ])
@@ -1145,6 +1151,900 @@ fn the_dialog_is_presented_and_dismissed_in_place() {
 }
 
 // =============================================================================
+// Window shell and icons (§4 inv. 13, §7.2, §7.3, §7.6, §7.7, §22.4, §23; PX-016-G02)
+// =============================================================================
+
+fn shell_status(app: &GalleryApp) -> String {
+    text_of(app.session(), ids::SHELL_STATUS)
+}
+
+/// Dispatches `event`, requiring that it is accepted and commits exactly one transaction.
+fn accept(app: &GalleryApp, event: &WireEvent) {
+    let before = app.session().current_revision();
+    let outcome = dispatch(app.session(), event);
+    assert!(
+        matches!(outcome, EventOutcome::Processed { .. }),
+        "event on node {} must be accepted, got {outcome:?}",
+        event.node_id
+    );
+    assert_eq!(
+        app.session().current_revision(),
+        before + 1,
+        "one accepted event produces exactly one transaction"
+    );
+}
+
+/// The state the shell handlers own, as the graph holds it: pause title and icon, the menu
+/// command's title, whether each Refresh is enabled, the mode on the toolbar and in the menu,
+/// the saved view, each pane on the toolbar and in the menu, the interval items, and the icon
+/// toggle.
+#[derive(Debug, PartialEq, Eq)]
+struct ShellValues {
+    pause_label: Option<String>,
+    pause_icon: Option<Icon>,
+    menu_pause_label: Option<String>,
+    refresh_enabled: [bool; 2],
+    mode: Option<ItemId>,
+    menu_mode: [Option<bool>; 2],
+    view: Option<ItemId>,
+    graphs: [Option<bool>; 2],
+    inspector: [Option<bool>; 2],
+    interval: [Option<bool>; 3],
+    icon_toggle: Option<bool>,
+}
+
+fn shell_values(store: &SemanticStore) -> ShellValues {
+    let label = |node| Button::get_label(store, node).map(str::to_string);
+    let checked = |node| Toggle::get_value(store, node);
+    ShellValues {
+        pause_label: label(ids::TOOL_PAUSE),
+        pause_icon: Button::get_icon(store, ids::TOOL_PAUSE),
+        menu_pause_label: label(ids::MENU_VIEW_PAUSE),
+        refresh_enabled: [ids::TOOL_REFRESH, ids::MENU_VIEW_REFRESH]
+            .map(|node| Button::is_enabled_for(store, node)),
+        mode: ChoiceGroup::new(ids::TOOL_MODE).selected(store),
+        menu_mode: ids::MENU_VIEW_MODE_ITEMS.map(checked),
+        view: Select::new(ids::TOOL_VIEW).selected(store),
+        graphs: [ids::TOOL_GRAPHS, ids::MENU_VIEW_GRAPHS].map(checked),
+        inspector: [ids::TOOL_INSPECTOR, ids::MENU_VIEW_INSPECTOR].map(checked),
+        interval: ids::MENU_INTERVAL_ITEMS.map(checked),
+        icon_toggle: checked(ids::ICON_TOGGLE),
+    }
+}
+
+fn baseline_shell_values() -> ShellValues {
+    ShellValues {
+        pause_label: Some("Pause".to_string()),
+        pause_icon: Some(Icon::Pause),
+        menu_pause_label: Some("Pause Updates".to_string()),
+        refresh_enabled: [true, true],
+        mode: Some(ItemId::new(1)),
+        menu_mode: [Some(true), Some(false)],
+        view: Some(ItemId::new(1)),
+        graphs: [Some(true), Some(true)],
+        inspector: [Some(false), Some(false)],
+        interval: [Some(false), Some(true), Some(false)],
+        icon_toggle: Some(false),
+    }
+}
+
+/// The node types of `nodes` in `store`, by registry name.
+fn type_names(store: &SemanticStore, nodes: &[NodeId]) -> Vec<&'static str> {
+    nodes
+        .iter()
+        .map(|node| {
+            store
+                .get_node(*node)
+                .and_then(|node| node.node_type.standard_name())
+                .unwrap_or("missing")
+        })
+        .collect()
+}
+
+/// The window has one Toolbar and two menu-bar Menus as direct children of its root Surface,
+/// and the collections Table has a context Menu; every item is of an admitted kind and stands
+/// in the documented order.
+#[test]
+fn the_window_shell_is_published_under_the_root_surface_and_the_table() {
+    let app = app();
+    app.session().with_store(|store| {
+        // The root Surface: its content, then the toolbar and the menu-bar menus.
+        assert_eq!(store.parent_of(ids::SURFACE), Some(None));
+        assert_eq!(
+            store.children_of(ids::SURFACE),
+            Some(
+                &[
+                    ids::ROOT_COLUMN,
+                    ids::WINDOW_TOOLBAR,
+                    ids::MENU_VIEW,
+                    ids::MENU_PROCESS
+                ][..]
+            )
+        );
+
+        // Toolbar: every admitted item kind, in toolbar order.
+        let toolbar = Toolbar::from_store(store, ids::WINDOW_TOOLBAR).expect("a Toolbar");
+        assert_eq!(toolbar.label(store), Some("Gallery toolbar"));
+        assert_eq!(toolbar.items(store), &ids::TOOL_ITEMS);
+        assert_eq!(
+            type_names(store, &ids::TOOL_ITEMS),
+            [
+                "Button",
+                "Button",
+                "ChoiceGroup",
+                "Spacer",
+                "Button",
+                "Button",
+                "Select",
+                "Toggle",
+                "Toggle",
+                "TextInput"
+            ]
+        );
+        for (node, label, icon) in [
+            (ids::TOOL_PAUSE, "Pause", Icon::Pause),
+            (ids::TOOL_REFRESH, "Refresh", Icon::Refresh),
+            (ids::TOOL_TAG, "Tag", Icon::Tag),
+            (ids::TOOL_TERMINATE, "Terminate\u{2026}", Icon::Stop),
+        ] {
+            let button = Button::from_store(store, node).expect("a Button");
+            assert_eq!(button.label(store), Some(label));
+            assert_eq!(button.icon(store), Some(icon));
+            assert_eq!(
+                button.shortcut(store),
+                None,
+                "a toolbar command also in a menu leaves the shortcut to the menu item"
+            );
+        }
+        for (node, label, icon) in [
+            (ids::TOOL_GRAPHS, "Graphs", Icon::TopPane),
+            (ids::TOOL_INSPECTOR, "Inspector", Icon::TrailingSidebar),
+        ] {
+            let toggle = Toggle::from_store(store, node).expect("a Toggle");
+            assert_eq!(toggle.label(store), Some(label));
+            assert_eq!(toggle.icon(store), Some(icon));
+        }
+        let mode = ChoiceGroup::from_store(store, ids::TOOL_MODE).expect("a ChoiceGroup");
+        assert_eq!(mode.choices(store), ui::choices(&ui::MODE_CHOICES));
+        assert_eq!(mode.choices(store).len(), 2);
+        let view = Select::from_store(store, ids::TOOL_VIEW).expect("a Select");
+        assert_eq!(view.choices(store), ui::choices(&ui::VIEW_CHOICES));
+        assert_eq!(view.choices(store).len(), 3);
+        let filter = TextInput::from_store(store, ids::TOOL_FILTER).expect("a TextInput");
+        assert_eq!(filter.role(store), Some(InputRole::Search));
+        assert_eq!(filter.placeholder(store), Some("Filter"));
+        assert_eq!(filter.shortcut(store), Some("primary+alt+f"));
+        assert_eq!(filter.value(store), Some(""));
+
+        // View menu: commands, a one-of-many group, independent check items, a submenu.
+        let view_menu = Menu::from_store(store, ids::MENU_VIEW).expect("a Menu");
+        assert_eq!(view_menu.label(store), Some("View"));
+        assert_eq!(view_menu.placement(store), Some(MenuPlacement::MenuBar));
+        assert_eq!(view_menu.items(store), &ids::MENU_VIEW_ITEMS);
+        assert_eq!(
+            type_names(store, &ids::MENU_VIEW_ITEMS),
+            [
+                "Button",
+                "Button",
+                "Separator",
+                "Toggle",
+                "Toggle",
+                "Separator",
+                "Toggle",
+                "Toggle",
+                "Separator",
+                "Menu"
+            ]
+        );
+        let titles = |nodes: &[NodeId]| -> Vec<Option<String>> {
+            nodes
+                .iter()
+                .map(|node| {
+                    store
+                        .get_node(*node)
+                        .and_then(|node| node.get_property(LABEL))
+                        .and_then(Value::as_string)
+                        .map(str::to_string)
+                })
+                .collect()
+        };
+        let named = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|name| Some(name.to_string())).collect()
+        };
+        assert_eq!(
+            titles(&[
+                ids::MENU_VIEW_PAUSE,
+                ids::MENU_VIEW_REFRESH,
+                ids::MENU_VIEW_LIVE,
+                ids::MENU_VIEW_HISTORY,
+                ids::MENU_VIEW_GRAPHS,
+                ids::MENU_VIEW_INSPECTOR,
+                ids::MENU_INTERVAL,
+            ]),
+            named(&[
+                "Pause Updates",
+                "Refresh Now",
+                "Live",
+                "History",
+                "Show Graphs",
+                "Show Inspector",
+                "Update Interval",
+            ])
+        );
+        assert_eq!(
+            Button::new(ids::MENU_VIEW_PAUSE).shortcut(store),
+            Some("primary+alt+p")
+        );
+        assert_eq!(
+            Button::new(ids::MENU_VIEW_REFRESH).shortcut(store),
+            Some("primary+r")
+        );
+        let interval = Menu::from_store(store, ids::MENU_INTERVAL).expect("a submenu");
+        assert_eq!(interval.placement(store), Some(MenuPlacement::Submenu));
+        assert_eq!(interval.items(store), &ids::MENU_INTERVAL_ITEMS);
+        assert_eq!(
+            titles(&ids::MENU_INTERVAL_ITEMS),
+            named(&ui::INTERVAL_TITLES)
+        );
+        assert_eq!(type_names(store, &ids::MENU_INTERVAL_ITEMS), ["Toggle"; 3]);
+
+        // Process menu: one command waits for a selected table row and says so.
+        let process = Menu::from_store(store, ids::MENU_PROCESS).expect("a Menu");
+        assert_eq!(process.label(store), Some("Process"));
+        assert_eq!(process.placement(store), Some(MenuPlacement::MenuBar));
+        assert_eq!(
+            process.items(store),
+            [ids::MENU_PROCESS_TAG, ids::MENU_PROCESS_TERMINATE]
+        );
+        let tag = Button::from_store(store, ids::MENU_PROCESS_TAG).expect("a Button");
+        assert_eq!(tag.label(store), Some("Tag Selected"));
+        assert_eq!(tag.shortcut(store), Some("primary+shift+t"));
+        assert_eq!(tag.enabled(store), Some(false));
+        assert_eq!(
+            tag.accessible_description(store),
+            Some("Enabled while a row of the Subsystem limits table is selected")
+        );
+        let terminate = Button::new(ids::MENU_PROCESS_TERMINATE);
+        assert_eq!(terminate.label(store), Some("Terminate\u{2026}"));
+        assert_eq!(
+            terminate.enabled(store),
+            None,
+            "an absent `enabled` means enabled"
+        );
+
+        // Context menu: the one Menu child of the collections Table.
+        let context = Menu::from_store(store, ids::CONTEXT_MENU).expect("a Menu");
+        assert_eq!(context.placement(store), Some(MenuPlacement::Context));
+        assert_eq!(store.parent_of(context.id()), Some(Some(ids::TABLE)));
+        assert_eq!(
+            store.children_of(ids::TABLE),
+            Some(&[ids::CONTEXT_MENU][..])
+        );
+        assert_eq!(context.items(store), &ids::CONTEXT_ITEMS);
+        assert_eq!(
+            type_names(store, &ids::CONTEXT_ITEMS),
+            ["Button", "Button", "Separator", "Button"]
+        );
+        assert_eq!(
+            titles(&[ids::CONTEXT_TAG, ids::CONTEXT_INFO, ids::CONTEXT_TERMINATE]),
+            named(&["Tag", "Show Info", "Terminate\u{2026}"])
+        );
+
+        // The status line stays in view: between the scene row and the scroll view.
+        assert_eq!(
+            store.children_of(ids::ROOT_COLUMN),
+            Some(&[ids::TOOLBAR, ids::SHELL_STATUS, ids::ROOT_SCROLL][..])
+        );
+        assert_eq!(shell_values(store), baseline_shell_values());
+    });
+    assert_eq!(shell_status(&app), ui::BASELINE_SHELL_STATUS);
+
+    // Node counts: one Toolbar, four Menus (two in the menu bar, a submenu, a context menu),
+    // 34 nodes in the shell block and 19 in the icons block.
+    let nodes = all_nodes(app.session());
+    let count_of = |node_type: TypeRef| nodes.iter().filter(|n| n.node_type == node_type).count();
+    assert_eq!(count_of(Toolbar::NODE_TYPE), 1);
+    assert_eq!(count_of(Menu::NODE_TYPE), 4);
+    let in_block = |floor: u64| {
+        nodes
+            .iter()
+            .filter(|node| (floor..floor + 100).contains(&node.id.get()))
+            .count()
+    };
+    assert_eq!(in_block(900), 34, "window shell block");
+    assert_eq!(in_block(1000), 19, "icons block");
+    assert!(
+        nodes
+            .iter()
+            .all(|node| node.id.get() < ids::TRANSIENT_ID_BASE),
+        "no baseline node stands in the transient block"
+    );
+}
+
+/// Shortcuts are unique within the window, and none is a combination macOS reserves.
+#[test]
+fn gallery_shortcuts_are_unique_and_never_a_reserved_combination() {
+    // The canonical values of `Shortcut.macOSReserved`
+    // (client-macos/SemanticModel/Shortcut.swift).
+    const RESERVED: [&str; 12] = [
+        "primary+q",
+        "primary+w",
+        "primary+h",
+        "primary+alt+h",
+        "primary+m",
+        "primary+tab",
+        "primary+c",
+        "primary+v",
+        "primary+x",
+        "primary+a",
+        "primary+z",
+        "primary+shift+z",
+    ];
+
+    let app = app();
+    let shortcuts: Vec<(u64, String)> = all_nodes(app.session())
+        .iter()
+        .filter_map(|node| {
+            let shortcut = node.get_property(PropertyRef::SHORTCUT)?.as_string()?;
+            Some((node.id.get(), shortcut.to_string()))
+        })
+        .collect();
+    assert_eq!(
+        shortcuts.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            (ids::DIALOG_CANCEL.get(), "escape".to_string()),
+            (ids::DIALOG_SAVE.get(), "return".to_string()),
+            (ids::TOOL_FILTER.get(), "primary+alt+f".to_string()),
+            (ids::MENU_VIEW_PAUSE.get(), "primary+alt+p".to_string()),
+            (ids::MENU_VIEW_REFRESH.get(), "primary+r".to_string()),
+            (ids::MENU_PROCESS_TAG.get(), "primary+shift+t".to_string()),
+        ])
+    );
+    let distinct: BTreeSet<&str> = shortcuts.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(
+        distinct.len(),
+        shortcuts.len(),
+        "no two nodes share a shortcut"
+    );
+    for (node, shortcut) in &shortcuts {
+        assert!(
+            Shortcut::parse(shortcut).is_ok(),
+            "node {node}: {shortcut} must be canonical"
+        );
+        assert!(
+            !RESERVED.contains(&shortcut.as_str()),
+            "node {node}: {shortcut} is reserved by macOS and would never be bound"
+        );
+    }
+}
+
+/// The Icons section shows every value of the registry's `Icon` enum on a Button, and one on a
+/// Toggle.
+#[test]
+fn the_icons_section_shows_every_icon_value_in_content() {
+    // Every value the registry defines, read from the generated tables, not restated.
+    let registry: Vec<Icon> = (1..)
+        .map_while(|value_id| Icon::try_from(EnumToken::new(ICON_ENUM_ID, value_id)).ok())
+        .collect();
+    let sampled: Vec<Icon> = ui::ICON_SAMPLES.iter().map(|(icon, _)| *icon).collect();
+    assert_eq!(
+        sampled, registry,
+        "one sample per Icon value, in registry order"
+    );
+    assert_eq!(sampled.len(), 13);
+    let names: BTreeSet<&str> = ui::ICON_SAMPLES.iter().map(|(_, name)| *name).collect();
+    assert_eq!(names.len(), 13, "every sample is named apart");
+
+    let app = app();
+    app.session().with_store(|store| {
+        let mut row = ids::ICON_BUTTONS.to_vec();
+        row.push(ids::ICON_TOGGLE);
+        assert_eq!(store.children_of(ids::ICON_ROW), Some(&row[..]));
+        assert_eq!(store.parent_of(ids::ICON_ROW), Some(Some(ids::ICON_COLUMN)));
+        assert!(Row::from_store(store, ids::ICON_ROW).is_some());
+
+        for (node, (icon, name)) in ids::ICON_BUTTONS.into_iter().zip(ui::ICON_SAMPLES) {
+            let button = Button::from_store(store, node).expect("a Button");
+            assert_eq!(button.icon(store), Some(icon), "{name}");
+            assert_eq!(button.label(store), Some(name), "the label names the icon");
+        }
+        let toggle = Toggle::from_store(store, ids::ICON_TOGGLE).expect("a Toggle");
+        assert_eq!(toggle.icon(store), Some(ui::ICON_TOGGLE_ICON));
+        assert_eq!(toggle.label(store), Some(ui::ICON_TOGGLE_LABEL));
+        assert_eq!(toggle.value(store), Some(false));
+
+        // The caption lists the names in the order the buttons stand.
+        let caption = Text::get_text(store, ids::ICON_CAPTION).unwrap_or_default();
+        let listed: Vec<&str> = ui::ICON_SAMPLES.iter().map(|(_, name)| *name).collect();
+        assert!(
+            caption.starts_with(&listed.join(" \u{b7} ")),
+            "got {caption:?}"
+        );
+    });
+
+    // A sample reports its activation, and the toggle commits its value, on the status line.
+    let mut client = Client::new();
+    let pause = client.activate(app.session(), ids::ICON_BUTTONS[0]);
+    accept(&app, &pause);
+    assert_eq!(
+        shell_status(&app),
+        "Icons \u{b7} pause activated \u{b7} event 1"
+    );
+    let closed = client.activate(app.session(), ids::ICON_BUTTONS[12]);
+    accept(&app, &closed);
+    assert_eq!(
+        shell_status(&app),
+        "Icons \u{b7} disclosure_closed activated \u{b7} event 2"
+    );
+    let on = client.value_changed(app.session(), ids::ICON_TOGGLE, true);
+    accept(&app, &on);
+    assert_eq!(
+        app.session()
+            .with_store(|store| Toggle::get_value(store, ids::ICON_TOGGLE)),
+        Some(true)
+    );
+    assert_eq!(
+        shell_status(&app),
+        "Icons \u{b7} filter toggle \u{2192} on \u{b7} event 3"
+    );
+    // The toolbar's own Pause is a different node and was not touched.
+    app.session()
+        .with_store(|store| assert_eq!(shell_values(store).pause_icon, Some(Icon::Pause)));
+}
+
+/// Pause, from the toolbar or from the View menu, is one command over one state: it swaps the
+/// toolbar button's title and icon and the menu command's title in place, in one transaction,
+/// and disables Refresh while paused.
+#[test]
+fn activating_pause_swaps_label_and_icon_in_one_transaction() {
+    let app = app();
+    let mut client = Client::new();
+    let nodes = structure(&app);
+    let traced: BTreeSet<String> = trace_rows(app.session())
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+
+    let pause = client.activate(app.session(), ids::TOOL_PAUSE);
+    accept(&app, &pause);
+    app.session().with_store(|store| {
+        let button = Button::new(ids::TOOL_PAUSE);
+        assert_eq!(button.label(store), Some("Resume"));
+        assert_eq!(button.icon(store), Some(Icon::Resume));
+        let command = Button::new(ids::MENU_VIEW_PAUSE);
+        assert_eq!(command.label(store), Some("Resume Updates"));
+        assert_eq!(
+            command.shortcut(store),
+            Some("primary+alt+p"),
+            "the shortcut stays with the command whatever its title"
+        );
+        assert_eq!(shell_values(store).refresh_enabled, [false, false]);
+    });
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Pause activated \u{b7} updates paused \u{b7} event 1"
+    );
+    assert_eq!(structure(&app), nodes, "pausing is not structural");
+
+    // The one transaction carried the title and the icon together, as plain property sets. Its
+    // rows are the ones the inspector did not hold before the activation.
+    let rows: Vec<Vec<String>> = trace_rows(app.session())
+        .into_iter()
+        .filter(|row| !traced.contains(&row[0]))
+        .collect();
+    let pause_node = format!("node {} ", ids::TOOL_PAUSE.get());
+    let sets: Vec<&Vec<String>> = rows
+        .iter()
+        .filter(|row| {
+            row[1] == "S\u{2192}C" && row[2] == "SET_PROPERTY" && row[3].starts_with(&pause_node)
+        })
+        .collect();
+    assert_eq!(
+        sets.len(),
+        2,
+        "the label and the icon of the toolbar button, got {rows:?}"
+    );
+    assert!(sets.iter().any(|row| row[3].contains("label")));
+    assert!(sets.iter().any(|row| row[3].contains("icon")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row[2] == "CREATE_NODE" || row[2] == "DELETE_NODE"),
+        "an in-place swap creates and deletes nothing"
+    );
+    // One inbound ACTIVATE, then exactly: the button's title and icon, the menu command's
+    // title, both Refresh items disabled, and the status line.
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row[1].as_str(), row[2].as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("S\u{2192}C", "SET_PROPERTY"),
+            ("C\u{2192}S", "ACTIVATE"),
+        ],
+        "newest first, got {rows:?}"
+    );
+
+    // While paused, Refresh is disabled on the toolbar and in the menu: an activation is refused.
+    for refresh in [ids::TOOL_REFRESH, ids::MENU_VIEW_REFRESH] {
+        let revision = app.session().current_revision();
+        let event = client.activate(app.session(), refresh);
+        assert!(
+            matches!(
+                dispatch(app.session(), &event),
+                EventOutcome::Rejected {
+                    error: EventValidationError::NodeDisabled(_),
+                    ..
+                }
+            ),
+            "a disabled Refresh must refuse ACTIVATE"
+        );
+        assert_eq!(app.session().current_revision(), revision);
+    }
+
+    // The View menu's command resumes: same handler, same state.
+    let resume = client.activate(app.session(), ids::MENU_VIEW_PAUSE);
+    accept(&app, &resume);
+    app.session()
+        .with_store(|store| assert_eq!(shell_values(store), baseline_shell_values()));
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Resume Updates activated \u{b7} updates resumed \u{b7} event 4"
+    );
+
+    // Refresh works again, from either place, and each activation is one status line.
+    let tool = client.activate(app.session(), ids::TOOL_REFRESH);
+    accept(&app, &tool);
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Refresh activated \u{b7} event 5"
+    );
+    let menu = client.activate(app.session(), ids::MENU_VIEW_REFRESH);
+    accept(&app, &menu);
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Refresh Now activated \u{b7} event 6"
+    );
+
+    // And the menu command pauses as the toolbar button does.
+    let pause = client.activate(app.session(), ids::MENU_VIEW_PAUSE);
+    accept(&app, &pause);
+    app.session().with_store(|store| {
+        assert_eq!(Button::new(ids::TOOL_PAUSE).icon(store), Some(Icon::Resume));
+        assert_eq!(Button::new(ids::TOOL_PAUSE).label(store), Some("Resume"));
+    });
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Pause Updates activated \u{b7} updates paused \u{b7} event 7"
+    );
+    assert_eq!(structure(&app), nodes);
+}
+
+/// The server enforces one-of-many among check items: choosing one checks it and unchecks the
+/// rest in the same transaction, whatever value the client reported.
+#[test]
+fn one_of_many_check_items_are_enforced_by_the_server() {
+    let app = app();
+    let mut client = Client::new();
+    let nodes = structure(&app);
+    let mode = |app: &GalleryApp| {
+        app.session()
+            .with_store(|store| shell_values(store).menu_mode)
+    };
+    let interval = |app: &GalleryApp| {
+        app.session()
+            .with_store(|store| shell_values(store).interval)
+    };
+
+    assert_eq!(mode(&app), [Some(true), Some(false)]);
+    let history = client.value_changed(app.session(), ids::MENU_VIEW_HISTORY, true);
+    accept(&app, &history);
+    assert_eq!(mode(&app), [Some(false), Some(true)]);
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Mode \u{2192} History \u{b7} event 1"
+    );
+
+    // Choosing the item that is already checked reports `false`; the group keeps it checked.
+    let again = client.value_changed(app.session(), ids::MENU_VIEW_HISTORY, false);
+    accept(&app, &again);
+    assert_eq!(
+        mode(&app),
+        [Some(false), Some(true)],
+        "a one-of-many group never ends up with nothing checked"
+    );
+    let live = client.value_changed(app.session(), ids::MENU_VIEW_LIVE, true);
+    accept(&app, &live);
+    assert_eq!(mode(&app), [Some(true), Some(false)]);
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Mode \u{2192} Live \u{b7} event 3"
+    );
+
+    // The submenu's three intervals are one group too.
+    assert_eq!(interval(&app), [Some(false), Some(true), Some(false)]);
+    for (index, title) in [(2, "5 seconds"), (0, "1 second"), (0, "1 second")] {
+        let event = client.value_changed(app.session(), ids::MENU_INTERVAL_ITEMS[index], true);
+        accept(&app, &event);
+        let checked = interval(&app);
+        for (position, value) in checked.iter().enumerate() {
+            assert_eq!(*value, Some(position == index), "interval item {position}");
+        }
+        assert_eq!(
+            shell_status(&app),
+            format!(
+                "View menu \u{b7} Update Interval \u{2192} {title} \u{b7} event {}",
+                client.seq
+            )
+        );
+    }
+    // The mode group was not disturbed by the interval group.
+    assert_eq!(mode(&app), [Some(true), Some(false)]);
+
+    // A value that is not a bool is rejected and commits nothing.
+    let revision = app.session().current_revision();
+    let malformed = client.value_changed(app.session(), ids::MENU_VIEW_HISTORY, "checked");
+    assert!(matches!(
+        dispatch(app.session(), &malformed),
+        EventOutcome::Rejected {
+            error: EventValidationError::PolicyRejected(_),
+            ..
+        }
+    ));
+    assert_eq!(app.session().current_revision(), revision);
+    assert_eq!(mode(&app), [Some(true), Some(false)]);
+    assert_eq!(structure(&app), nodes, "a check mark changes in place");
+}
+
+/// The toolbar and the View menu show one state: a change made in either is committed to both
+/// in the same transaction.
+#[test]
+fn the_toolbar_and_the_view_menu_stay_in_step() {
+    let app = app();
+    let mut client = Client::new();
+    let nodes = structure(&app);
+    let values = |app: &GalleryApp| app.session().with_store(shell_values);
+
+    // Mode: the toolbar's ChoiceGroup drives the menu's check items...
+    let history = client.selection(app.session(), ids::TOOL_MODE, ItemId::new(2));
+    accept(&app, &history);
+    assert_eq!(values(&app).mode, Some(ItemId::new(2)));
+    assert_eq!(values(&app).menu_mode, [Some(false), Some(true)]);
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Mode \u{2192} History \u{b7} event 1"
+    );
+    // ...and a menu check item drives the ChoiceGroup.
+    let live = client.value_changed(app.session(), ids::MENU_VIEW_LIVE, true);
+    accept(&app, &live);
+    assert_eq!(values(&app).mode, Some(ItemId::new(1)));
+    assert_eq!(values(&app).menu_mode, [Some(true), Some(false)]);
+
+    // Panes: a toolbar Toggle and its menu check item hold one value.
+    let hide = client.value_changed(app.session(), ids::TOOL_GRAPHS, false);
+    accept(&app, &hide);
+    assert_eq!(values(&app).graphs, [Some(false), Some(false)]);
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Graphs \u{2192} hidden \u{b7} event 3"
+    );
+    let show = client.value_changed(app.session(), ids::MENU_VIEW_GRAPHS, true);
+    accept(&app, &show);
+    assert_eq!(values(&app).graphs, [Some(true), Some(true)]);
+    assert_eq!(
+        shell_status(&app),
+        "View menu \u{b7} Graphs \u{2192} shown \u{b7} event 4"
+    );
+    let inspector = client.value_changed(app.session(), ids::MENU_VIEW_INSPECTOR, true);
+    accept(&app, &inspector);
+    assert_eq!(values(&app).inspector, [Some(true), Some(true)]);
+    assert_eq!(
+        values(&app).graphs,
+        [Some(true), Some(true)],
+        "the panes are independent of each other"
+    );
+    let inspector = client.value_changed(app.session(), ids::TOOL_INSPECTOR, false);
+    accept(&app, &inspector);
+    assert_eq!(values(&app).inspector, [Some(false), Some(false)]);
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Inspector \u{2192} hidden \u{b7} event 6"
+    );
+
+    // The Select commits the reported selection.
+    let busy = client.selection(app.session(), ids::TOOL_VIEW, ItemId::new(2));
+    accept(&app, &busy);
+    assert_eq!(values(&app).view, Some(ItemId::new(2)));
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Saved view \u{2192} Busy processes \u{b7} event 7"
+    );
+
+    // A choice the control does not offer is refused on the status line and nothing moves.
+    let before = values(&app);
+    let stale = client.selection(app.session(), ids::TOOL_MODE, ItemId::new(5_000));
+    accept(&app, &stale);
+    assert_eq!(values(&app), before);
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Mode choice refused \u{b7} item 5000 is not one of its choices \u{b7} event 8"
+    );
+    // A report with no item id is malformed for a choice control.
+    let revision = app.session().current_revision();
+    let cleared = client.selection_cleared(app.session(), ids::TOOL_VIEW);
+    assert!(matches!(
+        dispatch(app.session(), &cleared),
+        EventOutcome::Rejected {
+            error: EventValidationError::PolicyRejected(_),
+            ..
+        }
+    ));
+    assert_eq!(app.session().current_revision(), revision);
+
+    // The content section's own Mode and Saved view controls are separate nodes, untouched.
+    app.session().with_store(|store| {
+        assert_eq!(
+            ChoiceGroup::new(ids::CHOICE_MODE).selected(store),
+            Some(ui::BASELINE_MODE)
+        );
+        assert_eq!(
+            Select::new(ids::SELECT_VIEW).selected(store),
+            Some(ui::BASELINE_VIEW)
+        );
+    });
+    assert_eq!(choice_status(&app), ui::BASELINE_CHOICE_STATUS);
+    assert_eq!(structure(&app), nodes, "every change was made in place");
+}
+
+/// The toolbar's search field is an authoritative editor: the accepted text becomes its value
+/// and the status line names it.
+#[test]
+fn the_toolbar_filter_commits_its_text_and_reports_it() {
+    let app = app();
+    let mut client = Client::new();
+    let filter = |app: &GalleryApp| {
+        app.session()
+            .with_store(|store| TextInput::get_value(store, ids::TOOL_FILTER).map(str::to_string))
+    };
+
+    let edit = client.text_edit(app.session(), ids::TOOL_FILTER, "sshd", 1);
+    assert!(matches!(
+        dispatch(app.session(), &edit),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(filter(&app).as_deref(), Some("sshd"));
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Filter \u{2192} \u{201c}sshd\u{201d} \u{b7} event 1"
+    );
+
+    let clear = client.text_edit(app.session(), ids::TOOL_FILTER, "", 2);
+    assert!(matches!(
+        dispatch(app.session(), &clear),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(filter(&app).as_deref(), Some(""));
+    assert_eq!(
+        shell_status(&app),
+        "Toolbar \u{b7} Filter \u{2192} cleared \u{b7} event 2"
+    );
+    // It stays a search field: the toolbar admits a TextInput in no other role.
+    app.session().with_store(|store| {
+        assert_eq!(
+            TextInput::get_role(store, ids::TOOL_FILTER),
+            Some(InputRole::Search)
+        );
+    });
+}
+
+/// A row command names its place, itself and the table row it acts on; the Process menu's Tag
+/// Selected is enabled exactly while the collections Table has a selected row.
+#[test]
+fn row_commands_report_one_status_line_and_tag_selected_follows_the_table_selection() {
+    let app = app();
+    let mut client = Client::new();
+    let nodes = structure(&app);
+    let tag_enabled = |app: &GalleryApp| {
+        app.session()
+            .with_store(|store| Button::new(ids::MENU_PROCESS_TAG).enabled(store))
+    };
+
+    // Nothing selected: the context menu's commands say so, and Tag Selected refuses ACTIVATE.
+    let tag = client.activate(app.session(), ids::CONTEXT_TAG);
+    accept(&app, &tag);
+    assert_eq!(
+        shell_status(&app),
+        "Context menu \u{b7} Tag activated \u{b7} no table row selected \u{b7} event 1"
+    );
+    assert_eq!(tag_enabled(&app), Some(false));
+    let revision = app.session().current_revision();
+    let refused = client.activate(app.session(), ids::MENU_PROCESS_TAG);
+    assert!(matches!(
+        dispatch(app.session(), &refused),
+        EventOutcome::Rejected {
+            error: EventValidationError::NodeDisabled(_),
+            ..
+        }
+    ));
+    assert_eq!(app.session().current_revision(), revision);
+
+    // A List selection is not a table row.
+    let list = client.selection(app.session(), ids::LIST, ids::LIST_ITEMS[0]);
+    accept(&app, &list);
+    assert_eq!(tag_enabled(&app), Some(false));
+    // A row the server does not hold enables nothing either.
+    let unknown = client.selection(app.session(), ids::TABLE, ItemId::new(9_999));
+    accept(&app, &unknown);
+    assert_eq!(tag_enabled(&app), Some(false));
+
+    // Selecting a table row enables the command in the same transaction.
+    let row = client.selection(app.session(), ids::TABLE, ids::TABLE_ITEMS[1]);
+    accept(&app, &row);
+    assert_eq!(tag_enabled(&app), Some(true));
+    let item = ids::TABLE_ITEMS[1].get();
+
+    for (node, status) in [
+        (
+            ids::MENU_PROCESS_TAG,
+            format!("Process menu \u{b7} Tag Selected activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::MENU_PROCESS_TERMINATE,
+            format!("Process menu \u{b7} Terminate\u{2026} activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::CONTEXT_TAG,
+            format!("Context menu \u{b7} Tag activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::CONTEXT_INFO,
+            format!("Context menu \u{b7} Show Info activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::CONTEXT_TERMINATE,
+            format!("Context menu \u{b7} Terminate\u{2026} activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::TOOL_TAG,
+            format!("Toolbar \u{b7} Tag activated \u{b7} table item {item}"),
+        ),
+        (
+            ids::TOOL_TERMINATE,
+            format!("Toolbar \u{b7} Terminate\u{2026} activated \u{b7} table item {item}"),
+        ),
+    ] {
+        let event = client.activate(app.session(), node);
+        accept(&app, &event);
+        assert_eq!(
+            shell_status(&app),
+            format!("{status} \u{b7} event {}", client.seq)
+        );
+    }
+    // The inbound activation is visible in the protocol inspector.
+    let rows = trace_rows(app.session());
+    assert!(
+        rows.iter().any(|row| row[1] == "C\u{2192}S"
+            && row[2] == "ACTIVATE"
+            && row[3].ends_with("terminate command")),
+        "a context-menu activation must be traced, got {rows:?}"
+    );
+
+    // Another row keeps it enabled without writing it again; clearing disables it.
+    let other = client.selection(app.session(), ids::TABLE, ids::TABLE_ITEMS[2]);
+    accept(&app, &other);
+    assert_eq!(tag_enabled(&app), Some(true));
+    let cleared = client.selection_cleared(app.session(), ids::TABLE);
+    accept(&app, &cleared);
+    assert_eq!(tag_enabled(&app), Some(false));
+    assert_eq!(structure(&app), nodes, "commands change nothing structural");
+}
+
+// =============================================================================
 // Scenes (§12.1, §13, §23)
 // =============================================================================
 
@@ -1370,6 +2270,43 @@ fn a_full_scene_cycle_and_reset_restore_the_baseline() {
     dispatch(app.session(), &open);
     let rename = client.text_edit(app.session(), ids::DIALOG_INPUT, "changed view", 1);
     dispatch(app.session(), &rename);
+    // The window shell and the icon toggle leave their baseline as well: paused, History, the
+    // other panes, another interval and saved view, a filter, and Tag Selected enabled.
+    let pause = client.activate(app.session(), ids::TOOL_PAUSE);
+    dispatch(app.session(), &pause);
+    for (node, value) in [
+        (ids::MENU_VIEW_HISTORY, true),
+        (ids::TOOL_GRAPHS, false),
+        (ids::MENU_VIEW_INSPECTOR, true),
+        (ids::MENU_INTERVAL_ITEMS[2], true),
+        (ids::ICON_TOGGLE, true),
+    ] {
+        let event = client.value_changed(app.session(), node, value);
+        dispatch(app.session(), &event);
+    }
+    let view = client.selection(app.session(), ids::TOOL_VIEW, ItemId::new(2));
+    dispatch(app.session(), &view);
+    let filter = client.text_edit(app.session(), ids::TOOL_FILTER, "changed filter", 1);
+    dispatch(app.session(), &filter);
+    let row = client.selection(app.session(), ids::TABLE, ids::TABLE_ITEMS[1]);
+    dispatch(app.session(), &row);
+    app.session().with_store(|store| {
+        assert_eq!(Button::new(ids::TOOL_PAUSE).icon(store), Some(Icon::Resume));
+        assert_eq!(
+            ChoiceGroup::new(ids::TOOL_MODE).selected(store),
+            Some(ItemId::new(2))
+        );
+        assert_eq!(
+            Select::new(ids::TOOL_VIEW).selected(store),
+            Some(ItemId::new(2))
+        );
+        assert_eq!(
+            TextInput::get_value(store, ids::TOOL_FILTER),
+            Some("changed filter")
+        );
+        assert!(Button::new(ids::MENU_PROCESS_TAG).is_enabled(store));
+        assert_ne!(shell_values(store), baseline_shell_values());
+    });
     app.session().with_store(|store| {
         assert!(Dialog::new(ids::DIALOG).is_presented(store));
         assert_eq!(
@@ -1398,6 +2335,7 @@ fn a_full_scene_cycle_and_reset_restore_the_baseline() {
         (ids::INPUT_INVALID, ui::BASELINE_INPUT_INVALID),
         (ids::TEXT_AREA, ui::BASELINE_TEXT_AREA),
         (ids::DIALOG_INPUT, ui::BASELINE_DIALOG_INPUT),
+        (ids::TOOL_FILTER, ui::BASELINE_TOOL_FILTER),
     ] {
         let actual = app.session().get_node(node).and_then(|node| {
             node.get_property(VALUE)
@@ -1416,6 +2354,15 @@ fn a_full_scene_cycle_and_reset_restore_the_baseline() {
         (None, None),
         "reset must clear gallery-owned selection state"
     );
+    app.session().with_store(|store| {
+        assert_eq!(
+            shell_values(store),
+            baseline_shell_values(),
+            "reset must restore the toolbar, the menus and the icon toggle"
+        );
+        assert!(!Button::new(ids::MENU_PROCESS_TAG).is_enabled(store));
+    });
+    assert_eq!(shell_status(&app), ui::BASELINE_SHELL_STATUS);
 
     let after: BTreeSet<u64> = all_nodes(app.session())
         .iter()

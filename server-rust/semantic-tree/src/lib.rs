@@ -34,6 +34,10 @@
 //!   ([`tabs_page_item_id`]) and the `Dialog` container: at most one presented per window, and
 //!   the dialog keys `return` and `escape` on its `Button`s ([`dialog_is_presented`],
 //!   [`Shortcut::is_dialog_key`]), checked at apply (§4 inv. 13)
+//! - §7.1, §7.2, §22.4: the shell command strips `Menu` and `Toolbar`: where each may stand and
+//!   what each may hold ([`menu_placement`], [`admits_menu_item`], [`admits_toolbar_item`]),
+//!   checked at apply, and the `icon` of a `Button` or `Toggle` ([`StandardIcon`],
+//!   [`parse_icon`]), checked at decode and apply (§4 inv. 13)
 
 pub mod capability;
 pub mod choice;
@@ -42,6 +46,7 @@ pub mod dialog;
 pub mod event;
 pub mod ids;
 pub mod model;
+pub mod shell;
 pub mod shortcut;
 pub mod split;
 pub mod store;
@@ -66,11 +71,12 @@ pub use ids::{
     resolve_standard_property, standard_enum_name, standard_enum_value_name, standard_event_name,
     standard_node_type_name, standard_operation_name, standard_property_name, ItemId, ModelId,
     NodeId, ParseResourceHashError, PropertyRef, RegistryLookupError, ResourceHash,
-    StandardActionRole, StandardColumnSensitivity, StandardHorizontalAlignment, StandardImportance,
-    StandardInputRole, StandardPaddingRole, StandardSelectionMode, StandardSpacingRole,
-    StandardSplitAxis, StandardTextRole, StandardTogglePresentationHint, StandardValidationState,
-    StandardVerticalAlignment, StandardVisibility, TypeRef, STANDARD_ENUMS, STANDARD_EVENTS,
-    STANDARD_NAMESPACE_ID, STANDARD_NODE_TYPES, STANDARD_OPERATIONS, STANDARD_PROPERTIES,
+    StandardActionRole, StandardColumnSensitivity, StandardHorizontalAlignment, StandardIcon,
+    StandardImportance, StandardInputRole, StandardPaddingRole, StandardSelectionMode,
+    StandardSpacingRole, StandardSplitAxis, StandardTextRole, StandardTogglePresentationHint,
+    StandardValidationState, StandardVerticalAlignment, StandardVisibility, TypeRef,
+    STANDARD_ENUMS, STANDARD_EVENTS, STANDARD_NAMESPACE_ID, STANDARD_NODE_TYPES,
+    STANDARD_OPERATIONS, STANDARD_PROPERTIES,
 };
 
 pub use columns::{
@@ -88,6 +94,11 @@ pub use choice::{
 pub use dialog::{dialog_is_presented, is_dialog, is_dialog_key_value};
 
 pub use model::{Model, ModelItem};
+
+pub use shell::{
+    admits_icon, admits_menu_item, admits_toolbar_item, is_context_menu_host, is_menu,
+    is_search_role, is_toolbar, menu_placement, parse_icon, IconError, MenuPlacement, ICON_ENUM_ID,
+};
 
 pub use shortcut::{
     escape_token, shortcut_behavior, NamedKey, Shortcut, ShortcutBehavior, ShortcutError,

@@ -116,14 +116,14 @@ fn main() {
     );
     assert_eq!(
         registry.properties.len(),
-        37,
-        "Expected 37 standard properties, parsed {}",
+        38,
+        "Expected 38 standard properties, parsed {}",
         registry.properties.len()
     );
     assert_eq!(
         registry.enums.len(),
-        14,
-        "Expected 14 standard enums, parsed {}",
+        15,
+        "Expected 15 standard enums, parsed {}",
         registry.enums.len()
     );
     assert_eq!(

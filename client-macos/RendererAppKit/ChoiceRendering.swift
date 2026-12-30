@@ -65,6 +65,10 @@ public final class SemanticChoiceGroupView: NSView {
         didSet { applyEnabled() }
     }
 
+    /// Whether the group is a segmented control whatever its choices: a toolbar item has no room
+    /// for a column of radio buttons (PX-016-G02). Set before the choices arrive.
+    public var alwaysSegmented = false
+
     public init() {
         super.init(frame: .zero)
         installSegmented()
@@ -84,7 +88,7 @@ public final class SemanticChoiceGroupView: NSView {
     /// Replaces the choices in place, switching presentation only when the rule says so.
     public func setChoices(_ newChoices: [Choice]) {
         choices = newChoices
-        let wanted = ChoiceGroupPresentation(for: newChoices)
+        let wanted = alwaysSegmented ? .segmented : ChoiceGroupPresentation(for: newChoices)
         if wanted != presentation || (segmentedControl == nil && radioStack == nil) {
             presentation = wanted
             switch wanted {
@@ -216,7 +220,9 @@ public final class SemanticChoiceGroupView: NSView {
         radioButtons.forEach { $0.isEnabled = isEnabled }
     }
 
-    private func userChose(index: Int) {
+    /// A user's choice of the choice at `index`: from the control itself, or from the entry a
+    /// toolbar's overflow menu shows for it (PX-016-G02).
+    func userChose(index: Int) {
         guard isEnabled, choices.indices.contains(index) else {
             showSelection()
             return
@@ -295,15 +301,24 @@ public final class SemanticSelectButton: NSPopUpButton {
     }
 
     @objc private func itemChosen(_ sender: Any?) {
-        let index = indexOfSelectedItem
+        userChose(index: indexOfSelectedItem)
+    }
+
+    /// A user's choice of the choice at `index`: from the pop-up itself, or from the entry a
+    /// toolbar's overflow menu shows for it (PX-016-G02).
+    func userChose(index: Int) {
         guard isEnabled, choices.indices.contains(index) else {
             showSelection()
             return
         }
         let itemID = choices[index].itemID
         // Choosing the selected choice again changes nothing, so it reports nothing (§7.6).
-        guard itemID != selectedID else { return }
+        guard itemID != selectedID else {
+            showSelection()
+            return
+        }
         selectedID = itemID
+        showSelection()
         onUserSelection?(itemID)
     }
 }

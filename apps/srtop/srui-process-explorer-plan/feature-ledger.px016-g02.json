@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-016-G02",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic standard Menu and Toolbar node types and the `icon` property (§4 inv. 13, §7.1, §7.2, §7.3, §7.6, §7.7, §22.4, §22.5, §22.8, §23, §26, §32): registry change (Menu and Toolbar promoted from tier deferred to standard, property 38 `icon`, enum 15 `Icon`), Rust and Swift store rules for placement, items and icon, SDK builders, AppKit mappings (menu-bar menus merged while the window is key, context menu on a collection, NSToolbar, SF Symbols), conformance vectors for suites 1 and 9 and runners for suites 2, 5, 10 and 12, and ui-gallery sections; no event added, no srtop change, no user-customizable toolbar, no menu-bar extras, no global shortcuts, no popover",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "CHROME": "docs/process-explorer/design/window-chrome.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX016G02-001",
+      "feature": "Registry change made under the person's delegation of 2026-12-30 and listed exactly in the completion note: node types 26 `Menu` and 27 `Toolbar` promoted from tier `deferred` to `standard` (no node type added; no type is `deferred` now); property 38 `icon` (enum-valued, control_specific) and enum 15 `Icon` with 13 values (pause, resume, refresh, tag, stop, top_pane, trailing_sidebar, info, filter, previous, next, disclosure_open, disclosure_closed). Counts: 27 node types unchanged, properties 37 to 38, enums 14 to 15, events 11 and operations 13 unchanged. srui.proto, the generated Swift tables and protobuf, the build.rs count asserts, spec/registries.md, protocol/README.md and CLAUDE.md updated",
+      "scope": "PX-016-G02/protocol registry.yaml, srui.proto; client-macos/Protocol/srui.pb.swift, SemanticModel/RegistryTables.swift; server-rust/semantic-tree/build.rs; spec/registries.md; protocol/README.md; CLAUDE.md",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-002",
+      "feature": "Store rules, identical in the Rust store and the Swift replica and checked per operation: a Menu is placed by its parent alone (menu bar under a Surface that has no parent, submenu under a Menu, the one context menu of a List, Table or Tree), else menu_placement_not_admitted or context_menu_already_attached; a Menu holds only Button, Toggle, Separator and Menu (menu_item_not_admitted); a Toolbar stands under a Surface that has no parent, one per Surface (toolbar_placement_not_admitted, toolbar_already_present) and holds only Button, Toggle, ChoiceGroup, Select, Spacer and a TextInput whose role is search (toolbar_item_not_admitted, also when that role is set, cleared or batched away); a Surface holding a Menu or Toolbar cannot gain a parent; icon is a value of Icon on a Button or Toggle (invalid_icon at decode and apply, icon_not_admitted). Checked on CREATE_NODE, MOVE_NODE, SET_PROPERTY, CLEAR_PROPERTY and BATCH_PROPERTY_SET; a refused operation discards its transaction. Suite 1 vectors 138 to 167 (manifest count 136 to 166) and malformed vectors malformed_icon_unknown_value.bin and malformed_menu_without_placement.bin, replayed by both implementations with the same codes, indices and messages",
+      "scope": "PX-016-G02/server-rust/semantic-tree shell.rs, store/mod.rs, store/error.rs, value/wire.rs, lib.rs, tests/shell_test.rs, tests/semantic_types_test.rs; server-rust/protocol/src/bin/generate_fixtures.rs; client-macos/SemanticModel Shell.swift, SemanticStore.swift, Value.swift; client-macos/Protocol Decoder.swift, WireConversions.swift; Tests ShellStoreTests, SemanticInspectorTests; conformance vectors, expected.json and manifest",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-003",
+      "feature": "SDK builders and handles Menu and Toolbar (label, accessible_description, enabled, visibility; items; Menu::placement) and the `icon` property on Button and Toggle only (builder, readers, set, clear and operation forms; Icon re-exported); every invalid configuration is refused with the store's error, never a panic or a coercion, and no rule is restated",
+      "scope": "PX-016-G02/server-rust/sdk widgets/shell.rs, widgets/buttons.rs, widgets/macros.rs, widgets/mod.rs, lib.rs, tests/shell_test.rs",
+      "source_refs": [
+        "D1"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-004",
+      "feature": "Generic AppKit menus: a window's menu-bar Menus are merged into the main menu after the client's Edit menu only while that window or a sheet on it is key, and leave when it resigns key, closes or is rebuilt (ServerMenuBar, shared by every renderer of the process); items are NSMenuItems (Button a command, Toggle a check item shown at once then reported, Separator, Menu a submenu) honouring label, enabled, visibility, accessible_description and shortcut as key equivalent; a context Menu is the menu of its collection's native view (right-click, Control-click, keyboard and VoiceOver routes) and a right-click on an unselected row selects it first through the ordinary selection path. A menu-bar item's key equivalent is fired once by the main menu and is not bound in the ShortcutRouter; a context-menu item's is fired once by the router; reserved combinations are never key equivalents; a hidden or disabled item and an item of a hidden menu send nothing. Titles, marks, enabled state, visibility and shortcuts change the existing NSMenuItem",
+      "scope": "PX-016-G02/client-macos/RendererAppKit MenuRendering.swift, ControlFactory.swift, LayoutRenderer.swift, ShortcutRouting.swift, RenderHandle.swift; ConnectionManager/ApplicationMenu.swift; Tests MenuToolbarRenderingTests",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-005",
+      "feature": "Generic AppKit toolbar: one NSToolbar per window in the unified title bar, no user customization, AppKit's own overflow; items in document order host the node's ordinary control: toolbar push button, push-on/push-off button for a Toggle, always-segmented ChoiceGroup, pop-up Select, NSSearchToolbarItem for the search TextInput (still sending TEXT_EDIT; its shortcut focuses it), flexible space for a Spacer; the label is the item's label, tooltip, accessibility label and overflow-menu title; overflow entries act through the control (command, check item, submenu of choices); label, icon, value, choices, enabled state and visibility change the existing item; each user change sends exactly one event. Every toolbar item and every server menu item is not enabled and sends nothing while the session is stale, the search field included, and shows the server-published state when live again",
+      "scope": "PX-016-G02/client-macos/RendererAppKit ToolbarRendering.swift, ChoiceRendering.swift, ControlFactory.swift, LayoutRenderer.swift, ShortcutRouting.swift; Tests MenuToolbarRenderingTests, ControlFactoryTests, WidgetSemanticsConformanceTests",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-006",
+      "feature": "Semantic icons: each of the 13 Icon values maps to one SF Symbol (AppKitIcon); a Button or Toggle with an icon draws it in place of its title in a Toolbar and in content, its label staying the accessible name and becoming the tooltip; a Toggle with an icon is a push-on/push-off button; setting, changing and clearing the icon restyles the same control; a value outside Icon is refused by the stores and never drawn as a guess; a menu item draws no icon",
+      "scope": "PX-016-G02/client-macos/RendererAppKit IconRendering.swift, DirtyClassifier.swift, ShortcutRouting.swift; Tests MenuToolbarRenderingTests",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX016G02-007",
+      "feature": "ui-gallery: the window has a toolbar with every item kind (icon Buttons, icon Toggles, ChoiceGroup, Spacer, Select, search TextInput), two menu-bar menus (View with commands, shortcuts, two one-of-many check groups, independent check items and a submenu; Process with a command enabled by the table's selection), a context menu on the Subsystem limits table and an Icons section with one Button per Icon value and an icon Toggle; toolbar and menu items of one command share a handler and stay in step; a status line names each event. Verified live on this machine through the native accessibility tree and real key events",
+      "scope": "PX-016-G02/examples/ui-gallery src/shell.rs, src/ids.rs, src/ui.rs, src/lib.rs, tests/gallery_test.rs, README.md; docs/process-explorer/evidence/PX-016-G02",
+      "source_refs": [
+        "D1",
+        "CHROME"
+      ],
+      "owner": "PX-016-G02",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-016-G02.md"
+      ]
+    }
+  ]
+}

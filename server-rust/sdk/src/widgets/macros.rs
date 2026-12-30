@@ -891,6 +891,38 @@ macro_rules! impl_shortcut_prop {
     };
 }
 
+/// The standard `icon` property (38) on a widget whose node type admits one, `Button` and
+/// `Toggle` (§7.2, §7.4, §22.4; PX-016-G02): builder, getters, `set_icon`/`clear_icon` and their
+/// `op_*` forms.
+///
+/// The value is one of the closed [`Icon`] set. A control that has an icon draws it in place of
+/// its title, in a toolbar and in content alike, and `label` stays its accessible name and
+/// tooltip; a menu item draws no icon. An `icon` on a node type that does not admit one, or a
+/// raw value outside `Icon`, is refused by the store when the operation is applied
+/// (`icon_not_admitted`, `invalid_icon`), never silently dropped (§4 inv. 13).
+macro_rules! impl_icon_prop {
+    ($widget:ident, $builder:ident) => {
+        impl_enum_prop!(
+            $widget,
+            $builder,
+            Icon,
+            icon,
+            icon_of,
+            get_icon,
+            set_icon,
+            set_icon_for,
+            op_set_icon,
+            op_set_icon_for,
+            clear_icon,
+            clear_icon_for,
+            op_clear_icon,
+            op_clear_icon_for,
+            PropertyRef::ICON,
+            "Semantic icon drawn in place of the title; `label` stays the accessible name (§7.4)."
+        );
+    };
+}
+
 macro_rules! impl_common_state_props {
     ($widget:ident, $builder:ident) => {
         impl_enum_prop!(

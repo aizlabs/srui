@@ -197,20 +197,21 @@ node_types:
     emits: [VALUE_CHANGED]
     description: "User-resizable pane division container"
 
-  # Shell / Command Strips (§7.2, §7.3 Deferred Tier)
+  # Shell / Command Strips (§7.2, §7.3: deferred until the application shell requires them;
+  # promoted to the standard tier by PX-016-G02, when the Process Explorer shell did)
   - id: 26
     name: Menu
-    tier: deferred
+    tier: standard
     category: shell
     emits: []
-    description: "Command and action menu hierarchy"
+    description: "Command menu (§7.2, §22.4; PX-016-G02). Its label is its title and its children are its items, in order: Button (a command, ACTIVATE), Toggle (an item with a check mark while its value is true, VALUE_CHANGED), Separator, and Menu (a submenu); any other child is refused with menu_item_not_admitted. Its parent places it: under a Surface that has no parent it is one of that window's menu-bar menus, shown after the client's own menus while that window is key; under a Menu it is a submenu; under a List, Table or Tree it is that collection's context menu, at most one per collection (context_menu_already_attached). Any other parent, or none, is refused with menu_placement_not_admitted (§4 inv. 13). The Menu emits nothing itself."
 
   - id: 27
     name: Toolbar
-    tier: deferred
+    tier: standard
     category: shell
     emits: []
-    description: "Primary window or application command strip"
+    description: "Primary window command strip (§7.2, §22.4; PX-016-G02). A child of a Surface that has no parent, at most one per Surface (toolbar_placement_not_admitted, toolbar_already_present). Its children are its items, in order: Button, Toggle, ChoiceGroup, Select, a TextInput whose role is InputRole search, and Spacer, which is a flexible space; any other child is refused with toolbar_item_not_admitted (§4 inv. 13). The Toolbar emits nothing itself; its items emit as they do in content."
 
 properties:
   # Identity / Accessibility (§7.4)
@@ -453,6 +454,14 @@ properties:
     value_type: list
     description: "Optional per-column sensitivity of a Table or Tree (§8): a list parallel to columns, one ColumnSensitivity value (public or sensitive) per column, telling a local client command such as export which columns hold sensitive content. Admitted only on Table and Tree. A non-list value, a non-enum entry or a value outside ColumnSensitivity is refused at decode and apply; while both are present at the end of a commit its length equals that of columns, so a commit that changes columns alone to another length is refused (§4 inv. 13, §12.1, §26). Metadata only: the renderer draws nothing from it. Fallback: a client without support ignores it; a supporting client reports every column of a collection without it as sensitivity undeclared, never as public."
 
+  # Semantic icon of an action control (§7.1, §7.4, §22.4; PX-016-G02)
+  - id: 38
+    name: icon
+    category: control_specific
+    value_type: enum
+    enum_types: [Icon]
+    description: "Semantic icon of a Button or Toggle (§7.1, §22.4): one Icon value, which each client maps to its platform's own symbol; never an image, a glyph or a symbol name. Admitted only on Button and Toggle and refused on every other node type with icon_not_admitted; a value outside Icon is refused at decode and apply with invalid_icon (§4 inv. 13). A control with an icon draws the icon in place of its title, in a Toolbar and in content; its label stays its accessible name, its tooltip and, in a Toolbar, its overflow-menu title. A menu item draws its title and no icon. Changing or clearing it updates the control in place. Fallback: none is negotiated; a client built before this property stores the unknown property id and draws the label as the title."
+
 enums:
   - id: 1
     name: TextRole
@@ -676,6 +685,50 @@ enums:
       - id: 2
         name: sensitive
         description: "The column may hold sensitive content (arguments, environment, paths)"
+
+  - id: 15
+    name: Icon
+    description: "Semantic icons of action controls, the values of icon (§7.1, §22.4; PX-016-G02). Closed: each client maps every value to a platform symbol and refuses any other"
+    values:
+      - id: 1
+        name: pause
+        description: "Suspend an ongoing activity"
+      - id: 2
+        name: resume
+        description: "Continue a suspended activity"
+      - id: 3
+        name: refresh
+        description: "Reload or update now"
+      - id: 4
+        name: tag
+        description: "Tag or mark the selection"
+      - id: 5
+        name: stop
+        description: "Stop or terminate, shown as a stop sign"
+      - id: 6
+        name: top_pane
+        description: "The pane across the top of a window"
+      - id: 7
+        name: trailing_sidebar
+        description: "The sidebar at the trailing edge of a window"
+      - id: 8
+        name: info
+        description: "More information about the item beside it"
+      - id: 9
+        name: filter
+        description: "Filter the content beside it"
+      - id: 10
+        name: previous
+        description: "Go to the previous item"
+      - id: 11
+        name: next
+        description: "Go to the next item"
+      - id: 12
+        name: disclosure_open
+        description: "The content it discloses is shown"
+      - id: 13
+        name: disclosure_closed
+        description: "The content it discloses is hidden"
 
 events:
   # Semantic Events (§7.6)

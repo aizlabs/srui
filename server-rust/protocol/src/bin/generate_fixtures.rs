@@ -484,6 +484,13 @@ fn main() {
         fs::write(out_dir.join(name), &bytes).expect("write malformed column vector");
         println!("Wrote {name} ({} bytes)", bytes.len());
     }
+
+    // 31–32. The shell command strips and the `icon` property (PX-016-G02; §4 inv. 13).
+    for (name, message) in malformed_shell_vectors() {
+        let bytes = encode_framed(&message).expect("encode framed malformed shell vector");
+        fs::write(out_dir.join(name), &bytes).expect("write malformed shell vector");
+        println!("Wrote {name} ({} bytes)", bytes.len());
+    }
 }
 
 fn string_value(text: &str) -> Value {
@@ -681,6 +688,48 @@ fn malformed_split_vectors() -> [(&'static str, SruiMessage); 2] {
     [
         ("malformed_split_axis_unknown_value.bin", unknown_axis),
         ("malformed_split_ninth_pane.bin", ninth_pane),
+    ]
+}
+
+/// Malformed shell vectors (PX-016-G02):
+///
+/// - `malformed_icon_unknown_value.bin` sets `icon` to `Icon` value 14, which the enum does not
+///   define; every decode path refuses it.
+/// - `malformed_menu_without_placement.bin` creates a Surface, a Row under it and a Menu under
+///   the Row. It is protobuf-valid and decodes (a stateless decoder cannot know a parent's type);
+///   applying it refuses the Menu (operation 2) with `menu_placement_not_admitted`, committing
+///   nothing.
+fn malformed_shell_vectors() -> [(&'static str, SruiMessage); 2] {
+    let unknown_icon = SruiMessage {
+        msg: Some(srui_message::Msg::Transaction(Transaction {
+            base_revision: 7,
+            new_revision: 8,
+            priority: 0,
+            operations: vec![Operation {
+                op: Some(operation::Op::SetProperty(SetPropertyOp {
+                    node_id: 2,
+                    property: standard_property(StandardProperty::PropertyIcon),
+                    value: Some(enum_value(StandardEnum::EnumIcon, 14)),
+                })),
+            }],
+        })),
+    };
+    // NodeRecord parent_id 0 means "no parent" (a root).
+    let misplaced_menu = SruiMessage {
+        msg: Some(srui_message::Msg::Transaction(Transaction {
+            base_revision: 0,
+            new_revision: 1,
+            priority: 0,
+            operations: vec![
+                create_node_op(1, StandardNodeType::NodeTypeSurface, 0),
+                create_node_op(2, StandardNodeType::NodeTypeRow, 1),
+                create_node_op(3, StandardNodeType::NodeTypeMenu, 2),
+            ],
+        })),
+    };
+    [
+        ("malformed_icon_unknown_value.bin", unknown_icon),
+        ("malformed_menu_without_placement.bin", misplaced_menu),
     ]
 }
 

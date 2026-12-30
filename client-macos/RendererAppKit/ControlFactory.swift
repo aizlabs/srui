@@ -15,6 +15,10 @@ public enum ControlFactoryError: Error, Equatable, Sendable {
 public final class ActionTrampoline: NSObject {
     public let nodeID: NodeId
     public let handler: @MainActor (SemanticInteraction) -> Void
+    /// Consulted before a menu item's action is sent (PX-016-G02, `MenuRendering.swift`): `false`
+    /// refuses it. AppKit fires the key equivalent of a hidden menu item and of an item in a
+    /// hidden menu, so the node's committed visibility is checked here.
+    public var mayPerform: (@MainActor () -> Bool)?
 
     public init(
         nodeID: NodeId,
@@ -38,9 +42,12 @@ public final class ActionTrampoline: NSObject {
     }
 }
 
-/// Creates native controls for the required §7.3 tier, and for Split, ChoiceGroup, Select, Tabs and
-/// Dialog (`SplitRendering.swift`, `ChoiceRendering.swift`, `TabsRendering.swift`,
-/// `DialogRendering.swift`), and applies scalar properties in place.
+/// Creates native controls for the required §7.3 tier, and for Split, ChoiceGroup, Select, Tabs,
+/// Dialog, Menu and Toolbar (`SplitRendering.swift`, `ChoiceRendering.swift`, `TabsRendering.swift`,
+/// `DialogRendering.swift`, `MenuRendering.swift`, `ToolbarRendering.swift`), and applies scalar
+/// properties in place. A Menu, a menu item and the Toolbar have no view of their own; a toolbar
+/// item is the control the node is in content, restyled (`makeShellHandle(for:store:)`). Both
+/// need the store the node is in, to see its parent.
 @MainActor
 public final class ControlFactory {
 
@@ -96,6 +103,11 @@ public final class ControlFactory {
     /// `LayoutRenderer` points it at its `ShortcutRouter`.
     public var shortcutKeyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?
 
+    /// Whether a menu item's node may act now: `false` while it, or a node above it, is hidden or
+    /// collapsed in the committed tree (PX-016-G02). `LayoutRenderer` points it at its
+    /// `ShortcutRouter`, which holds that tree.
+    public var shellItemMayPerform: (@MainActor (NodeId) -> Bool)?
+
     public init(
         textEditingSession: TextEditingSession = TextEditingSession(),
         terminalSession: TerminalSession = TerminalSession(),
@@ -134,6 +146,17 @@ public final class ControlFactory {
         store: SemanticStore?,
         mountDecision: ExtensionMountDecision
     ) throws -> RenderHandle {
+        var inToolbar = false
+        if case .standard = mountDecision {
+            // A Menu, a menu item and the Toolbar are not views (PX-016-G02).
+            if let shell = try makeShellHandle(for: node, store: store) {
+                return shell
+            }
+            // A toolbar item is the node's ordinary control, hosted by an `NSToolbarItem`.
+            if let parent = node.parentID.flatMap({ store?.getNode($0) }), isToolbar(parent.nodeType) {
+                inToolbar = admitsToolbarItem(node.nodeType, role: node.getProperty(.role))
+            }
+        }
         let result: (view: NSView, window: NSWindow?, adapter: AnyObject?, trampoline: AnyObject?)
         var textAdapter: NativeTextEditorAdapter?
 
@@ -293,8 +316,12 @@ public final class ControlFactory {
             result = (toggle, nil, nil, trampoline)
 
         case .textInput:
-            let field = NSTextField(frame: .zero)
-            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+            // In a Toolbar the search-role TextInput is the field of an `NSSearchToolbarItem`,
+            // which sizes it (PX-016-G02); in content it is a text field at least 180 points wide.
+            let field: NSTextField = inToolbar ? NSSearchField(frame: .zero) : NSTextField(frame: .zero)
+            if !inToolbar {
+                field.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+            }
             let adapter = NativeTextEditorAdapter(
                 nodeID: node.id,
                 session: textEditingSession,
@@ -381,7 +408,10 @@ public final class ControlFactory {
             result = (makeSplitView(for: node), nil, nil, nil)
 
         case .choiceGroup:
-            result = (makeChoiceGroupView(for: node), nil, nil, nil)
+            let group = makeChoiceGroupView(for: node)
+            // A toolbar has no room for a column of radio buttons.
+            group.alwaysSegmented = inToolbar
+            result = (group, nil, nil, nil)
 
         case .select:
             result = (makeSelectButton(for: node), nil, nil, nil)
@@ -412,8 +442,15 @@ public final class ControlFactory {
             actionTrampoline: result.trampoline,
             textAdapter: textAdapter
         )
+        if inToolbar {
+            handle.shellPlacement = .toolbarItem
+        }
         apply(node: node, to: handle, store: store)
-        if Self.holdsActionWhileStale(handle.nodeType) {
+        if inToolbar {
+            // A toolbar Button or Toggle takes the toolbar's bezel even with no property set.
+            refreshButtonFace(of: handle)
+        }
+        if holdsActionWhileStale(handle) {
             // A node without `enabled` is enabled, but not in a stale window (PX-022-G03).
             applyEnabledState(to: handle)
         }
@@ -438,7 +475,14 @@ public final class ControlFactory {
     /// `NSControl`'s accessibility enabled state follows `isEnabled` (§22.8).
     func applyEnabledState(to handle: RenderHandle) {
         let enabled = handle.publishedEnabled
-            && (allowsEventSendingControls || !Self.holdsActionWhileStale(handle.nodeType))
+            && (allowsEventSendingControls || !holdsActionWhileStale(handle))
+        if let placement = handle.shellPlacement, placement.isMenu || placement.isMenuItem {
+            // A Menu or a menu item has no view: its native item shows the state (PX-016-G02).
+            handle.menuItem?.isEnabled = enabled
+            refreshContextMenuAttachment(of: handle)
+            return
+        }
+        defer { refreshToolbarItem(of: handle) }
         if let adapter = handle.textAdapter {
             adapter.applyEnabled(enabled)
         }
@@ -506,6 +550,22 @@ public final class ControlFactory {
     }
 
     public func apply(property: PropertyRef, value: Value?, to handle: RenderHandle, store: SemanticStore? = nil) {
+        // A Menu, a menu item and the Toolbar have no view: their native items take the property.
+        if applyMenuProperty(property, value: value, to: handle)
+            || applyToolbarProperty(property, value: value, to: handle) {
+            return
+        }
+        applyViewProperty(property, value: value, to: handle, store: store)
+        // A toolbar item's native item follows its control (label, tooltip, enabled, shown).
+        refreshToolbarItem(of: handle)
+    }
+
+    private func applyViewProperty(
+        _ property: PropertyRef,
+        value: Value?,
+        to handle: RenderHandle,
+        store: SemanticStore?
+    ) {
         switch property {
         case .label:
             let label = value?.asString
@@ -521,10 +581,9 @@ public final class ControlFactory {
             if let page = handle.view.superview as? TabsPageView {
                 page.owner?.setTitle(label, forPage: page.nodeID)
             }
-            if handle.nodeType == .button || handle.nodeType == .toggle, let button = handle.view as? NSButton {
-                button.title = label ?? defaultLabel(for: handle.nodeType)
-            }
-            if handle.accessibilityMetadata.shortcut != nil {
+            // With an `icon` the title is not drawn; the label is then the tooltip (PX-016-G02).
+            refreshButtonFace(of: handle)
+            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) {
                 refreshShortcutDiscoverability(of: handle)
             }
             if let table = tableView(in: handle) {
@@ -539,7 +598,7 @@ public final class ControlFactory {
             let description = value?.asString
             handle.accessibilityMetadata.description = description
             handle.view.setAccessibilityHelp(description)
-            if handle.accessibilityMetadata.shortcut != nil {
+            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) {
                 refreshShortcutDiscoverability(of: handle)
             }
 
@@ -558,10 +617,19 @@ public final class ControlFactory {
             case .visibilityHidden:
                 handle.view.isHidden = false
                 handle.view.alphaValue = 0
+                handle.isSemanticallyHidden = true
             case .visibilityCollapsed:
                 handle.view.isHidden = true
                 handle.view.alphaValue = 1
+                handle.isSemanticallyHidden = true
             default:
+                handle.view.isHidden = false
+                handle.view.alphaValue = 1
+                handle.isSemanticallyHidden = false
+            }
+            if handle.shellPlacement == .toolbarItem {
+                // A toolbar item that is not shown is taken out of the toolbar (`hidden` keeps no
+                // space there), so its control is left as it would be when shown.
                 handle.view.isHidden = false
                 handle.view.alphaValue = 1
             }
@@ -767,6 +835,9 @@ public final class ControlFactory {
 
         case .shortcut:
             applyShortcut(value, to: handle)
+
+        case .icon:
+            applyIcon(value, to: handle)
 
         case .validationState:
             handle.textAdapter?.applyValidation(value)
@@ -1095,7 +1166,7 @@ public final class ControlFactory {
         return nil
     }
 
-    private func defaultLabel(for type: TypeRef) -> String {
+    func defaultLabel(for type: TypeRef) -> String {
         switch type {
         case .button: "Button"
         case .toggle: "Toggle"
@@ -1122,6 +1193,9 @@ public final class ControlFactory {
     private static let ungroupedStackRole = NSStackView().accessibilityRole()
 
     private func applyRole(_ token: EnumToken?, to handle: RenderHandle) {
+        handle.roleToken = token
+        // A toolbar item keeps the toolbar's bezel whatever its role (PX-016-G02).
+        defer { refreshButtonFace(of: handle) }
         let textRole = token.flatMap(StandardTextRole.init(enumToken:))
         let actionRole = token.flatMap(StandardActionRole.init(enumToken:))
 

@@ -46,6 +46,9 @@ public final class TabsPageView: NSView {
 public final class SemanticTabsView: NSView {
     private struct Page {
         let view: TabsPageView
+        /// What ties the page to the page area. Active only while the page has a tab, so a
+        /// collapsed page's own size limits do not size the Tabs container.
+        let fill: [NSLayoutConstraint]
         var title: String?
         var collapsed: Bool
     }
@@ -109,6 +112,11 @@ public final class SemanticTabsView: NSView {
         pages.first { $0.view.nodeID == nodeID }?.view
     }
 
+    /// Whether the page takes part in the container's layout: every page that has a tab does.
+    public func pageSizesContainer(_ nodeID: NodeId) -> Bool {
+        pages.first { $0.view.nodeID == nodeID }.map { $0.fill.allSatisfy(\.isActive) } ?? false
+    }
+
     /// Adds `content` as the next page. Its title and collapsed state follow the page node's
     /// `label` and `visibility` through `setTitle(_:forPage:)` and `setCollapsed(_:forPage:)`.
     @discardableResult
@@ -116,13 +124,13 @@ public final class SemanticTabsView: NSView {
         let page = TabsPageView(nodeID: nodeID, content: content)
         page.owner = self
         pageContainer.addSubview(page)
-        NSLayoutConstraint.activate([
+        let fill = [
             page.leadingAnchor.constraint(equalTo: pageContainer.leadingAnchor),
             page.trailingAnchor.constraint(equalTo: pageContainer.trailingAnchor),
             page.topAnchor.constraint(equalTo: pageContainer.topAnchor),
             page.bottomAnchor.constraint(equalTo: pageContainer.bottomAnchor),
-        ])
-        pages.append(Page(view: page, title: title, collapsed: collapsed))
+        ]
+        pages.append(Page(view: page, fill: fill, title: title, collapsed: collapsed))
         reload()
         return page
     }
@@ -173,6 +181,14 @@ public final class SemanticTabsView: NSView {
         strip.selectedSegment = tabIndices.firstIndex { pages[$0].view.nodeID == shown } ?? -1
         for page in pages {
             page.view.isHidden = page.view.nodeID != shown
+            // A page without a tab takes no part in layout: hiding a view leaves its constraints
+            // active, so its `minimum_size` would still size the container. A page that has a
+            // tab but is not shown keeps them, so switching tabs never resizes the container.
+            if page.collapsed {
+                NSLayoutConstraint.deactivate(page.fill)
+            } else {
+                NSLayoutConstraint.activate(page.fill)
+            }
         }
         let shownIndex = pages.firstIndex { $0.view.nodeID == shown }
         strip.setAccessibilityValue(shownIndex.map(title(at:)))

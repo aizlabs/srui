@@ -490,6 +490,31 @@ struct ChoiceDialogTabsRenderingTests {
     }
 
     @Test
+    func aCollapsedPageTakesNoPartInTheContainersSize() throws {
+        let h = try Harness()
+        let tabs = h.tabs
+        let wide = Value.size(Size(width: 1400, height: 40))
+        // A page that has a tab sizes the container even while another page shows, so a tab
+        // switch never resizes it.
+        try h.commit([.setProperty(id: 51, property: .minimumSize, value: wide)])
+        #expect(tabs.shownPageID == Self.processesPage)
+        #expect(tabs.pageSizesContainer(Self.disksPage))
+        #expect(tabs.frame.width >= 1400)
+        // Collapsed, it has no tab and its limits no longer reach the container.
+        try h.commit([.setProperty(id: 51, property: .visibility, value: .enumToken(.visibilityCollapsed))])
+        h.window.setContentSize(NSSize(width: 640, height: 560))
+        h.layout()
+        #expect(!tabs.pageSizesContainer(Self.disksPage))
+        #expect(tabs.pageSizesContainer(Self.processesPage))
+        #expect(tabs.frame.width <= 640)
+        #expect(h.view(Self.disksPage).window === h.window, "the page stays mounted")
+        // With its tab back it sizes the container again.
+        try h.commit([.clearProperty(id: 51, property: .visibility)])
+        #expect(tabs.pageSizesContainer(Self.disksPage))
+        #expect(tabs.frame.width >= 1400)
+    }
+
+    @Test
     func aUserTabSwitchIsLocalAndSendsExactlyOneSelectionChanged() throws {
         let h = try Harness()
         let tabs = h.tabs

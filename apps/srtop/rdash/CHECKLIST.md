@@ -63,7 +63,7 @@ Record each line as `PASS`, `FAIL` or `N/A`, with a short note for anything that
 The **Commands** tab is temporary (PX-073-G16): it holds the commands the approved window has no
 place for yet (sampling and the interval, Live/History, scope, sort, columns, meters, panels,
 saved views, tags, the checkboxes, the action Cancel), each with the shortcut it always had, until
-PX-073-G14 moves them to the toolbar and the menus. Their shortcuts work on every tab.
+PX-073-G14 moves them to the toolbar and the menus. Their shortcuts work only while the Commands tab is shown (the client refuses the shortcut of a control on a page that is not shown).
 
 ## Send back
 

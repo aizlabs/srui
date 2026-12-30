@@ -1386,8 +1386,10 @@ extension ProcessExplorerShellTests {
             client.renderer.layoutRenderer.shortcutRouter.isWindowKey = { $0 === window }
 
             // A control on a page that is not shown (Pause view, on the Commands page): its view is
-            // mounted and hidden, its node is not hidden, so its shortcut (⌥⌘P) still dispatches,
-            // one ACTIVATE, and T35 still finds and activates it.
+            // mounted and hidden and its node is not hidden. The generic client refuses the
+            // shortcut of a control on a Tabs page that is not shown (PX-016-G03), so ⌥⌘P sends
+            // nothing until the Commands page is shown; T35 finds and activates the control on
+            // either page. (PX-073-G14 moves the commands to the menus, where they always fire.)
             let pauseButton = try #require(registry.view(for: Self.automationPauseID) as? NSButton, "Pause view is mounted")
             #expect(pauseButton.isHiddenOrHasHiddenAncestor, "the Commands page is not shown")
             let pause = try client.locate(role: .button, label: Self.automationPauseLabel)
@@ -1395,12 +1397,20 @@ extension ProcessExplorerShellTests {
             #expect(pause.node.state.visibility == nil || pause.node.state.visibility == .visibilityVisible,
                     "a page that is not shown hides no node: \(String(describing: pause.node.state.visibility))")
             var sent = client.tap.events.count
-            #expect(window.performKeyEquivalent(with: try Self.dashboardKeyEvent("p", [.command, .option], keyCode: 35, in: window)))
+            let pauseKey = try Self.dashboardKeyEvent("p", [.command, .option], keyCode: 35, in: window)
+            #expect(!window.performKeyEquivalent(with: pauseKey), "refused while the Commands page is not shown")
+            #expect(client.renderer.layoutRenderer.shortcutRouter.lastRefusal == .hidden)
+            #expect(client.tap.events.count == sent, "a refused shortcut sends nothing")
+            try await Self.showPage(client, Self.windowCommandsPageID)
+            sent = client.tap.events.count
+            #expect(window.performKeyEquivalent(with: pauseKey), "dispatched while the Commands page is shown")
             try await client.waitForLabel(Self.automationPauseID, Self.automationResumeLabel)
-            #expect(client.tap.events.count == sent + 1, "the shortcut of a control on a hidden page sent one event")
+            #expect(client.tap.events.count == sent + 1, "the shortcut sent one event")
             #expect(client.tap.events.last?.wire.nodeID == Self.automationPauseID.value)
+            try await Self.showPage(client, Self.windowProcessesPageID)
             _ = try await client.locate(role: .button, label: Self.automationResumeLabel).activate()
             try await client.waitForLabel(Self.automationPauseID, Self.automationPauseLabel)
+            sent = client.tap.events.count
 
             // The key-view loop from the Graphs button around the window, of the views shown.
             @MainActor func nodeID(of view: NSView) -> UInt64? {
@@ -1601,15 +1611,23 @@ extension ProcessExplorerShellTests {
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
             let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
-            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 560))
-            let number = window.windowNumber
-            let frame = window.frame
-            let panes = split.panes
-            #expect(panes.count == 2)
             let inspectorScroll = try #require(registry.view(for: Self.windowProcessInspectorID) as? NSScrollView)
             let tableScroll = try #require(registry.view(for: NodeId(5)) as? NSScrollView)
             let table = try #require(tableScroll.documentView as? NSTableView)
             let band = try #require(registry.view(for: Self.windowGraphBandID))
+            // A user's click on a row: AppKit delivers the selection change to the table's delegate.
+            #expect(table.numberOfRows >= 30)
+            table.selectRowIndexes(IndexSet(integer: 13), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
+                (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
+            }
+            // A 700-point-high window has room to spare at this width, so a figure that wraps
+            // onto another line between two samples does not change the window's least height.
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 760, height: 700))
+            let number = window.windowNumber
+            let frame = window.frame
+            let panes = split.panes
+            #expect(panes.count == 2)
 
             @MainActor func layout() { window.contentView?.layoutSubtreeIfNeeded() }
             /// How far below the top of what `scroll` shows the top of `view` is.
@@ -1643,14 +1661,9 @@ extension ProcessExplorerShellTests {
             // The user's place: the History caption near the top of the inspector, the table
             // scrolled to its twelfth row, a row selected there, keyboard focus in the table.
             let caption = try #require(registry.view(for: Self.windowHistoryCaptionID))
-            #expect(table.numberOfRows >= 30)
-            // A user's click on a row: AppKit delivers the selection change to the table's delegate.
-            table.selectRowIndexes(IndexSet(integer: 13), byExtendingSelection: false)
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
-                (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
-            }
             layout()
-            scroll(inspectorScroll, placing: caption, at: 14)
+            let unscrolled = offset(of: caption, in: inspectorScroll)
+            scroll(inspectorScroll, placing: caption, at: unscrolled - 60)
             table.scroll(NSPoint(x: 0, y: table.rect(ofRow: 12).minY))
             tableScroll.reflectScrolledClipView(tableScroll.contentView)
             layout()
@@ -1659,7 +1672,9 @@ extension ProcessExplorerShellTests {
             #expect(selection.count == 1)
             let firstRow = firstRowInView()
             #expect(firstRow >= 11, "the table was scrolled to row \(firstRow)")
-            #expect(abs(offset(of: caption, in: inspectorScroll) - 14) < 1.5)
+            // Where the scroll landed (the document's end may clamp it): the user's place.
+            let place = offset(of: caption, in: inspectorScroll)
+            #expect(unscrolled - place > 20, "the inspector scrolled: the caption is \(place) pt below its top, was \(unscrolled)")
             var report: [String] = []
 
             @MainActor func expectKept(_ step: String) throws {
@@ -1676,7 +1691,7 @@ extension ProcessExplorerShellTests {
                 #expect(registry.view(for: Self.windowGraphBandID) === band, "\(step): the same graph band")
                 let placed = offset(of: caption, in: inspectorScroll)
                 #expect(registry.view(for: Self.windowHistoryCaptionID) === caption)
-                #expect(abs(placed - 14) < 1.5, "\(step): the History caption is \(placed) pt below the inspector's top, was 14")
+                #expect(abs(placed - place) < 1.5, "\(step): the History caption is \(placed) pt below the inspector's top, was \(place)")
                 #expect(firstRowInView() == firstRow, "\(step): the table shows row \(firstRowInView()) first, was \(firstRow)")
                 #expect(table.selectedRowIndexes == selection, "\(step): the selection")
                 #expect(window.firstResponder === table, "\(step): keyboard focus stays in the table")

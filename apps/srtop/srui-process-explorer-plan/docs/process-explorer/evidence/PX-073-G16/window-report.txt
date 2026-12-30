@@ -1,5 +1,5 @@
 1728x1084: window 1728x1020; meter line y 960..984 x 4..1724; graph band y 768..956 x 4..1724; pages y 24..764 x 4..1724; status bar y 4..20 x 4..1724; table rows in view 27; clipped sideways: none
 760x560: window 760x560; meter line y 476..524 x 4..756; graph band y 358..472 x 4..756; pages y 24..354 x 4..756; status bar y 4..20 x 4..756; table rows in view 10; clipped sideways: none
 accessibility groups named like their only child group: none
-760x560 graphs hidden: table rows in view 14 (were 10); meter line ["Disk 300.0 KiB/s read · 4.2 MiB/s written", "Network 1.6 MiB/s in · 254.9 KiB/s out"]
+760x560 graphs hidden: table rows in view 14 (were 10); meter line ["Disk 320.0 KiB/s read · 4.4 MiB/s written", "Network 1.7 MiB/s in · 263.7 KiB/s out"]
 1728x1084 graphs hidden: table rows in view 34 (were 27); meter line ["Disk 380.0 KiB/s read · 5.1 MiB/s written", "Network 1.9 MiB/s in · 237.3 KiB/s out"]

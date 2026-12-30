@@ -1232,8 +1232,9 @@ fn the_content_buttons_are_the_designs_and_every_other_is_on_the_commands_page()
     assert_eq!(e.children(window::PAGE_COMMANDS), [window::COMMANDS_PANE]);
     assert_eq!(e.kind(window::COMMANDS_PANE), TypeRef::SCROLL);
     assert_eq!(e.children(window::COMMANDS_PANE), [window::COMMANDS]);
-    // Commands keep their shortcuts: a page that is not shown is not
-    // semantically hidden, so a client still dispatches them.
+    // Commands keep their shortcuts and are not semantically hidden. The
+    // generic client dispatches them only while the Commands page is shown
+    // (PX-016-G03 refuses the shortcut of a control on a page that is not).
     for (node, shortcut) in srui_process_explorer::KEYBOARD_SHORTCUTS {
         assert_eq!(
             e.property(node, PropertyRef::SHORTCUT),

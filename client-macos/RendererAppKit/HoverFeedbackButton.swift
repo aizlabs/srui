@@ -3,7 +3,18 @@ import AppKit
 /// Native button whose pointer feedback is owned entirely by the local renderer (§22.5).
 @_spi(Benchmark)
 @MainActor
-public final class HoverFeedbackButton: NSButton {
+public final class HoverFeedbackButton: NSButton, BorderlessIconSizing {
+    /// A quiet icon Button draws no bezel (PX-073-G15, `IconRendering.swift`): it keeps at least
+    /// the size its bezel gave it, and draws its pressed state itself.
+    var leastIntrinsicSize: NSSize? {
+        didSet { invalidateIntrinsicContentSize() }
+    }
+    var tintsBorderlessIcon = false
+
+    public override var intrinsicContentSize: NSSize {
+        boundedIntrinsicSize(super.intrinsicContentSize)
+    }
+
     @_spi(Benchmark)
     public typealias ScreenPointerLocationProvider = @MainActor () -> NSPoint
     @_spi(Benchmark)
@@ -92,16 +103,21 @@ public final class HoverFeedbackButton: NSButton {
         // A pressed button already has AppKit's own highlight; tinting on top of it reads as a
         // third state that the semantic tree never described. The inset keeps the overlay inside
         // the bezel so it cannot wash out the focus ring drawn around it.
-        guard isPointerInside, isEnabled, isHighlighted == false else { return }
+        // A borderless icon has no bezel to show pressed: it draws a stronger tint while it is.
+        let pressed = tintsBorderlessIcon && isHighlighted
+        guard isEnabled, pressed || (isPointerInside && isHighlighted == false) else { return }
         let overlayRect = bounds.insetBy(dx: 1, dy: 1)
         guard overlayRect.isEmpty == false else { return }
-        NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+        NSColor.controlAccentColor.withAlphaComponent(pressed ? Self.pressedTintAlpha : Self.hoverTintAlpha).setFill()
         NSBezierPath(
             roundedRect: overlayRect,
             xRadius: 6,
             yRadius: 6
         ).fill()
     }
+
+    static let hoverTintAlpha: CGFloat = 0.10
+    static let pressedTintAlpha: CGFloat = 0.22
 
     /// Recomputes hover from current process state instead of trusting a possibly missed exit.
     @_spi(Benchmark)

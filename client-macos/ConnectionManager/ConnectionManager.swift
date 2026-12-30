@@ -829,7 +829,15 @@ public final class ConnectionManager {
             )
         }
         self.sessionWindowAlertPresenter = SheetSessionWindowAlertPresenter()
+        self.windowFrameDefaults = .standard
     }
+
+    /// Where each saved connection's window frames are kept across launches (PX-073-G15;
+    /// `SurfaceFrameStore`), keyed by the saved entry's own `id`: stable across launches and
+    /// never a host, an account or a session id. The application keeps them in its standard
+    /// defaults; a manager built with an attempt factory (tests) keeps none unless it is given
+    /// a suite. A removed entry's frames are deleted with it.
+    @ObservationIgnored public var windowFrameDefaults: UserDefaults?
 
     init(
         store: SavedConnectionStore,
@@ -983,6 +991,10 @@ public final class ConnectionManager {
         if activeTokens[connectionID] == nil {
             discardContext(for: connectionID)
         }
+        // PX-073-G15: the removed entry's window frames go with it.
+        if let windowFrameDefaults {
+            SurfaceFrameStore.removeAll(scope: connectionID.uuidString, from: windowFrameDefaults)
+        }
 
         enqueueSave(entries) { [weak self] errorMessage in
             guard let self, let errorMessage else { return }
@@ -1123,6 +1135,10 @@ public final class ConnectionManager {
             }
             contexts[connection.id] = created
             context = created
+        }
+        // PX-073-G15: this entry's windows reopen at the frames the user last gave them.
+        context.renderer.layoutRenderer.surfaceFrameStore = windowFrameDefaults.map {
+            SurfaceFrameStore(defaults: $0, scope: connection.id.uuidString)
         }
         lostConnectionReasons.removeValue(forKey: connection.id)
         // PX-095: the context's windows name this entry's host, account and incarnation.

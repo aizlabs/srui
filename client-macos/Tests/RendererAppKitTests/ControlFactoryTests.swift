@@ -796,11 +796,13 @@ struct ControlFactoryTests {
         case (.row, .spacingRole):
             #expect((handle.view as? NSStackView)?.spacing == 8)
         case (.column, .paddingRole):
+            // PX-073-G15: a cleared `padding_role` is the inset a Column mounted without one
+            // has (none), not `normal`; only a card's default inset is `normal`.
             let insets = try #require((handle.view as? NSStackView)?.edgeInsets)
-            #expect(insets.top == 8)
-            #expect(insets.left == 8)
-            #expect(insets.bottom == 8)
-            #expect(insets.right == 8)
+            #expect(insets.top == 0)
+            #expect(insets.left == 0)
+            #expect(insets.bottom == 0)
+            #expect(insets.right == 0)
         case (.textInput, .placeholder):
             #expect((handle.view as? NSTextField)?.placeholderString == nil)
         case (.progress, .value):

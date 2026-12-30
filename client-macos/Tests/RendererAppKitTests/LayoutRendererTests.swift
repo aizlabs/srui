@@ -874,7 +874,7 @@ struct LayoutRendererTests {
         #expect(adapter.fitHeightConstraint?.isActive != true)
         #expect(adapter.minHeightConstraint?.isActive == true)
         #expect(table.numberOfRows == 500_000)
-        #expect(type(of: table) == NSTableView.self)
+        #expect(type(of: table) == SemanticTableView.self, "the Table's own NSTableView (PX-073-G15)")
     }
 
     @Test
@@ -901,7 +901,7 @@ struct LayoutRendererTests {
         let outlineBefore = try #require(
             (renderer.registry.view(for: 2) as? NSScrollView)?.documentView as? NSOutlineView
         )
-        #expect(type(of: outlineBefore) == NSOutlineView.self)
+        #expect(type(of: outlineBefore) == SemanticOutlineView.self, "the Tree's own NSOutlineView (PX-073-G15)")
         #expect(outlineBefore.numberOfRows == 1)
 
         let insertOp = Operation.modelInsert(

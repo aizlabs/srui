@@ -39,6 +39,19 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// the next tree that lacks the node, so a replaced incarnation that rebuilds the same window keeps
 /// its frame and divider. `localWindowPresentation` / `adoptLocalWindowPresentation` carry both to
 /// another renderer of the same saved connection.
+///
+/// Where a Surface window opens (PX-073-G15; §10, §22.5), first match wins: the frame its
+/// predecessor had in this session (the remount memory above); the frame the user last gave it
+/// in an earlier launch (`surfaceFrameStore`, when it still intersects a screen); the content
+/// size of the Surface's `preferred_size`, capped to the screen's visible frame; else AppKit's
+/// default. The hint is an initial size only: it is never a constraint, so the user's resize
+/// wins and a later change of the hint leaves an open window alone.
+///
+/// A metrics graph is drawn plain inside an emphasized or de-emphasized group
+/// (`metricsGraphPresentation(for:in:)`, `MetricsRendering.swift`): read from the committed tree
+/// when the graph is mounted and whenever a Row's or Column's `role` changes, in place. The same
+/// role gives the graph its natural height (`applyMetricsGraphContext`). No child of a Column is
+/// wider than the Column less its padding (`reconcileFillConstraints`).
 @MainActor
 public final class LayoutRenderer {
     public let registry: RenderRegistry
@@ -62,6 +75,24 @@ public final class LayoutRenderer {
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
     /// entry per Surface of the last tree; never sent (§7.6, §22.5).
     public private(set) var surfaceFrameMemory: [NodeId: NSRect] = [:]
+
+    /// The frames the user gave this connection's Surface windows, kept across launches
+    /// (PX-073-G15, `SurfaceFramePersistence.swift`); `nil` keeps nothing. Set by the connection
+    /// manager, which owns the connection's stable identity, before the first mount.
+    public var surfaceFrameStore: SurfaceFrameStore?
+
+    /// The visible frames of the screens a window may open on, the main one first. A window's
+    /// `preferred_size` is capped to one of them and a stored frame is used only while it
+    /// intersects one. Replaceable, so tests need no particular screen.
+    public var screenVisibleFrames: @MainActor () -> [NSRect] = {
+        ([NSScreen.main].compactMap { $0 } + NSScreen.screens.filter { $0 !== NSScreen.main }).map(\.visibleFrame)
+    }
+
+    /// Observers of each Surface window's moves and resizes, removed when the window closes.
+    private var frameObservers: [ObjectIdentifier: [NSObjectProtocol]] = [:]
+
+    /// Whether this renderer is placing a window itself: such a frame is not the user's.
+    private var isPlacingWindow = false
 
     /// Client-owned status line on every Surface window of this session (PX-022-G01), or `nil`.
     ///
@@ -237,8 +268,9 @@ public final class LayoutRenderer {
                     nodeID,
                     in: newStore
                 ) else { continue }
-                if isColumnMetadataProperty(property) {
+                if property == .columnSensitivities {
                     // Replica-only metadata: the renderer draws nothing from it (PX-094-G01).
+                    // (`column_units` aligns its columns, PX-073-G15, and is applied below.)
                     continue
                 } else if isCollectionProperty(property), !isChoiceNode(nodeID, in: newStore) {
                     affectedCollectionNodeIDs.insert(nodeID)
@@ -257,7 +289,7 @@ public final class LayoutRenderer {
                     in: newStore
                 ) else { continue }
                 for property in properties {
-                    if isColumnMetadataProperty(property.property) {
+                    if property.property == .columnSensitivities {
                         continue
                     } else if isCollectionProperty(property.property), !isChoiceNode(nodeID, in: newStore) {
                         affectedCollectionNodeIDs.insert(nodeID)
@@ -550,6 +582,7 @@ public final class LayoutRenderer {
             guard let window = handle.window else { continue }
             // The window's menus leave the menu bar with it (PX-016-G02).
             menuBar.removeMenus(for: window)
+            stopObservingFrame(of: window)
             window.close()
         }
         parent?.childIDs.removeAll { $0 == root.nodeID }
@@ -950,10 +983,16 @@ public final class LayoutRenderer {
         )
         try registry.register(handle)
         mountedInPlace?.insert(node.id)
+        if let graph = handle.view as? MetricsGraphView {
+            // Plain inside an emphasized or de-emphasized group (PX-073-G15).
+            applyMetricsGraphContext(to: graph, nodeID: node.id, in: store)
+        }
         if let window = handle.window {
             // PX-073-G07: the window a remount rebuilds opens where its predecessor was.
             if let frame = surfaceFrameMemory[node.id] {
+                isPlacingWindow = true
                 window.setFrame(frame, display: false)
+                isPlacingWindow = false
             }
             applySessionWindowStatus(to: window)
             if let sessionWindowIdentity {
@@ -976,13 +1015,16 @@ public final class LayoutRenderer {
         for childID in node.orderedChildren {
             try mount(nodeID: childID, from: store)
         }
-        if let window = handle.window, let frame = surfaceFrameMemory[node.id], window.frame != frame {
+        if let window = handle.window {
             // PX-073-G07 for a window with a Toolbar (PX-016-G02): the Toolbar is a child, attached
             // after the frame above was restored, and AppKit grows a window by its toolbar's
             // height when it gets one. The remembered frame is the whole window's, toolbar
             // included, so it is restored again now that the window's shell is in place; without
-            // this every remount made the window one toolbar taller.
-            window.setFrame(frame, display: false)
+            // this every remount made the window one toolbar taller. A window with no
+            // predecessor opens at its stored frame or its `preferred_size` (PX-073-G15), for
+            // the same reason only now.
+            placeWindow(window, of: handle)
+            observeFrame(of: window, nodeID: node.id)
         }
         // Whether a child takes the available width depends on its own children, mounted only now.
         if !node.orderedChildren.isEmpty {
@@ -1036,9 +1078,13 @@ public final class LayoutRenderer {
             // follows its widest line, so its Text and Rows wrap at the Scroll's width, and
             // content that cannot narrow still widens the document (a required minimum wins).
             if Self.isContainerView(child) {
-                let fill = child.widthAnchor.constraint(equalTo: documentStack.widthAnchor)
+                // Less the Scroll's own inset (`padding_role`), which `ControlFactory` keeps in
+                // step when the property changes.
+                let inset = documentStack.edgeInsets.left + documentStack.edgeInsets.right
+                let fill = child.widthAnchor.constraint(equalTo: documentStack.widthAnchor, constant: -inset)
                 fill.priority = .init(999)
                 fill.isActive = true
+                parent.scrollFillConstraints = parent.scrollFillConstraints.filter(\.isActive) + [fill]
             }
             return
         }
@@ -1050,7 +1096,7 @@ public final class LayoutRenderer {
         }
 
         parent.view.addSubview(child)
-        let inset: CGFloat = parent.nodeType == .surface ? 16 : 0
+        let inset: CGFloat = parent.nodeType == .surface ? SemanticSpacing.relaxed : 0
         NSLayoutConstraint.activate([
             child.leadingAnchor.constraint(equalTo: parent.view.leadingAnchor, constant: inset),
             child.trailingAnchor.constraint(equalTo: parent.view.trailingAnchor, constant: -inset),
@@ -1110,10 +1156,18 @@ public final class LayoutRenderer {
         }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that
         // inset as a constant: without a rebuild children stay sized for the previous padding.
+        // A Row's or Column's `label` and `role` make it a card, whose default inset is not a
+        // plain group's (PX-073-G15): the same rebuild.
+        let isGroup = handle.nodeType == .row || handle.nodeType == .column
         if property == .horizontalAlignment
             || property == .verticalAlignment
-            || property == .paddingRole {
+            || property == .paddingRole
+            || (isGroup && (property == .role || property == .label)) {
             reconcileFillConstraints(for: handle)
+        }
+        // A group's Importance decides how the graphs under it are drawn (PX-073-G15).
+        if isGroup, property == .role {
+            refreshMetricsGraphPresentations(in: store)
         }
         RendererDiagnostics.log(
             "updated node=\(nodeID) property=\(property) view=\(ObjectIdentifier(handle.view))"
@@ -1168,6 +1222,17 @@ public final class LayoutRenderer {
                 let fill = child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
                 fill.priority = .init(999)
                 rowFills.append(fill)
+            }
+            // No child is wider than the Column less its padding (PX-073-G15). A stack view
+            // holds a child inside its bounds, not inside its insets: a Text too long for the
+            // padded width (compression resistance below this) would otherwise wrap at the
+            // Column's full width and sit in the padding on both sides.
+            if inset > 0 {
+                for child in stack.arrangedSubviews {
+                    let within = child.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -inset)
+                    within.priority = .init(999)
+                    rowFills.append(within)
+                }
             }
         }
         NSLayoutConstraint.activate(splitFills + rowFills)
@@ -1288,8 +1353,129 @@ public final class LayoutRenderer {
                 surfaceFrameMemory[handle.nodeID] = window.frame
                 // The window's menus leave the menu bar with it (PX-016-G02).
                 menuBar.removeMenus(for: window)
+                stopObservingFrame(of: window)
                 window.close()
             }
+        }
+    }
+
+    // MARK: - Where a window opens (PX-073-G15; §10, §22.5)
+
+    /// Places a Surface window once its shell (a Toolbar) is in place: at its predecessor's
+    /// frame, else at the frame the user last gave it in an earlier launch, else at the content
+    /// size of its `preferred_size`. Without any of them the window is left as it is.
+    private func placeWindow(_ window: NSWindow, of handle: RenderHandle) {
+        isPlacingWindow = true
+        defer { isPlacingWindow = false }
+        if let frame = surfaceFrameMemory[handle.nodeID] {
+            if window.frame != frame {
+                window.setFrame(frame, display: false)
+            }
+            return
+        }
+        let screens = screenVisibleFrames()
+        if let stored = surfaceFrameStore?.frame(for: handle.nodeID),
+           screens.contains(where: { $0.intersects(stored) }) {
+            window.setFrame(stored, display: false)
+            return
+        }
+        guard let size = handle.layoutMetadata.preferredSize, size.width > 0, size.height > 0 else { return }
+        window.setFrame(
+            Self.initialFrame(
+                contentSize: NSSize(width: CGFloat(size.width), height: CGFloat(size.height)),
+                window: window,
+                visibleFrame: screens.first { $0.intersects(window.frame) } ?? screens.first
+            ),
+            display: false
+        )
+    }
+
+    /// The frame of `window` for a content of `contentSize`, no larger than `visibleFrame` and
+    /// inside it (centred across, a third of the spare height above it, as AppKit centres a
+    /// window). Without a visible frame the window keeps its top-left corner.
+    static func initialFrame(contentSize: NSSize, window: NSWindow, visibleFrame: NSRect?) -> NSRect {
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
+        guard let visibleFrame else {
+            frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+            return frame
+        }
+        frame.size.width = min(frame.width, visibleFrame.width)
+        frame.size.height = min(frame.height, visibleFrame.height)
+        frame.origin.x = visibleFrame.minX + ((visibleFrame.width - frame.width) / 2).rounded(.down)
+        frame.origin.y = visibleFrame.minY + ((visibleFrame.height - frame.height) * 2 / 3).rounded(.down)
+        return frame
+    }
+
+    /// Writes a window's frame to `surfaceFrameStore` when the user ends a resize or a move.
+    /// AppKit's own notifications are the debounce: `didEndLiveResize` comes once per resize
+    /// and `didMove` once a drag has moved the window. A frame this renderer sets itself is
+    /// not written.
+    private func observeFrame(of window: NSWindow, nodeID: NodeId) {
+        stopObservingFrame(of: window)
+        let center = NotificationCenter.default
+        let names = [NSWindow.didEndLiveResizeNotification, NSWindow.didMoveNotification]
+        frameObservers[ObjectIdentifier(window)] = names.map { name in
+            center.addObserver(forName: name, object: window, queue: nil) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window, !self.isPlacingWindow else { return }
+                    self.surfaceFrameStore?.save(window.frame, for: nodeID)
+                }
+            }
+        }
+    }
+
+    private func stopObservingFrame(of window: NSWindow) {
+        for observer in frameObservers.removeValue(forKey: ObjectIdentifier(window)) ?? [] {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - Graph presentation by context (PX-073-G15)
+
+    /// The Importance of the nearest Row or Column above `nodeID` that holds one as its `role`.
+    static func metricsGraphGroupImportance(for nodeID: NodeId, in store: SemanticStore) -> StandardImportance? {
+        var parentID = store.getNode(nodeID)?.parentID
+        var depth = 0
+        while let id = parentID, let node = store.getNode(id), depth < 4096 {
+            if node.nodeType == .row || node.nodeType == .column,
+               let importance = node.getProperty(.role)?.asEnumToken.flatMap(StandardImportance.init(enumToken:)) {
+                return importance
+            }
+            parentID = node.parentID
+            depth += 1
+        }
+        return nil
+    }
+
+    /// How the graph `nodeID` is drawn: plain when the nearest Row or Column above it that
+    /// holds an Importance `role` holds `emphasized` or `de_emphasized`; the full chart when
+    /// that role is `normal` or no group above it holds one.
+    static func metricsGraphPresentation(for nodeID: NodeId, in store: SemanticStore) -> MetricsGraphPresentation {
+        switch metricsGraphGroupImportance(for: nodeID, in: store) {
+        case .emphasized, .deEmphasized: .plain
+        default: .full
+        }
+    }
+
+    /// Gives `graph` the presentation and the natural height of its place in the tree: the full
+    /// chart at its own height, a plain graph of an emphasized group (a card's figure) lower,
+    /// and a plain graph of a de-emphasized group (a secondary figure) lower still.
+    private func applyMetricsGraphContext(to graph: MetricsGraphView, nodeID: NodeId, in store: SemanticStore) {
+        let importance = Self.metricsGraphGroupImportance(for: nodeID, in: store)
+        graph.presentation = Self.metricsGraphPresentation(for: nodeID, in: store)
+        graph.naturalHeight = switch importance {
+        case .emphasized: MetricsGraphView.emphasizedPlainHeight
+        case .deEmphasized: MetricsGraphView.deEmphasizedPlainHeight
+        default: MetricsGraphView.fullHeight
+        }
+    }
+
+    /// Reads every mounted graph's presentation again: a group's `role` changed in place.
+    private func refreshMetricsGraphPresentations(in store: SemanticStore) {
+        guard controlFactory.extensionMountResolver.hasMetricsKinds else { return }
+        for handle in registry.allHandles {
+            guard let graph = handle.view as? MetricsGraphView else { continue }
+            applyMetricsGraphContext(to: graph, nodeID: handle.nodeID, in: store)
         }
     }
 

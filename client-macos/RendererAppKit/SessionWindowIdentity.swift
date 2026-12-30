@@ -43,7 +43,7 @@ final class SessionIdentityAccessory: NSTitlebarAccessoryViewController {
         super.init(nibName: nil, bundle: nil)
         field.identifier = SessionWindowIdentity.accessoryIdentifier
         field.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        field.textColor = .secondaryLabelColor
+        field.textColor = SemanticPalette.secondaryText
         field.lineBreakMode = .byTruncatingMiddle
         field.translatesAutoresizingMaskIntoConstraints = false
         // VoiceOver reaches the line as one static text element in the titlebar (§22.8).

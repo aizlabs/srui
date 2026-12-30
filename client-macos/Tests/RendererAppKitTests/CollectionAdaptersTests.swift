@@ -655,13 +655,18 @@ struct CollectionAdaptersTests {
         let treeOutline = try #require((tree.view as? NSScrollView)?.documentView as? NSOutlineView)
 
         #expect(type(of: listTable) == NSTableView.self)
-        #expect(type(of: tableTable) == NSTableView.self)
-        #expect(type(of: treeOutline) == NSOutlineView.self)
+        // PX-073-G15: a Table's and a Tree's native views are the renderer's own subclasses
+        // of NSTableView and NSOutlineView (they style cells and size columns); a List's is
+        // NSTableView itself.
+        #expect(type(of: tableTable) == SemanticTableView.self)
+        #expect(type(of: treeOutline) == SemanticOutlineView.self)
         #expect(exactViewCount(NSTableView.self, in: list.view) == 1)
         #expect(exactViewCount(NSOutlineView.self, in: list.view) == 0)
-        #expect(exactViewCount(NSTableView.self, in: table.view) == 1)
+        #expect(exactViewCount(SemanticTableView.self, in: table.view) == 1)
+        #expect(exactViewCount(NSTableView.self, in: table.view) == 0)
         #expect(exactViewCount(NSOutlineView.self, in: table.view) == 0)
-        #expect(exactViewCount(NSOutlineView.self, in: tree.view) == 1)
+        #expect(exactViewCount(SemanticOutlineView.self, in: tree.view) == 1)
+        #expect(exactViewCount(NSOutlineView.self, in: tree.view) == 0)
         #expect(exactViewCount(NSTableView.self, in: tree.view) == 0)
         #expect(listTable.numberOfRows == 500_000)
         #expect(tableTable.numberOfRows == 500_000)

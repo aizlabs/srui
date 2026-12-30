@@ -1,0 +1,362 @@
+//
+// RowBaselineAndLineHeightTests.swift
+// RendererAppKitTests
+//
+// PX-073-G15 R7 (§10, §22.4, §23): two rules of a wrapping Row (`WrappingRowRendering.swift`).
+//
+//  - Text children on one line share a first baseline when the Row's vertical alignment is
+//    absent or `center`, whatever their font sizes; other children stay centred on the line.
+//  - A Row of [Text, Spacer(grow), Text] is exactly one text line high whenever its children's
+//    single-line widths fit: at every window width, after a resize from a width where a Text
+//    wrapped, and after a text change.
+//
+// Geometry is compared on alignment rects and by relation only (CI runs another macOS).
+//
+
+import AppKit
+import SemanticModel
+import Testing
+@testable import RendererAppKit
+
+@Suite(.timeLimit(.minutes(1)))
+@MainActor
+struct RowBaselineAndLineHeightTests {
+    static let surface = SplitRenderingTests.surfaceID
+    static let column = NodeId(5)
+    static let row = NodeId(6)
+    static let left = NodeId(7)
+    static let spacer = NodeId(8)
+    static let right = NodeId(9)
+
+    static func node(
+        _ id: NodeId, _ type: TypeRef, _ parent: NodeId, _ properties: [(PropertyRef, Value)] = []
+    ) -> SemanticModel.Operation {
+        LayoutFitTests.node(id, type, parent, properties)
+    }
+
+    /// A window of a growing filler over a status bar: [Text, Spacer(grow), Text].
+    static func statusBar(
+        left leftText: String, right rightText: String, role: EnumToken? = .textRoleStatus,
+        rowProperties: [(PropertyRef, Value)] = []
+    ) -> [SemanticModel.Operation] {
+        let roleProperty: [(PropertyRef, Value)] = role.map { [(.role, .enumToken($0))] } ?? []
+        return [
+            .createNode(id: surface, nodeType: .surface, properties: [
+                (.paddingRole, .enumToken(.paddingRoleNone)), (.spacingRole, .enumToken(.spacingRoleNone)),
+            ]),
+            node(column, .column, surface, [LayoutFitTests.fill, (.grow, .float64(1))]),
+            node(NodeId(20), .spacer, column, [(.grow, .float64(1))]),
+            node(row, .row, column, rowProperties),
+            node(left, .text, row, [(.text, .string(leftText))] + roleProperty),
+            node(spacer, .spacer, row, [(.grow, .float64(1))]),
+            node(right, .text, row, [(.text, .string(rightText))] + roleProperty),
+        ]
+    }
+
+    @MainActor
+    final class Harness {
+        let renderer = LayoutRenderer()
+        var store = SemanticStore()
+        let window: NSWindow
+
+        init(_ operations: [SemanticModel.Operation]) throws {
+            for op in operations { try op.apply(to: &store) }
+            try renderer.mount(store: store)
+            window = try #require(renderer.registry.handle(for: RowBaselineAndLineHeightTests.surface)?.window)
+        }
+
+        func layout(width: CGFloat, height: CGFloat = 400) {
+            window.setContentSize(NSSize(width: width, height: height))
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        func commit(_ operations: [SemanticModel.Operation]) throws {
+            var next = store
+            try next.apply(operations)
+            try renderer.apply(
+                transaction: Transaction(baseRevision: store.revision, operations: operations), newStore: next
+            )
+            store = next
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        func view(_ id: NodeId) throws -> NSView { try #require(renderer.registry.view(for: id)) }
+
+        /// A view's alignment rect in window coordinates.
+        func rect(_ id: NodeId) throws -> NSRect {
+            let view = try view(id)
+            return try #require(view.superview).convert(view.alignmentRect(forFrame: view.frame), to: nil)
+        }
+
+        /// The single-line height and width of the Text `id`, measured by a label nobody lays out.
+        func singleLine(_ id: NodeId) throws -> NSSize {
+            let field = try #require(try view(id) as? NSTextField)
+            let probe = NSTextField(labelWithString: field.stringValue)
+            probe.font = field.font
+            return probe.intrinsicContentSize
+        }
+    }
+
+    static let longLeft = "131 processes \u{00B7} 1 selected \u{00B7} filtered by owner"
+    static let longRight = "Sampled 2026-12-30 00:27:00 UTC \u{00B7} every 1 s \u{00B7} procfs"
+
+    /// One line high at every width its single-line widths fit in, mounted fresh at that width.
+    @Test(arguments: [CGFloat(760), 900, 1200, 1728])
+    func aStatusBarIsOneLineHighAtEveryWidthItFits(width: CGFloat) throws {
+        let harness = try Harness(Self.statusBar(left: Self.longLeft, right: Self.longRight))
+        defer { harness.window.close() }
+        harness.layout(width: width)
+        try Self.expectOneLine(harness, "mounted at \(width)")
+    }
+
+    /// A width where a Text wraps makes the row two lines high; the wide window that follows
+    /// gives each Text its single-line width again and the row its one line, in the same pass.
+    @Test(arguments: [CGFloat(760), 1728])
+    func aStatusBarIsOneLineHighAgainAfterAResizeFromNarrowToWide(width: CGFloat) throws {
+        let harness = try Harness(Self.statusBar(left: Self.longLeft, right: Self.longRight))
+        defer { harness.window.close() }
+        let needed = try harness.singleLine(Self.left).width + harness.singleLine(Self.right).width
+        harness.layout(width: (needed * 0.7).rounded())
+        let narrow = try harness.rect(Self.row).height
+        let oneLine = try harness.singleLine(Self.left).height
+        #expect(narrow > oneLine + 1, "the narrow row wraps: \(narrow)")
+        harness.layout(width: width)
+        try Self.expectOneLine(harness, "after narrow to \(width)")
+        // And back and forth: nothing is left over from either state.
+        harness.layout(width: (needed * 0.7).rounded())
+        harness.layout(width: width)
+        try Self.expectOneLine(harness, "after a second narrow to \(width)")
+    }
+
+    /// A longer text that still fits keeps the row one line high; so does one that became short.
+    @Test(arguments: [CGFloat(760), 1728])
+    func aStatusBarIsOneLineHighAfterATextChange(width: CGFloat) throws {
+        let harness = try Harness(Self.statusBar(left: "12 processes", right: "Sampled"))
+        defer { harness.window.close() }
+        harness.layout(width: width)
+        try Self.expectOneLine(harness, "short texts")
+        try harness.commit([.setProperty(id: Self.left, property: .text, value: .string(Self.longLeft))])
+        try Self.expectOneLine(harness, "a longer left text")
+        try harness.commit([.setProperty(id: Self.right, property: .text, value: .string(Self.longRight))])
+        try Self.expectOneLine(harness, "a longer right text")
+        // Narrow, where the long texts wrap, then a text change at the wide width again.
+        harness.layout(width: 300)
+        harness.layout(width: width)
+        try harness.commit([.setProperty(id: Self.left, property: .text, value: .string("131 processes"))])
+        try Self.expectOneLine(harness, "a shorter left text after a narrow window")
+    }
+
+    /// The defect behind the two-line status bar: a Text placed half a point wider than last
+    /// time kept its old wrap width, wrapped there and reported two lines. A Text is told the
+    /// exact width it is placed at, and the row is one line high as soon as the Text fits.
+    @Test
+    func aTextIsToldTheExactWidthItIsPlacedAtHoweverLittleThatChanged() throws {
+        let label = SizeReportingLabel(labelWithString: Self.longRight)
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        let probe = NSTextField(labelWithString: Self.longRight)
+        let single = probe.intrinsicContentSize
+        let row = WrappingRowView()
+        row.addArrangedSubview(label)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 200))
+        host.addSubview(row)
+        let rowWidth = ceil(single.width) + 40
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.widthAnchor.constraint(equalToConstant: rowWidth),
+        ])
+        /// Lays the row out with `room` points for its one Text.
+        func layout(room: CGFloat) {
+            row.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: rowWidth - room)
+            host.layoutSubtreeIfNeeded()
+        }
+        // Two points short: the Text wraps at the room it has.
+        layout(room: single.width - 2)
+        #expect(label.preferredMaxLayoutWidth == single.width - 2)
+        #expect(row.frame.height > single.height + 1, "a Text that does not fit wraps: \(row.frame)")
+        // Half a point short, then exactly enough: each time the width it is placed at.
+        layout(room: single.width - 0.5)
+        layout(room: single.width)
+        let placed = label.alignmentRect(forFrame: label.frame).width
+        #expect(abs(placed - single.width) < 0.01, "the Text has its single-line width: \(placed)")
+        #expect(label.preferredMaxLayoutWidth == single.width, "and wraps at that width, not the last one")
+        #expect(abs(row.frame.height - single.height) < 0.5, "one line: \(row.frame.height) for \(single.height)")
+        // A line that fits within the line break's half-point tolerance does not shrink its Text.
+        layout(room: single.width - 2)
+        layout(room: single.width - 0.25)
+        #expect(label.preferredMaxLayoutWidth == single.width)
+        #expect(abs(row.frame.height - single.height) < 0.5)
+    }
+
+    /// The status bar's case: a Text whose natural width grows by half a point (a new second in
+    /// a clock, a digit of another width) in a row with room to spare. Its natural width is set
+    /// exactly here, by the width hint a `preferred_size` gives a Text.
+    @Test
+    func aTextThatGrowsByHalfAPointWrapsAtItsNewWidthNotItsOldOne() throws {
+        let label = SizeReportingLabel(labelWithString: Self.longRight)
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        let single = NSTextField(labelWithString: Self.longRight).intrinsicContentSize
+        let other = SizeReportingLabel(labelWithString: "131 processes")
+        other.maximumNumberOfLines = 0
+        other.lineBreakMode = .byWordWrapping
+        let row = WrappingRowView()
+        row.addArrangedSubview(other)
+        row.addArrangedSubview(label)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 200))
+        host.addSubview(row)
+        // As `ControlFactory` tags a `preferred_size`: the Text's natural width in its row.
+        let hint = label.widthAnchor.constraint(equalToConstant: single.width - 0.5)
+        hint.priority = .defaultHigh
+        hint.identifier = ControlFactory.sizeHintIdentifier
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.widthAnchor.constraint(equalToConstant: 1000),
+            hint,
+        ])
+        host.layoutSubtreeIfNeeded()
+        #expect(label.preferredMaxLayoutWidth == single.width - 0.5, "placed half a point short of its line")
+        // Half a point more, with the row as wide as ever: everything fits on one line.
+        hint.constant = single.width
+        WrappingRowView.contentDidChange(in: label)
+        host.layoutSubtreeIfNeeded()
+        #expect(abs(label.alignmentRect(forFrame: label.frame).width - single.width) < 0.01)
+        #expect(label.preferredMaxLayoutWidth == single.width, "told its new width, half a point from the old one")
+        #expect(abs(row.frame.height - single.height) < 0.5, "one line: \(row.frame.height) for \(single.height)")
+        #expect(row.lines.count == 1)
+    }
+
+    // MARK: - R7a: a shared first baseline
+
+    /// The first baseline of the Text `id`, as a y in its row's coordinates.
+    static func baseline(_ harness: Harness, _ id: NodeId) throws -> CGFloat {
+        let view = try harness.view(id)
+        return view.alignmentRect(forFrame: view.frame).maxY - view.firstBaselineOffsetFromTop
+    }
+
+    @Test(arguments: [nil, EnumToken.verticalAlignmentCenter])
+    func textsOfOneLineShareAFirstBaselineAndOtherChildrenStayCentred(alignment: EnumToken?) throws {
+        let (caption, body, title, button) = (NodeId(30), NodeId(31), NodeId(32), NodeId(33))
+        let aligned: [(PropertyRef, Value)] = alignment.map { [(.verticalAlignment, .enumToken($0))] } ?? []
+        let harness = try Harness([
+            .createNode(id: Self.surface, nodeType: .surface),
+            Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+            Self.node(Self.row, .row, Self.column, aligned),
+            Self.node(caption, .text, Self.row, [(.text, .string("CPU")), (.role, .enumToken(.textRoleCaption))]),
+            Self.node(body, .text, Self.row, [(.text, .string("26.1%"))]),
+            Self.node(title, .text, Self.row, [(.text, .string("Load")), (.role, .enumToken(.textRoleTitle))]),
+            LayoutFitTests.button(button, Self.row, "Details"),
+        ])
+        defer { harness.window.close() }
+        harness.layout(width: 760)
+        let fonts = try [caption, body, title].map { try #require(try harness.view($0) as? NSTextField).font?.pointSize }
+        #expect(fonts == [11, 13, 24], "three sizes on one line")
+        let reference = try Self.baseline(harness, title)
+        #expect(abs(try Self.baseline(harness, caption) - reference) < 0.5, "the caption sits on the title's baseline")
+        #expect(abs(try Self.baseline(harness, body) - reference) < 0.5, "and so does the body text")
+        // Centred by their frames they would not: an 11 pt and a 24 pt line have other centres.
+        #expect(abs(try harness.rect(caption).midY - harness.rect(title).midY) > 1)
+        // The Texts are one block centred on the line, and the Button is centred by its frame.
+        let line = try harness.rect(Self.row)
+        #expect(abs(try harness.rect(title).midY - line.midY) < 1, "the tallest Text spans the block: \(line)")
+        #expect(abs(try harness.rect(button).midY - line.midY) < 1, "a non-text child stays centred")
+
+        // In place (§23): a new role keeps the line on one baseline.
+        try harness.commit([.setProperty(id: body, property: .role, value: .enumToken(.textRoleHeading))])
+        #expect(abs(try Self.baseline(harness, body) - Self.baseline(harness, title)) < 0.5)
+        #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) < 0.5)
+    }
+
+    /// `top` and `bottom` place frames, as before: the rule is the default alignment's.
+    @Test
+    func aTopAlignedRowPlacesFramesNotBaselines() throws {
+        let (caption, title) = (NodeId(30), NodeId(32))
+        let harness = try Harness([
+            .createNode(id: Self.surface, nodeType: .surface),
+            Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+            Self.node(Self.row, .row, Self.column, [(.verticalAlignment, .enumToken(.verticalAlignmentTop))]),
+            Self.node(caption, .text, Self.row, [(.text, .string("CPU")), (.role, .enumToken(.textRoleCaption))]),
+            Self.node(title, .text, Self.row, [(.text, .string("Load")), (.role, .enumToken(.textRoleTitle))]),
+        ])
+        defer { harness.window.close() }
+        harness.layout(width: 760)
+        #expect(abs(try harness.rect(caption).maxY - harness.rect(title).maxY) < 0.5, "tops are level")
+        #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) > 1)
+    }
+
+    static func expectOneLine(_ harness: Harness, _ what: String) throws {
+        let row = try harness.rect(Self.row)
+        let leftLine = try harness.singleLine(Self.left)
+        let rightLine = try harness.singleLine(Self.right)
+        let fits = leftLine.width + rightLine.width + 16 <= row.width
+        #expect(fits, "\(what): the texts fit on one line of \(row.width)")
+        let line = max(leftLine.height, rightLine.height)
+        #expect(abs(row.height - line) < 0.5, "\(what): the row is one line (\(line)) high, not \(row.height)")
+        let (left, right) = (try harness.rect(Self.left), try harness.rect(Self.right))
+        #expect(abs(left.height - leftLine.height) < 0.5, "\(what): the left text is one line: \(left)")
+        #expect(abs(right.height - rightLine.height) < 0.5, "\(what): the right text is one line: \(right)")
+        #expect(abs(right.maxX - row.maxX) < 0.5, "\(what): the right text ends at the row's edge: \(right) in \(row)")
+    }
+
+    // MARK: - A caption stays with what it captions
+
+    /// A Row too narrow for its label and value pairs breaks before a caption, never after it.
+    @Test
+    func aLineNeverEndsWithACaptionWhoseValueStartsTheNext() throws {
+        let surface = Self.surface, column = Self.column, row = Self.row
+        var operations: [SemanticModel.Operation] = [
+            .createNode(id: surface, nodeType: .surface, properties: [(.paddingRole, .enumToken(.paddingRoleNone))]),
+            Self.node(column, .column, surface, [LayoutFitTests.fill]),
+            Self.node(row, .row, column),
+        ]
+        // Four pairs: a short caption and a value, each value far wider than its caption.
+        let pairs = (0..<4).map { (caption: NodeId(100 + UInt64($0) * 2), value: NodeId(101 + UInt64($0) * 2)) }
+        for (index, pair) in pairs.enumerated() {
+            operations.append(Self.node(pair.caption, .text, row, [
+                (.text, .string("Label\(index)")), (.role, .enumToken(.textRoleCaption)),
+            ]))
+            operations.append(Self.node(pair.value, .text, row, [
+                (.text, .string("a value that is rather long \(index)")), (.shrink, .float64(0)),
+            ]))
+        }
+        let harness = try Harness(operations)
+        defer { harness.window.close() }
+        let rowView = try #require(harness.renderer.registry.view(for: row) as? WrappingRowView)
+        func view(_ id: NodeId) throws -> NSView { try #require(harness.renderer.registry.view(for: id)) }
+        var sawTheBreakThatWouldSplit = false
+        // Every width from one pair to all four: wherever the lines break, each caption is on
+        // its value's line.
+        for width in stride(from: CGFloat(260), through: 1100, by: 7) {
+            harness.layout(width: width)
+            #expect(rowView.lines.count >= 1)
+            for pair in pairs {
+                let caption = try view(pair.caption), value = try view(pair.value)
+                let captionLine = rowView.lines.firstIndex { $0.contains { $0 === caption } }
+                let valueLine = rowView.lines.firstIndex { $0.contains { $0 === value } }
+                #expect(captionLine == valueLine, "at \(width) pt the caption of pair \(pair.caption) is on line \(String(describing: captionLine)), its value on \(String(describing: valueLine))")
+                if captionLine != valueLine { return }
+            }
+            // The widths where a caption alone would still have fitted on the line above.
+            for line in rowView.lines.dropLast() {
+                let last = try #require(line.last)
+                let room = rowView.bounds.width - last.frame.maxX - rowView.spacing
+                if room >= (try view(pairs[0].caption)).frame.width { sawTheBreakThatWouldSplit = true }
+            }
+        }
+        #expect(sawTheBreakThatWouldSplit, "some width left room for a caption alone at a line's end")
+        // A Text that is not a caption is not carried: clearing the role lets the line end with it.
+        try harness.commit(pairs.map { .clearProperty(id: $0.caption, property: .role) })
+        var split = false
+        for width in stride(from: CGFloat(260), through: 1100, by: 7) {
+            harness.layout(width: width)
+            for pair in pairs {
+                let caption = try view(pair.caption), value = try view(pair.value)
+                if rowView.lines.firstIndex(where: { $0.contains { $0 === caption } })
+                    != rowView.lines.firstIndex(where: { $0.contains { $0 === value } }) { split = true }
+            }
+        }
+        #expect(split, "without the role a label can end a line")
+    }
+}

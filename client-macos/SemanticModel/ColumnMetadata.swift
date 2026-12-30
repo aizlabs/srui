@@ -18,8 +18,10 @@
 // the last operation of a transaction that touches any of the three, so a commit that changes
 // `columns` alone to another length is refused.
 //
-// The renderer draws nothing from either: the replica keeps them so a local client command
-// (export) can read them through `columnMetadata(of:)`. A collection without them is undeclared
+// The replica keeps both so a local client command (export) can read them through
+// `columnMetadata(of:)`. A renderer draws nothing from a column's sensitivity; a column's unit
+// tells it the column holds numbers, which it may align and set in tabular figures without
+// changing any cell's text (PX-073-G15). A collection without them is undeclared
 // for every column, never public.
 //
 

@@ -13,8 +13,35 @@
 //
 // Accessibility (A2): a graph is one container labelled `label` with value `value_description`,
 // holding one element per value axis (unit and share range) and one per series (label, newest
-// value or gap word with its sample time). It is keyboard focusable; the arrow keys move a local
-// crosshair whose reading is announced. A gauge is one element, `label` / `value_description`.
+// value or gap word with its sample time). A gauge is one element, `label` / `value_description`.
+//
+// Keyboard (PX-073-G15): a graph is NOT a Tab stop. It is out of the key-view loop
+// (`canBecomeKeyView` is false), so Tab moves between the controls of a window without stopping
+// on every chart of a dashboard. It still accepts first responder: a click focuses it, and so
+// do VoiceOver and Full Keyboard Access through the accessibility focus API (AppKit maps a
+// view's accessibility focus to first responder). Once focused, the arrow keys step a local
+// crosshair through the samples and each reading is announced, and Escape removes it.
+//
+// Presentation by context (PX-073-G15): a graph is drawn *plain* when the nearest ancestor
+// group (Row or Column) that holds an Importance `role` holds `emphasized` or `de_emphasized`
+// (a card, a detail pane), and as the full chart otherwise (`LayoutRenderer` reads the role
+// from the committed tree at mount and whenever an ancestor's role changes, in place). Plain
+// means no value axis, no tick or grid labels and no background of its own: at most two faint
+// guide lines, the line with a soft area fill under it for one series and lines only for
+// several. One series has no legend (the server states the figure in a Text beside the
+// graph); several have one headline row above the plot, an entry per series: colour key, the
+// series' short label in the secondary colour, its newest value emphasised. The compact text
+// mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
+// more, and its least height is 32 pt (the full chart's is 48).
+//
+// The time-axis ends never show this Mac's local clock unlabelled, in either presentation. The
+// left end is the window's length (`15 min ago`). The right end is `now` while the graph is
+// current, and otherwise (every series ends in a `stale` or `paused` gap, the graph's own words
+// for a feed that stopped) the newest item's clock time in UTC, suffixed ` UTC`.
+//
+// The first two series are drawn in the renderer's own blue and orange
+// (`SemanticPalette.seriesFirst`, `.seriesSecond`); further series keep the system palette, and
+// the dash distinction of series beyond the palette stays, so colour is never the only channel.
 //
 // The validation half lives in the AppKit-free `Metrics` target; nothing here interprets
 // process-specific meaning.
@@ -107,6 +134,83 @@ public struct MetricsLegendLayout: Equatable, Sendable {
     public var height: CGFloat = 0
 }
 
+/// How a graph is drawn (PX-073-G15): the full chart, or the plain line a card holds.
+public enum MetricsGraphPresentation: Equatable, Sendable {
+    case full
+    case plain
+}
+
+/// One entry of a plain graph's headline row: a series' colour key, its short label and its
+/// newest value (a gap's word while the newest item is a gap).
+public struct MetricsPlainLegendEntry: Equatable, Sendable {
+    public let seriesIndex: Int
+    public let label: String
+    public let value: String
+    public let style: MetricsSeriesStyle
+    /// The line the entry is on (0 is the first).
+    public let row: Int
+    public let rect: NSRect
+}
+
+/// The headline row of a plain graph with several series: one line when the entries fit, two
+/// when they do not. Empty for one series and when the graph is too short to hold it.
+public struct MetricsPlainLegendLayout: Equatable, Sendable {
+    public var entries: [MetricsPlainLegendEntry] = []
+    public var rows = 0
+    public var height: CGFloat = 0
+}
+
+/// The words at the two ends of a graph's time axis.
+public struct MetricsTimeAxisLabels: Equatable, Sendable {
+    /// The window's length: `15 min ago`.
+    public let left: String
+    /// `now`, or the newest item's time in UTC (`08:00:04 UTC`) when the graph is not current.
+    public let right: String
+}
+
+/// The wording of a graph's time axis (PX-073-G15): never a local clock without its zone.
+public enum MetricsTimeAxis {
+    /// A window length in the largest unit that states it exactly: `45 s ago`, `15 min ago`,
+    /// `2 h ago`.
+    public static func windowLabel(milliseconds: UInt64) -> String {
+        let seconds = milliseconds / 1000
+        if seconds >= 3600, seconds % 3600 == 0 { return "\(seconds / 3600) h ago" }
+        if seconds >= 60, seconds % 60 == 0 { return "\(seconds / 60) min ago" }
+        return "\(seconds) s ago"
+    }
+
+    /// Whether the graph's right edge is the present: not when every series that has items
+    /// ends in a `stale` or `paused` gap, the profile's own words for a feed that stopped.
+    public static func isCurrent(_ snapshot: MetricsGraphSnapshot) -> Bool {
+        let newest = snapshot.series.compactMap(\.samples.last)
+        guard !newest.isEmpty else { return true }
+        return !newest.allSatisfy { sample in
+            if case .gap(_, let reason) = sample { return reason == .stale || reason == .paused }
+            return false
+        }
+    }
+
+    public static func labels(for snapshot: MetricsGraphSnapshot) -> MetricsTimeAxisLabels {
+        let left = windowLabel(milliseconds: snapshot.windowMs)
+        guard !isCurrent(snapshot), let newest = snapshot.newestOffset else {
+            return MetricsTimeAxisLabels(left: left, right: "now")
+        }
+        let clock = MetricsFormat.sampleClock(
+            epochUnixMs: snapshot.epochUnixMs, offset: Int64(clamping: newest), utcOffsetSeconds: 0
+        ) ?? MetricsFormat.unknownClock
+        return MetricsTimeAxisLabels(left: left, right: "\(clock) UTC")
+    }
+
+    /// A series' newest item as its legend shows it: the value in its unit, a gap's word.
+    public static func newestText(_ series: MetricsSeriesSnapshot) -> String {
+        switch series.samples.last {
+        case .value(_, let value)?: MetricsFormat.value(value, unit: series.unit)
+        case .gap(_, let reason)?: reason.word
+        case nil: "no samples"
+        }
+    }
+}
+
 /// One row of the drawn crosshair readout: the series' style swatch and its reading.
 public struct MetricsCrosshairRow: Equatable, Sendable {
     public let style: MetricsSeriesStyle
@@ -119,8 +223,13 @@ public final class MetricsGraphView: NSView {
     /// Below these sizes the graph shows each series' newest value as text (compact mode).
     public static let compactWidth: CGFloat = 160
     public static let compactHeight: CGFloat = 64
+    /// A plain graph draws its plot from this height up, and is never asked to be shorter than
+    /// `plainLeastHeight`; the full chart's least height is `fullLeastHeight`.
+    public static let plainPlotHeight: CGFloat = 24
+    public static let plainLeastHeight: CGFloat = 32
+    public static let fullLeastHeight: CGFloat = 48
     static let palette: [NSColor] = [
-        .systemBlue, .systemOrange, .systemGreen, .systemPink, .systemPurple, .systemTeal,
+        SemanticPalette.seriesFirst, SemanticPalette.seriesSecond, .systemGreen, .systemPink, .systemPurple, .systemTeal,
         .systemBrown, .systemIndigo, .systemRed, .systemMint, .systemCyan, .systemYellow,
     ]
     static let leftMargin: CGFloat = 52
@@ -135,8 +244,46 @@ public final class MetricsGraphView: NSView {
     static let legendMaxLabelWidth: CGFloat = 140
     static let legendAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 10),
+        .foregroundColor: SemanticPalette.secondaryText,
+    ]
+    /// The crosshair readout is content, not a label: primary colour.
+    static let readoutAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 10),
         .foregroundColor: NSColor.labelColor,
     ]
+    /// A plain graph's headline row: the label small and secondary, the value emphasised.
+    static let plainLabelAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11),
+        .foregroundColor: SemanticPalette.secondaryText,
+    ]
+    static let plainValueAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .semibold),
+        .foregroundColor: NSColor.labelColor,
+    ]
+    static let plainLegendRowHeight: CGFloat = 20
+    static let plainLegendKeyWidth: CGFloat = 10
+    static let plainLegendSpacing: CGFloat = 16
+    static let plainTimeAxisHeight: CGFloat = 14
+    static let timeAxisAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        .foregroundColor: SemanticPalette.secondaryText,
+    ]
+
+    /// How the graph is drawn: the full chart, or plain inside an emphasized or de-emphasized
+    /// group. Set by `LayoutRenderer` from the committed tree; changing it redraws the same view.
+    public var presentation: MetricsGraphPresentation = .full {
+        didSet {
+            guard presentation != oldValue else { return }
+            leastHeightConstraint.constant = presentation == .plain ? Self.plainLeastHeight : Self.fullLeastHeight
+            refreshIntrinsicLegendHeight()
+            rebuildAccessibilityElements()
+            needsDisplay = true
+        }
+    }
+
+    /// The graph's least height for its presentation; `ControlFactory` activates it at mount.
+    public private(set) lazy var leastHeightConstraint: NSLayoutConstraint =
+        heightAnchor.constraint(greaterThanOrEqualToConstant: Self.fullLeastHeight)
 
     public private(set) var snapshot: MetricsGraphSnapshot?
     /// Presentation offset from UTC for sample times (local; never sent).
@@ -165,6 +312,12 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
     public private(set) var lastTraceStyles: [MetricsSeriesStyle] = []
+    /// What the last draw put at the ends of the time axis, or `nil` when it drew none.
+    public private(set) var lastTimeAxisLabels: MetricsTimeAxisLabels?
+    /// The headline row, the guide lines and the area fills of the last plain draw.
+    public private(set) var lastPlainLegend: MetricsPlainLegendLayout?
+    public private(set) var lastGuideCount = 0
+    public private(set) var lastAreaFillCount = 0
     private var animation: (from: UInt64, to: UInt64, start: TimeInterval)?
     private var timer: Timer?
     private var elements: [MetricsAccessibilityElement] = []
@@ -191,13 +344,74 @@ public final class MetricsGraphView: NSView {
     }
 
     public override var isFlipped: Bool { false }
+    /// Focusable by a click and by the accessibility focus API, but not a Tab stop (see the
+    /// file header).
     public override var acceptsFirstResponder: Bool { true }
-    public override var canBecomeKeyView: Bool { true }
-    public override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 140) }
+    public override var canBecomeKeyView: Bool { false }
+    /// The natural height, and above a plain graph of several series the height of one headline
+    /// row: the key that names them is part of the figure, not taken out of its plot. It follows
+    /// the number of series only, never a figure's width, so a refreshing value moves nothing.
+    public override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: naturalHeight + intrinsicLegendHeight)
+    }
+    private var intrinsicLegendHeight: CGFloat = 0
 
-    /// Compact numeric mode, chosen locally from the view's size.
+    private func refreshIntrinsicLegendHeight() {
+        let keyed = presentation == .plain && (snapshot?.series.count ?? 0) > 1
+        let height = keyed ? Self.plainLegendRowHeight + 2 : 0
+        guard height != intrinsicLegendHeight else { return }
+        intrinsicLegendHeight = height
+        invalidateIntrinsicContentSize()
+    }
+
+    /// The natural heights: the full chart with its axis labels and legend; a plain graph in an
+    /// emphasized group (a card's figure); a plain graph in a de-emphasized group (a secondary
+    /// figure, as in an inspector). A graph is stretched or squeezed from there by its container,
+    /// never below its least height.
+    public static let fullHeight: CGFloat = 140
+    public static let emphasizedPlainHeight: CGFloat = 110
+    public static let deEmphasizedPlainHeight: CGFloat = 64
+    /// The height the graph takes when nothing gives it another; set by `LayoutRenderer` with
+    /// `presentation`.
+    public var naturalHeight: CGFloat = MetricsGraphView.fullHeight {
+        didSet {
+            guard naturalHeight != oldValue else { return }
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
+    /// Accessibility focus is keyboard focus: VoiceOver and Full Keyboard Access reach the graph
+    /// through it although Tab does not.
+    public override func isAccessibilityFocused() -> Bool {
+        window?.firstResponder === self
+    }
+
+    public override func setAccessibilityFocused(_ accessibilityFocused: Bool) {
+        if accessibilityFocused {
+            window?.makeFirstResponder(self)
+        } else if window?.firstResponder === self {
+            window?.makeFirstResponder(nil)
+        }
+    }
+
+    /// Compact numeric mode, chosen locally from the view's size. It replaces the full chart's
+    /// plot below `compactWidth` or `compactHeight`; a plain graph keeps its lines down to
+    /// `plainPlotHeight`.
     public var isCompact: Bool {
-        bounds.width < Self.compactWidth || bounds.height < Self.compactHeight
+        switch presentation {
+        case .full: bounds.width < Self.compactWidth || bounds.height < Self.compactHeight
+        case .plain: bounds.height < Self.plainPlotHeight
+        }
+    }
+
+    /// The words at the ends of the time axis for the replica state shown.
+    public var timeAxisLabels: MetricsTimeAxisLabels? {
+        snapshot.map(MetricsTimeAxis.labels(for:))
     }
 
     /// The right edge currently drawn: the newest offset, or trailing it during a scroll animation.
@@ -217,6 +431,7 @@ public final class MetricsGraphView: NSView {
     public func update(snapshot: MetricsGraphSnapshot?) {
         let shownRight = displayedRightOffset
         self.snapshot = snapshot
+        refreshIntrinsicLegendHeight()
         if let from = shownRight, let to = snapshot?.newestOffset, to > from,
            !reduceMotionProvider(), scrollAnimationDuration > 0 {
             animation = (from: from, to: to, start: clock())
@@ -267,6 +482,12 @@ public final class MetricsGraphView: NSView {
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
     /// a secondary axis's tick labels to its right.
     public var plotRect: NSRect {
+        if presentation == .plain {
+            // Edge to edge: under the headline row, over the time axis when there is room.
+            let legend = plainLegendLayout().height
+            let axis = plainShowsTimeAxis ? Self.plainTimeAxisHeight : 0
+            return NSRect(x: 0, y: axis, width: bounds.width, height: Swift.max(0, bounds.height - axis - legend - 1))
+        }
         let right = snapshot?.secondaryAxis == nil ? Self.rightMargin : Self.secondaryAxisMargin
         return NSRect(
             x: Self.leftMargin,
@@ -279,7 +500,9 @@ public final class MetricsGraphView: NSView {
     /// Lays the legend out for the current size: rows of swatch + label above the plot, wrapping
     /// at the view's width, at most a third of its height; overflow becomes a `+N more` item.
     public func legendLayout() -> MetricsLegendLayout {
-        guard let snapshot, !snapshot.series.isEmpty, !isCompact else { return MetricsLegendLayout() }
+        guard let snapshot, !snapshot.series.isEmpty, !isCompact, presentation == .full else {
+            return MetricsLegendLayout()
+        }
         let attributes = Self.legendAttributes
         let minX: CGFloat = 4
         let maxX = bounds.width - 4
@@ -346,6 +569,55 @@ public final class MetricsGraphView: NSView {
         return layout
     }
 
+    /// Whether a plain graph has room for its time axis under a plot of a useful height.
+    private var plainShowsTimeAxis: Bool {
+        bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + 2 * Self.plainTimeAxisHeight
+    }
+
+    /// The headline row of a plain graph with several series, for the current size: the entries
+    /// side by side on one line, on a second only when they do not fit. One series has none (its
+    /// figure is a Text beside the graph), and neither has a graph too short to keep its plot.
+    public func plainLegendLayout() -> MetricsPlainLegendLayout {
+        guard presentation == .plain, let snapshot, snapshot.series.count > 1, !isCompact else {
+            return MetricsPlainLegendLayout()
+        }
+        func width(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: attributes).width)
+        }
+        var entries: [MetricsPlainLegendEntry] = []
+        var row = 0
+        var x: CGFloat = 0
+        for (index, series) in snapshot.series.enumerated() {
+            let value = MetricsTimeAxis.newestText(series)
+            let itemWidth = Self.plainLegendKeyWidth + 4 + width(series.label, Self.plainLabelAttributes)
+                + 5 + width(value, Self.plainValueAttributes)
+            if x > 0, x + itemWidth > bounds.width {
+                row += 1
+                x = 0
+            }
+            // Two lines at most: a series that fits on neither is still drawn and still read by
+            // its accessibility element.
+            if row > 1 { break }
+            entries.append(MetricsPlainLegendEntry(
+                seriesIndex: index,
+                label: series.label,
+                value: value,
+                style: MetricsSeriesStyle.forSeries(at: index),
+                row: row,
+                rect: NSRect(
+                    x: x, y: bounds.maxY - CGFloat(row + 1) * Self.plainLegendRowHeight,
+                    width: Swift.min(itemWidth, Swift.max(0, bounds.width - x)), height: Self.plainLegendRowHeight
+                )
+            ))
+            x += itemWidth + Self.plainLegendSpacing
+        }
+        let rows = (entries.map(\.row).max() ?? -1) + 1
+        let height = CGFloat(rows) * Self.plainLegendRowHeight + 2
+        // The plot comes first: a graph too short for both keeps its lines.
+        guard bounds.height - height >= Self.plainPlotHeight else { return MetricsPlainLegendLayout() }
+        return MetricsPlainLegendLayout(entries: entries, rows: rows, height: height)
+    }
+
     /// The tick labels of each value axis for `ticks` intervals: values evenly spaced over the
     /// axis's local range, formatted per spec 8.3 in that axis's unit.
     public func tickLabels(_ layout: MetricsPlotLayout, ticks: Int) -> (primary: [String], secondary: [String]) {
@@ -380,8 +652,15 @@ public final class MetricsGraphView: NSView {
 
     public override func draw(_ dirtyRect: NSRect) {
         drawCount += 1
-        NSColor.controlBackgroundColor.setFill()
-        bounds.fill()
+        lastTimeAxisLabels = nil
+        lastPlainLegend = nil
+        lastGuideCount = 0
+        lastAreaFillCount = 0
+        // The full chart has a background of its own; a plain graph shows what it sits on.
+        if presentation == .full {
+            NSColor.controlBackgroundColor.setFill()
+            bounds.fill()
+        }
         guard let snapshot else { return }
         if isCompact {
             lastLayout = nil
@@ -391,8 +670,15 @@ public final class MetricsGraphView: NSView {
         guard let layout = currentLayout() else { return }
         lastLayout = layout
         let rect = plotRect
-        drawAxes(layout, snapshot: snapshot, in: rect)
-        drawLegend()
+        switch presentation {
+        case .full:
+            drawAxes(layout, snapshot: snapshot, in: rect)
+            drawLegend()
+        case .plain:
+            drawPlainChrome(snapshot: snapshot, in: rect)
+        }
+        // One series in a plain graph: a soft fill under its line.
+        let fillsArea = presentation == .plain && layout.series.count == 1
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: rect).addClip()
         var traceStyles: [MetricsSeriesStyle] = []
@@ -428,6 +714,21 @@ public final class MetricsGraphView: NSView {
                     let p = NSPoint(x: rect.minX + point.x, y: rect.minY + point.y)
                     if pointIndex == 0 { path.move(to: p) } else { path.line(to: p) }
                 }
+                if fillsArea, let first = segment.first, let last = segment.last {
+                    // Down to the plot's floor under this segment only: a gap stays a gap.
+                    let area = NSBezierPath()
+                    for (pointIndex, point) in segment.enumerated() {
+                        let p = NSPoint(x: rect.minX + point.x, y: rect.minY + point.y)
+                        if pointIndex == 0 { area.move(to: p) } else { area.line(to: p) }
+                    }
+                    area.line(to: NSPoint(x: rect.minX + last.x, y: rect.minY))
+                    area.line(to: NSPoint(x: rect.minX + first.x, y: rect.minY))
+                    area.close()
+                    color.withAlphaComponent(0.16).setFill()
+                    area.fill()
+                    color.setFill()
+                    lastAreaFillCount += 1
+                }
                 path.stroke()
             }
         }
@@ -436,12 +737,60 @@ public final class MetricsGraphView: NSView {
             let line = NSBezierPath()
             line.move(to: NSPoint(x: x, y: rect.minY))
             line.line(to: NSPoint(x: x, y: rect.maxY))
-            NSColor.secondaryLabelColor.setStroke()
+            SemanticPalette.secondaryText.setStroke()
             line.stroke()
             drawCrosshairReadout(in: rect)
         }
         lastTraceStyles = traceStyles
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// What a plain graph draws around its lines: at most two faint guide lines, the headline
+    /// row of several series, and the time axis's ends when there is room. No value axis, no
+    /// tick labels, no frame.
+    private func drawPlainChrome(snapshot: MetricsGraphSnapshot, in rect: NSRect) {
+        lastLegend = MetricsLegendLayout()
+        lastTickLabels = ([], [])
+        let guides: [CGFloat] = rect.height >= 40 ? [0.5, 1] : [1]
+        NSColor.separatorColor.withAlphaComponent(0.6).setStroke()
+        for fraction in guides {
+            // Inside the plot, so the upper line is not clipped away.
+            let y = (rect.minY + fraction * rect.height - 0.5).rounded(.down) + 0.5
+            let guide = NSBezierPath()
+            guide.lineWidth = 1
+            guide.move(to: NSPoint(x: rect.minX, y: y))
+            guide.line(to: NSPoint(x: rect.maxX, y: y))
+            guide.stroke()
+        }
+        lastGuideCount = guides.count
+        let legend = plainLegendLayout()
+        lastPlainLegend = legend
+        for entry in legend.entries {
+            let key = NSRect(x: entry.rect.minX, y: entry.rect.minY, width: Self.plainLegendKeyWidth, height: entry.rect.height)
+            entry.style.drawSwatch(in: key)
+            let label = entry.label as NSString
+            let labelWidth = ceil(label.size(withAttributes: Self.plainLabelAttributes).width)
+            // The two fonts share a baseline: the smaller label sits lower in its line.
+            label.draw(at: NSPoint(x: key.maxX + 4, y: entry.rect.minY + 3), withAttributes: Self.plainLabelAttributes)
+            (entry.value as NSString).draw(
+                at: NSPoint(x: key.maxX + 4 + labelWidth + 5, y: entry.rect.minY + 1),
+                withAttributes: Self.plainValueAttributes
+            )
+        }
+        if plainShowsTimeAxis {
+            drawTimeAxis(snapshot: snapshot, in: rect, baseline: 1)
+        }
+    }
+
+    /// The two ends of the time axis under the plot: the window's length, and `now` or a UTC
+    /// time (`MetricsTimeAxis`).
+    private func drawTimeAxis(snapshot: MetricsGraphSnapshot, in rect: NSRect, baseline: CGFloat) {
+        let labels = MetricsTimeAxis.labels(for: snapshot)
+        lastTimeAxisLabels = labels
+        let right = labels.right as NSString
+        let size = right.size(withAttributes: Self.timeAxisAttributes)
+        right.draw(at: NSPoint(x: rect.maxX - size.width, y: baseline), withAttributes: Self.timeAxisAttributes)
+        (labels.left as NSString).draw(at: NSPoint(x: rect.minX, y: baseline), withAttributes: Self.timeAxisAttributes)
     }
 
     private func drawLegend() {
@@ -476,7 +825,7 @@ public final class MetricsGraphView: NSView {
             row.style.drawSwatch(in: NSRect(x: panel.minX + 2, y: y, width: Self.legendSwatchWidth, height: rowHeight))
             (row.text as NSString).draw(
                 in: NSRect(x: panel.minX + Self.legendSwatchWidth + 6, y: y + 1, width: panel.width - Self.legendSwatchWidth - 8, height: rowHeight),
-                withAttributes: Self.legendAttributes
+                withAttributes: Self.readoutAttributes
             )
         }
     }
@@ -484,7 +833,7 @@ public final class MetricsGraphView: NSView {
     private func drawAxes(_ layout: MetricsPlotLayout, snapshot: MetricsGraphSnapshot, in rect: NSRect) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .foregroundColor: SemanticPalette.secondaryText,
         ]
         NSColor.separatorColor.setStroke()
         NSBezierPath(rect: rect).stroke()
@@ -507,15 +856,8 @@ public final class MetricsGraphView: NSView {
             NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
             grid.stroke()
         }
-        let right = (MetricsFormat.sampleClock(
-            epochUnixMs: snapshot.epochUnixMs,
-            offset: layout.rightOffset,
-            utcOffsetSeconds: utcOffsetSeconds
-        ) ?? MetricsFormat.unknownClock) as NSString
-        let size = right.size(withAttributes: attributes)
-        right.draw(at: NSPoint(x: rect.maxX - size.width, y: 2), withAttributes: attributes)
-        let window = MetricsFormat.duration(milliseconds: snapshot.windowMs) as NSString
-        window.draw(at: NSPoint(x: rect.minX, y: 2), withAttributes: attributes)
+        // Never this Mac's clock without its zone: the window's length, and `now` or a UTC time.
+        drawTimeAxis(snapshot: snapshot, in: rect, baseline: 2)
         lastTickLabels = drawn
     }
 
@@ -736,7 +1078,7 @@ public final class MetricsGaugeView: NSView {
         guard let snapshot else { return }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: snapshot.state == .ok ? NSColor.labelColor : NSColor.secondaryLabelColor,
+            .foregroundColor: snapshot.state == .ok ? NSColor.labelColor : SemanticPalette.secondaryText,
         ]
         let text = "\(snapshot.label) \(snapshot.displayText)" as NSString
         text.draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
@@ -748,7 +1090,7 @@ public final class MetricsGaugeView: NSView {
             lastDetailText = detail
             let detailAttributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 10),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .foregroundColor: SemanticPalette.secondaryText,
             ]
             (detail as NSString).draw(
                 in: NSRect(x: 0, y: bounds.maxY - 28, width: bounds.width, height: 14),

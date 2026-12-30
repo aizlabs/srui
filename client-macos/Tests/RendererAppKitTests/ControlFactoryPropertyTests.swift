@@ -485,7 +485,7 @@ struct ControlFactoryPropertyTests {
         (.textRoleBody, CGFloat(13)),
         (.textRoleCaption, CGFloat(11)),
         (.textRoleCode, CGFloat(13)),
-        (.textRoleStatus, CGFloat(13)),
+        (.textRoleStatus, CGFloat(11)),
         (.textRoleWarning, CGFloat(13)),
         (.textRoleError, CGFloat(13)),
     ])

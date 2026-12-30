@@ -305,11 +305,18 @@ final class SurfaceContentView: NSView {
         scrollAnchors.restore(in: self)
     }
 
+    /// Asked last, when neither the router nor any view under this one took the key equivalent
+    /// (a Dialog's sheet answers Escape here, `DialogRendering.swift`).
+    var unhandledKeyEquivalent: (@MainActor (NSEvent) -> Bool)?
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let window, keyEquivalentHandler?(event, window) == true {
             return true
         }
-        return super.performKeyEquivalent(with: event)
+        if super.performKeyEquivalent(with: event) {
+            return true
+        }
+        return unhandledKeyEquivalent?(event) ?? false
     }
 
     override func keyDown(with event: NSEvent) {

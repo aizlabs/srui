@@ -496,6 +496,62 @@ struct ContainerStructureContinuityTests {
     }
 
     @Test
+    func aScrollThatChangesPlaceAmongItsSiblingsKeepsWhatItShows() async throws {
+        let stack = NodeId(80), first = NodeId(81), second = NodeId(82)
+        func line(_ scroll: NodeId, _ index: Int) -> NodeId { NodeId(scroll.value * 100 + UInt64(index)) }
+        let fixed: [(PropertyRef, Value)] = [
+            (.minimumSize, .size(Size(width: 320, height: 160))),
+            (.maximumSize, .size(Size(width: 320, height: 160))),
+        ]
+        var ops: [L.Op] = [L.node(L.surface, .surface, nil), L.node(stack, .column, L.surface)]
+        for scroll in [first, second] {
+            let column = NodeId(scroll.value + 10)
+            ops += [L.node(scroll, .scroll, stack, fixed), L.node(column, .column, scroll)]
+            for index in 0..<40 {
+                ops.append(L.node(line(scroll, index), .text, column, [(.text, .string("line \(index)"))]))
+            }
+        }
+        let h = try L.Harness(ops, size: NSSize(width: 640, height: 480))
+        defer { h.tearDown() }
+        let scrollView = try h.scroll(second)
+        let other = try h.scroll(first)
+        let shown = try h.view(line(second, 30))
+        let otherShown = try h.view(line(first, 20))
+        L.userScroll(scrollView, placing: shown, at: 12)
+        L.userScroll(other, placing: otherShown, at: 8)
+        h.layout()
+        let size = scrollView.frame.size
+
+        // One commit moves the second Scroll before the first (its view is taken out and put
+        // back), deletes two lines above what it shows and collapses ten lines above what each
+        // shows: structure and properties both move the content under the same offset.
+        var commit: [L.Op] = [
+            .moveNode(id: second, newParentID: stack, newChildIndex: 0),
+            .deleteNode(id: line(second, 14)), .deleteNode(id: line(second, 15)),
+        ]
+        for scroll in [first, second] {
+            commit += (0..<10).map {
+                .setProperty(id: line(scroll, $0), property: .visibility, value: .enumToken(.visibilityCollapsed))
+            }
+        }
+        let classifications = try h.commit(commit)
+        #expect(classifications.contains { $0.isStructureAffecting })
+        h.layout()
+        #expect(try h.scroll(second) === scrollView && h.scroll(first) === other, "the same views, in place")
+        #expect(scrollView.frame.minY > other.frame.minY || scrollView.frame.maxY > other.frame.maxY,
+                "the second Scroll is now above the first")
+        #expect(scrollView.frame.size == size, "the Scroll itself did not resize")
+        #expect(abs(L.offset(of: shown, in: scrollView) - 12) < 1,
+                "line 30 is \(L.offset(of: shown, in: scrollView)) pt below the moved Scroll's top, was 12")
+        #expect(abs(L.offset(of: otherShown, in: other) - 8) < 1)
+
+        // A later commit that moves nothing leaves it there.
+        try h.commit([.setProperty(id: line(first, 39), property: .text, value: .string("last"))])
+        h.layout()
+        #expect(abs(L.offset(of: shown, in: scrollView) - 12) < 1)
+    }
+
+    @Test
     func choiceControlsAreTheSameViewsWithTheUsersChoiceAcrossStructuralCommits() throws {
         let h = try Self.harness(Self.tree())
         defer { h.tearDown() }

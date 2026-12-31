@@ -116,7 +116,13 @@ struct ToolbarSelectTests {
         try harness.commit(Self.shown(value: nil))
         Self.layout(harness, width: 1280)
         #expect(button.selectedID == nil && button.indexOfSelectedItem == -1)
+        // What AppKit draws: the pop-up cell's own item, not what this class says it shows.
+        func drawnTitle() throws -> String? {
+            let cell = try #require(button.cell as? NSPopUpButtonCell)
+            return cell.usesItemFromMenu ? cell.titleOfSelectedItem : cell.menuItem?.title
+        }
         #expect(button.showsPlaceholder && button.displayedTitle == "Saved view", "never a blank capsule")
+        #expect(try drawnTitle() == "Saved view")
         #expect(button.itemTitles == ["Default", "Busy processes"], "the menu holds only the choices")
         #expect(button.window === harness.window)
         #expect(button.frame.width > Self.titleWidth("Busy processes", in: button) + 10)
@@ -125,6 +131,7 @@ struct ToolbarSelectTests {
         try harness.commit([.setProperty(id: Self.select, property: .label, value: .string(long))])
         Self.layout(harness, width: 1280)
         #expect(button.displayedTitle == long)
+        #expect(try drawnTitle() == long)
         #expect(button.intrinsicContentSize.width > Self.titleWidth(long, in: button) + 10)
         #expect(button.frame.width >= button.intrinsicContentSize.width - 0.5, "\(button.frame)")
 
@@ -132,11 +139,14 @@ struct ToolbarSelectTests {
         button.userChose(index: 1)
         #expect(harness.interactions == [.selectionChanged(nodeID: Self.select, itemID: ItemId(11))])
         #expect(!button.showsPlaceholder && button.displayedTitle == "Busy processes")
+        #expect(try drawnTitle() == "Busy processes")
         // The server's own selection, then none again.
         try harness.commit([.setProperty(id: Self.select, property: .value, value: .itemID(ItemId(10)))])
         #expect(button.displayedTitle == "Default")
+        #expect(try drawnTitle() == "Default")
         try harness.commit([.clearProperty(id: Self.select, property: .value)])
         #expect(button.showsPlaceholder && button.displayedTitle == long)
+        #expect(try drawnTitle() == long)
 
         // In content the label stands beside the control: nothing selected stays blank.
         let content = try #require(harness.handle(Self.contentSelect).view as? SemanticSelectButton)

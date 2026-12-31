@@ -498,6 +498,38 @@ struct GateClock: Sendable {
     }
 }
 
+/// The nodes of the window's visual pass: `window::FIRST_VISUAL_NODE` to
+/// `window::LAST_VISUAL_NODE` (`apps/srtop/src/window.rs`). `DashboardTrafficNodesTests` compares
+/// it with that file, so nodes added there cannot be left out of the traffic measured here.
+private let visualNodes: ClosedRange<UInt64> = 479...575
+
+@Suite
+struct DashboardTrafficNodesTests {
+    /// The value of a `NodeId` constant of srtop's `window.rs`, followed through its aliases.
+    static func node(_ name: String, in source: String) throws -> UInt64 {
+        var name = name
+        for _ in 0..<8 {
+            let prefix = "pub const \(name): NodeId = "
+            let line = try #require(source.split(separator: "\n").first { $0.hasPrefix(prefix) }, "\(name) is declared")
+            let value = line.dropFirst(prefix.count).prefix { $0 != ";" }
+            if value.hasPrefix("NodeId::new("), let number = UInt64(value.dropFirst("NodeId::new(".count).dropLast()) { return number }
+            name = String(value)
+        }
+        return try #require(nil as UInt64?, "\(name) has a value")
+    }
+
+    @Test
+    func theVisualNodesAreTheOnesTheServerDeclares() throws {
+        let window = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../apps/srtop/src/window.rs").standardizedFileURL
+        let source = try String(contentsOf: window, encoding: .utf8)
+        #expect(try Self.node("FIRST_VISUAL_NODE", in: source) == visualNodes.lowerBound)
+        #expect(try Self.node("LAST_VISUAL_NODE", in: source) == visualNodes.upperBound)
+        // The device inspectors' rows, whose values change with every sample.
+        #expect([527, 547, 575].allSatisfy(GateTap.isDashboardNode) && !GateTap.isDashboardNode(visualNodes.upperBound + 1))
+    }
+}
+
 // MARK: - The wire
 
 /// A pass-through transport that counts what the server sends: every transaction's framed size
@@ -521,9 +553,9 @@ final class GateTap: Transport, @unchecked Sendable {
     /// `apps/srtop/src/dashboard.rs`): the cards, the CPU history graph, the panel layout controls
     /// and the collapsed container (156...201), the window's regions (230...330, PX-073-G16) and
     /// the window's commands: its toolbar, menus and sheets (331...478, `chrome::FIRST_NODE` to
-    /// `chrome::LAST_NODE`, PX-073-G14), and the visual pass's labels, heads and rows (479...514,
-    /// `window::FIRST_VISUAL_NODE` to `window::LAST_VISUAL_NODE`, PX-073-G15).
-    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...330, 331...478, 479...514]
+    /// `chrome::LAST_NODE`, PX-073-G14), and the visual pass's labels, heads, rows and device
+    /// inspectors (`visualNodes`, PX-073-G15).
+    static let dashboardNodeRanges: [ClosedRange<UInt64>] = [156...201, 230...330, 331...478, visualNodes]
     static func isDashboardNode(_ node: UInt64) -> Bool { dashboardNodeRanges.contains { $0.contains(node) } }
     /// The dashboard's models: eight graphs of twenty models each from model 16 (`FIRST_MODEL`,
     /// `GRAPHS`, `MODELS_PER_GRAPH`): the four cards', the process history's two, and the Disks and

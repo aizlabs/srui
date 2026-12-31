@@ -2623,16 +2623,27 @@ extension ProcessExplorerShellTests {
     /// The headings and the cells of `table`'s rows in view whose text is wider than the column
     /// gives it: what a reader sees cut, with an ellipsis (item 16). Every column is measured,
     /// also one scrolled out of sight sideways: a table too narrow for its columns scrolls, and a
-    /// cell is drawn in full where its column is as wide as its text. With `figuresOnly`, only
-    /// the columns of figures (right-aligned: `TablePresentation`) are measured.
+    /// cell is drawn in full where its column is as wide as its text. With `figures`, the rows of
+    /// the table's model, only the columns that hold figures there are measured, whatever the
+    /// renderer made of them; one it does not show as figures (right-aligned), or none of whose
+    /// cells could be measured, is reported too. `checked` counts cells, not headings.
     @MainActor
-    fileprivate static func cutCells(of table: NSTableView, figuresOnly: Bool = false) -> (checked: Int, cut: [String]) {
+    fileprivate static func cutCells(of table: NSTableView, figures rowsHeld: [[String]]? = nil) -> (checked: Int, cut: [String]) {
         var checked = 0
         var cut: [String] = []
         let rows = table.rows(in: table.visibleRect)
-        for (index, column) in table.tableColumns.enumerated() where !column.isHidden && !column.title.isEmpty {
-            guard !figuresOnly || column.headerCell.alignment == .right else { continue }
-            checked += 1
+        let figureColumns = rowsHeld.map(figureColumns(of:))
+        if let figureColumns, figureColumns.isEmpty { cut.append("the model has no column of figures") }
+        for (index, column) in table.tableColumns.enumerated() where !column.isHidden {
+            if let figureColumns {
+                guard figureColumns.contains(index) else { continue }
+                if column.headerCell.alignment != .right { cut.append("\"\(column.title)\" holds figures and is shown as text") }
+            }
+            var measured = 0
+            defer {
+                checked += measured
+                if figureColumns != nil, measured == 0 { cut.append("no cell of \"\(column.title)\" was measured") }
+            }
             let heading = column.headerCell.cellSize.width
             if heading > column.width + 0.5 {
                 cut.append("heading \"\(column.title)\" needs \(heading) pt of \(column.width)")
@@ -2640,7 +2651,7 @@ extension ProcessExplorerShellTests {
             for row in rows.location..<(rows.location + rows.length) {
                 guard let cell = table.view(atColumn: index, row: row, makeIfNecessary: true) else { continue }
                 guard let field = (cell as? NSTextField) ?? (cell as? NSTableCellView)?.textField, let text = field.cell else { continue }
-                checked += 1
+                measured += 1
                 let needed = text.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: field.bounds.height)).width
                 if needed > field.frame.width + 0.5 {
                     cut.append("\(column.title) row \(row) \"\(field.stringValue)\" needs \(needed) pt of \(field.frame.width)")
@@ -2648,6 +2659,23 @@ extension ProcessExplorerShellTests {
             }
         }
         return (checked, cut)
+    }
+
+    /// The columns of `rows` that hold figures: every cell is a number, with a unit or without, a
+    /// dash or empty, and at least one is a number. Read from the model, never from the renderer.
+    fileprivate static func figureColumns(of rows: [[String]]) -> Set<Int> {
+        let columns = rows.map(\.count).max() ?? 0
+        return Set((0..<columns).filter { column in
+            let shown = rows.compactMap { column < $0.count ? $0[column] : nil }.filter { !["", "—", "–", "-"].contains($0) }
+            return !shown.isEmpty && shown.allSatisfy { cell in
+                let word = cell.split(separator: " ", omittingEmptySubsequences: false)
+                let number = word[0].prefix { $0.isNumber || ".,-−+".contains($0) }
+                let unit = word[0].dropFirst(number.count)
+                return word.count <= 2 && number.contains(where: \.isNumber) && (unit.isEmpty || unit.first == "%" || unit.first == "/")
+                    && !number.dropFirst().contains(where: { "-−+".contains($0) })
+                    && (word.count == 1 || (!word[1].isEmpty && !word[1].contains(where: \.isNumber) || word[1] == "%"))
+            }
+        })
     }
 
     /// PX-073-G16 native acceptance (window-chrome.md §4, §10 checks 7 and 9): in the unchanged
@@ -2761,8 +2789,12 @@ extension ProcessExplorerShellTests {
                 let scroll = try #require(try view(NodeId(5)) as? NSScrollView)
                 let table = try #require(scroll.documentView as? NSTableView)
                 let rows = table.rows(in: table.visibleRect)
-                // Only rows that are wholly in view count.
-                return (rows.location..<rows.location + rows.length).filter { table.visibleRect.contains(table.rect(ofRow: $0)) }.count
+                // Only rows whose whole height is in view count; a table wider than its pane
+                // scrolls sideways, which hides no row.
+                let visible = table.visibleRect
+                return (rows.location..<rows.location + rows.length).map(table.rect(ofRow:)).filter {
+                    $0.minY >= visible.minY - 0.5 && $0.maxY <= visible.maxY + 0.5
+                }.count
             }
             /// Item 5: each region is 8 points under the one above it.
             @MainActor func expectRegionGaps(_ frames: [(String, NSRect)], _ when: String) {
@@ -2793,13 +2825,13 @@ extension ProcessExplorerShellTests {
                     let native = try #require((try view(page.table) as? NSScrollView)?.documentView as? NSTableView)
                     try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name) rows") { native.numberOfRows > 0 }
                     let line = try firstLine(page.row)
-                    let cells = Self.cutCells(of: native, figuresOnly: !everyCell)
+                    let cells = Self.cutCells(of: native, figures: everyCell ? nil : try client.semanticRows(of: page.table).map(\.cells))
                     let scroll = try #require(native.enclosingScrollView)
                     let sideways = native.frame.width > scroll.contentView.bounds.width + 0.5
                     let text = "\(size) \(page.name): tab strip x \(Int(line.strip.minX))..\(Int(line.strip.maxX)) y \(Int(line.strip.minY))..\(Int(line.strip.maxY)); "
                         + "first Row's content x \(Int(line.content.minX))..\(Int(line.content.maxX)) y \(Int(line.content.minY))..\(Int(line.content.maxY)), "
                         + (line.shares ? "on the strip's line" : "under the strip") + " (both fit side by side: \(line.fits)); "
-                        + "\(cells.checked) headings and \(everyCell ? "cells" : "figure cells") measured, cut: \(cells.cut.isEmpty ? "none" : cells.cut.joined(separator: "; ")); "
+                        + "\(cells.checked) \(everyCell ? "cells" : "figure cells") measured, cut: \(cells.cut.isEmpty ? "none" : cells.cut.joined(separator: "; ")); "
                         + "table \(Int(native.frame.width)) pt in \(Int(scroll.contentView.bounds.width)) pt\(sideways ? ", scrolls sideways" : "")"
                     report.append(text)
                     print("PX-073-G15 page: \(text)")
@@ -3163,7 +3195,10 @@ extension ProcessExplorerShellTests {
             // (`checkPages` above measured it at this size).
             try await show(Self.windowDisksPageID)
             try await settle(NSSize(width: 760, height: 560))
-            let disksAt760 = Self.cutCells(of: try #require((try view(Self.diskTableID) as? NSScrollView)?.documentView as? NSTableView), figuresOnly: true)
+            let disksAt760 = Self.cutCells(
+                of: try #require((try view(Self.diskTableID) as? NSScrollView)?.documentView as? NSTableView),
+                figures: try client.semanticRows(of: Self.diskTableID).map(\.cells)
+            )
             #expect(disksAt760.checked > 0 && disksAt760.cut.isEmpty, "Disks at 760 wide with a device selected: \(disksAt760.cut)")
             if prefilled { scrollsToTheirTops("760x560 Disks") }
             if let note = try Self.captureWindowImage(window, name: "window-760x560-disks") {
@@ -3183,8 +3218,9 @@ extension ProcessExplorerShellTests {
             let historyTable = try #require((try view(Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)
             let historyCells = Self.cutCells(of: historyTable)
             let historyRows = try client.semanticRows(of: Self.historyTableID)
-            #expect(historyCells.checked > 10 && historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
-            report.append("History page: \(historyRows.count) row(s), first \(historyRows.first?.cells ?? []); \(historyCells.checked) headings and cells measured, "
+            // At least one whole row of cells.
+            #expect(historyCells.checked >= historyTable.tableColumns.filter { !$0.isHidden }.count && historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
+            report.append("History page: \(historyRows.count) row(s), first \(historyRows.first?.cells ?? []); \(historyCells.checked) cells measured, "
                 + "cut: \(historyCells.cut.isEmpty ? "none" : historyCells.cut.joined(separator: "; "))")
             if let note = try Self.captureWindowImage(window, name: "window-1728x1084-history") {
                 print("PX-073-G15 image: \(note)")
@@ -3577,6 +3613,7 @@ extension ProcessExplorerShellTests {
             $0.id == Self.chromeToolbarSpacerID ? NSToolbarItem.Identifier.flexibleSpace : ToolbarController.itemIdentifier(for: $0.id)
         }
         try #require(toolbar.items.map(\.itemIdentifier) == identifiers, "toolbar items \(toolbar.items.map(\.itemIdentifier.rawValue))")
+        #expect(toolbar.visibleItems?.isEmpty == false, "the toolbar shows items at \(window.frame.width) pt")
         var toolbarLines: [String] = []
         for (index, entry) in Self.chromeToolbarItems.enumerated() {
             let item = toolbar.items[index]
@@ -3588,7 +3625,15 @@ extension ProcessExplorerShellTests {
             #expect(handle.toolbarItem === item, "item \(index) is node #\(entry.id.value)'s")
             #expect(handle.shellPlacement == .toolbarItem, "#\(entry.id.value)")
             #expect(item.label == entry.label, "item \(index): \(item.label)")
-            #expect(handle.view.window === window, "#\(entry.id.value)'s control is in the window's title bar")
+            // An item AppKit has no room for is in the overflow menu, by its own entry there, and
+            // its control may then be in no window (a screen narrower than the window asked for).
+            if toolbar.visibleItems?.contains(item) == true {
+                #expect(handle.view.window === window, "#\(entry.id.value)'s control is in the window's title bar")
+            } else {
+                let overflow = item.menuFormRepresentation
+                #expect(overflow?.title == entry.label && (overflow?.action != nil || overflow?.submenu != nil),
+                        "#\(entry.id.value) is in the overflow menu: \(overflow?.title ?? "no entry")")
+            }
             #expect(window.contentView.map { !handle.view.isDescendant(of: $0) } == true, "#\(entry.id.value) is not in the content")
             toolbarLines.append(
                 "\(index + 1). #\(entry.id.value) \"\(item.label)\" \(item.isEnabled ? "enabled" : "not enabled"); "
@@ -3852,7 +3897,17 @@ extension ProcessExplorerShellTests {
         try expectWidth("Terminate", sheet)
         try capture(sheet, "sheet-terminate")
         @MainActor func actionStatus() -> String { inspector.snapshot().node(NodeId(87))?.text ?? "" }
-        NativeActivation.click(prepare)
+        // Return as a user presses it, the sheet being the key window: the first one prepares the
+        // request (so the key does reach the sheet's Buttons here), and the next confirms nothing.
+        let router = client.renderer.layoutRenderer.shortcutRouter
+        router.isWindowKey = { [sheet] in $0 === sheet }
+        @MainActor func pressReturn() throws -> Bool {
+            sheet.performKeyEquivalent(with: try Self.keyboardEvent("\r", [], keyCode: 36, in: sheet))
+        }
+        let prepareSent = client.tap.events.count
+        #expect(try pressReturn(), "Return is Prepare Dry Run's")
+        try await expectEvents(1, after: prepareSent, "Return in the Terminate sheet")
+        #expect(client.tap.events.last?.wire.nodeID == 84)
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a prepared request with its Confirm in the sheet") {
             actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)")
                 && ProcessExplorerShellTests.panelConfirm(registry, 0)?.window === sheet
@@ -3862,9 +3917,18 @@ extension ProcessExplorerShellTests {
         }
         #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.superview === prepare.superview,
                 "Confirm is in the sheet's button row")
-        #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.keyEquivalent != "\r", "Return does not confirm")
-        // What Return and the sheet's buttons offer while the prepared request waits: recorded.
+        // What Return and the sheet's buttons offer while the prepared request waits.
         let confirm = ProcessExplorerShellTests.panelConfirm(registry, 0)
+        let waiting = actionStatus(), confirmSent = client.tap.events.count
+        #expect(confirm?.isEnabled == true, "Confirm could be pressed")
+        #expect(try !pressReturn(), "nothing in the prepared sheet takes Return")
+        // Nor does AppKit's own default button, which Return presses where no view sees the key.
+        #expect(sheet.defaultButtonCell == nil || sheet.defaultButtonCell !== confirm?.cell, "Confirm is not the default button")
+        #expect(confirm?.keyEquivalent != "\r", "Confirm does not answer Return itself")
+        try await expectEvents(0, after: confirmSent, "Return while the request waits")
+        #expect(actionStatus() == waiting && ProcessExplorerShellTests.panelConfirm(registry, 0) === confirm,
+                "the request still waits: \(actionStatus())")
+        router.isWindowKey = { $0 === window }
         note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true), key equivalent "
             + "\"\(confirm?.keyEquivalent ?? "")\"; Prepare Dry Run hidden \(prepare.isHiddenOrHasHiddenAncestor)")
         try expectWidth("Terminate, prepared", sheet)

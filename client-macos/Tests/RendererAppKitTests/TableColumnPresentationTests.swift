@@ -1035,10 +1035,70 @@ struct TableColumnPresentationTests {
         #expect(tag.isHidden, "nothing to read")
         try harness.commit([item("8")])
         #expect(!tag.isHidden && tag.width == width, "\(tag.width), the user gave it \(width)")
+    }
+
+    /// A column that changes its kind while the cells it is shown for are out of view keeps the
+    /// user's width, and is still shown.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnThatChangesItsKindOutOfViewKeepsTheUsersWidth(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", ""], rows: (0..<200).map {
+            [.string("process-\($0)"), .string($0 == 120 ? "tagged" : "")]
+        }))
+        defer { harness.window.close() }
+        let tag = harness.tableView.tableColumns[1]
+        func show(_ row: Int) {
+            harness.tableView.scrollRowToVisible(row)
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        }
+        show(120)
+        try #require(!tag.isHidden)
+        Self.resizeByHand(harness, column: 1, by: 90)
+        let width = tag.width
+        show(0)
+        for (units, numeric) in [(["none", "count"], true), (["none", "none"], false)] {
+            try harness.commit([.setProperty(id: Self.collectionID, property: .columnUnits, value: Self.units(units))])
+            #expect(harness.columnLayout.numericColumns == [false, numeric], "another kind")
+            #expect(!tag.isHidden && tag.width == width, "out of view: \(tag.width) for \(width)")
+            show(120)
+            #expect(!tag.isHidden && tag.width == width, "in view: \(tag.width) for \(width)")
+            show(0)
+        }
+    }
+
+    // MARK: - Fourth review of #169
+
+    /// Any list of headings is one a server may send, also one that spells out what a repeated
+    /// heading is told apart by.
+    @Test(arguments: [TypeRef.table, .tree])
+    func headingsThatLookLikeRepeatedOnesAreColumnsOfTheirOwn(nodeType: TypeRef) throws {
+        for headings in [["Rate", "Rate", "Rate.2"], ["Rate.2", "Rate", "Rate"], ["Rate", "Rate.2", "Rate", "Rate.2", "Rate.2.2"], ["", "column", "", "column.2"]] {
+            #expect(Set(TableCollectionAdapter.columnIdentifiers(for: headings)).count == headings.count, "\(headings)")
+            let harness = try Harness(store: Self.collection(nodeType, columns: headings, rows: [headings.indices.map { .string("cell-\($0)") }]))
+            defer { harness.window.close() }
+            for index in headings.indices {
+                #expect(harness.tableView.tableColumns[index].title == headings[index])
+                #expect(try harness.cell(row: 0, column: index).stringValue == "cell-\(index)")
+            }
+        }
+        #expect(TableCollectionAdapter.columnIdentifiers(for: ["CPU", "CPU"]).map(\.rawValue) == ["srui.column.CPU", "srui.column.CPU.2"])
+    }
+
+    /// An untitled column is shown for a cell above the rows in view: it is wide enough for it.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnShownForACellOutOfViewIsWideEnoughForIt(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", ""], rows: (0..<200).map { [.string("p-\($0)"), .string("")] }))
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 0, by: -300)
         harness.tableView.scrollRowToVisible(150)
         harness.window.contentView?.layoutSubtreeIfNeeded()
-        try harness.commit([.setProperty(id: Self.collectionID, property: .columnUnits, value: Self.units(["none", "count"]))])
-        #expect(!tag.isHidden && tag.width == width, "its cell is out of view, and still there")
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 10, items: [
+            ModelItem(itemID: ItemId(11), value: .list([.string("p-10"), .string("a rather long tag for one row")])),
+        ])])
+        #expect(!harness.tableView.tableColumns[1].isHidden)
+        harness.tableView.scrollRowToVisible(10)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        let cell = try harness.cell(row: 10, column: 1)
+        #expect(harness.widths[1] >= Self.needed(cell), "\(harness.widths[1]) for \(Self.needed(cell))")
     }
 
     /// A column added to a table the user has sized is wide enough for its heading and its
@@ -1087,5 +1147,44 @@ struct TableColumnPresentationTests {
         ])])
         #expect(harness.columnLayout.numericColumns == [false, true])
         #expect(harness.columnLayout.measuredCellCount == measured)
+    }
+
+    /// A narrow column that was hidden comes back with a longer heading: the heading is whole,
+    /// and a user's width that has room for it stays.
+    @Test(arguments: [TypeRef.table, .tree], [CGFloat(-200), 150])
+    func aHeadingThatReturnsLongerIsNotCut(nodeType: TypeRef, delta: CGFloat) throws {
+        func commit(_ harness: Harness, _ title: String, _ cell: String) throws {
+            try harness.commit([
+                .setProperty(id: Self.collectionID, property: .columns, value: .list(["Name", title].map { .string($0) })),
+                .modelUpdate(id: Self.modelID, index: 0, items: [ModelItem(itemID: ItemId(1), value: .list([.string("one"), .string(cell)]))]),
+            ])
+        }
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "CPU"], rows: [[.string("one"), .string("7%")]]))
+        defer { harness.window.close() }
+        let cpu = harness.tableView.tableColumns[1]
+        Self.resizeByHand(harness, column: 1, by: delta)
+        let width = cpu.width
+        try commit(harness, "", "")
+        try #require(cpu.isHidden)
+        try commit(harness, "CPU usage \u{2193}", "7%")
+        #expect(!cpu.isHidden && cpu.width == max(width, harness.headingWidths[1]), "\(cpu.width), was \(width)")
+    }
+
+    /// A column inserted before the first one: every other keeps the user's width, a Tree's old
+    /// first one too although its outline column now shows the new one.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnInsertedFirstLeavesTheUsersWidths(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "Read"], rows: [[.string("one"), .string("7.0 MiB")]]))
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 0, by: -310)
+        Self.resizeByHand(harness, column: 1, by: 45)
+        let before = harness.widths
+        let figure = "123456789012345678901234567890"
+        try harness.commit([
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(["PID", "Name", "Read"].map { .string($0) })),
+            .modelUpdate(id: Self.modelID, index: 0, items: [ModelItem(itemID: ItemId(1), value: .list([.string(figure), .string("one"), .string("7.0 MiB")]))]),
+        ])
+        #expect(Array(harness.widths.dropFirst()) == before, "\(harness.widths), before \(before)")
+        #expect(harness.widths[0] >= Self.needed(try harness.cell(row: 0, column: 0)))
     }
 }

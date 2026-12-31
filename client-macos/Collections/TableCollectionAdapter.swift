@@ -91,6 +91,9 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     private var declaredIndexes: [NSUserInterfaceItemIdentifier: Int] = [:]
     /// What `setColumns` last applied.
     private var configured: (explicit: Bool, headings: [String])?
+    /// Whether the columns changed since the realized cells were built: a native column may
+    /// then stand for another declared one, though no row changed.
+    private var cellsMoved = false
 
     /// Applies `columns` to the view and to the cell projection, as
     /// `OutlineCollectionAdapter.setColumns` does. Unchanged columns are a no-op, so the order
@@ -104,7 +107,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         configured = (hasExplicitColumns, headings)
         Self.reconcileColumns(in: tableView, columns: declared, fallbackTitle: fallbackTitle)
         columnIdentifiers = declared.map(Self.columnIdentifiers(for:)) ?? []
-        declaredIndexes = Dictionary(uniqueKeysWithValues: columnIdentifiers.enumerated().map { ($0.element, $0.offset) })
+        declaredIndexes = Dictionary(columnIdentifiers.enumerated().map { ($0.element, $0.offset) }) { first, _ in first }
+        cellsMoved = true
     }
 
     /// Inline rows, or cached model rows in index order. Does not densify uncached holes.
@@ -152,11 +156,15 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         return NSUserInterfaceItemIdentifier("srui.column.\(key).\(occurrence)")
     }
 
+    /// One identifier per heading, all different whatever the headings are: a repeated one is
+    /// numbered, past any number another heading spells out (`Rate`, `Rate`, `Rate.2`).
     public static func columnIdentifiers(for titles: [String]) -> [NSUserInterfaceItemIdentifier] {
         var seen: [String: Int] = [:]
+        var used: Set<NSUserInterfaceItemIdentifier> = []
         return titles.map { title in
             let key = title.isEmpty ? "column" : title
-            let occurrence = (seen[key] ?? 0) + 1
+            var occurrence = (seen[key] ?? 0) + 1
+            while !used.insert(columnIdentifier(for: title, occurrence: occurrence)).inserted { occurrence += 1 }
             seen[key] = occurrence
             return columnIdentifier(for: title, occurrence: occurrence)
         }
@@ -655,8 +663,13 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     }
 
     private func applyRowUpdate(from oldRows: [TableRow], to newRows: [TableRow], tableView: NSTableView) {
+        defer { cellsMoved = false }
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
         if oldRows.map(\.itemID) == newRows.map(\.itemID), oldRows.count == newRows.count {
+            if cellsMoved {
+                lastRowUpdate = .contentReload(reloadRealizedRows(in: tableView))
+                return
+            }
             let changed = IndexSet(oldRows.indices.filter { oldRows[$0].cells != newRows[$0].cells })
             if changed.isEmpty || columnIndexes.isEmpty {
                 lastRowUpdate = .none

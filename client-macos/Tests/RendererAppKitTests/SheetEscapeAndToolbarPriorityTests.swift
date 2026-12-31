@@ -4,9 +4,10 @@
 //
 // PX-073-G15 R9 and R10 (§7.7, §22.4, §22.5, §23): two local keyboard and overflow rules.
 //
-//  - R9: in a Dialog's sheet in which no Button holds the `escape` dialog key, Escape sends
-//    the ACTIVATE of the Button that holds `return`. A sheet that has an `escape` Button, and
-//    one that has no `return` Button, are unchanged.
+//  - R9: in a Dialog's sheet whose committed tree holds exactly one Button, one with the
+//    `return` dialog key, Escape sends that Button's ACTIVATE, after the checks every dialog
+//    key passes (the key window, marked text, the committed state). In every other sheet
+//    Escape is only the `escape` Button's.
 //  - R10: a toolbar item's Importance `role` is its overflow priority (`de_emphasized` goes to
 //    the overflow menu first, `emphasized` last); a search field is last too. A committed
 //    change of the role changes the same native item.
@@ -87,7 +88,7 @@ struct SheetEscapeAndToolbarPriorityTests {
     // MARK: - R9
 
     @Test
-    func escapeActivatesTheDefaultButtonOfASheetThatHasNoEscapeButton() throws {
+    func escapeActivatesTheOnlyButtonOfASheet() throws {
         let harness = try Harness(Self.sheet([Self.closeButton]))
         defer { harness.window.close() }
         #expect(try harness.pressEscape(), "Escape is taken")
@@ -123,10 +124,24 @@ struct SheetEscapeAndToolbarPriorityTests {
         try both.commit([.setProperty(id: Self.cancel, property: .enabled, value: .bool(false))])
         #expect(try !both.pressEscape())
         #expect(both.interactions.count == 1)
-        // Its shortcut cleared in place, the sheet has no `escape` Button: the default one answers.
-        try both.commit([
-            .clearProperty(id: Self.cancel, property: .enabled), .clearProperty(id: Self.cancel, property: .shortcut),
-        ])
+        // Not shown, it still holds the key: the visible default Button does not stand in either.
+        for visibility in [EnumToken.visibilityCollapsed, .visibilityHidden] {
+            try both.commit([
+                .clearProperty(id: Self.cancel, property: .enabled),
+                .setProperty(id: Self.cancel, property: .visibility, value: .enumToken(visibility)),
+            ])
+            _ = try both.pressEscape()
+            #expect(!both.interactions.contains(.activate(nodeID: Self.close)), "\(visibility)")
+        }
+        both.interactions.removeAll()
+        // Its shortcut cleared, the sheet has no `escape` Button, but still two: a sheet that
+        // offers a choice is not answered for, shown or not. With one Button left it is.
+        try both.commit([.clearProperty(id: Self.cancel, property: .shortcut)])
+        #expect(try !both.pressEscape())
+        try both.commit([.clearProperty(id: Self.cancel, property: .visibility)])
+        #expect(try !both.pressEscape())
+        #expect(both.interactions.isEmpty)
+        try both.commit([.deleteNode(id: Self.cancel)])
         #expect(try both.pressEscape())
         #expect(both.interactions.last == .activate(nodeID: Self.close))
 
@@ -144,6 +159,48 @@ struct SheetEscapeAndToolbarPriorityTests {
         try neither.commit([.setProperty(id: Self.close, property: .shortcut, value: .string("return"))])
         #expect(try neither.pressEscape())
         #expect(neither.interactions == [.activate(nodeID: Self.close)])
+    }
+
+    /// Escape is refused where Return, or a click, would be: a Button that is not shown (also
+    /// `hidden`, which AppKit draws transparent and not as hidden) or whose group is not, a
+    /// window that is not key, and while a text editor is composing.
+    @Test
+    func escapePassesTheChecksOfADialogKey() throws {
+        let (row, field) = (NodeId(74), NodeId(75))
+        let harness = try Harness(Self.sheet([
+            .createNode(id: field, nodeType: .textInput, parentID: Self.dialog, properties: [(.label, .string("Name"))]),
+            .createNode(id: row, nodeType: .row, parentID: Self.dialog),
+            .createNode(id: Self.close, nodeType: .button, parentID: row, properties: [
+                (.label, .string("Send")), (.shortcut, .string("return")),
+            ]),
+        ]))
+        defer { harness.window.close() }
+        let router = harness.renderer.shortcutRouter
+        for node in [Self.close, row] {
+            for visibility in [EnumToken.visibilityHidden, .visibilityCollapsed] {
+                try harness.commit([.setProperty(id: node, property: .visibility, value: .enumToken(visibility))])
+                #expect(try !harness.pressEscape(), "#\(node.value) \(visibility)")
+                #expect(router.lastRefusal == .hidden)
+            }
+            try harness.commit([.clearProperty(id: node, property: .visibility)])
+        }
+        router.isWindowKey = { _ in false }
+        #expect(try !harness.pressEscape())
+        #expect(router.lastRefusal == .windowNotKey)
+        router.isWindowKey = { _ in true }
+
+        let input = try #require(harness.handle(field).view as? NSTextField)
+        #expect(harness.sheet.makeFirstResponder(input))
+        let editor = try #require(input.currentEditor() as? NSTextView)
+        editor.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0), replacementRange: editor.selectedRange)
+        try #require(editor.hasMarkedText())
+        let sent = harness.interactions.count
+        #expect(try !harness.pressEscape())
+        #expect(router.lastRefusal == .markedText && editor.hasMarkedText(), "the composition is the editor's to cancel")
+        #expect(harness.interactions.count == sent && !harness.interactions.contains(.activate(nodeID: Self.close)))
+        editor.unmarkText()
+        #expect(try harness.pressEscape())
+        #expect(harness.interactions.last == .activate(nodeID: Self.close))
     }
 
     // MARK: - R10

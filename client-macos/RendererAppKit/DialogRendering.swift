@@ -13,15 +13,14 @@
 // (`SemanticModel/Dialog.swift`). It emits no event and has no close control of its own: the
 // server dismisses it by collapsing or removing it.
 //
-// Escape (PX-073-G15; §7.7, §22.5): a sheet must not trap the keyboard. In a sheet in which no
-// Button holds the `escape` dialog key, Escape activates the sheet's default Button, the one
-// that holds the `return` dialog key, exactly as a click does: the same ACTIVATE through the
-// Button's own target and action, only while the Button is enabled. A sheet that has an
-// `escape` Button is unchanged (that Button takes the key, or nobody does while it is not
-// enabled), and so is a sheet without a `return` Button (nothing happens; a Button that is
-// only the primary action does not hold the dialog key). A server whose default Button is NOT
-// a dismissal (a "Delete", a "Send") must therefore publish a cancel Button holding `escape`;
-// without one, Escape confirms.
+// Escape (PX-073-G15; §7.7, §22.5): a sheet that only says something must not trap the
+// keyboard. In a sheet with exactly one Button in the committed tree, shown or not, Escape
+// activates that Button when it holds the `return` dialog key (a "Done"), exactly as Return
+// does: through the `ShortcutRouter`, with every check it makes for a dialog key
+// (`ShortcutRouter.activateOnlyButton`). This client cannot tell a Button that dismisses from
+// one that acts, so a sheet with a second Button is never answered for: there Escape is the
+// Button's that holds `escape`, and nobody's without one. A server that offers a choice
+// publishes a cancel Button holding `escape`.
 //
 // RendererAppKit is the only AppKit-touching client layer.
 import AppKit
@@ -36,7 +35,11 @@ public final class DialogSheetController: NSObject {
     /// The window the sheet is attached to, while presented.
     public private(set) weak var parentWindow: NSWindow?
 
-    init(nodeID: NodeId, content: NSStackView, keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?) {
+    init(
+        nodeID: NodeId, content: NSStackView,
+        keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?,
+        unhandledKeyEquivalent: (@MainActor (NSEvent, NSWindow) -> Bool)? = nil
+    ) {
         self.nodeID = nodeID
         let frame = NSRect(x: 0, y: 0, width: 420, height: 120)
         let sheet = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
@@ -60,38 +63,7 @@ public final class DialogSheetController: NSObject {
         ])
         self.sheet = sheet
         super.init()
-        contentView.unhandledKeyEquivalent = { [weak self] event in
-            self?.activateDefaultButtonForEscape(event) ?? false
-        }
-    }
-
-    /// The Buttons that hold the `return` dialog key (`ControlFactory.refreshKeyEquivalent`):
-    /// a primary action's Return key equivalent is not the dialog key.
-    static let returnKeyButtons = NSHashTable<NSButton>.weakObjects()
-
-    /// Escape, when no Button of the sheet holds it: the action of the sheet's default Button
-    /// (see the file header). `false` when the event is not a bare Escape, a Button holds
-    /// `escape`, or no enabled Button holds `return`. The action is sent directly, as the
-    /// `ShortcutRouter` sends a dialog key's: `performClick` would pump AppKit events.
-    func activateDefaultButtonForEscape(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, event.keyCode == 53,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              let content = sheet.contentView else { return false }
-        var holdsEscape = false
-        var defaultButton: NSButton?
-        var pending: [NSView] = [content]
-        while let view = pending.popLast() {
-            if let button = view as? NSButton, !button.isHiddenOrHasHiddenAncestor,
-               button.keyEquivalentModifierMask.intersection([.command, .control, .option, .shift]).isEmpty {
-                if button.keyEquivalent == "\u{1b}" { holdsEscape = true }
-                if defaultButton == nil, Self.returnKeyButtons.contains(button) { defaultButton = button }
-            }
-            // Reversed, so the first Button in document order is the first found.
-            pending.append(contentsOf: view.subviews.reversed())
-        }
-        guard !holdsEscape, let defaultButton, defaultButton.isEnabled,
-              let action = defaultButton.action else { return false }
-        return defaultButton.sendAction(action, to: defaultButton.target)
+        contentView.unhandledKeyEquivalent = unhandledKeyEquivalent
     }
 
     /// The least width of a dialog's sheet, in points.
@@ -168,6 +140,9 @@ extension ControlFactory {
             content: content,
             keyEquivalentHandler: { [weak self] event, window in
                 self?.shortcutKeyEquivalentHandler?(event, window) ?? false
+            },
+            unhandledKeyEquivalent: { [weak self, nodeID = node.id] event, window in
+                self?.dialogEscapeHandler?(event, nodeID, window) ?? false
             }
         )
         return (content, controller)
@@ -183,12 +158,6 @@ extension ControlFactory {
     /// clears what the other set.
     func refreshKeyEquivalent(of handle: RenderHandle) {
         guard handle.nodeType == .button, let button = handle.view as? NSButton else { return }
-        // The sheet's default Button, which Escape activates when no Button holds `escape`.
-        if handle.dialogKey == .return {
-            DialogSheetController.returnKeyButtons.add(button)
-        } else {
-            DialogSheetController.returnKeyButtons.remove(button)
-        }
         switch handle.dialogKey {
         case .return?: button.keyEquivalent = "\r"
         case .escape?: button.keyEquivalent = "\u{1b}"

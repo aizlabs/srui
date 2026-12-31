@@ -154,6 +154,9 @@ public final class LayoutRenderer {
         controlFactory.shortcutKeyEquivalentHandler = { [weak router] event, window in
             router?.handleKeyEquivalent(event, in: window) ?? false
         }
+        controlFactory.dialogEscapeHandler = { [weak router] event, dialogID, window in
+            router?.activateOnlyButton(ofDialog: dialogID, for: event, in: window) ?? false
+        }
         controlFactory.shellItemMayPerform = { [weak router] nodeID in
             router.map { $0.committedRefusal(for: nodeID) == nil } ?? true
         }

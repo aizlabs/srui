@@ -103,6 +103,10 @@ public final class ControlFactory {
     /// `LayoutRenderer` points it at its `ShortcutRouter`.
     public var shortcutKeyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?
 
+    /// Escape hook of a Dialog's sheet, asked when nothing in the sheet took the key (PX-073-G15).
+    /// `LayoutRenderer` points it at `ShortcutRouter.activateOnlyButton(ofDialog:for:in:)`.
+    var dialogEscapeHandler: (@MainActor (NSEvent, NodeId, NSWindow) -> Bool)?
+
     /// Whether a menu item's node may act now: `false` while the committed tree keeps it from
     /// acting (`ShortcutRouter.committedRefusal(for:)`: it, a Menu that holds it, or a node above
     /// them is disabled or hidden; PX-016-G02). `LayoutRenderer` points it at its

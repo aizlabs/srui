@@ -1649,9 +1649,9 @@ extension ProcessExplorerShellTests {
                 }
                 #expect(positions == positions.sorted(), "\(page): key-view order \(positions) in \(loop)")
             }
-            /// What Tab stops at (PX-073-G12): with keyboard navigation for all controls on, every
-            /// shown control that takes the focus; without it, text fields and collections only.
-            /// (The system setting cannot be turned on for a test: the answers are the views'.)
+            /// What Tab stops at (PX-073-G12): with `allControls` what it stops at while keyboard
+            /// navigation for all controls is on, every shown control that takes the focus;
+            /// without, what it stops at on this Mac, whose setting a test cannot change.
             @MainActor func stops(allControls: Bool) throws -> [UInt64] {
                 let views = try keyViews().filter {
                     $0.canBecomeKeyView || (allControls && $0 is NSControl && $0.acceptsFirstResponder)
@@ -1663,9 +1663,11 @@ extension ProcessExplorerShellTests {
             @MainActor func expectStops(_ expected: [UInt64], _ page: String) throws {
                 let all = try stops(allControls: true)
                 #expect(all == expected, "\(page): \(all)")
-                let texts = try stops(allControls: false)
-                #expect(texts == expected.filter { [43, 5, 60, 143, 148].contains($0) }, "\(page), text fields and lists only: \(texts)")
-                print("PX-073-G12 tab stops, \(page): all controls \(all); text fields and lists \(texts)")
+                let here = try stops(allControls: false)
+                let full = NSApp.isFullKeyboardAccessEnabled
+                #expect(here == (full ? expected : expected.filter { [43, 5, 60, 143, 148].contains($0) }),
+                        "\(page), \(full ? "all controls" : "text fields and lists only"): \(here)")
+                print("PX-073-G12 tab stops, \(page): all controls \(all); on this Mac (\(full ? "all controls" : "text fields and lists")) \(here)")
             }
             let beforePages = [Self.windowGraphsToggleID.value] + Self.panelInfoIDs.map(\.value) + [Self.windowPagesID.value]
             // The Processes page (window-chrome.md §7). The filter field is a toolbar item now.
@@ -2233,12 +2235,19 @@ extension ProcessExplorerShellTests {
                 try await Self.showPage(client, page)
                 let native = try #require((registry.view(for: table) as? NSScrollView)?.documentView as? NSTableView)
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) rows") { native.numberOfRows > 0 }
+                let emptyTitle = Self.devicePages.first { $0.table == table }?.nameLine ?? Self.windowInspectorTitleID
+                #expect((registry.view(for: emptyTitle) as? NSTextField)?.stringValue.hasPrefix("No ") == true, "\(name): nothing selected")
                 try Self.expectWindowGroups(client, when: "\(name), nothing selected")
                 native.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): its inspector has more to say") {
-                    client.tap.events.last?.wire.nodeID == table.value
+                // The acknowledgement is on the wire before the window follows it: the inspector's
+                // own title and rows are what says that the window shows the selection.
+                let device = Self.devicePages.first { $0.table == table }
+                let titleID = device?.nameLine ?? Self.windowInspectorTitleID
+                let detailID = device?.fields ?? NodeId(60)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): the inspector of what is selected") {
+                    let title = (registry.view(for: titleID) as? NSTextField)?.stringValue ?? ""
+                    return !title.isEmpty && !title.hasPrefix("No ") && registry.view(for: detailID)?.isHiddenOrHasHiddenAncestor == false
                 }
-                _ = try await client.waitForSettlement(of: client.tap.events.count)
                 try Self.expectWindowGroups(client, when: "\(name), a row selected")
             }
 
@@ -3806,6 +3815,7 @@ extension ProcessExplorerShellTests {
         #expect(others.isEmpty, "other nodes with a shortcut: \(others.map { "#\($0.id.value) \($0.shortcut ?? "")" })")
 
         // The window opens sorted by CPU (PX-073-G17), so ⌘4 reverses that order.
+        #expect(try menuItem(NodeId(380)).title == "CPU ↓")
         // ⌘R, ⌘4 and ⇧⌘T through the menu bar: the window's own shortcut routing takes none of
         // them, the main menu fires each, and each sends one event for its menu item's node.
         let presses: [(String, NSEvent.ModifierFlags, UInt16, NodeId, TypeRef)] = [
@@ -3822,7 +3832,7 @@ extension ProcessExplorerShellTests {
             #expect(client.tap.events.last?.wire.eventType == AutomationWireTap.wireType(type), "#\(node.value)")
         }
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by CPU, the Sort By item checked") {
-            (try? menuItem(NodeId(380)))?.state == .on && (try? menuItem(NodeId(380)))?.title.hasPrefix("CPU ") == true
+            (try? menuItem(NodeId(380)))?.state == .on && (try? menuItem(NodeId(380)))?.title == "CPU ↑"
                 && (try? menuItem(NodeId(377)))?.state == .off
         }
         note("menus: \(Self.chromeShortcuts.count) key equivalents \(Self.chromeShortcuts.map(\.display)); "

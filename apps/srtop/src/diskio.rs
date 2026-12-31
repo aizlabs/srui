@@ -683,6 +683,11 @@ pub fn topology_gap_text(gap: TopologyGap) -> String {
     }
 }
 
+/// Whether `disks` was read and its host total is not stated.
+pub fn withheld(disks: &DiskFigure) -> bool {
+    matches!(disks, Ok(activity) if matches!(total(activity), Total::Unavailable(_)))
+}
+
 /// The Disks page's summary line in the dashboard's window
 /// ([`crate::devtable::window_summary`]).
 pub fn window_summary(activity: &DiskActivity) -> String {

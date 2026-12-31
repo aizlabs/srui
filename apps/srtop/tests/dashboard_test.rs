@@ -3150,6 +3150,23 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
             assert!(span(items) >= u64::from(scans - 2) * SECOND, "{label}");
         }
     }
+
+    // A user's own selection takes the pre-fill's place: a client that
+    // attaches later is not told the old row.
+    let promoted = |h: &Harness| {
+        h.session.with_store(|store| {
+            store
+                .get_node(srui_process_explorer::TABLE)
+                .unwrap()
+                .promoted_selection()
+        })
+    };
+    h.view
+        .select_item(&h.session, b"a-user", Some(h.item(300)))
+        .unwrap();
+    assert_eq!(promoted(&h), Some(h.item(300)), "the same row");
+    h.view.clear_selection(&h.session).unwrap();
+    assert_eq!(promoted(&h), None);
 }
 
 /// `--prefill-history` is refused with any source but the fake host

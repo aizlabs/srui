@@ -110,6 +110,8 @@ pub const FIRST_FIGURE_COLUMN: usize = 3;
 /// not add starts with, before its reason in parentheses.
 pub const ADDED: &str = "Added";
 pub const NOT_ADDED: &str = "Not added";
+/// What it says instead of [`ADDED`] while the host total is withheld.
+pub const NOT_SUMMED: &str = "Not summed (total unavailable)";
 /// What the dashboard window's tables say instead (PX-073-G15, second
 /// round): the reason is the inspector's subtitle for the selected row.
 pub const COUNTED_CELL: &str = "Yes";
@@ -204,8 +206,9 @@ pub fn window_summary(
 /// `target` as the dashboard window's table lists it: without each row's
 /// last [`INSPECTOR_COLUMNS`] cells, with `Yes` or `No` for whether the
 /// host total counts the device, and with every figure cell a figure or a
-/// dash ([`window_figure`]). The table's help says what a dash is.
-pub fn without_inspector_columns<K>(mut target: Target<K>) -> Target<K> {
+/// dash ([`window_figure`]). The table's help says what a dash is. While the
+/// host total is `withheld` no device is counted in it.
+pub fn without_inspector_columns<K>(mut target: Target<K>, withheld: bool) -> Target<K> {
     for (_, value) in &mut target.rows {
         let Value::List(cells) = value else {
             continue;
@@ -217,7 +220,11 @@ pub fn without_inspector_columns<K>(mut target: Target<K>) -> Target<K> {
         };
         let kind = text(cells.get(1));
         if let Some(Value::String(counted)) = cells.get_mut(2) {
-            *counted = window_counted(counted, &kind);
+            *counted = if withheld && counted == ADDED {
+                NOT_SUMMED.to_string()
+            } else {
+                window_counted(counted, &kind)
+            };
         }
         for cell in cells.iter_mut().skip(FIRST_FIGURE_COLUMN) {
             if let Value::String(text) = cell {

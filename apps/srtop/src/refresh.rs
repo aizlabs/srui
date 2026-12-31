@@ -820,6 +820,13 @@ pub struct ProcessView {
     /// server knows: what a client reported last, or what was promoted since
     /// ([`Self::sync_devices`]).
     device_reported: [Option<ItemId>; 2],
+    /// What the window states of the samples: the record of what committed.
+    stated: Stated,
+    /// The process row the fixture's pre-fill promoted, while it stands.
+    prefilled: Option<ItemId>,
+    /// Per device table, the newest promotion the server made: its revision,
+    /// and what a client shows selected once it applied it and what followed.
+    device_stated: [Option<(u64, Option<ItemId>)>; 2],
     /// Whether the window's last publication failed and is still due, and
     /// whether a device table's selection is.
     window_due: bool,
@@ -1092,6 +1099,16 @@ impl ProcessView {
             rows.len() + truncated,
             rows.len() + truncated,
         );
+        // The first scan's rows and figures are in the commit above.
+        let stated = Stated {
+            figures: sample.clone(),
+            processes: sample.as_ref().map(|sample| {
+                StatedProcesses::of(
+                    sample,
+                    unfiltered_rows.iter().map(|row| row.item_id).collect(),
+                )
+            }),
+        };
         Ok((
             Self {
                 ids,
@@ -1163,6 +1180,9 @@ impl ProcessView {
                 dashboard_quiet: None,
                 device_selection: [None, None],
                 device_reported: [None, None],
+                stated,
+                prefilled: None,
+                device_stated: [None, None],
                 window_due: false,
                 devices_due: false,
                 carried_panels: crate::panel_layout::PanelLayout::default(),
@@ -1451,6 +1471,14 @@ impl ProcessView {
                     }
                     Err(error) => Err(error),
                 }
+            }
+            (Err(error), Some(false)) => {
+                // The scan failed, whatever else could not be published.
+                let now = self.clock.now();
+                if let Some(dashboard) = &mut self.dashboard {
+                    dashboard.missed_scan(now);
+                }
+                Err(error)
             }
             (applied, _) => applied,
         };
@@ -1978,6 +2006,7 @@ impl ProcessView {
             self.gaps = gaps;
             self.search.observe(&self.rows);
             self.inspector.reread(&self.rows, &confirmed_ids);
+            self.state_processes(confirmed_ids);
             // Nothing was planned, so no tag change waited on a commit: a
             // retag or a retire takes a new generation, whose tags status is
             // always planned.
@@ -2018,7 +2047,19 @@ impl ProcessView {
         // The selected process's state is read again for this sample, if the
         // scan confirmed its row (PX-013).
         self.inspector.reread(&self.rows, &confirmed_ids);
+        if reached >= rows_end {
+            self.state_processes(confirmed_ids);
+        }
         outcome.map(|()| result)
+    }
+
+    /// Records the accepted sample whose rows a client now holds as the one
+    /// the window counts.
+    fn state_processes(&mut self, confirmed: HashSet<ItemId>) {
+        self.stated.processes = self
+            .sample
+            .as_ref()
+            .map(|sample| StatedProcesses::of(sample, confirmed));
     }
 
     /// The order this view publishes in (PX-009), or `None` while the
@@ -3265,6 +3306,7 @@ impl ProcessView {
         let mut unrevealed = None;
         let unselected = (self.inspector.hold(), self.holder.clone());
         if let Some(row) = &promoted {
+            self.prefilled = None;
             self.inspector.select(row);
             self.holder = holder;
             // While follow is on, the match is the process followed next
@@ -3551,6 +3593,14 @@ impl ProcessView {
         let follow = self.follow_table_effects(&plan);
         plan.extend(follow);
         plan.extend(self.follow_view_effects());
+        // The pre-fill's own promotion stands for the selection it made. A
+        // user's withdraws it, and the client keeps what the user selected.
+        if self.prefilled.is_some()
+            && self.promoted == self.prefilled
+            && self.inspector.selected() != self.prefilled
+        {
+            plan.push(Planned::new(Effect::Withdraw(self.mode.node())));
+        }
         // The drill-down follows the inspector's target (PX-073-G01):
         // `publish_controls` brings it along.
         self.publish_controls(session, plan)
@@ -4688,6 +4738,11 @@ impl ProcessView {
             self.history.as_ref(),
         )?;
         self.dashboard = Some(dashboard);
+        // The window's first figures are the sample the view started with.
+        self.stated.figures = self.sample.clone();
+        if let (Some(dashboard), Some(_)) = (&mut self.dashboard, &self.stated.figures) {
+            dashboard.adopt_first_sample();
+        }
         // The device tables lose `Rate baseline` and `Identity`, which the
         // pages' inspectors state (PX-073-G16, window-chrome.md §4): their
         // headings first, then the rows this view republishes without them.
@@ -4719,7 +4774,11 @@ impl ProcessView {
             None => crate::disks::unsampled(),
         };
         if self.dashboard.is_some() {
-            crate::devtable::without_inspector_columns(target)
+            let withheld = self
+                .sample
+                .as_ref()
+                .is_some_and(|sample| crate::diskio::withheld(&sample.system.disks));
+            crate::devtable::without_inspector_columns(target, withheld)
         } else {
             target
         }
@@ -4732,7 +4791,11 @@ impl ProcessView {
             None => crate::network::unsampled(),
         };
         if self.dashboard.is_some() {
-            crate::devtable::without_inspector_columns(target)
+            let withheld = self
+                .sample
+                .as_ref()
+                .is_some_and(|sample| crate::netio::withheld(&sample.system.network));
+            crate::devtable::without_inspector_columns(target, withheld)
         } else {
             target
         }
@@ -4884,6 +4947,7 @@ impl ProcessView {
                 self.select_item(session, PREFILL_CLIENT, Some(row.item_id))?;
                 // No client reported it: the table has to say it, so the
                 // first one to attach shows the row its inspector describes.
+                self.prefilled = Some(row.item_id);
                 let promoted = Planned::new(Effect::Promote(self.mode.node(), Box::new(row)));
                 self.publish_controls_reaching(session, vec![promoted]).0?;
             }
@@ -4918,6 +4982,21 @@ impl ProcessView {
         table: NodeId,
         item: Option<ItemId>,
     ) -> Result<(), SessionError> {
+        self.select_device_at(session, table, item, session.current_revision())
+    }
+
+    /// [`Self::select_device`], stamped by the client with revision
+    /// `observed`. A row selected before the client applied the newest
+    /// promotion the server made there is replaced by it when it arrives, so
+    /// the client ends up showing what that promotion says, and the row
+    /// selected here has to be promoted to it.
+    pub fn select_device_at(
+        &mut self,
+        session: &Session,
+        table: NodeId,
+        item: Option<ItemId>,
+        observed: u64,
+    ) -> Result<(), SessionError> {
         let Some(slot) = [crate::disks::DISK_TABLE, crate::network::NETWORK_TABLE]
             .into_iter()
             .position(|device_table| device_table == table)
@@ -4928,7 +5007,10 @@ impl ProcessView {
             0 => self.disks.key_of(*item).is_some(),
             _ => self.network.key_of(*item).is_some(),
         });
-        self.device_reported[slot] = item;
+        self.device_reported[slot] = match self.device_stated[slot] {
+            Some((promoted, shown)) if observed < promoted => shown,
+            _ => item,
+        };
         self.inspect_device(session, slot, item)
     }
 
@@ -5081,7 +5163,11 @@ impl ProcessView {
             target
                 .as_ref()
                 .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
-        )
+        )?;
+        if success {
+            self.stated.figures = self.sample.clone();
+        }
+        Ok(())
     }
 
     /// The dashboard's pause gaps (PX-073-G01). A failure is logged: the
@@ -5198,30 +5284,26 @@ impl ProcessView {
             .summary
             .get(&(summary::FRESHNESS_TEXT, PropertyRef::ROLE))
             == Some(&Value::from(EnumToken::from(srui_sdk::TextRole::Warning)));
-        let mut sampled = Vec::new();
-        if warning {
-            sampled.push("Collector error".to_string());
-        }
-        if self.sampling.frozen().is_some() {
-            sampled.push("Paused".to_string());
+        let sampling = if self.sampling.frozen().is_some() {
+            "Paused"
         } else if self.sampling.resuming() {
             // Until the resume's sample is applied the rows and figures are
             // still the frozen ones.
-            sampled.push("Resuming".to_string());
-        }
+            "Resuming"
+        } else {
+            ""
+        };
+        let figures = self.stated.figures.as_ref();
+        let mut sampled = Vec::new();
         // `format_utc` names the zone itself.
         sampled.push(
-            match self
-                .sample
-                .as_ref()
-                .and_then(|sample| crate::metric::format_utc(sample.sampled_at.0))
-            {
+            match figures.and_then(|sample| crate::metric::format_utc(sample.sampled_at.0)) {
                 Some(time) => format!("Sampled {time}"),
                 None => "No sample yet".to_string(),
             },
         );
         sampled.push(every);
-        if let Some(sample) = &self.sample {
+        if let Some(sample) = figures {
             sampled.push(crate::bounded(&sample.source.0, 48));
         }
         let history_caption = match &self.history {
@@ -5246,7 +5328,7 @@ impl ProcessView {
         // what its rates were measured over. The section's own device line,
         // with every count and warning, is in the card's About sheet; the
         // summary points there while that line warns.
-        let system = self.sample.as_ref().map(|sample| &sample.system);
+        let system = figures.map(|sample| &sample.system);
         let warns = |line: &crate::summary::Line| line.role == srui_sdk::TextRole::Warning;
         let device_status_warning = [
             warns(&self.disks.lines().devices),
@@ -5282,7 +5364,8 @@ impl ProcessView {
             find_count: self.search.count_text(&self.rows),
             processes_status: left,
             sampled: sampled.join(" · "),
-            sampled_warning: warning,
+            sampling,
+            collector_error: warning,
             history_caption,
             history_help: self.history_line(),
             device_status,
@@ -5358,26 +5441,21 @@ impl ProcessView {
     /// the list: `12 of 36 processes` says why rows are missing, and stays.
     fn processes_status(&self, counted: bool) -> String {
         use crate::owner::OwnerChoice;
-        // A scan that confirmed no row at all failed: the count stays the
-        // last accepted sample's, as its rows and figures do, and the right
-        // side says so.
-        let failed = self.unconfirmed.len() == self.unfiltered_rows.len();
-        let listed = self
-            .sample
-            .as_ref()
-            .map_or(0, |sample| sample.processes.listed);
-        let processes = |rows: &[Row]| {
-            rows.iter()
-                .filter(|row| !row.key.is_thread())
-                .filter(|row| failed || !self.unconfirmed.contains(&row.item_id))
+        // Counted by the newest sample whose rows committed: a failed scan
+        // confirms nothing and changes no count.
+        let stated = self.stated.processes.as_ref();
+        let confirmed = |thread: bool| {
+            self.rows
+                .iter()
+                .filter(|row| row.key.is_thread() == thread)
+                .filter(|row| stated.is_some_and(|stated| stated.confirmed.contains(&row.item_id)))
                 .count()
-                .min(listed)
         };
-        let (shown, total) = (processes(&self.rows), processes(&self.unfiltered_rows));
-        let threads = self.rows.iter().filter(|row| row.key.is_thread()).count();
+        let (shown, threads) = (confirmed(false), confirmed(true));
+        let total = stated.map_or(0, |stated| stated.listed);
         let mut lead = Vec::new();
         let mut with_threads = None;
-        if self.sample.is_none() {
+        if stated.is_none() {
             lead.push("processes not sampled".to_string());
         } else {
             if shown != total {
@@ -5395,11 +5473,7 @@ impl ProcessView {
                 ));
             }
         }
-        if self
-            .sample
-            .as_ref()
-            .is_some_and(|sample| !sample.processes.complete)
-        {
+        if stated.is_some_and(|stated| !stated.complete) {
             lead.push("incomplete scan".to_string());
         }
         lead.push(
@@ -5703,7 +5777,7 @@ impl ProcessView {
         self.window_due = true;
         let selection = self.sync_selection_controls(session)?;
         let chrome = self.window_chrome();
-        let system = self.sample.as_ref().map(|sample| &sample.system);
+        let system = self.stated.figures.as_ref().map(|sample| &sample.system);
         let committed = match &mut self.dashboard {
             Some(dashboard) => dashboard.update_window(session, change, system, &chrome)?,
             None => false,
@@ -5873,6 +5947,11 @@ impl ProcessView {
                     return committed;
                 }
                 committed += 1;
+                // A promotion replaces what a client's user selected before
+                // it arrived; a withdrawal alone does not.
+                if step.is_some() {
+                    self.device_stated[slot] = Some((session.current_revision(), wanted));
+                }
             }
             self.device_reported[slot] = wanted;
         }
@@ -6340,6 +6419,39 @@ impl ProcessView {
     }
 }
 
+/// What the window states of the samples: only what committed. The rows, the
+/// device tables, the graphs and the window commit apart, so an incoming
+/// sample ([`ProcessView::sample`]) may be ahead of what a client holds, and
+/// the server's collection keeps rows no scan confirms any more; neither says
+/// what the window may state.
+#[derive(Debug, Default)]
+struct Stated {
+    /// The sample whose figures the graphs hold: every system figure of the
+    /// window, and the time it states, are this one's.
+    figures: Option<Sample>,
+    /// The newest accepted scan whose rows committed.
+    processes: Option<StatedProcesses>,
+}
+
+/// What an accepted scan listed, for counting.
+#[derive(Debug)]
+struct StatedProcesses {
+    /// The rows it confirmed, threads included.
+    confirmed: HashSet<ItemId>,
+    listed: usize,
+    complete: bool,
+}
+
+impl StatedProcesses {
+    fn of(sample: &Sample, confirmed: HashSet<ItemId>) -> Self {
+        Self {
+            confirmed,
+            listed: sample.processes.listed,
+            complete: sample.processes.complete,
+        }
+    }
+}
+
 /// The fewest characters of a restriction's own text a status line shows
 /// before it gives up words around it, and the fewest it ever shows.
 const RESTRICTION_CHARS: usize = 12;
@@ -6464,7 +6576,8 @@ pub fn device_selected(
         srui_sdk::SelectionChange::Cleared => None,
         srui_sdk::SelectionChange::Item(item) => Some(item),
     };
-    if let Err(error) = lock_view(view).select_device(session, node, item) {
+    let observed = event.observed_revision;
+    if let Err(error) = lock_view(view).select_device_at(session, node, item, observed) {
         eprintln!("srtop: device control not published: {error}");
     }
 }

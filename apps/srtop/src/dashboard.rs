@@ -792,6 +792,9 @@ struct Tracked {
     /// (a state that continues is still read at every sample): the time the
     /// panel summary states, so it never freezes while the panel is read.
     last_read: Option<u64>,
+    /// The item a pause gap followed: the figure the window keeps while
+    /// paused.
+    before_pause: Option<Reading>,
 }
 
 /// Whether a read succeeded for staleness: it stated the figure (a sample),
@@ -819,10 +822,22 @@ impl Tracked {
             last_success: None,
             stale_marked: false,
             last_read: None,
+            before_pause: None,
+        }
+    }
+
+    /// The newest reading, whether or not a pause gap followed it.
+    fn newest_reading(&self) -> Option<Reading> {
+        match self.last {
+            Some((_, Reading::Gap(GapReason::Paused))) => self.before_pause,
+            last => last.map(|(_, reading)| reading),
         }
     }
 
     fn wrote(&mut self, offset: u64, reading: Reading) {
+        if reading == Reading::Gap(GapReason::Paused) {
+            self.before_pause = self.newest_reading();
+        }
         if is_success(reading) {
             self.last_success = Some(offset);
             self.stale_marked = false;
@@ -876,9 +891,13 @@ impl Tracked {
 /// load, a swap with no series, a device's totals).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Freshness {
-    /// Why no figure is current (`paused`, `stale`, or a failed scan);
-    /// `None` while the newest scan was accepted.
+    /// Why no figure is current (`stale`, or a failed scan); `None` while the
+    /// newest scan was accepted.
     outage: Option<GapReason>,
+    /// Whether the view is paused, or resumed and not sampled since. The
+    /// person paused to read the figures, so they stay what they were, the
+    /// word for an outage included; the status bar says so and dates them.
+    paused: bool,
     /// The offset of the newest accepted scan, and of the newest scan.
     last_good: Option<u64>,
     last_scan: u64,
@@ -896,6 +915,7 @@ impl Freshness {
         if accepted {
             *self = Self {
                 outage: None,
+                paused: false,
                 last_good: Some(offset),
                 last_scan: offset,
                 stale_marked: false,
@@ -903,15 +923,16 @@ impl Freshness {
             };
         } else {
             self.outage = Some(GapReason::CollectorError);
+            self.paused = false;
             self.last_scan = offset;
         }
     }
 
     /// Where the figures go stale: three intervals after the newest
     /// accepted scan and after any scan since, as a series does
-    /// ([`Tracked::stale_deadline`]), unless they are stale or paused already.
+    /// ([`Tracked::stale_deadline`]), unless they are stale or held by a pause.
     fn stale_deadline(&self, interval_ms: u64) -> Option<u64> {
-        if self.stale_marked || self.outage == Some(GapReason::Paused) {
+        if self.stale_marked || self.paused {
             return None;
         }
         let after = interval_ms.saturating_mul(STALE_AFTER_INTERVALS);
@@ -2405,6 +2426,18 @@ impl Dashboard {
         })
     }
 
+    /// Counts the sample the window's first figures are of as taken at
+    /// installation, so they go stale if no scan follows, though no graph
+    /// holds an item yet.
+    pub(crate) fn adopt_first_sample(&mut self) {
+        self.freshness.scanned(0, true, false);
+    }
+
+    /// A scan failed and nothing of it was published here.
+    pub(crate) fn missed_scan(&mut self, now: Duration) {
+        self.unpublished_scan(now, None);
+    }
+
     /// Creates the two history graphs in the inspector's History group,
     /// each under its label, on the history recording's own timeline and
     /// window: CPU share, then resident memory.
@@ -3280,16 +3313,16 @@ impl Dashboard {
                     refresh_device_summary(m, state, epoch, interval_ms)?;
                 }
                 staged.rebaseline = true;
-                staged.freshness.outage = Some(GapReason::Paused);
+                staged.freshness.paused = true;
                 staged.sync_drill(m, interval, history, target)
             })?;
             staged.follow_newest_fallback_rows(ui)
         });
         if let Err(error) = published {
-            // The pause stands though its gaps were refused: no figure is
-            // current, and the next rates span it.
+            // The pause stands though its gaps were refused: nothing goes
+            // stale in it, and the next rates span it.
             self.rebaseline = true;
-            self.freshness.outage = Some(GapReason::Paused);
+            self.freshness.paused = true;
             return Err(error);
         }
         *self = staged;
@@ -3394,6 +3427,7 @@ impl Dashboard {
                 shown.subject_label = subject_label;
             }
             let mut figures = [None; 2];
+            let mut held_figures = [None; 2];
             for (id, series) in [
                 (shown.cpu, ProcessSeries::CpuShare),
                 (shown.resident, ProcessSeries::Resident),
@@ -3427,13 +3461,15 @@ impl Dashboard {
                     }
                 }
                 figures[series.index()] = want.last().map(|(_, reading)| *reading);
+                held_figures[series.index()] = newest_reading(&want);
                 mirror(m, &graphs[series.index()], id, &want)?;
             }
+            drill.figures = held_figures;
             Some(figures)
         } else {
+            drill.figures = [None; 2];
             None
         };
-        drill.figures = carried.unwrap_or_default();
         let summary = match (&drill.shown, recorded, carried) {
             (Some(shown), Some((_, entry)), Some(figures)) => {
                 drill_summary(history, &shown.subject_label, entry, figures, interval_ms)
@@ -3938,6 +3974,15 @@ fn retained(items: &[(u64, Reading)], window_ms: u64) -> &[(u64, Reading)] {
     let cap = usize::try_from(MAX_SAMPLES_PER_SERIES).unwrap_or(usize::MAX);
     first = first.max(items.len().saturating_sub(cap));
     &items[first..]
+}
+
+/// The newest of `items` that is no pause gap: the figure a pause holds.
+fn newest_reading(items: &[(u64, Reading)]) -> Option<Reading> {
+    items
+        .iter()
+        .rev()
+        .map(|(_, reading)| *reading)
+        .find(|reading| *reading != Reading::Gap(GapReason::Paused))
 }
 
 /// A reading the profile can carry: a non-finite, negative or out-of-range
@@ -4658,6 +4703,16 @@ struct DeviceView {
     device: bool,
 }
 
+/// A device's In host total cell, `counted`, where the total may be
+/// `withheld`: nothing is added to a total that is not stated.
+fn counted_cell(counted: &str, withheld: bool) -> String {
+    if withheld && counted == crate::devtable::ADDED {
+        crate::devtable::NOT_SUMMED.to_string()
+    } else {
+        counted.to_string()
+    }
+}
+
 /// A device inspector's subtitle: what the device is and whether the host
 /// total counts it, with the reason where it does not (`Disk · counted in
 /// the host total`), from its table row's Kind and In host total cells.
@@ -4702,7 +4757,7 @@ fn current(value: &str, gap: Option<GapReason>) -> String {
         Some(reason)
             if is_figure
                 || (!value.is_empty()
-                    && matches!(reason, GapReason::Stale | GapReason::Paused)) =>
+                    && matches!(reason, GapReason::Stale | GapReason::CollectorError)) =>
         {
             window::capitalized(reason.word())
         }
@@ -4980,18 +5035,19 @@ impl Dashboard {
         }
     }
 
-    /// Why `aggregate`'s figure is not current: the gap its graph's newest
-    /// item is, or, where no series records it, the newest scan's outcome.
-    fn gap_of(&self, aggregate: Aggregate) -> Option<GapReason> {
+    /// The reading the window states for `aggregate`, of the committed sample
+    /// `system`: an outage's gap, or its graph's newest reading, or, before
+    /// its series holds one or where it has no series, the sample's own.
+    fn effective(&self, aggregate: Aggregate, system: &SystemSample) -> Reading {
+        if let Some(reason) = self.freshness.outage {
+            return Reading::Gap(reason);
+        }
         self.panels
             .iter()
             .flat_map(|state| &state.series)
             .find(|tracked| tracked.source == Source::Aggregate(aggregate))
-            .and_then(|tracked| match tracked.last {
-                Some((_, Reading::Gap(reason))) => Some(reason),
-                _ => None,
-            })
-            .or(self.freshness.outage)
+            .and_then(Tracked::newest_reading)
+            .unwrap_or_else(|| publishable(aggregate.reading(system)))
     }
 
     /// Why the inspected process's CPU share and resident memory are not
@@ -5104,11 +5160,13 @@ impl Dashboard {
         // and its value. Uptime and the process count are the status bar's.
         //
         // Each figure is the one its graph holds: the sample's while the
-        // graph's newest item is one, and otherwise the word for its gap
-        // (`stale`, `paused`, `warming up`), without a bar.
+        // graph's newest reading is one, and otherwise the word for its gap
+        // (`stale`, `error`, `warming up`), without a bar.
         let outage = self.freshness.outage;
-        let effective = |name: &str, figure: window::MeterFigure, aggregate: Aggregate| {
-            figure.unless(name, self.gap_of(aggregate), outage.is_some())
+        let effective = |name: &str, figure: window::MeterFigure, aggregate: Aggregate| match system
+        {
+            Some(system) => figure.read_as(name, self.effective(aggregate, system)),
+            None => figure,
         };
         let cpu = effective("CPU", window::cpu_figure(system), Aggregate::CpuBusy);
         let memory = effective(
@@ -5166,16 +5224,7 @@ impl Dashboard {
         // The cards' current figures; the disk and network rates are on the
         // meter line too while the band is collapsed.
         let rate = |aggregate: Aggregate| match system {
-            Some(system) => {
-                let reading = match (publishable(aggregate.reading(system)), outage) {
-                    (_, Some(reason)) => Reading::Gap(reason),
-                    (Reading::Sample(value), None) => self
-                        .gap_of(aggregate)
-                        .map_or(Reading::Sample(value), Reading::Gap),
-                    (gap, None) => gap,
-                };
-                reading_text(Unit::BytesPerSecond, reading)
-            }
+            Some(system) => reading_text(Unit::BytesPerSecond, self.effective(aggregate, system)),
             None => "not sampled".to_string(),
         };
         let (read, written) = (rate(Aggregate::DiskRead), rate(Aggregate::DiskWrite));
@@ -5449,14 +5498,19 @@ impl Dashboard {
         // The right side also says how long the host has been up, while
         // the Uptime meter is shown: its place since the meter line holds
         // four meters (PX-073-G15).
-        // Stale figures are dated by the scan they came from, in the warning
-        // role, as a failed scan's are.
-        let stale = outage == Some(GapReason::Stale);
-        let mut right = if stale {
-            format!("Stale · {}", chrome.sampled)
-        } else {
-            chrome.sampled.clone()
+        // It starts with the sampling state and why the figures are not
+        // current, in the warning role, and then dates the sample they are of.
+        let trouble = match outage {
+            Some(GapReason::Stale) => "Stale",
+            Some(_) => "Collector error",
+            None if chrome.collector_error => "Collector error",
+            None => "",
         };
+        let mut right = [chrome.sampling, trouble, &chrome.sampled]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         if shows(Meter::Uptime) {
             let uptime = window::uptime_text(system);
             right.push_str(&format!(" · up {}", window::meter_value(&uptime)));
@@ -5465,7 +5519,7 @@ impl Dashboard {
         targets.push((
             window::STATUS_RIGHT,
             PropertyRef::ROLE,
-            enum_value(if chrome.sampled_warning || stale {
+            enum_value(if !trouble.is_empty() {
                 TextRole::Warning
             } else {
                 TextRole::Status
@@ -5582,7 +5636,10 @@ impl Dashboard {
                 };
                 Some((
                     text(&cells, 0),
-                    device_subtitle(&text(&cells, 1), &text(&cells, 2)),
+                    device_subtitle(
+                        &text(&cells, 1),
+                        &counted_cell(&text(&cells, 2), crate::diskio::withheld(&system.disks)),
+                    ),
                     vec![
                         format!("{}:{}", listed.counters.major, listed.counters.minor),
                         sequence,
@@ -5612,7 +5669,10 @@ impl Dashboard {
                 };
                 Some((
                     text(&cells, 0),
-                    device_subtitle(&text(&cells, 1), &text(&cells, 2)),
+                    device_subtitle(
+                        &text(&cells, 1),
+                        &counted_cell(&text(&cells, 2), crate::netio::withheld(&system.network)),
+                    ),
                     vec![
                         index,
                         link,
@@ -5714,9 +5774,17 @@ impl Dashboard {
             Panel::Network => ([7, 8], 9, 10, ["Received", "Sent", "In", "Out"]),
             _ => ([11, 12], 13, 14, ["Read", "Written", "Read", "Written"]),
         };
+        let withheld = system.is_some_and(|system| match panel {
+            Panel::Network => crate::netio::withheld(&system.network),
+            _ => crate::diskio::withheld(&system.disks),
+        });
         [
             cell(0),
-            format!("{} · in host total: {}", cell(1), cell(2)),
+            format!(
+                "{} · in host total: {}",
+                cell(1),
+                counted_cell(&cell(2), withheld)
+            ),
             format!("Identity: {}", cell(identity)),
             format!(
                 "{} total {} · {} total {}",

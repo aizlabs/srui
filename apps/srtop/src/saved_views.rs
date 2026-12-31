@@ -679,12 +679,17 @@ impl SavedViews {
         self.publish(session)
     }
 
-    /// Replaces every view with the default view, saves it and applies it.
+    /// Replaces every view with the default view, saves it and applies it. A
+    /// publication still due is made instead, as in [`Self::create`]: a second
+    /// write would replace the backup, which holds the views before the first.
     pub fn restore_defaults(
         &mut self,
         session: &Session,
         view: &mut ProcessView,
     ) -> Result<(), SessionError> {
+        if self.publication_due() {
+            return self.publish(session);
+        }
         let next = Settings::defaults(&self.settings.source);
         if self.commit(next, "Restored the default views".into()) {
             if let Some(saved) = self.settings.active_view().cloned() {

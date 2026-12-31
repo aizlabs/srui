@@ -3577,29 +3577,34 @@ fn stale_figures_say_so_everywhere_until_the_next_good_sample() {
     assert!(e.text(window::STATUS_RIGHT).starts_with("Sampled "));
 }
 
-/// A pause, a resume and the first sample after it: the window's figures are
-/// what their graphs hold. Paused and still resuming, nothing is current; the
-/// first sample's rates span the pause, so they are `warming up` here as in
-/// the graphs, never a number.
+/// A pause, a resume and the first sample after it. The person paused to read
+/// the figures, so they stay, bars included, under `Paused` and the time of
+/// their sample, whatever is shown or hidden meanwhile. The first sample's
+/// rates span the pause: `warming up` here as in the graphs, never a number.
 #[test]
-fn the_first_rates_after_a_pause_are_warming_up_in_the_window_too() {
+fn a_pause_keeps_the_figures_and_the_first_rates_after_it_warm_up() {
     let mut e = Explorer::start();
     e.select_process(4410);
     e.refresh_at(3_000);
     e.click(MV_GRAPHS);
+    let figures = |e: &Explorer| (e.figures(), e.text(window::METER_DISK), e.bars());
+    let read = figures(&e);
+    let sampled = e.text(window::STATUS_RIGHT);
     e.click(TB_PAUSE);
-    assert_eq!(e.figures(), ["paused"; 9]);
-    assert_eq!(e.bars(), [false, false]);
-    assert_eq!(e.text(window::METER_DISK), "paused read · paused written");
-    assert!(e
-        .text(window::STATUS_RIGHT)
-        .starts_with("Paused · Sampled "));
+    assert_eq!(figures(&e), read);
+    assert_eq!(read.2, [true, true]);
+    assert_eq!(e.text(window::STATUS_RIGHT), format!("Paused · {sampled}"));
+    // Nothing goes stale in a pause.
+    e.stale_timer_at(60_000);
+    e.click(MV_INSPECTOR);
+    assert_eq!(figures(&e), read);
     e.click(TB_PAUSE);
-    assert_eq!(e.figures(), ["paused"; 9]);
-    assert!(e
-        .text(window::STATUS_RIGHT)
-        .starts_with("Resuming · Sampled "));
-    e.refresh_at(9_000);
+    assert_eq!(figures(&e), read);
+    assert_eq!(
+        e.text(window::STATUS_RIGHT),
+        format!("Resuming · {sampled}")
+    );
+    e.refresh_at(61_000);
     assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
     // The process's own graph holds a figure, and so its values do.
     assert!(is_number(&e.text(window::HISTORY_CPU_VALUE)));
@@ -3614,7 +3619,7 @@ fn the_first_rates_after_a_pause_are_warming_up_in_the_window_too() {
         e.text(window::METER_NETWORK),
         "warming up in · warming up out"
     );
-    e.refresh_at(10_000);
+    e.refresh_at(62_000);
     assert!(
         e.figures().iter().all(|text| is_number(text)),
         "{:?}",
@@ -3623,9 +3628,268 @@ fn the_first_rates_after_a_pause_are_warming_up_in_the_window_too() {
     assert!(is_number(&e.text(window::METER_DISK)));
 }
 
+/// Figures that were stale, or a failed scan's, when the view was paused stay
+/// so: a pause makes nothing current.
+#[test]
+fn a_pause_keeps_the_word_of_an_outage() {
+    for (word, trouble) in [("stale", "Stale"), ("error", "Collector error")] {
+        let mut e = Explorer::start();
+        e.select_process(4410);
+        e.refresh_at(3_000);
+        if word == "stale" {
+            e.stale_timer_at(6_000);
+        } else {
+            e.alter(unreadable);
+            e.refresh_at(4_000);
+        }
+        assert_eq!(e.figures(), [word; 9]);
+        e.click(TB_PAUSE);
+        assert_eq!(e.figures(), [word; 9]);
+        assert_eq!(e.bars(), [false, false]);
+        assert!(
+            e.text(window::STATUS_RIGHT)
+                .starts_with(&format!("Paused · {trouble} · Sampled ")),
+            "{}",
+            e.text(window::STATUS_RIGHT)
+        );
+    }
+}
+
+/// The figures the window opens with go stale like any other when no scan
+/// follows, though no graph holds an item yet.
+#[test]
+fn the_first_figures_go_stale_when_no_scan_follows() {
+    let mut e = Explorer::build(true, None);
+    assert!(is_number(&e.text(window::METER_MEMORY_TEXT)));
+    assert_eq!(
+        lock_view(&e.view).dashboard_stale_due(),
+        Some(Duration::from_secs(3))
+    );
+    e.stale_timer_at(3_000);
+    for node in [
+        window::METER_CPU_TEXT,
+        window::METER_MEMORY_TEXT,
+        window::METER_LOAD,
+    ] {
+        assert_eq!(e.text(node), "stale", "{node:?}");
+    }
+    assert_eq!(lock_view(&e.view).dashboard_stale_due(), None);
+}
+
+/// A sample whose disk section was refused reached no graph: the window
+/// keeps the figures and the time of the sample the graphs hold, and takes
+/// the next one whole.
+#[test]
+fn the_windows_figures_are_the_sample_its_graphs_hold() {
+    let mut e = Explorer::start();
+    e.refresh_at(3_000);
+    e.click(MV_GRAPHS);
+    let figures = |e: &Explorer| {
+        [
+            window::METER_CPU_TEXT,
+            window::METER_MEMORY_TEXT,
+            window::METER_DISK,
+            window::METER_NETWORK,
+            window::STATUS_RIGHT,
+        ]
+        .map(|node| e.text(node))
+    };
+    let held = figures(&e);
+    e.refuse(|operation| {
+        matches!(operation, Operation::ModelUpdate { id, .. } if *id == disks::DISK_MODEL)
+    });
+    e.refresh_failing_at(4_000);
+    assert_eq!(figures(&e), held);
+    e.allow();
+    e.refresh_at(5_000);
+    let next = figures(&e);
+    assert!(next[0] != held[0] && next[2] != held[2] && next[4] != held[4]);
+}
+
+/// A meter says its graph's state, not the word the raw figure would give: a
+/// counter that went back is a new baseline, and a figure denied for three
+/// intervals is stale while the others go on.
+#[test]
+fn a_meter_that_is_a_word_says_its_graphs_word() {
+    let mut e = Explorer::start();
+    e.alter(|snapshot| {
+        snapshot.system.cpu = SystemCpu::Interrupted;
+        snapshot.system.memory = Err(FigureGap::Unread(MissingReason::Denied));
+    });
+    e.refresh_at(3_000);
+    assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
+    assert_eq!(e.text(window::METER_MEMORY_TEXT), "denied");
+    e.refresh_at(4_000);
+    e.stale_timer_at(5_000);
+    assert_eq!(e.text(window::METER_MEMORY_TEXT), "stale");
+    assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
+    assert!(is_number(&e.text(window::METER_LOAD)));
+}
+
+/// A failed scan is said until one succeeds, whatever the user filters, sorts
+/// or tags meanwhile.
+#[test]
+fn a_collector_error_stays_through_a_filter() {
+    let mut e = Explorer::start();
+    e.alter(unreadable);
+    e.refresh_at(3_000);
+    let warning = Some(Value::from(EnumToken::from(srui_sdk::TextRole::Warning)));
+    let said = |e: &Explorer| {
+        e.text(window::STATUS_RIGHT)
+            .starts_with("Collector error · Sampled ")
+            && e.property(window::STATUS_RIGHT, PropertyRef::ROLE) == warning
+    };
+    assert!(said(&e));
+    e.type_text(FILTER_INPUT, "rdash");
+    e.flip(MV_SORT_CPU);
+    assert!(said(&e), "{}", e.text(window::STATUS_RIGHT));
+    e.source.alter = None;
+    e.refresh_at(4_000);
+    assert!(e.text(window::STATUS_RIGHT).starts_with("Sampled "));
+}
+
+/// The process list could not be read at all.
+fn unreadable(snapshot: &mut ProcessSnapshot) {
+    snapshot.records.clear();
+    snapshot.completeness = Completeness::from_scan(
+        SkippedRecords::unenumerable(),
+        vec![EnumerationIssue {
+            scope: IssueScope::Root,
+            detail: String::new(),
+            reason: MissingReason::Denied,
+        }],
+    );
+}
+
+/// A failed scan confirms nothing: a filter that shows only a row kept from
+/// an earlier scan counts none, before the failure and after it.
+#[test]
+fn a_failed_scan_changes_no_count() {
+    let mut e = Explorer::start();
+    e.type_text(FILTER_INPUT, "rdash-busy");
+    e.alter(|snapshot| {
+        snapshot
+            .records
+            .retain(|record| record.key.pid != Observed::Known(4410));
+        snapshot.completeness = Completeness::from_scan(SkippedRecords::unenumerable(), Vec::new());
+    });
+    e.refresh_at(3_000);
+    let said = e.text(window::STATUS_LEFT);
+    assert!(
+        said.starts_with("0 of 35 processes · incomplete scan"),
+        "{said}"
+    );
+    e.alter(unreadable);
+    e.refresh_at(4_000);
+    assert_eq!(e.text(window::STATUS_LEFT), said);
+}
+
+/// A prepared request is for the row the user sees: when the process changes
+/// its name and the filter hides it, Confirm goes with it.
+#[test]
+fn a_request_for_a_process_a_filter_hides_is_withdrawn() {
+    let mut e = Explorer::start();
+    e.type_text(FILTER_INPUT, "rdash-busy");
+    e.select_process(4410);
+    e.click(TB_TERMINATE);
+    e.click(ACTION_PREPARE);
+    assert!(e.enabled(ACTION_CANCEL), "a request waits for Confirm");
+    e.alter(|snapshot| {
+        for record in &mut snapshot.records {
+            if record.key.pid == Observed::Known(4410) {
+                record.display_name = DisplayName::from("renamed");
+            }
+        }
+    });
+    e.refresh_at(3_000);
+    assert!(e.text(window::STATUS_LEFT).contains("none selected"));
+    assert!(!e.enabled(ACTION_CANCEL), "nothing waits any more");
+    assert!(e.text(ACTIONS_STATUS).starts_with("Withdrawn #"));
+}
+
+/// The host total may be withheld for another device's sake: the one
+/// selected is then in no total either, in its inspector and its table.
+#[test]
+fn no_device_is_counted_in_a_total_that_is_withheld() {
+    let mut e = Explorer::start();
+    e.alter(|snapshot| {
+        if let Ok(network) = &mut snapshot.system.network {
+            network.interfaces[2].topology = Err(InterfaceGap::Unread {
+                attribute: "entry",
+                reason: MissingReason::Denied,
+            });
+        }
+        if let Ok(disks) = &mut snapshot.system.disks {
+            disks.not_read = 1;
+            disks.truncated = true;
+        }
+    });
+    e.refresh_at(3_000);
+    for (panel, table, model, name) in [
+        (
+            Panel::Network,
+            network::NETWORK_TABLE,
+            network::NETWORK_MODEL,
+            "ens5",
+        ),
+        (Panel::Disk, disks::DISK_TABLE, disks::DISK_MODEL, "nvme0n1"),
+    ] {
+        let page = window::device_page(panel).unwrap();
+        assert!(e.text(page.status).contains("host total unavailable"));
+        let item = e.device(model, name);
+        e.select(table, item);
+        let subtitle = e.text(window::device_inspector(panel).unwrap().subtitle);
+        assert!(
+            subtitle.ends_with("host total: not summed (total unavailable)"),
+            "{subtitle}"
+        );
+        let row = e
+            .rows_of(model)
+            .into_iter()
+            .find(|row| row[0].contains(name));
+        assert!(row.unwrap()[2].contains("Not summed"), "{name}");
+    }
+}
+
+/// A row the user selected before a promotion reached the client is replaced
+/// by it when it arrives: the server, which can tell by the revision the
+/// selection was made at, promotes the user's row again.
+#[test]
+fn a_selection_made_before_a_promotion_arrived_is_promoted_again() {
+    let mut e = Explorer::start();
+    let first = e.device(disks::DISK_MODEL, "nvme0n1");
+    let other = e.device(disks::DISK_MODEL, "loop0");
+    e.select(disks::DISK_TABLE, first);
+    e.click(MV_SAVED_SAVE);
+    e.type_text(SAVED_VIEW_NAME_INPUT, "First");
+    e.click(VIEW_NAME_SAVE);
+    e.select(disks::DISK_TABLE, other);
+    let before = e.session.current_revision();
+    e.flip(MV_SAVED_2);
+    assert_eq!(e.promoted(disks::DISK_TABLE), Some(first.get()));
+    // Sent before the client had that promotion.
+    let choose = |item: ItemId| vec![(PropertyRef::VALUE, Value::ItemId(item))];
+    e.send_observed(
+        disks::DISK_TABLE,
+        TypeRef::EVENT_SELECTION_CHANGED,
+        choose(other),
+        before,
+    );
+    assert_eq!(e.promoted(disks::DISK_TABLE), Some(other.get()));
+    // Sent with it applied: the client's own selection stands alone.
+    let now = e.session.current_revision();
+    e.send_observed(
+        disks::DISK_TABLE,
+        TypeRef::EVENT_SELECTION_CHANGED,
+        choose(first),
+        now,
+    );
+    assert_eq!(e.promoted(disks::DISK_TABLE), None);
+}
+
 /// A pause or a stall whose gaps the graphs refused is one all the same: the
-/// window's figures are not current, and the first rates after the pause
-/// still warm up.
+/// stalled figures are not current, a paused view's stay, and the first rates
+/// after the pause still warm up.
 #[test]
 fn an_outage_the_graphs_refused_is_said_by_the_window() {
     let gaps = |operation: &Operation| {
@@ -3641,11 +3905,13 @@ fn an_outage_the_graphs_refused_is_said_by_the_window() {
     e.refresh_at(6_000);
     assert!(is_number(&e.text(window::METER_CPU_TEXT)));
     e.refuse(gaps);
+    let read = e.text(window::METER_CPU_TEXT);
     e.click(TB_PAUSE);
-    assert_eq!(e.text(window::METER_CPU_TEXT), "paused");
+    e.stale_timer_at(20_000);
+    assert_eq!(e.text(window::METER_CPU_TEXT), read);
     e.allow();
     e.click(TB_PAUSE);
-    e.refresh_at(9_000);
+    e.refresh_at(21_000);
     assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
 }
 
@@ -3677,17 +3943,7 @@ fn a_row_kept_from_an_earlier_scan_is_said_in_the_inspector() {
     );
     // A process list that could not be read counts nothing anew: the last
     // sample's count stands, beside the collector error.
-    e.alter(|snapshot| {
-        snapshot.records.clear();
-        snapshot.completeness = Completeness::from_scan(
-            SkippedRecords::unenumerable(),
-            vec![EnumerationIssue {
-                scope: IssueScope::Root,
-                detail: String::new(),
-                reason: MissingReason::Denied,
-            }],
-        );
-    });
+    e.alter(unreadable);
     e.refresh_at(4_000);
     assert!(e
         .text(window::STATUS_LEFT)
@@ -3882,10 +4138,17 @@ fn a_saved_view_that_was_not_published_is_published_by_the_next_request() {
             let settings = views.settings();
             (settings.views.len(), settings.active)
         };
+        // A save replaces the file, and moves what it held to the backup:
+        // the file's identity and both texts tell whether one was made.
         let file = |e: &Explorer| {
-            std::fs::metadata(e.saved.lock().unwrap().store().path())
-                .and_then(|file| file.modified())
-                .unwrap()
+            use std::os::unix::fs::MetadataExt;
+            let views = e.saved.lock().unwrap();
+            let path = views.store().path().to_path_buf();
+            (
+                std::fs::metadata(&path).unwrap().ino(),
+                std::fs::read_to_string(&path).unwrap(),
+                std::fs::read_to_string(views.store().backup_path()).unwrap(),
+            )
         };
         // Two views, so Delete Active View applies.
         e.click(MV_SAVED_SAVE);
@@ -3897,6 +4160,7 @@ fn a_saved_view_that_was_not_published_is_published_by_the_next_request() {
         e.click(VIEW_NAME_SAVE);
         assert_eq!(saved(&e), (3, Some(2)));
         let written = file(&e);
+        assert!(written.1.contains("Work") && !written.2.contains("Work"));
         assert!(e.presented(Sheet::ViewName(NameUse::Save)));
         assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(1).get()));
         e.allow();
@@ -3907,6 +4171,27 @@ fn a_saved_view_that_was_not_published_is_published_by_the_next_request() {
         assert_eq!(e.label(MV_SAVED_3), "Work");
         assert_eq!(e.presented(Sheet::ViewName(NameUse::Save)), sheet);
     }
+}
+
+/// Restoring the defaults writes once too: a second write would replace the
+/// backup, which holds the user's views, with the defaults.
+#[test]
+fn restored_defaults_that_were_not_published_are_not_written_twice() {
+    let mut e = Explorer::start();
+    e.click(MV_SAVED_SAVE);
+    e.type_text(SAVED_VIEW_NAME_INPUT, "Work");
+    e.click(VIEW_NAME_SAVE);
+    let backup = |e: &Explorer| {
+        std::fs::read_to_string(e.saved.lock().unwrap().store().backup_path()).unwrap()
+    };
+    e.refuse(|operation| sets(operation, SAVED_VIEWS_STATUS, TEXT));
+    e.click(MV_SAVED_RESTORE);
+    assert!(backup(&e).contains("Work"));
+    assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(1).get()));
+    e.allow();
+    e.click(MV_SAVED_RESTORE);
+    assert!(backup(&e).contains("Work"));
+    assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(0).get()));
 }
 
 /// A view may be named as an active one's button reads: which view is active

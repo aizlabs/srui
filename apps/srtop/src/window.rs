@@ -28,7 +28,7 @@ use crate::dashboard::Panel;
 use crate::meters::Meter;
 use crate::metric::{format_cpu_tenths, format_hundredths, format_iec_bytes, format_uptime};
 use crate::source::{FigureGap, SwapFigures, SystemCpu, SystemSample};
-use srui_sdk::metrics::GapReason;
+use srui_sdk::metrics::{GapReason, Reading};
 use srui_sdk::NodeId;
 
 /// The meter line: a `Row` named Host summary.
@@ -642,26 +642,25 @@ pub struct MeterFigure {
 }
 
 impl MeterFigure {
-    /// This figure of the meter `name` while it is current, and otherwise
-    /// the word for `gap` with no bar. A state the sample itself gives (`not
-    /// provided`, `none`) is kept, unless the newest scan as a whole is not
-    /// current (`outage`).
-    pub fn unless(self, name: &str, gap: Option<GapReason>, outage: bool) -> Self {
-        match gap {
-            Some(reason) if outage || self.fraction.is_some() => {
-                let word = reason.word();
-                Self {
-                    text: format!("{name} {word}"),
-                    fraction: None,
-                    // Swap's figure names itself: it is stated beside memory's.
-                    figure: if self.figure.starts_with("swap ") {
-                        format!("swap {word}")
-                    } else {
-                        capitalized(word)
-                    },
-                }
-            }
-            _ => self,
+    /// This figure of the meter `name` as `reading`, its graph's, has it: the
+    /// figure while that is a sample, and otherwise the word for the gap with
+    /// no bar, whatever word the sample gave. A swap that is not configured is
+    /// `none`.
+    pub fn read_as(self, name: &str, reading: Reading) -> Self {
+        let reason = match reading {
+            Reading::Sample(_) | Reading::Gap(GapReason::NoneConfigured) => return self,
+            Reading::Gap(reason) => reason,
+        };
+        let word = reason.word();
+        Self {
+            text: format!("{name} {word}"),
+            fraction: None,
+            // Swap's figure names itself: it is stated beside memory's.
+            figure: if self.figure.starts_with("swap ") {
+                format!("swap {word}")
+            } else {
+                capitalized(word)
+            },
         }
     }
 }
@@ -818,10 +817,15 @@ pub struct Chrome {
     pub find_count: String,
     /// The Processes page's status bar text: row count, selection, filters.
     pub processes_status: String,
-    /// The status bar's right side: sample time (UTC), interval, source.
+    /// What the status bar's right side starts with: `Paused`, `Resuming`, or
+    /// nothing while live.
+    pub sampling: &'static str,
+    /// The rest of it: the time of the sample whose figures the window
+    /// states (UTC), the interval and the source.
     pub sampled: String,
-    /// Whether the right side reports a collector error or a pause.
-    pub sampled_warning: bool,
+    /// Whether the summary reports a collector error: before the dashboard
+    /// has taken a scan, only it knows of one.
+    pub collector_error: bool,
     /// The caption under the history graphs and the History group's help.
     pub history_caption: String,
     pub history_help: String,

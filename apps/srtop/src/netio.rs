@@ -782,8 +782,11 @@ pub fn interface_gap_text(gap: &InterfaceGap) -> String {
     }
 }
 
-/// The interface count. `unavailable` says the host total is not stated, in
-/// which case the hardware interfaces are said to be unsummed, never added.
+/// Whether `network` was read and its host total is not stated.
+pub fn withheld(network: &NetFigure) -> bool {
+    matches!(network, Ok(activity) if matches!(total(activity), Total::Unavailable(_)))
+}
+
 /// The Network page's summary line in the dashboard's window
 /// ([`crate::devtable::window_summary`]).
 pub fn window_summary(activity: &NetActivity) -> String {
@@ -807,6 +810,8 @@ pub fn window_summary(activity: &NetActivity) -> String {
     )
 }
 
+/// The interface count. `unavailable` says the host total is not stated, in
+/// which case the hardware interfaces are said to be unsummed, never added.
 fn interfaces_line(activity: &NetActivity, unlisted: usize, unavailable: bool) -> Line {
     let read = activity.interfaces.len();
     let (mut added, mut unknown, mut unclear) = (0, 0, 0);

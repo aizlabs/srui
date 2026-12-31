@@ -4808,6 +4808,12 @@ impl ProcessView {
         // The drill-down starts with the inspector's current target.
         self.publish_drill(session);
         self.sync_window(session);
+        // The window opens with the busiest process first (PX-073-G17),
+        // before any client attaches; a saved view applied later has its own
+        // order.
+        if self.sort.is_none() {
+            self.set_sort(session, SortOrder::BUSIEST_FIRST)?;
+        }
         Ok(())
     }
 

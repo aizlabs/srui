@@ -13,6 +13,7 @@ use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView};
 use srui_process_explorer::saved_views::{SavedViews, SharedSavedViews};
 use srui_process_explorer::settings_file::SettingsStore;
+use srui_process_explorer::sort::SortOrder;
 use srui_process_explorer::source::*;
 use srui_process_explorer::window::{self, Page};
 use srui_process_explorer::*;
@@ -223,7 +224,14 @@ impl Explorer {
         install_inspector(&session, &view, None);
         let settings = TempDir::new();
         let saved: SharedSavedViews = Arc::new(Mutex::new(SavedViews::open(
-            SettingsStore::new(settings.0.join("srtop").join("settings")),
+            {
+                let store = SettingsStore::new(settings.0.join("srtop").join("settings"));
+                if window {
+                    store.opening(SortOrder::BUSIEST_FIRST)
+                } else {
+                    store
+                }
+            },
             "fake-host-v1",
         )));
         install_saved_views(&session, &view, &saved).unwrap();
@@ -1658,7 +1666,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
             "Clear Comparison",
         ]
     );
-    assert_eq!(titles(&e, MV_SORT), ["PID ↑", "Name", "Resident", "CPU"]);
+    assert_eq!(titles(&e, MV_SORT), ["PID", "Name", "Resident", "CPU ↓"]);
     assert_eq!(
         titles(&e, MV_COLUMNS),
         [
@@ -2076,11 +2084,11 @@ fn a_repeated_or_refused_choice_is_put_back() {
     e.flip(MV_INTERVAL_1000);
     assert_eq!(sent(&e, revision, MV_INTERVAL_1000), [Value::Bool(true)]);
     // The sort key chosen again reverses the order and stays checked.
-    assert_eq!(e.label(MV_SORT_PID), "PID ↑");
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
     let revision = e.session.current_revision();
-    e.flip(MV_SORT_PID);
-    assert_eq!(e.label(MV_SORT_PID), "PID ↓");
-    assert_eq!(sent(&e, revision, MV_SORT_PID), [Value::Bool(true)]);
+    e.flip(MV_SORT_CPU);
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↑");
+    assert_eq!(sent(&e, revision, MV_SORT_CPU), [Value::Bool(true)]);
     // The last shown column cannot be hidden: its item is disabled, and a
     // report that arrives all the same is put back.
     for item in [MV_COLUMN_NAME, MV_COLUMN_RESIDENT, MV_COLUMN_CPU] {
@@ -2661,6 +2669,10 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
         Do::Click(SAVED_VIEW_CREATE),
         Do::Click(HISTORY_SHOW),
     ];
+    // The window opens by CPU and the shell by PID (PX-073-G17): the same
+    // order first.
+    window.click(SORT_NAME);
+    shell.click(SORT_NAME);
     let mut compared = 0;
     for (index, step) in script.into_iter().enumerate() {
         window.act(step);
@@ -3233,29 +3245,31 @@ fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
 }
 
 /// Item 6: the sort key's heading carries the direction, from the first
-/// publication: with saved views the built-in Default view sorts by PID
-/// ascending and is applied before the socket is served.
+/// publication: the window and its built-in Default view sort by CPU,
+/// descending (PX-073-G17), before the socket is served.
 #[test]
 fn the_sorted_columns_heading_carries_the_direction_from_the_first_publication() {
     // Before any sample after the start.
     let mut e = Explorer::build(true, None);
-    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
-    assert_eq!(e.label(MV_SORT_PID), "PID ↑");
-    assert!(e.checked(MV_SORT_PID) && !e.checked(MV_SORT_CPU));
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
+    assert!(e.checked(MV_SORT_CPU) && !e.checked(MV_SORT_PID));
     e.refresh_at(1_000);
-    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
-    // Another column: its catalogued direction, and the arrow leaves PID.
-    let sort_by_cpu = |e: &mut Explorer| {
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    let sort_by = |e: &mut Explorer, item: NodeId| {
         e.send(
-            MV_SORT_CPU,
+            item,
             VALUE_CHANGED,
             vec![(PropertyRef::VALUE, Value::Bool(true))],
         );
     };
+    let sort_by_cpu = |e: &mut Explorer| sort_by(e, MV_SORT_CPU);
+    // Another column: its catalogued direction, and the arrow leaves CPU.
+    sort_by(&mut e, MV_SORT_PID);
+    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    assert!(e.checked(MV_SORT_PID) && !e.checked(MV_SORT_CPU));
     sort_by_cpu(&mut e);
     assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
-    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
-    assert!(e.checked(MV_SORT_CPU) && !e.checked(MV_SORT_PID));
     assert_eq!(e.label(SORT_CPU), "Sort by CPU ↓");
     // The same column again: the direction reversed.
     sort_by_cpu(&mut e);

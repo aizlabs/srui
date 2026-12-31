@@ -1260,12 +1260,15 @@ struct ProcessExplorerDashboardGateTests {
         let config = session.config
         let interval = config.interval
         var actions = 0
-        // From the default state: no sort until the first choice (PX-009). View › Sort By › CPU, or
-        // its key equivalent ⌘4, is one action; the item's title then carries the direction.
-        try await session.check(sortCPU)
-        actions += 1
+        // From the default state: the window opens sorted by CPU, descending (PX-073-G17), and the
+        // item's title carries the direction. Any other order (a stored view's) takes View › Sort
+        // By › CPU, or its key equivalent ⌘4: one action. Choosing the sort key again reverses it.
+        if !(session.node(sortCPU)?.label ?? "").hasSuffix("↓") {
+            try await session.check(sortCPU)
+            actions += 1
+        }
         try await session.waitFor("CPU sort", timeout: 20) {
-            (session.node(sortCPU)?.label ?? "").hasPrefix("CPU ") && session.node(sortCPU)?.value == .bool(true)
+            session.node(sortCPU)?.label == "CPU ↓" && session.node(sortCPU)?.value == .bool(true)
         }
         let name = "rdash-b-\(Int.random(in: 1000...9999))"
         _ = try await box.helper(["sampler", "/home/srui/rdash/log/e1-sampler.jsonl", "120", "100"], detached: true)
@@ -1318,7 +1321,7 @@ struct ProcessExplorerDashboardGateTests {
                      String(format: "inspector result %.0f ms after the T35 selection (limit RTT %.0f + interval %.0f + 250 = %.0f ms); %@ / %@",
                             inspected * 1000, rtt * 1000, interval * 1000, inspectorLimit * 1000,
                             session.text(inspectorProcess), session.text(inspectorDetails)))
-        ledger.check("E1b", actions <= 3, "\(actions) user actions from the default state (Sort by CPU, select the first row); limit 3")
+        ledger.check("E1b", actions <= 3, "\(actions) user actions from the default state (sorted by CPU, select the first row); limit 3")
 
         // Typing into the filter field through its own key handling.
         let typing = try await Self.typeFilter(session, "rdash", ledger: ledger)

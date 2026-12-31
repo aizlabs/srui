@@ -57,6 +57,7 @@
 //! permissions are set at creation (0700 and 0600) and not repaired later.
 
 use crate::settings::{self, Parsed, Problem, Settings, MAX_SETTINGS_FILE_BYTES};
+use crate::sort::SortOrder;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -302,6 +303,8 @@ enum Found {
 pub struct SettingsStore {
     path: PathBuf,
     interrupt: Option<SaveStep>,
+    /// The order the built-in view lists by.
+    opening: SortOrder,
 }
 
 impl SettingsStore {
@@ -309,7 +312,25 @@ impl SettingsStore {
         Self {
             path: path.into(),
             interrupt: None,
+            opening: SortOrder::BY_PID,
         }
+    }
+
+    /// This store for an srtop whose built-in view lists by `opening`: the
+    /// dashboard's window opens with the busiest process first (PX-073-G17).
+    /// It says what an absent or unusable file and Restore Default Views
+    /// stand for, and nothing about a file that can be read: its views are
+    /// the user's, a `Default` with the earlier order among them, which is
+    /// the same whether it was left alone or saved under that name.
+    #[must_use]
+    pub fn opening(mut self, opening: SortOrder) -> Self {
+        self.opening = opening;
+        self
+    }
+
+    /// The built-in settings for `source`.
+    pub fn defaults(&self, source: &str) -> Settings {
+        Settings::built_in(source, self.opening)
     }
 
     /// This store, every save of which stops at `step` as a crash would
@@ -351,7 +372,7 @@ impl SettingsStore {
     /// Reads the settings for `source`. Never writes.
     pub fn load(&self, source: &str) -> Loaded {
         let defaults = |origin, read_only| Loaded {
-            settings: Settings::defaults(source),
+            settings: self.defaults(source),
             origin,
             read_only,
             notes: Vec::new(),

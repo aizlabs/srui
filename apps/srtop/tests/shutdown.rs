@@ -473,3 +473,87 @@ fn a_prefilled_fixture_publishes_its_socket_with_its_history_filled() {
     server.stop("-TERM");
     assert!(!socket.exists(), "shutdown left its socket behind");
 }
+
+/// PX-073-G17: with `--dashboard` the first thing a client receives is the
+/// process list by CPU, with and without a settings file; the shell keeps its
+/// built-in view's order.
+#[test]
+fn the_dashboard_opens_by_cpu_with_and_without_a_settings_file() {
+    use srui_process_explorer::TABLE;
+    use srui_sdk::{PropertyRef, Value};
+    use srui_semantic_tree::Operation;
+    for (dashboard, settings, heading) in [
+        (true, false, "CPU ↓"),
+        (true, true, "CPU ↓"),
+        (false, true, "Sort by PID ↑"),
+    ] {
+        let directory = SocketDirectory::new();
+        let socket = directory.0.join("s.sock");
+        let path = directory.0.join("settings").display().to_string();
+        let mut arguments = vec!["--fake-host"];
+        if dashboard {
+            arguments.push("--dashboard");
+        }
+        if settings {
+            arguments.extend(["--settings-path", &path]);
+        }
+        let mut server = Server::start_with(&socket, &arguments);
+        let stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = Client {
+            stream,
+            buffer: Vec::new(),
+            seq: 0,
+        };
+        client.send(&SruiMessage {
+            msg: Some(Msg::ClientHello(ClientHello {
+                core_version: CORE_VERSION.to_string(),
+                profiles: vec![
+                    "org.srui.standard-widgets/1".to_string(),
+                    "io.github.aizlabs.srui.metrics/1".to_string(),
+                ],
+                client_instance_id: CLIENT_INSTANCE.to_vec(),
+                ..ClientHello::default()
+            })),
+        });
+        let snapshot = loop {
+            if let Some(Msg::Transaction(transaction)) = client.next().msg {
+                if transaction.base_revision == 0 {
+                    break transaction;
+                }
+            }
+        };
+        // The window says it in the table's heading, the shell on its button.
+        let (node, property) = if dashboard {
+            (TABLE, PropertyRef::COLUMNS)
+        } else {
+            (srui_process_explorer::SORT_PID, PropertyRef::LABEL)
+        };
+        let said = snapshot
+            .operations
+            .into_iter()
+            .map(|operation| Operation::try_from(operation).unwrap())
+            .any(|operation| {
+                let Operation::CreateNode { id, properties, .. } = operation else {
+                    return false;
+                };
+                id == node
+                    && properties.iter().any(|(held, value)| {
+                        *held == property
+                            && match value {
+                                Value::List(columns) => columns.contains(&Value::from(heading)),
+                                value => *value == Value::from(heading),
+                            }
+                    })
+            });
+        assert!(
+            said,
+            "dashboard {dashboard}, settings {settings}: {heading}"
+        );
+        drop(client);
+        server.stop("-TERM");
+        let _ = std::fs::remove_dir_all(directory.0.join("settings"));
+    }
+}

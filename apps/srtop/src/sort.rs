@@ -46,6 +46,20 @@ pub struct SortOrder {
 }
 
 impl SortOrder {
+    /// PID ascending: what the shell's built-in view lists by (PX-069).
+    pub const BY_PID: Self = Self {
+        field: ProcessField::Pid,
+        direction: SortDirection::Ascending,
+    };
+    /// The busiest process first: what the dashboard's window opens with, and
+    /// its built-in view lists by (PX-073-G17). Equal shares, a host's idle
+    /// processes above all, keep PID order, and until a scan has measured any
+    /// share every row does.
+    pub const BUSIEST_FIRST: Self = Self {
+        field: ProcessField::Cpu,
+        direction: SortDirection::Descending,
+    };
+
     /// The order a click on `field` resolves to against the `active` one: that
     /// column's catalogued default direction when it is not the active column
     /// (or nothing is sorted yet), and the opposite direction when it is — a

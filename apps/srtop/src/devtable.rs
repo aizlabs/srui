@@ -163,11 +163,13 @@ pub fn window_figure(text: &str) -> String {
 /// A device page's summary line in the dashboard's window: how many
 /// devices the sample lists, how many of them the host total counts, and
 /// what their rates were measured over (`12 devices · 1 counted in the host
-/// total · rates over 1.0 s`). `elapsed` is each measured device's interval.
+/// total · rates over 1.0 s`). `counted` is `None` while the total is
+/// withheld: nothing is summed then, and the line says that instead.
+/// `elapsed` is each measured device's interval.
 pub fn window_summary(
     nouns: [&str; 2],
     listed: usize,
-    counted: usize,
+    counted: Option<usize>,
     elapsed: impl Iterator<Item = std::time::Duration>,
 ) -> String {
     let (mut shortest, mut longest) = (None, None);
@@ -189,8 +191,12 @@ pub fn window_summary(
         }
         _ => "rates not measured yet".to_string(),
     };
+    let counted = match counted {
+        Some(counted) => format!("{counted} counted in the host total"),
+        None => "host total unavailable".to_string(),
+    };
     format!(
-        "{listed} {} · {counted} counted in the host total · {rates}",
+        "{listed} {} · {counted} · {rates}",
         if listed == 1 { nouns[0] } else { nouns[1] }
     )
 }
@@ -486,6 +492,14 @@ impl<K: RowKey> SectionView<K> {
             .iter()
             .find(|row| row.item_id == item)
             .map(|row| &row.key)
+    }
+
+    /// The item ID of the published row whose key `is` accepts.
+    pub(crate) fn find(&self, is: impl Fn(&K) -> bool) -> Option<ItemId> {
+        self.rows
+            .iter()
+            .find(|row| is(&row.key))
+            .map(|row| row.item_id)
     }
 
     /// The published rows' device names and item IDs, in table order.

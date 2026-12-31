@@ -689,11 +689,13 @@ pub fn window_summary(activity: &DiskActivity) -> String {
     crate::devtable::window_summary(
         ["device", "devices"],
         activity.devices.len(),
-        activity
-            .devices
-            .iter()
-            .filter(|device| counted(&device.topology) == Counted::Yes)
-            .count(),
+        (!matches!(total(activity), Total::Unavailable(_))).then(|| {
+            activity
+                .devices
+                .iter()
+                .filter(|device| counted(&device.topology) == Counted::Yes)
+                .count()
+        }),
         activity
             .devices
             .iter()

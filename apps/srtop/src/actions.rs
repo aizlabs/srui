@@ -544,6 +544,11 @@ pub trait ActionTargets {
     fn resuming(&self) -> bool;
     /// The process instance the server resolved as selected.
     fn selected(&self) -> Option<ProcessKey>;
+    /// Whether that instance has a row published now: a filtered process, or
+    /// the record of one that left, has none, and no command names it.
+    fn selection_published(&self) -> bool {
+        self.selected().is_some()
+    }
     /// What the latest scan says about `key`.
     fn state_of(&self, key: &ProcessKey) -> TargetState;
     /// How many samples the view has applied (PX-031): strictly increasing,
@@ -1178,8 +1183,8 @@ pub struct ActionGate {
     /// said ([`target_of`], PX-031-G01): Prepare and Confirm are published
     /// disabled while this is `Some`.
     target: Option<Refusal>,
-    /// Whether this gate is in a sheet and no process is selected, as last
-    /// recorded ([`Self::hold_for`]): Prepare is then published disabled.
+    /// Whether this gate is in a sheet and no published row is selected, as
+    /// last recorded ([`Self::hold_for`]): Prepare is then published disabled.
     unselected: bool,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
@@ -1426,10 +1431,10 @@ impl ActionGate {
         self.target = target_of(targets);
         // In the dashboard's window (a gate placed in a sheet) Prepare, and
         // with it every Terminate… item, is published disabled while no
-        // process is selected (PX-073-G15, second round). Prepare refuses
+        // published row is selected (PX-073-G15, second round). Prepare refuses
         // such a request itself ([`Refusal::NothingSelected`]), here as in
         // the shell, where the button stays enabled as it always was.
-        self.unselected = self.confirm_parent.is_some() && targets.selected().is_none();
+        self.unselected = self.confirm_parent.is_some() && !targets.selection_published();
     }
 
     /// Why the controls are on hold, as last recorded.

@@ -1302,7 +1302,11 @@ pub fn create_operations() -> Vec<Operation> {
         CUSTOMIZE_DONE,
         TypeRef::BUTTON,
         CUSTOMIZE_BUTTONS,
-        vec![label("Done"), default_key.clone()],
+        // Every change of this sheet applies at once, so leaving it is all
+        // Done does, and Escape is the key that leaves a sheet. A client
+        // falls back to a sheet's Return button only where that is its one
+        // button.
+        vec![label("Done"), cancel_key.clone()],
     );
 
     node(
@@ -1630,16 +1634,6 @@ impl Shell<'_> {
             ));
         }
     }
-
-    fn shown(&self, node: NodeId) -> bool {
-        self.0.get_node(node).is_some_and(|node| {
-            !matches!(
-                node.get_property(PropertyRef::VISIBILITY),
-                Some(value) if *value == enum_value(Visibility::Collapsed)
-                    || *value == enum_value(Visibility::Hidden)
-            )
-        })
-    }
 }
 
 /// What every mirrored property of this module's nodes should be now, from
@@ -1763,7 +1757,11 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         }
     }
 
-    saved_view_targets(&shell, &mut targets);
+    // The saved views publish their own pop-up and menu with their controls
+    // ([`saved_view_targets`]); without them there is none.
+    if !shell.exists(crate::SAVED_VIEW_SLOTS[0]) {
+        targets.extend(saved_view_targets(store, None));
+    }
 
     // The Customize Layout sheet's controls act on its selected row.
     let selected = model
@@ -1905,67 +1903,73 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
     targets
 }
 
+/// The saved views as their pop-up and menu state them: the server's own
+/// list, never read back from a button's words, since a view may be named
+/// anything (`Work (active)`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SavedCommands {
+    /// The views' names, by slot.
+    pub names: Vec<String>,
+    /// The active view's slot.
+    pub active: Option<usize>,
+    /// Whether Save as New View…, Rename Active View…, Delete Active View
+    /// and Restore Default Views apply, in [`SAVED_FOLLOWERS`]' order.
+    pub enabled: [bool; 4],
+}
+
 /// The saved views' pop-up and menu: one choice and one check item per
-/// view, and the menu's commands. Read from the store alone.
-fn saved_view_targets(shell: &Shell<'_>, targets: &mut Vec<Target>) {
-    let label = |item: NodeId, text: &str| (item, PropertyRef::LABEL, Some(Value::from(text)));
-    let check = |item: NodeId, on: bool| (item, PropertyRef::VALUE, Some(Value::Bool(on)));
+/// view, and the menu's commands. `None` without saved views: all collapsed.
+pub fn saved_view_targets(store: &SemanticStore, saved: Option<&SavedCommands>) -> Vec<Target> {
+    let shell = Shell(store);
+    let mut targets: Vec<Target> = Vec::new();
     let enabled = |item: NodeId, on: bool| (item, PropertyRef::ENABLED, Some(Value::Bool(on)));
     let shown = |item: NodeId, on: bool| (item, PropertyRef::VISIBILITY, Some(visibility(on)));
-    let choice = |item: NodeId, chosen: Option<ItemId>| {
-        (item, PropertyRef::VALUE, chosen.map(Value::ItemId))
-    };
-    for (item, source) in SAVED_FOLLOWERS {
-        shell.follow(targets, item, source);
-    }
-    let slots = crate::SAVED_VIEW_SLOTS;
-    let saved = shell.exists(slots[0]);
-    targets.push(shown(MV_SAVED, saved));
-    targets.push(shown(TB_SAVED_VIEW, saved));
-    let mut views = Vec::new();
-    let mut active = None;
-    for (slot, (item, source)) in SAVED_ITEMS.into_iter().zip(slots).enumerate() {
-        let title = shell.label(source);
-        let title = title.strip_prefix("View: ").unwrap_or(&title);
-        let (name, is_active) = match title.strip_suffix(" (active)") {
-            Some(name) => (name, true),
-            None => (title, false),
-        };
-        let listed = saved && shell.shown(source) && !name.is_empty();
-        targets.push(shown(item, listed));
-        targets.push(enabled(item, shell.enabled(source)));
-        targets.push(check(item, listed && is_active));
-        if listed {
-            targets.push(label(item, name));
-            views.push(Choice::new(saved_item(slot), name));
-            if is_active {
-                active = Some(saved_item(slot));
-            }
+    let installed = saved.is_some();
+    let none = SavedCommands::default();
+    let saved = saved.unwrap_or(&none);
+    for ((item, source), applies) in SAVED_FOLLOWERS.into_iter().zip(saved.enabled) {
+        targets.push(enabled(item, applies));
+        targets.push(shown(item, installed));
+        if let Some(help) = shell.string(source, PropertyRef::ACCESSIBLE_DESCRIPTION) {
+            targets.push((
+                item,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                Some(Value::String(help)),
+            ));
         }
     }
-    targets.push(enabled(
-        TB_SAVED_VIEW,
-        slots.into_iter().any(|slot| shell.enabled(slot)),
-    ));
+    targets.push(shown(MV_SAVED, installed));
+    targets.push(shown(TB_SAVED_VIEW, installed));
+    let mut views = Vec::new();
+    for (slot, item) in SAVED_ITEMS.into_iter().enumerate() {
+        let name = saved.names.get(slot);
+        targets.push(shown(item, name.is_some()));
+        targets.push(enabled(item, name.is_some()));
+        targets.push((
+            item,
+            PropertyRef::VALUE,
+            Some(Value::Bool(name.is_some() && saved.active == Some(slot))),
+        ));
+        if let Some(name) = name {
+            targets.push((item, PropertyRef::LABEL, Some(Value::from(name.as_str()))));
+            views.push(Choice::new(saved_item(slot), name));
+        }
+    }
+    targets.push(enabled(TB_SAVED_VIEW, !views.is_empty()));
     targets.push((
         TB_SAVED_VIEW,
         PropertyRef::ITEMS,
         Some(choices_value(&views)),
     ));
-    targets.push(choice(TB_SAVED_VIEW, active));
-}
-
-/// Brings the saved views' pop-up and menu to what the shell's saved view
-/// controls say now, reading nothing but the store: what the saved views'
-/// own handlers call, which are handed neither the process view nor an
-/// action gate. Nothing without the window.
-pub fn sync_saved_views(session: &Session) -> Result<bool, SessionError> {
-    let targets = session.with_store(|store| {
-        let mut targets = Vec::new();
-        saved_view_targets(&Shell(store), &mut targets);
-        targets
-    });
-    apply(session, &targets, None)
+    targets.push((
+        TB_SAVED_VIEW,
+        PropertyRef::VALUE,
+        saved
+            .active
+            .filter(|slot| *slot < views.len())
+            .map(|slot| Value::ItemId(saved_item(slot))),
+    ));
+    targets
 }
 
 /// Commits what differs between `targets` and the store, in one transaction;

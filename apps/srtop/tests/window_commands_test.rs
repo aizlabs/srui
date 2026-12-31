@@ -13,13 +13,14 @@ use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView};
 use srui_process_explorer::saved_views::{SavedViews, SharedSavedViews};
 use srui_process_explorer::settings_file::SettingsStore;
+use srui_process_explorer::source::*;
 use srui_process_explorer::window::{self, Page};
 use srui_process_explorer::*;
 use srui_sdk::{
-    EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, TypeRef, Value, Visibility,
-    ACTIVATE, TEXT, VALUE_CHANGED,
+    CommitValidator, EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, TypeRef, Value,
+    Visibility, ACTIVATE, TEXT, VALUE_CHANGED,
 };
-use srui_semantic_tree::{EditSeq, Event as DomainEvent};
+use srui_semantic_tree::{EditSeq, Event as DomainEvent, SemanticStore, StoreError};
 use srui_sessiond::{EventOutcome, Session};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,13 +65,81 @@ impl MonotonicClock for FakeClock {
     }
 }
 
+/// Which operations [`Refuse`] refuses, or what [`Altered`] makes of a scan.
+type Refused = Box<dyn Fn(&Operation) -> bool + Send>;
+type Alter = Box<dyn Fn(&mut ProcessSnapshot)>;
+
+/// Refuses every commit that holds an operation the armed rule names: one
+/// publication of several fails, and the others stand.
+#[derive(Default)]
+struct Refuse(Mutex<Option<Refused>>);
+
+impl std::fmt::Debug for Refuse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Refuse")
+    }
+}
+
+impl CommitValidator for Refuse {
+    fn check(
+        &self,
+        _: &SemanticStore,
+        ops: &[Operation],
+        _: &SemanticStore,
+    ) -> Result<(), StoreError> {
+        match &*self.0.lock().unwrap() {
+            Some(refused) if ops.iter().any(refused) => {
+                Err(StoreError::OperationError("refused by the test".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether `operation` sets or clears `property` of `node`.
+fn sets(operation: &Operation, node: NodeId, wanted: PropertyRef) -> bool {
+    match operation {
+        Operation::SetProperty { id, property, .. } | Operation::ClearProperty { id, property } => {
+            *id == node && *property == wanted
+        }
+        _ => false,
+    }
+}
+
+/// The fake host, each scan as a test alters it.
+#[derive(Default)]
+struct Altered {
+    host: HostFixtureSource,
+    alter: Option<Alter>,
+}
+
+impl ProcessSource for Altered {
+    fn status_text(&self) -> &str {
+        self.host.status_text()
+    }
+
+    fn accounts(&self) -> srui_process_explorer::owner::Accounts {
+        self.host.accounts()
+    }
+
+    fn snapshot(&mut self) -> ProcessSnapshot {
+        let mut snapshot = self.host.snapshot();
+        if let Some(alter) = &self.alter {
+            alter(&mut snapshot);
+        }
+        snapshot
+    }
+}
+
 /// srtop as `main` starts it with `--fake-host --dashboard --process-history
 /// 900 --actions dry-run`: the dashboard's window and every handler these
 /// tests drive.
 struct Explorer {
     session: Arc<Session>,
     view: SharedView,
-    source: HostFixtureSource,
+    saved: SharedSavedViews,
+    source: Altered,
+    refuse: Arc<Refuse>,
     clock: Arc<FakeClock>,
     seq: u64,
     /// The nodes the shell and the process history held before the dashboard.
@@ -119,7 +188,7 @@ impl Explorer {
     /// the one it starts with.
     fn build(window: bool, gate: Option<ActionGate>) -> Self {
         let session = Arc::new(Session::mint());
-        let mut source = HostFixtureSource::default();
+        let mut source = Altered::default();
         let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
         let (view, _) = ProcessView::start(&session, &mut source).unwrap();
         let mut view = view.with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
@@ -166,10 +235,14 @@ impl Explorer {
         });
         install_actions(&session, &view, &Arc::new(Mutex::new(gate))).unwrap();
         install_history_view(&session, &view).unwrap();
+        let refuse = Arc::new(Refuse::default());
+        session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
         Self {
             session,
             view,
+            saved,
             source,
+            refuse,
             clock,
             seq: 0,
             before,
@@ -1678,7 +1751,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     );
     // With the saved views' 15 nodes, the action controls' 5 and the
     // Live/History view's 16, none of which the dashboard creates.
-    assert_eq!(NODE_COUNT, 387);
+    assert_eq!(NODE_COUNT, 388);
     assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 + 16);
 }
 
@@ -1825,7 +1898,7 @@ fn every_shortcut_is_on_its_menu_item_or_its_field_and_on_nothing_else() {
     assert_eq!(held(&e), in_tree);
     // The sheets' default and cancel buttons carry the bare dialog keys.
     for (button, key) in [
-        (CUSTOMIZE_DONE, "return"),
+        (CUSTOMIZE_DONE, "escape"),
         (ACTION_PREPARE, "return"),
         (TERMINATE_CANCEL, "escape"),
         (VIEW_NAME_SAVE, "return"),
@@ -2917,9 +2990,6 @@ fn the_saved_view_select_shows_default_and_run_sh_turns_saved_views_on() {
     assert_eq!(script.matches("saved_views=1").count(), 1);
     assert!(script
         .contains("[ -n \"$saved_views\" ] && set -- \"$@\" --settings-path \"$dir/settings\""));
-    assert!(script.contains(
-        "rm -f \"$dir/settings\" \"$dir/settings.bak\" \"$dir\"/settings.tmp.* \"$dir\"/settings.bak.tmp.*"
-    ));
     assert!(!script.contains("--no-settings"));
 }
 
@@ -3378,5 +3448,733 @@ fn a_page_select_and_the_filter_bar_toggle_back_to_back_both_take_effect() {
             visible()
         );
         let _ = revision;
+    }
+}
+
+// PX-073-G15: the window says what the server holds, through failed commits,
+// outages, pauses and views, and offers only what applies.
+
+impl Explorer {
+    /// Refuses every commit with an operation `refused` names, until
+    /// [`Self::allow`].
+    fn refuse(&self, refused: impl Fn(&Operation) -> bool + Send + 'static) {
+        *self.refuse.0.lock().unwrap() = Some(Box::new(refused));
+    }
+
+    fn allow(&self) {
+        *self.refuse.0.lock().unwrap() = None;
+    }
+
+    /// Alters every later scan.
+    fn alter(&mut self, alter: impl Fn(&mut ProcessSnapshot) + 'static) {
+        self.source.alter = Some(Box::new(alter));
+    }
+
+    /// A scan at `ms` whose publication fails in part.
+    fn refresh_failing_at(&mut self, ms: u64) {
+        *self.clock.0.lock().unwrap() = Duration::from_millis(ms);
+        lock_view(&self.view)
+            .refresh(&self.session, &mut self.source)
+            .expect_err("a commit of this sample was refused");
+    }
+
+    /// The refresh loop's stale timer fires at `ms`.
+    fn stale_timer_at(&mut self, ms: u64) {
+        *self.clock.0.lock().unwrap() = Duration::from_millis(ms);
+        lock_view(&self.view).dashboard_timer_fired(&self.session);
+    }
+
+    fn device(&self, model: ModelId, name: &str) -> ItemId {
+        self.row(model, 0, &Value::from(name))
+    }
+
+    /// The row the server promotes in `table`: what a client that attaches
+    /// now shows selected.
+    fn promoted(&self, table: NodeId) -> Option<u64> {
+        self.chosen(table)
+    }
+
+    /// The four meters' values, the two bars, the two card headlines, and
+    /// the inspected process's CPU and memory with its two graphs' values.
+    fn figures(&self) -> Vec<String> {
+        [
+            window::METER_CPU_TEXT,
+            window::METER_MEMORY_TEXT,
+            window::METER_LOAD,
+            window::card(Panel::Cpu).figures,
+            window::card(Panel::Memory).figures,
+            window::inspector_field(3).value,
+            window::inspector_field(4).value,
+            window::HISTORY_CPU_VALUE,
+            window::HISTORY_RESIDENT_VALUE,
+        ]
+        .map(|node| self.text(node).to_lowercase())
+        .to_vec()
+    }
+
+    fn bars(&self) -> [bool; 2] {
+        [window::METER_CPU_BAR, window::METER_MEMORY_BAR].map(|bar| self.shown(bar))
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_digit())
+}
+
+/// Before any scan but the one srtop starts with, nothing is selected, and
+/// nothing that acts on a process is enabled: not Prepare, not one of the
+/// commands that open the Terminate sheet, not Tag.
+#[test]
+fn the_first_publication_enables_no_command_that_needs_a_process() {
+    let e = Explorer::build(true, None);
+    for node in [
+        ACTION_PREPARE,
+        TB_TERMINATE,
+        MP_TERMINATE,
+        CT_TERMINATE,
+        CR_TERMINATE,
+        window::INSPECTOR_TERMINATE,
+        TAG_TOGGLE,
+        TB_TAG,
+        MP_TAG_DESCENDANTS,
+    ] {
+        assert!(!e.enabled(node), "{node:?}");
+    }
+}
+
+/// Three intervals without a scan: every figure of the window says `stale`
+/// with its graph, no bar is drawn, and the first good sample brings the
+/// figures back. Hiding the graphs meanwhile brings no old rate back.
+#[test]
+fn stale_figures_say_so_everywhere_until_the_next_good_sample() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.refresh_at(3_000);
+    assert!(
+        e.figures().iter().all(|text| is_number(text)),
+        "{:?}",
+        e.figures()
+    );
+    assert_eq!(e.bars(), [true, true]);
+    // Not due yet.
+    e.stale_timer_at(5_999);
+    assert!(e.figures().iter().all(|text| is_number(text)));
+    e.stale_timer_at(6_000);
+    assert_eq!(e.figures(), ["stale"; 9]);
+    assert_eq!(e.bars(), [false, false]);
+    assert!(e.text(window::STATUS_RIGHT).starts_with("Stale · Sampled "));
+    e.click(MV_GRAPHS);
+    assert_eq!(e.text(window::METER_DISK), "stale read · stale written");
+    assert_eq!(e.text(window::METER_NETWORK), "stale in · stale out");
+    e.refresh_at(7_000);
+    assert!(
+        e.figures().iter().all(|text| is_number(text)),
+        "{:?}",
+        e.figures()
+    );
+    assert_eq!(e.bars(), [true, true]);
+    assert!(is_number(&e.text(window::METER_DISK)));
+    assert!(e.text(window::STATUS_RIGHT).starts_with("Sampled "));
+}
+
+/// A pause, a resume and the first sample after it: the window's figures are
+/// what their graphs hold. Paused and still resuming, nothing is current; the
+/// first sample's rates span the pause, so they are `warming up` here as in
+/// the graphs, never a number.
+#[test]
+fn the_first_rates_after_a_pause_are_warming_up_in_the_window_too() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.refresh_at(3_000);
+    e.click(MV_GRAPHS);
+    e.click(TB_PAUSE);
+    assert_eq!(e.figures(), ["paused"; 9]);
+    assert_eq!(e.bars(), [false, false]);
+    assert_eq!(e.text(window::METER_DISK), "paused read · paused written");
+    assert!(e
+        .text(window::STATUS_RIGHT)
+        .starts_with("Paused · Sampled "));
+    e.click(TB_PAUSE);
+    assert_eq!(e.figures(), ["paused"; 9]);
+    assert!(e
+        .text(window::STATUS_RIGHT)
+        .starts_with("Resuming · Sampled "));
+    e.refresh_at(9_000);
+    assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
+    // The process's own graph holds a figure, and so its values do.
+    assert!(is_number(&e.text(window::HISTORY_CPU_VALUE)));
+    assert!(is_number(&e.text(window::inspector_field(3).value)));
+    assert_eq!(e.bars(), [false, true]);
+    assert!(is_number(&e.text(window::METER_MEMORY_TEXT)));
+    assert_eq!(
+        e.text(window::METER_DISK),
+        "warming up read · warming up written"
+    );
+    assert_eq!(
+        e.text(window::METER_NETWORK),
+        "warming up in · warming up out"
+    );
+    e.refresh_at(10_000);
+    assert!(
+        e.figures().iter().all(|text| is_number(text)),
+        "{:?}",
+        e.figures()
+    );
+    assert!(is_number(&e.text(window::METER_DISK)));
+}
+
+/// A pause or a stall whose gaps the graphs refused is one all the same: the
+/// window's figures are not current, and the first rates after the pause
+/// still warm up.
+#[test]
+fn an_outage_the_graphs_refused_is_said_by_the_window() {
+    let gaps = |operation: &Operation| {
+        matches!(operation, Operation::ModelInsert { id, .. }
+            if (dashboard::FIRST_MODEL..dashboard::FIRST_MODEL + 200).contains(&id.get()))
+    };
+    let mut e = Explorer::start();
+    e.refuse(gaps);
+    e.stale_timer_at(5_000);
+    assert_eq!(e.text(window::METER_CPU_TEXT), "stale");
+    assert_eq!(e.bars(), [false, false]);
+    e.allow();
+    e.refresh_at(6_000);
+    assert!(is_number(&e.text(window::METER_CPU_TEXT)));
+    e.refuse(gaps);
+    e.click(TB_PAUSE);
+    assert_eq!(e.text(window::METER_CPU_TEXT), "paused");
+    e.allow();
+    e.click(TB_PAUSE);
+    e.refresh_at(9_000);
+    assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
+}
+
+/// A scan that could not read the selected process keeps its row: the
+/// inspector says so beside the figures, which are the earlier scan's.
+#[test]
+fn a_row_kept_from_an_earlier_scan_is_said_in_the_inspector() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    assert!(!e.shown(INSPECTOR_STATUS));
+    e.alter(|snapshot| {
+        snapshot
+            .records
+            .retain(|record| record.key.pid != Observed::Known(4410));
+        snapshot.completeness = Completeness::from_scan(SkippedRecords::unenumerable(), Vec::new());
+    });
+    e.refresh_at(3_000);
+    assert!(e.shown(INSPECTOR_STATUS));
+    assert!(
+        e.text(INSPECTOR_STATUS)
+            .ends_with("row kept from an earlier scan"),
+        "{}",
+        e.text(INSPECTOR_STATUS)
+    );
+    // The row is listed and counted as no process this scan read.
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        "35 processes · incomplete scan · 1 selected"
+    );
+    // A process list that could not be read counts nothing anew: the last
+    // sample's count stands, beside the collector error.
+    e.alter(|snapshot| {
+        snapshot.records.clear();
+        snapshot.completeness = Completeness::from_scan(
+            SkippedRecords::unenumerable(),
+            vec![EnumerationIssue {
+                scope: IssueScope::Root,
+                detail: String::new(),
+                reason: MissingReason::Denied,
+            }],
+        );
+    });
+    e.refresh_at(4_000);
+    assert!(e
+        .text(window::STATUS_LEFT)
+        .starts_with("35 processes · incomplete scan"));
+    assert!(e
+        .text(window::STATUS_RIGHT)
+        .starts_with("Collector error · "));
+}
+
+/// The selected process exits in a sample whose rows commit and whose disk
+/// section does not: the window's inspector says it left, as the table does.
+#[test]
+fn the_window_follows_what_a_partly_failed_sample_committed() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.alter(|snapshot| {
+        snapshot
+            .records
+            .retain(|record| record.key.pid != Observed::Known(4410));
+    });
+    e.refuse(|operation| {
+        matches!(operation, Operation::ModelUpdate { id, .. } if *id == disks::DISK_MODEL)
+    });
+    e.refresh_failing_at(3_000);
+    assert!(!e
+        .rows_of(MODEL)
+        .iter()
+        .any(|row| row.first().is_some_and(|pid| pid.contains("4410"))));
+    assert!(
+        e.text(window::INSPECTOR_SUBTITLE)
+            .ends_with("no longer listed"),
+        "{}",
+        e.text(window::INSPECTOR_SUBTITLE)
+    );
+    assert!(e.shown(INSPECTOR_STATUS));
+    assert_eq!(e.text(window::STATUS_LEFT), "35 processes · none selected");
+    // Its record is no target: neither tag command applies to it.
+    for node in [
+        TAG_TOGGLE,
+        TB_TAG,
+        CR_TAG,
+        MP_TAG_DESCENDANTS,
+        ACTION_PREPARE,
+    ] {
+        assert!(!e.enabled(node), "{node:?}");
+    }
+}
+
+/// A tag whose commit was refused was put back: the window never says it,
+/// and the button still offers what a click does.
+#[test]
+fn a_refused_tag_is_not_mirrored_in_the_window() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.click(TB_PAUSE);
+    e.refuse(|operation| sets(operation, TAGS_STATUS, TEXT));
+    e.click(TB_TAG);
+    e.allow();
+    assert_eq!(e.label(TAG_TOGGLE), "Tag");
+    assert_eq!(e.text(window::inspector_field(5).value), "None");
+    assert_eq!(e.headings(TABLE).last().map(String::as_str), Some(""));
+    e.click(TB_TAG);
+    assert_eq!(e.label(TAG_TOGGLE), "Untag");
+    assert_eq!(e.text(window::inspector_field(5).value), "Tagged");
+}
+
+/// Tag applies to process rows the view publishes: not to a filtered one, and
+/// not to a thread, which is counted as a thread and not as a process.
+#[test]
+fn tag_applies_to_shown_processes_and_threads_are_counted_apart() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    assert!(e.enabled(TAG_TOGGLE));
+    e.type_text(FILTER_INPUT, "kthreadd");
+    assert!(!e.enabled(TAG_TOGGLE) && !e.enabled(TB_TAG));
+    assert!(!e.enabled(ACTION_PREPARE) && !e.enabled(TB_TERMINATE));
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        "1 of 36 processes · none selected · filter \"kthreadd\""
+    );
+    e.type_text(FILTER_INPUT, "");
+    e.alter(|snapshot| {
+        let worker = snapshot
+            .records
+            .iter()
+            .find(|record| record.key.pid == Observed::Known(4410))
+            .unwrap()
+            .clone();
+        let mut threads = ThreadRecords::with_limit(16);
+        for tid in [4_411, 4_412] {
+            let mut thread = worker.clone();
+            thread.key.thread = Some(ThreadIdentity {
+                tid,
+                creation: CreationToken::Opaque(format!("thread-{tid}")),
+            });
+            thread.kind = Observed::Known(TaskKind::Thread);
+            thread.display_name = DisplayName::from(format!("worker-{tid}").as_str());
+            threads.records.push(thread);
+        }
+        snapshot.threads = ThreadScan::Read(threads);
+    });
+    e.flip(MV_USER_THREADS);
+    e.refresh_at(3_000);
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        "36 processes, 2 threads · 1 selected"
+    );
+    let thread = e.row(MODEL, 1, &Value::from("worker-4411"));
+    e.select(TABLE, thread);
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        "36 processes, 2 threads · 1 selected"
+    );
+    assert!(!e.enabled(TAG_TOGGLE) && !e.enabled(TAG_DESCENDANTS));
+}
+
+/// Choosing History, whose window commit is refused, is made good by the next
+/// command, paused or not: choosing it again is one.
+#[test]
+fn a_refused_history_tab_is_published_by_the_next_command() {
+    for again in [MV_HISTORY, TB_TAG] {
+        let mut e = Explorer::start();
+        e.select_process(4410);
+        e.click(TB_PAUSE);
+        e.refuse(|operation| sets(operation, window::PAGE_HISTORY, PropertyRef::VISIBILITY));
+        e.flip(MV_HISTORY);
+        assert!(!e.shown(window::PAGE_HISTORY));
+        assert!(lock_view(&e.view).window_due());
+        e.allow();
+        if again == MV_HISTORY {
+            e.flip(again);
+        } else {
+            e.click(again);
+        }
+        assert!(e.shown(window::PAGE_HISTORY), "{again:?}");
+        assert_eq!(
+            e.chosen(window::PAGES),
+            Some(window::PAGE_HISTORY.get()),
+            "{again:?}"
+        );
+        assert!(e.checked(MV_HISTORY));
+        assert!(!lock_view(&e.view).window_due());
+    }
+}
+
+/// A toolbar toggle whose change was refused is put back to the state the
+/// server holds, and one that commits says it once.
+#[test]
+fn a_refused_graphs_or_inspector_toggle_is_put_back() {
+    for (toggle, node) in [
+        (TB_GRAPHS, window::GRAPH_BAND),
+        (TB_INSPECTOR, window::PROCESS_INSPECTOR),
+        (window::FILTER_BAR_TOGGLE, window::FILTER_BAR),
+    ] {
+        let mut e = Explorer::start();
+        let on = e.checked(toggle);
+        let sent = |e: &Explorer, revision: u64| -> Vec<Operation> {
+            e.transactions_since(revision)
+                .into_iter()
+                .flatten()
+                .filter(|operation| {
+                    sets(operation, toggle, PropertyRef::VALUE)
+                        || sets(operation, node, PropertyRef::VISIBILITY)
+                })
+                .collect()
+        };
+        e.refuse(move |operation| sets(operation, node, PropertyRef::VISIBILITY));
+        let revision = e.session.current_revision();
+        e.flip(toggle);
+        assert_eq!(
+            sent(&e, revision),
+            [Operation::set_property(toggle, PropertyRef::VALUE, on)],
+            "{toggle:?}: put back"
+        );
+        e.allow();
+        let revision = e.session.current_revision();
+        e.flip(toggle);
+        assert_eq!(sent(&e, revision).len(), 2, "{toggle:?}: one of each");
+        assert_eq!(e.checked(toggle), !on);
+    }
+}
+
+/// A saved view whose publication was refused is in the file and is the
+/// active view. The sheet stays, nothing acts on it unseen, and the next
+/// request publishes it without writing the file again.
+#[test]
+fn a_saved_view_that_was_not_published_is_published_by_the_next_request() {
+    for (next, sheet) in [(VIEW_NAME_SAVE, false), (MV_SAVED_DELETE, true)] {
+        let mut e = Explorer::start();
+        let saved = |e: &Explorer| {
+            let views = e.saved.lock().unwrap();
+            let settings = views.settings();
+            (settings.views.len(), settings.active)
+        };
+        let file = |e: &Explorer| {
+            std::fs::metadata(e.saved.lock().unwrap().store().path())
+                .and_then(|file| file.modified())
+                .unwrap()
+        };
+        // Two views, so Delete Active View applies.
+        e.click(MV_SAVED_SAVE);
+        e.type_text(SAVED_VIEW_NAME_INPUT, "Home");
+        e.click(VIEW_NAME_SAVE);
+        e.click(MV_SAVED_SAVE);
+        e.type_text(SAVED_VIEW_NAME_INPUT, "Work");
+        e.refuse(|operation| sets(operation, SAVED_VIEWS_STATUS, TEXT));
+        e.click(VIEW_NAME_SAVE);
+        assert_eq!(saved(&e), (3, Some(2)));
+        let written = file(&e);
+        assert!(e.presented(Sheet::ViewName(NameUse::Save)));
+        assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(1).get()));
+        e.allow();
+        e.click(next);
+        assert_eq!(saved(&e), (3, Some(2)), "{next:?} did nothing else");
+        assert_eq!(file(&e), written);
+        assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(2).get()));
+        assert_eq!(e.label(MV_SAVED_3), "Work");
+        assert_eq!(e.presented(Sheet::ViewName(NameUse::Save)), sheet);
+    }
+}
+
+/// A view may be named as an active one's button reads: which view is active
+/// comes from the server's own list.
+#[test]
+fn a_view_named_as_an_active_one_is_not_taken_for_it() {
+    let mut e = Explorer::start();
+    e.click(MV_SAVED_SAVE);
+    e.type_text(SAVED_VIEW_NAME_INPUT, "Work (active)");
+    e.click(VIEW_NAME_SAVE);
+    assert!(e.checked(MV_SAVED_2) && !e.checked(MV_SAVED_1));
+    assert_eq!(e.label(MV_SAVED_2), "Work (active)");
+    e.flip(MV_SAVED_1);
+    assert!(e.checked(MV_SAVED_1) && !e.checked(MV_SAVED_2));
+    assert_eq!(e.label(MV_SAVED_2), "Work (active)");
+    assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(0).get()));
+}
+
+/// The device a page is about, its table's selection and the status bar's
+/// count are one thing: after a refused change, a saved view with another
+/// device or with none, and a device that left.
+#[test]
+fn a_device_page_its_table_and_the_status_bar_name_one_device() {
+    let page = window::device_page(Panel::Disk).unwrap();
+    let mut e = Explorer::start();
+    e.show_page(Page::Disks);
+    let whole = e.device(disks::DISK_MODEL, "nvme0n1");
+    let other = e.device(disks::DISK_MODEL, "loop0");
+    let of = |e: &Explorer| (e.text(page.name), e.text(window::STATUS_LEFT));
+    let one = |name: &str| (name.to_string(), "12 devices · 1 selected".to_string());
+    e.select(disks::DISK_TABLE, whole);
+    assert_eq!(of(&e), one("nvme0n1"));
+    assert_eq!(e.promoted(disks::DISK_TABLE), None, "the client's own");
+
+    // The other's series are refused: the page keeps the first, and the
+    // table, which shows the other, is brought back to it.
+    let graph = page.graph;
+    e.refuse(move |operation| sets(operation, graph, PropertyRef::VALUE_DESCRIPTION));
+    e.select(disks::DISK_TABLE, other);
+    assert_eq!(of(&e), one("nvme0n1"));
+    assert_eq!(e.promoted(disks::DISK_TABLE), Some(whole.get()));
+    e.allow();
+    e.refresh_at(3_000);
+    assert_eq!(of(&e), one("nvme0n1"));
+    let selected = lock_view(&e.view).selected_devices()[0].clone().unwrap();
+    assert_eq!(selected.name(), "nvme0n1");
+
+    // A view saved with the first, applied over the other.
+    e.click(MV_SAVED_SAVE);
+    e.type_text(SAVED_VIEW_NAME_INPUT, "First");
+    e.click(VIEW_NAME_SAVE);
+    e.select(disks::DISK_TABLE, other);
+    assert_eq!(of(&e), one("loop0"));
+    assert_eq!(e.promoted(disks::DISK_TABLE), None);
+    e.flip(MV_SAVED_2);
+    assert_eq!(of(&e), one("nvme0n1"));
+    assert_eq!(e.promoted(disks::DISK_TABLE), Some(whole.get()));
+
+    // The default view has no device: none is selected. A client keeps what
+    // its user selected through a withdrawal, so the row it shows is promoted
+    // before the promotion is withdrawn.
+    e.select(disks::DISK_TABLE, other);
+    let revision = e.session.current_revision();
+    e.flip(MV_SAVED_1);
+    let none = (
+        "No disk selected".to_string(),
+        "12 devices · none selected".to_string(),
+    );
+    assert_eq!(of(&e), none);
+    let steps: Vec<Operation> = e
+        .transactions_since(revision)
+        .into_iter()
+        .flatten()
+        .filter(|operation| sets(operation, disks::DISK_TABLE, PropertyRef::VALUE))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            Operation::set_property(disks::DISK_TABLE, PropertyRef::VALUE, Value::ItemId(other)),
+            Operation::clear_property(disks::DISK_TABLE, PropertyRef::VALUE),
+        ]
+    );
+
+    // A selected device that leaves is no longer selected.
+    e.select(disks::DISK_TABLE, other);
+    e.alter(|snapshot| {
+        if let Ok(disks) = &mut snapshot.system.disks {
+            disks
+                .devices
+                .retain(|device| device.counters.name != "loop0");
+        }
+    });
+    e.refresh_at(4_000);
+    assert_eq!(
+        of(&e),
+        (
+            "No disk selected".to_string(),
+            "11 devices · none selected".to_string()
+        )
+    );
+}
+
+/// An interface renamed while it is selected is the same interface: its page
+/// calls it what the table does.
+#[test]
+fn a_renamed_interface_is_named_as_the_table_names_it() {
+    let page = window::device_page(Panel::Network).unwrap();
+    let mut e = Explorer::start();
+    let item = e.device(network::NETWORK_MODEL, "ens5");
+    e.select(network::NETWORK_TABLE, item);
+    assert_eq!(e.text(page.name), "ens5");
+    e.alter(|snapshot| {
+        if let Ok(network) = &mut snapshot.system.network {
+            for interface in &mut network.interfaces {
+                if interface.counters.name == "ens5" {
+                    interface.counters.name = "wan0".to_string();
+                }
+            }
+        }
+    });
+    e.refresh_at(3_000);
+    assert_eq!(e.device(network::NETWORK_MODEL, "wan0"), item);
+    assert_eq!(e.text(page.name), "wan0");
+}
+
+/// Swap's Bar and Text styles both show: the bar while it is one and swap is
+/// configured, at the share its text states.
+#[test]
+fn swap_shows_the_style_customize_layout_gives_it() {
+    let mut e = Explorer::start();
+    assert!(!e.shown(window::METER_SWAP_BAR), "the fixture has no swap");
+    e.alter(|snapshot| {
+        snapshot.system.swap = Ok(SwapFigures {
+            total: 8 << 30,
+            free: 6 << 30,
+        });
+    });
+    e.refresh_at(3_000);
+    assert_eq!(e.text(window::METER_SWAP), "2.0 GiB of 8.0 GiB");
+    assert!(e.shown(window::METER_SWAP_BAR));
+    assert_eq!(
+        e.property(window::METER_SWAP_BAR, PropertyRef::VALUE),
+        Some(Value::Float64(0.25))
+    );
+    let swap = Item::Meter(srui_process_explorer::meters::Meter::Swap);
+    e.arrange(swap, Arrange::Style, None);
+    assert!(!e.shown(window::METER_SWAP_BAR));
+    assert_eq!(e.text(window::METER_SWAP), "2.0 GiB of 8.0 GiB");
+}
+
+/// Refresh now asks the loop for one sample, from the toolbar and from the
+/// View menu as from the shell's button, and not while the view is paused.
+#[test]
+fn both_refresh_commands_ask_for_a_sample() {
+    for button in [TB_REFRESH, MV_REFRESH, SAMPLING_REFRESH] {
+        let mut e = Explorer::start();
+        let asked = |e: &Explorer| lock_view(&e.view).sampling().sample_requested();
+        assert!(!asked(&e));
+        e.click(button);
+        assert!(asked(&e), "{button:?}");
+        e.click(TB_PAUSE);
+        assert!(!asked(&e) && !e.enabled(button), "{button:?} while paused");
+        refresh::refresh_requested(&e.view, &e.session);
+        assert!(!asked(&e), "{button:?} while paused");
+    }
+}
+
+/// The status line names every filter in force and the mode however long a
+/// filter is: each one's own text gives way, never the filter.
+#[test]
+fn a_long_filter_leaves_the_other_filters_and_the_mode_in_the_status_line() {
+    let mut e = Explorer::start();
+    e.type_text(FILTER_INPUT, LONG_FILTER);
+    e.type_text(OWNER_INPUT, "srui");
+    e.type_text(PID_SET_INPUT, "4410 4409 4405 4381 4380 4377 1 2 15");
+    e.flip(MV_HISTORY);
+    let line = e.text(window::STATUS_LEFT);
+    assert!(
+        line.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS,
+        "{line}"
+    );
+    for part in [
+        " · filter \"wo",
+        " · user: srui",
+        " · PIDs: 4410",
+        "recorded history",
+    ] {
+        assert!(line.contains(part), "{part} in {line}");
+    }
+}
+
+const LONG_FILTER: &str = "worker|worker|worker|worker|worker|worker|worker|worker|worker|worker|\
+     worker|worker|worker|worker|worker|worker|worker|worker|worker|worker|worker|worker";
+
+/// What `run.sh` removes is what the srtop it started could have left: its
+/// settings only where that run had them, its own temporary files by its
+/// process ID, and nothing else in the directory, which then stays.
+#[test]
+fn run_sh_removes_only_its_own_srtops_files() {
+    use std::process::{Command, Stdio};
+    let script = include_str!("../run.sh");
+    let start = script.find("cleanup() {").expect("run.sh has cleanup");
+    let end = start + script[start..].find("\n}\n").expect("cleanup ends") + 3;
+    let cleanup = &script[start..end];
+    let run = |saved_views: &str, files: &[&str]| {
+        let dir = TempDir::new();
+        // `PID` is the process ID of the srtop stand-in.
+        let program = format!(
+            "{cleanup}\ndir=\"$1\"; saved_views=\"$2\"; shift 2\nsleep 30 & server=$!\n\
+             for name in \"$@\"; do : > \"$dir/${{name/PID/$server}}\"; done\ncleanup"
+        );
+        let output = Command::new("bash")
+            .args(["-c", &program, "run.sh"])
+            .arg(&dir.0)
+            .arg(saved_views)
+            .args(files)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&dir.0)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        left.sort();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (dir.0.exists(), left, said)
+    };
+    let own = [
+        "settings",
+        "settings.bak",
+        "settings.tmp.PID",
+        "settings.bak.tmp.PID",
+    ];
+    let (exists, left, said) = run("1", &own);
+    assert!(!exists && said.is_empty(), "{left:?} {said}");
+    let (exists, left, said) = run("1", &[&own[..], &["settings.tmp.notes"]].concat());
+    assert!(exists && said.contains("run.sh: kept "), "{said}");
+    assert_eq!(left, ["settings.tmp.notes"]);
+    // A mode that asked for no settings removes none.
+    let (exists, left, said) = run("", &["settings", "settings.tmp.1"]);
+    assert!(exists && said.contains("run.sh: kept "), "{said}");
+    assert_eq!(left, ["settings", "settings.tmp.1"]);
+}
+
+/// The caption under the history graphs says how long samples are kept:
+/// minutes only where they are whole.
+#[test]
+fn the_history_caption_states_the_whole_retention() {
+    let e = Explorer::start();
+    for (seconds, kept) in [(119, "kept 119 s"), (120, "kept 2 min"), (45, "kept 45 s")] {
+        let config = HistoryConfig::new(Duration::from_secs(seconds)).unwrap();
+        let recording = Recording::new(
+            RecordingId::new(0x0119),
+            UNIX_EPOCH + Duration::from_secs(1_798_590_420),
+            Duration::ZERO,
+        );
+        lock_view(&e.view)
+            .enable_history_with(&e.session, History::new(config, recording))
+            .unwrap();
+        lock_view(&e.view)
+            .set_window(&e.session, dashboard::WindowChange::Refresh)
+            .unwrap();
+        let caption = e.text(window::HISTORY_CAPTION);
+        assert!(caption.ends_with(kept), "{seconds}: {caption}");
     }
 }

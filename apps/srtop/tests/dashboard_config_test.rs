@@ -507,10 +507,29 @@ impl Explorer {
     /// device inspectors' lines follow the devices now shown; PX-073-G16)
     /// and of the commands that mirror the layout's controls (the View
     /// menu's Graphs items, the Customize Layout sheet's list; PX-073-G14):
-    /// scalar properties and that list's rows, nothing structural.
+    /// scalar properties and that list's rows, nothing structural. A layout
+    /// that names another device than the one a table has selected also
+    /// promotes that device's row there, or withdraws the promotion, in a
+    /// transaction of its own (PX-073-G15).
     /// Returns the layout transaction's operations.
     fn layout_transaction(&self, revision: u64, what: &str) -> Vec<Operation> {
         let mut transactions = self.transactions_since(revision);
+        let selects = |operations: &Vec<Operation>| {
+            operations.iter().any(|op| matches!(
+                op,
+                Operation::SetProperty { id, property, .. }
+                    | Operation::ClearProperty { id, property }
+                    if (*id == DISK_TABLE || *id == NETWORK_TABLE) && *property == PropertyRef::VALUE
+            ))
+        };
+        transactions.retain(|operations| {
+            let selection = selects(operations);
+            assert!(
+                !selection || operations.len() <= 2,
+                "{what}: a promotion is its row and its value, a withdrawal one clear"
+            );
+            !selection
+        });
         assert!(
             (1..=2).contains(&transactions.len()),
             "{what}: {} transactions",

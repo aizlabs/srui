@@ -870,6 +870,66 @@ impl Tracked {
     }
 }
 
+/// Whether the host figures the window states are current: the newest scan's
+/// outcome for every figure at once, by the rule each series' own newest item
+/// follows ([`Tracked`]). It answers for the figures no series records (the
+/// load, a swap with no series, a device's totals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Freshness {
+    /// Why no figure is current (`paused`, `stale`, or a failed scan);
+    /// `None` while the newest scan was accepted.
+    outage: Option<GapReason>,
+    /// The offset of the newest accepted scan, and of the newest scan.
+    last_good: Option<u64>,
+    last_scan: u64,
+    /// Whether `stale` was stated since that scan: once per outage, as a
+    /// series is.
+    stale_marked: bool,
+    /// Whether that scan was the first after a pause: its rates span the
+    /// pause, so every graph records them as `warming up`.
+    rebaselined: bool,
+}
+
+impl Freshness {
+    /// One scan at `offset`: accepted, or failed.
+    fn scanned(&mut self, offset: u64, accepted: bool, rebaselined: bool) {
+        if accepted {
+            *self = Self {
+                outage: None,
+                last_good: Some(offset),
+                last_scan: offset,
+                stale_marked: false,
+                rebaselined,
+            };
+        } else {
+            self.outage = Some(GapReason::CollectorError);
+            self.last_scan = offset;
+        }
+    }
+
+    /// Where the figures go stale: three intervals after the newest
+    /// accepted scan and after any scan since, as a series does
+    /// ([`Tracked::stale_deadline`]), unless they are stale or paused already.
+    fn stale_deadline(&self, interval_ms: u64) -> Option<u64> {
+        if self.stale_marked || self.outage == Some(GapReason::Paused) {
+            return None;
+        }
+        let after = interval_ms.saturating_mul(STALE_AFTER_INTERVALS);
+        Some(
+            self.last_good?
+                .saturating_add(after)
+                .max(self.last_scan + 1),
+        )
+    }
+
+    /// Why a rate is not current: the outage, or the first scan after a
+    /// pause.
+    fn rate_gap(&self) -> Option<GapReason> {
+        self.outage
+            .or(self.rebaselined.then_some(GapReason::WarmingUp))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PanelState {
     panel: Panel,
@@ -926,6 +986,10 @@ struct Drill {
     /// graph that the history has not read past yet (at most the two shown
     /// series): carried through every sync, and its series not due again.
     marked: Vec<(SeriesId, u64)>,
+    /// The newest CPU and resident items the two graphs hold: what the
+    /// inspector's values follow, so a value never reads as current beside a
+    /// graph that ends in a gap.
+    figures: [Option<Reading>; 2],
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -952,6 +1016,8 @@ pub struct Dashboard {
     /// Set by a pause: the next accepted read of every rate series is a new
     /// baseline, never a mean across the pause (metrics-profile.md §5.2).
     rebaseline: bool,
+    /// Whether the figures of the newest scan are current, for the window.
+    freshness: Freshness,
     /// The panels in order, hidden ones where they stand (PX-073-G03).
     order: [Panel; 4],
     /// Which panels are in the collapsed container, by [`Panel::index`].
@@ -1097,6 +1163,7 @@ impl Dashboard {
             panels: Vec::with_capacity(Panel::ALL.len()),
             drill: None,
             rebaseline: false,
+            freshness: Freshness::default(),
             order: Panel::ALL,
             hidden: [false; 4],
             pending: [Vec::new(), Vec::new()],
@@ -1344,7 +1411,7 @@ impl Dashboard {
             ],
         ));
         // A meter is its name, small and secondary, then its value, and for
-        // CPU and memory a small bar.
+        // CPU, memory and swap a small bar.
         let caption = |id: NodeId, parent: NodeId, words: &str| {
             node(
                 id,
@@ -1375,8 +1442,8 @@ impl Dashboard {
                 window::METER_GROUP_SWAP,
                 window::METER_SWAP_LABEL,
                 window::METER_SWAP,
-                None,
-                "",
+                Some(window::METER_SWAP_BAR),
+                "Swap used share",
             ),
             (
                 window::METER_GROUP_LOAD,
@@ -2400,6 +2467,7 @@ impl Dashboard {
             shown: None,
             summary,
             marked: Vec::new(),
+            figures: [None; 2],
         });
         Ok(())
     }
@@ -2971,14 +3039,28 @@ impl Dashboard {
                     }
                     Err(retry) => {
                         eprintln!("srtop: sample refused even without device series: {error}");
+                        self.unpublished_scan(now, system);
                         return Err(retry);
                     }
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.unpublished_scan(now, system);
+                return Err(error);
+            }
         }
         *self = staged;
         Ok(())
+    }
+
+    /// A scan whose graphs could not be published: a failed one is one for
+    /// the window's figures all the same. An accepted one leaves them as
+    /// they were: paused or stale until one is recorded.
+    fn unpublished_scan(&mut self, now: Duration, system: Option<&SystemSample>) {
+        if system.is_none() {
+            let offset = self.offset(now);
+            self.freshness.scanned(offset, false, false);
+        }
     }
 
     fn record(
@@ -3084,6 +3166,7 @@ impl Dashboard {
             }
             refresh_device_summary(m, state, epoch, interval_ms)?;
         }
+        self.freshness.scanned(offset, system.is_some(), rebaseline);
         if system.is_some() {
             self.rebaseline = false;
         }
@@ -3168,7 +3251,7 @@ impl Dashboard {
     ) -> Result<(), SessionError> {
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
-        session.transaction(|ui| {
+        let published = session.transaction(|ui| {
             profile.transaction(ui, |m| {
                 let offset = staged.offset(now);
                 let (epoch, interval_ms) = (staged.epoch_unix_ms, staged.interval_ms);
@@ -3197,10 +3280,18 @@ impl Dashboard {
                     refresh_device_summary(m, state, epoch, interval_ms)?;
                 }
                 staged.rebaseline = true;
+                staged.freshness.outage = Some(GapReason::Paused);
                 staged.sync_drill(m, interval, history, target)
             })?;
             staged.follow_newest_fallback_rows(ui)
-        })?;
+        });
+        if let Err(error) = published {
+            // The pause stands though its gaps were refused: no figure is
+            // current, and the next rates span it.
+            self.rebaseline = true;
+            self.freshness.outage = Some(GapReason::Paused);
+            return Err(error);
+        }
         *self = staged;
         Ok(())
     }
@@ -3342,6 +3433,7 @@ impl Dashboard {
         } else {
             None
         };
+        drill.figures = carried.unwrap_or_default();
         let summary = match (&drill.shown, recorded, carried) {
             (Some(shown), Some((_, entry)), Some(figures)) => {
                 drill_summary(history, &shown.subject_label, entry, figures, interval_ms)
@@ -3383,7 +3475,11 @@ impl Dashboard {
                     history.recording().started_mono() + Duration::from_millis(deadline)
                 })
             });
-        host.chain(drill).min()
+        let figures = self
+            .freshness
+            .stale_deadline(self.interval_ms)
+            .map(|deadline| self.epoch_mono + Duration::from_millis(deadline));
+        host.chain(drill).chain(figures).min()
     }
 
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
@@ -3432,6 +3528,15 @@ impl Dashboard {
             .into_iter()
             .filter(|(_, deadline)| drill_now.is_some_and(|now| *deadline <= now))
             .collect();
+        let figures_due = self
+            .freshness
+            .stale_deadline(self.interval_ms)
+            .is_some_and(|deadline| deadline <= offset);
+        if figures_due {
+            // Whether or not the graphs' gaps commit: the figures are old.
+            self.freshness.outage = Some(GapReason::Stale);
+            self.freshness.stale_marked = true;
+        }
         if !host_due && drill_due.is_empty() {
             return Ok(0);
         }
@@ -3506,6 +3611,7 @@ impl Dashboard {
                                 newest(ProcessSeries::CpuShare, shown.cpu)?,
                                 newest(ProcessSeries::Resident, shown.resident)?,
                             ];
+                            drill.figures = figures;
                             let summary = drill_summary(
                                 history,
                                 &shown.subject_label,
@@ -4584,15 +4690,24 @@ pub const NO_SELECTION_COLLAPSED: [NodeId; 4] = [
 /// [`window::MAX_VISIBLE_TEXT_CHARS`] characters, cut with a mark, never
 /// dropped (window-chrome.md §10 check 4).
 fn visible(text: &str) -> String {
-    if text.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS {
-        return text.to_string();
+    window::cut_chars(text, window::MAX_VISIBLE_TEXT_CHARS)
+}
+
+/// `value`, a figure of the inspected process, or the word for `gap` where
+/// the figure is not current. A value that is a word already keeps it, unless
+/// the word is an outage's.
+fn current(value: &str, gap: Option<GapReason>) -> String {
+    let is_figure = value.starts_with(|first: char| first.is_ascii_digit());
+    match gap {
+        Some(reason)
+            if is_figure
+                || (!value.is_empty()
+                    && matches!(reason, GapReason::Stale | GapReason::Paused)) =>
+        {
+            window::capitalized(reason.word())
+        }
+        _ => value.to_string(),
     }
-    let mut cut: String = text
-        .chars()
-        .take(window::MAX_VISIBLE_TEXT_CHARS - 1)
-        .collect();
-    cut.push('…');
-    cut
 }
 
 fn cell_text(cell: &Value) -> String {
@@ -4865,6 +4980,57 @@ impl Dashboard {
         }
     }
 
+    /// Why `aggregate`'s figure is not current: the gap its graph's newest
+    /// item is, or, where no series records it, the newest scan's outcome.
+    fn gap_of(&self, aggregate: Aggregate) -> Option<GapReason> {
+        self.panels
+            .iter()
+            .flat_map(|state| &state.series)
+            .find(|tracked| tracked.source == Source::Aggregate(aggregate))
+            .and_then(|tracked| match tracked.last {
+                Some((_, Reading::Gap(reason))) => Some(reason),
+                _ => None,
+            })
+            .or(self.freshness.outage)
+    }
+
+    /// Why the inspected process's CPU share and resident memory are not
+    /// current: an outage, the gap its history graph ends in, or, with no
+    /// history of it, the first scan after a pause for the share.
+    fn process_gaps(&self, inspected: Option<&ProcessKey>) -> [Option<GapReason>; 2] {
+        let figures = self
+            .drill
+            .as_ref()
+            .filter(|drill| {
+                drill.shown.as_ref().map(|shown| &shown.key) == inspected && inspected.is_some()
+            })
+            .map(|drill| drill.figures);
+        [ProcessSeries::CpuShare, ProcessSeries::Resident].map(|series| {
+            self.freshness
+                .outage
+                .or(match figures.and_then(|figures| figures[series.index()]) {
+                    Some(Reading::Gap(reason)) => Some(reason),
+                    Some(Reading::Sample(_)) => None,
+                    None if series == ProcessSeries::CpuShare => self.freshness.rate_gap(),
+                    None => None,
+                })
+        })
+    }
+
+    /// The series keys of the devices `panel`'s inspector shows or waits
+    /// for: the device the page is about, which the table's selection
+    /// follows.
+    pub(crate) fn inspected_devices(&self, panel: Panel) -> Vec<String> {
+        self.device_keys(panel)
+    }
+
+    /// Has the next publication send `node`'s `property` whether or not it
+    /// changed: a control the user just changed shows what was asked, so the
+    /// value the server holds has to be sent to put it back (§6.3).
+    pub(crate) fn restate(&mut self, node: NodeId, property: PropertyRef) {
+        self.window.remove(&(node, property));
+    }
+
     /// Whether `page` has a tab now.
     fn has_tab(&self, page: Page, chrome: &Chrome) -> bool {
         match page {
@@ -4936,10 +5102,25 @@ impl Dashboard {
 
         // The compact meters: the meter layout's shown meters, each its name
         // and its value. Uptime and the process count are the status bar's.
-        let cpu = window::cpu_figure(system);
-        let memory = window::memory_figure(system);
-        let swap = window::swap_figure(system);
-        let load = window::load_text(system);
+        //
+        // Each figure is the one its graph holds: the sample's while the
+        // graph's newest item is one, and otherwise the word for its gap
+        // (`stale`, `paused`, `warming up`), without a bar.
+        let outage = self.freshness.outage;
+        let effective = |name: &str, figure: window::MeterFigure, aggregate: Aggregate| {
+            figure.unless(name, self.gap_of(aggregate), outage.is_some())
+        };
+        let cpu = effective("CPU", window::cpu_figure(system), Aggregate::CpuBusy);
+        let memory = effective(
+            "Memory",
+            window::memory_figure(system),
+            Aggregate::MemoryUsed,
+        );
+        let swap = effective("Swap", window::swap_figure(system), Aggregate::SwapUsed);
+        let load = match outage {
+            Some(reason) => format!("Load {}", reason.word()),
+            None => window::load_text(system),
+        };
         let shows = |meter: Meter| chrome.meters.iter().any(|(shown, _)| *shown == meter);
         for (meter, value, phrase) in [
             (Meter::Cpu, window::METER_CPU_TEXT, cpu.text.as_str()),
@@ -4960,6 +5141,7 @@ impl Dashboard {
         for (meter, bar, figure) in [
             (Meter::Cpu, window::METER_CPU_BAR, &cpu),
             (Meter::Memory, window::METER_MEMORY_BAR, &memory),
+            (Meter::Swap, window::METER_SWAP_BAR, &swap),
         ] {
             let as_bar = chrome
                 .meters
@@ -4985,7 +5167,14 @@ impl Dashboard {
         // meter line too while the band is collapsed.
         let rate = |aggregate: Aggregate| match system {
             Some(system) => {
-                reading_text(Unit::BytesPerSecond, publishable(aggregate.reading(system)))
+                let reading = match (publishable(aggregate.reading(system)), outage) {
+                    (_, Some(reason)) => Reading::Gap(reason),
+                    (Reading::Sample(value), None) => self
+                        .gap_of(aggregate)
+                        .map_or(Reading::Sample(value), Reading::Gap),
+                    (gap, None) => gap,
+                };
+                reading_text(Unit::BytesPerSecond, reading)
             }
             None => "not sampled".to_string(),
         };
@@ -5065,12 +5254,20 @@ impl Dashboard {
             Some(false) => "None",
             None => "",
         };
-        for (index, value) in summary
-            .fields
-            .iter()
-            .map(String::as_str)
-            .chain([tags])
-            .enumerate()
+        // The process's CPU and memory, here and beside its two graphs, are
+        // current only while its graphs' newest items are samples.
+        let [cpu_gap, resident_gap] = self.process_gaps(chrome.inspected.as_ref());
+        let [owner, parent, started, cpu_field, resident_field] = &summary.fields;
+        for (index, value) in [
+            owner.clone(),
+            parent.clone(),
+            started.clone(),
+            current(cpu_field, cpu_gap),
+            current(resident_field, resident_gap),
+            tags.to_string(),
+        ]
+        .iter()
+        .enumerate()
         {
             targets.push(text(window::inspector_field(index).value, value));
         }
@@ -5083,11 +5280,20 @@ impl Dashboard {
                 "Tag"
             }),
         ));
-        targets.push(text(window::HISTORY_CPU_VALUE, &chrome.history_values[0]));
-        targets.push(text(
-            window::HISTORY_RESIDENT_VALUE,
-            &chrome.history_values[1],
-        ));
+        for (node, value, gap) in [
+            (
+                window::HISTORY_CPU_VALUE,
+                &chrome.history_values[0],
+                cpu_gap,
+            ),
+            (
+                window::HISTORY_RESIDENT_VALUE,
+                &chrome.history_values[1],
+                resident_gap,
+            ),
+        ] {
+            targets.push(text(node, &current(value, gap)));
+        }
 
         // The Find row, the filter bar and the inspectors.
         targets.push(text(window::FIND_COUNT, &chrome.find_count));
@@ -5243,7 +5449,14 @@ impl Dashboard {
         // The right side also says how long the host has been up, while
         // the Uptime meter is shown: its place since the meter line holds
         // four meters (PX-073-G15).
-        let mut right = chrome.sampled.clone();
+        // Stale figures are dated by the scan they came from, in the warning
+        // role, as a failed scan's are.
+        let stale = outage == Some(GapReason::Stale);
+        let mut right = if stale {
+            format!("Stale · {}", chrome.sampled)
+        } else {
+            chrome.sampled.clone()
+        };
         if shows(Meter::Uptime) {
             let uptime = window::uptime_text(system);
             right.push_str(&format!(" · up {}", window::meter_value(&uptime)));
@@ -5252,7 +5465,7 @@ impl Dashboard {
         targets.push((
             window::STATUS_RIGHT,
             PropertyRef::ROLE,
-            enum_value(if chrome.sampled_warning {
+            enum_value(if chrome.sampled_warning || stale {
                 TextRole::Warning
             } else {
                 TextRole::Status
@@ -5341,10 +5554,14 @@ impl Dashboard {
         let or_word = |value: Option<String>| value.unwrap_or_else(|| "not reported".to_string());
         let text =
             |cells: &[Value], index: usize| cells.get(index).map(cell_text).unwrap_or_default();
-        let measured = |baseline: String| {
-            baseline
+        // The totals and what the rates were measured over are the newest
+        // scan's: a word where that scan is not current.
+        let total = |text: String| current(&text, self.freshness.outage);
+        let measured = |baseline: String| match self.freshness.rate_gap() {
+            Some(reason) => window::capitalized(reason.word()),
+            None => baseline
                 .strip_prefix("Measured ")
-                .map_or(baseline.clone(), str::to_string)
+                .map_or(baseline.clone(), str::to_string),
         };
         let read = system.and_then(|system| match device {
             DeviceRef::Disk(key) => {
@@ -5364,13 +5581,14 @@ impl Dashboard {
                     Err(_) => ("not read".to_string(), "not read".to_string()),
                 };
                 Some((
+                    text(&cells, 0),
                     device_subtitle(&text(&cells, 1), &text(&cells, 2)),
                     vec![
                         format!("{}:{}", listed.counters.major, listed.counters.minor),
                         sequence,
                         wwid,
-                        text(&cells, 11),
-                        text(&cells, 12),
+                        total(text(&cells, 11)),
+                        total(text(&cells, 12)),
                         measured(text(&cells, 13)),
                     ],
                 ))
@@ -5393,20 +5611,23 @@ impl Dashboard {
                     Err(_) => ("not read".to_string(), "not read".to_string()),
                 };
                 Some((
+                    text(&cells, 0),
                     device_subtitle(&text(&cells, 1), &text(&cells, 2)),
                     vec![
                         index,
                         link,
-                        text(&cells, 7),
-                        text(&cells, 8),
+                        total(text(&cells, 7)),
+                        total(text(&cells, 8)),
                         measured(text(&cells, 9)),
                     ],
                 ))
             }
         });
         match read {
-            Some((subtitle, fields)) => DeviceView {
-                title: device.name().to_string(),
+            // A renamed device is the same instance: its name is the one the
+            // sample lists it under, as the table's row and the graph say.
+            Some((name, subtitle, fields)) => DeviceView {
+                title: name,
                 subtitle,
                 fields: Some(fields),
                 device: true,
@@ -5505,7 +5726,13 @@ impl Dashboard {
                 cell(totals[1])
             ),
             format!("Rate baseline: {}", cell(baseline)),
-            format!("{} {} · {} {}", words[2], cell(3), words[3], cell(4)),
+            match self.freshness.rate_gap() {
+                Some(reason) => {
+                    let word = window::capitalized(reason.word());
+                    format!("{} {word} · {} {word}", words[2], words[3])
+                }
+                None => format!("{} {} · {} {}", words[2], cell(3), words[3], cell(4)),
+            },
         ]
     }
 }

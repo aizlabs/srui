@@ -72,6 +72,9 @@ public final class LayoutRenderer {
     /// the end of the commit, for the same reason (PX-073-G11).
     private var dialogsNeedFit: Set<NodeId> = []
 
+    /// Whether the commit being applied changed what `reconcileKeyEquivalents` reads.
+    private var keyEquivalentsNeedReconcile = false
+
     /// The frame of each Surface window a remount closed, keyed by its Surface node (PX-073-G07).
     /// Written by `tearDown()`, read when `mount(nodeID:from:)` creates that node's window again.
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
@@ -195,6 +198,7 @@ public final class LayoutRenderer {
         if surfacesShown {
             showWindows()
         }
+        reconcileKeyEquivalents()
         // A remount rebuilds every view, so the Tab order is recomputed from the new hierarchy.
         recalculateKeyViewLoops()
         // A presented Dialog's sheet goes up on the rebuilt window (PX-016-G03).
@@ -233,6 +237,7 @@ public final class LayoutRenderer {
         // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
         captureScrollAnchors()
         let structural = classifications.contains(where: \.isStructureAffecting)
+        keyEquivalentsNeedReconcile = structural
         // Nodes this commit mounted: built from the committed store, so no operation is applied
         // to them again.
         var mounted: Set<NodeId> = []
@@ -270,6 +275,9 @@ public final class LayoutRenderer {
         }
 
         var affectedCollectionNodeIDs: Set<NodeId> = []
+        // Tables and Trees whose units, or label (a Table's heading without `columns`), changed.
+        // Their columns are measured once the collections below hold this commit's rows.
+        var changedColumnNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
             case .setProperty(let nodeID, let property, _),
@@ -279,6 +287,7 @@ public final class LayoutRenderer {
                     nodeID,
                     in: newStore
                 ) else { continue }
+                if property == .columnUnits || property == .label { changedColumnNodeIDs.insert(nodeID) }
                 if property == .columnSensitivities {
                     // Replica-only metadata: the renderer draws nothing from it (PX-094-G01).
                     // (`column_units` aligns its columns, PX-073-G15, and is applied below.)
@@ -300,6 +309,7 @@ public final class LayoutRenderer {
                     in: newStore
                 ) else { continue }
                 for property in properties {
+                    if property.property == .columnUnits || property.property == .label { changedColumnNodeIDs.insert(nodeID) }
                     if property.property == .columnSensitivities {
                         continue
                     } else if isCollectionProperty(property.property), !isChoiceNode(nodeID, in: newStore) {
@@ -343,6 +353,11 @@ public final class LayoutRenderer {
             )
         }
 
+        for nodeID in changedColumnNodeIDs.subtracting(affectedCollectionNodeIDs) {
+            guard let handle = registry.handle(for: nodeID), let node = newStore.getNode(nodeID) else { continue }
+            controlFactory.refreshColumnPresentation(in: handle, for: node, store: newStore)
+        }
+
         // A collection this commit mounted takes its selection and its hinted row from semantic
         // state and local memory, as after a remount (§6.3, §22.5).
         let mountedCollections = mounted.filter { nodeID in
@@ -358,6 +373,10 @@ public final class LayoutRenderer {
         let keepVisibleCandidates = affectedCollectionNodeIDs.union(keepVisibleNodeIDs).union(mountedCollections)
         if !keepVisibleCandidates.isEmpty {
             applyKeepVisible(store: newStore, explicit: keepVisibleNodeIDs, only: keepVisibleCandidates)
+        }
+        if keyEquivalentsNeedReconcile {
+            keyEquivalentsNeedReconcile = false
+            reconcileKeyEquivalents()
         }
         // Last, after every property, model and collection of this commit reached its view.
         if dialogsNeedReconcile {
@@ -1149,6 +1168,9 @@ public final class LayoutRenderer {
             to: handle,
             store: store
         )
+        if property == .visibility || property == .role || property == .shortcut {
+            keyEquivalentsNeedReconcile = true
+        }
         // A Dialog is presented and dismissed in place through its `visibility` (PX-016-G03),
         // once the rest of the commit is applied.
         if property == .visibility, handle.nodeType == .dialog {

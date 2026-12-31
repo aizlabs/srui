@@ -154,10 +154,15 @@ extension ControlFactory {
     }
 
     /// The native key equivalent of a Button: its dialog key (`return`, `escape`), else Return
-    /// for the primary action role, else none. Both `shortcut` and `role` write it, so neither
-    /// clears what the other set.
+    /// for the primary action role (a Toggle's too), else none. Both `shortcut` and `role` write
+    /// it, so neither clears what the other set. None while the committed tree does not show it.
     func refreshKeyEquivalent(of handle: RenderHandle) {
-        guard handle.nodeType == .button, let button = handle.view as? NSButton else { return }
+        guard handle.nodeType == .button || handle.nodeType == .toggle,
+              let button = handle.view as? NSButton else { return }
+        guard !handle.withholdsKeyEquivalent else {
+            button.keyEquivalent = ""
+            return
+        }
         switch handle.dialogKey {
         case .return?: button.keyEquivalent = "\r"
         case .escape?: button.keyEquivalent = "\u{1b}"
@@ -168,6 +173,20 @@ extension ControlFactory {
 }
 
 extension LayoutRenderer {
+    /// Takes the native key equivalent off every Button and Toggle the committed tree does not
+    /// show, and gives it back to those it shows. After each mount and after a commit that can
+    /// change either.
+    // lc-debt: scans every mounted handle once per such commit (type checks, and a walk up the
+    // tree for the few that have a key); upgrade path: keep the handles with a key in a set.
+    func reconcileKeyEquivalents() {
+        for handle in registry.allHandles where handle.dialogKey != nil || handle.isPrimaryAction {
+            let withheld = shortcutRouter.isHiddenInCommittedTree(handle.nodeID)
+            guard withheld != handle.withholdsKeyEquivalent else { continue }
+            handle.withholdsKeyEquivalent = withheld
+            controlFactory.refreshKeyEquivalent(of: handle)
+        }
+    }
+
     /// Presents every Dialog whose node is presented and whose window is on screen, and dismisses
     /// every other one (§22.4). Called after each mount, after the windows are shown, and after a
     /// commit changes a Dialog's `visibility` or creates a Dialog in place (PX-073-G11); it

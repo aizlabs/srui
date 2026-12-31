@@ -489,4 +489,33 @@ struct RowBaselineAndLineHeightTests {
         #expect(try lines(value: 200) == [[lead, caption], [value]], "80 and 200 do not fit in 240")
         #expect(try lines(value: 120) == [[lead], [caption, value]], "80 and 120 do")
     }
+
+    /// A value that wraps but declares `shrink` 0 is not given less than its width: its caption
+    /// is not carried to a line where both would not fit.
+    @Test
+    func aCaptionIsNotCarriedToAValueThatDoesNotShrink() throws {
+        let (lead, caption, value) = (NodeId(30), NodeId(31), NodeId(32))
+        func wide(_ width: Double) -> (PropertyRef, Value) { (.minimumSize, .size(Size(width: width, height: 0))) }
+        func lines(shrink: Double?, width: CGFloat = 300) throws -> [Int] {
+            let harness = try Harness([
+                .createNode(id: Self.surface, nodeType: .surface, properties: [(.paddingRole, .enumToken(.paddingRoleNone))]),
+                Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+                Self.node(Self.row, .row, Self.column),
+                Self.node(lead, .button, Self.row, [(.label, .string("Go")), wide(110), (.maximumSize, .size(Size(width: 110, height: 10_000)))]),
+                Self.node(caption, .text, Self.row, [(.text, .string("Size")), (.role, .enumToken(.textRoleCaption)), wide(80)]),
+                Self.node(value, .text, Self.row, [(.text, .string("a value")), (.preferredSize, .size(Size(width: 260, height: 0)))]
+                    + (shrink.map { [(.shrink, .float64($0))] } ?? [])),
+            ])
+            defer { harness.window.close() }
+            harness.layout(width: width)
+            let row = try #require(try harness.view(Self.row) as? WrappingRowView)
+            #expect(try harness.rect(value).maxX <= harness.rect(Self.row).maxX + 0.5, "the value is inside the row")
+            return row.lines.map(\.count)
+        }
+        #expect(try lines(shrink: 0) == [2, 1], "80 and 260 do not fit in 300")
+        #expect(try lines(shrink: nil) == [1, 2], "a value that wraps narrower goes with its caption")
+        // Nor is it kept on a line that has only a useful width left for it.
+        #expect(try lines(shrink: 0, width: 400) == [1, 2], "it goes to the next line, where its caption fits too")
+        #expect(try lines(shrink: nil, width: 400) == [3], "a value that wraps narrower stays")
+    }
 }

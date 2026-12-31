@@ -130,17 +130,17 @@ struct SheetEscapeAndToolbarPriorityTests {
                 .clearProperty(id: Self.cancel, property: .enabled),
                 .setProperty(id: Self.cancel, property: .visibility, value: .enumToken(visibility)),
             ])
-            _ = try both.pressEscape()
-            #expect(!both.interactions.contains(.activate(nodeID: Self.close)), "\(visibility)")
+            #expect(try !both.pressEscape(), "\(visibility)")
+            #expect(both.renderer.shortcutRouter.lastRefusal == .hidden, "\(visibility)")
+            #expect(both.interactions.count == 1, "\(visibility): neither Button")
         }
-        both.interactions.removeAll()
         // Its shortcut cleared, the sheet has no `escape` Button, but still two: a sheet that
         // offers a choice is not answered for, shown or not. With one Button left it is.
         try both.commit([.clearProperty(id: Self.cancel, property: .shortcut)])
         #expect(try !both.pressEscape())
         try both.commit([.clearProperty(id: Self.cancel, property: .visibility)])
         #expect(try !both.pressEscape())
-        #expect(both.interactions.isEmpty)
+        #expect(both.interactions.count == 1)
         try both.commit([.deleteNode(id: Self.cancel)])
         #expect(try both.pressEscape())
         #expect(both.interactions.last == .activate(nodeID: Self.close))
@@ -201,6 +201,68 @@ struct SheetEscapeAndToolbarPriorityTests {
         editor.unmarkText()
         #expect(try harness.pressEscape())
         #expect(harness.interactions.last == .activate(nodeID: Self.close))
+    }
+
+    /// AppKit presses a transparent Button by its native key equivalent: one that the committed
+    /// tree does not show, by its own `visibility` or that of a node above it, has none, and has
+    /// its key again when it is shown. So does the native default button, which Return presses
+    /// where no view sees the key.
+    @Test
+    func aButtonThatIsNotShownDoesNotAnswerItsNativeKey() throws {
+        let row = NodeId(74), primary = NodeId(76)
+        let harness = try Harness(Self.sheet([
+            .createNode(id: row, nodeType: .row, parentID: Self.dialog),
+            .createNode(id: Self.cancel, nodeType: .button, parentID: row, properties: [(.label, .string("Cancel")), (.shortcut, .string("escape"))]),
+            .createNode(id: Self.close, nodeType: .button, parentID: row, properties: [(.label, .string("Delete")), (.shortcut, .string("return"))]),
+            .createNode(id: primary, nodeType: .toggle, parentID: Self.surface, properties: [
+                (.label, .string("Live")), (.role, .enumToken(.actionRolePrimary)), (.visibility, .enumToken(.visibilityHidden)),
+            ]),
+        ]))
+        defer { harness.window.close() }
+        func native(_ id: NodeId) throws -> NSButton { try #require(harness.handle(id).view as? NSButton) }
+        #expect(try native(primary).keyEquivalent == "", "hidden when mounted")
+        try harness.commit([.clearProperty(id: primary, property: .visibility)])
+        #expect(try native(primary).keyEquivalent == "\r")
+        #expect(try harness.sheet.defaultButtonCell === native(Self.close).cell)
+        for hidden in [Self.cancel, Self.close, row] {
+            for visibility in [EnumToken.visibilityHidden, .visibilityCollapsed] {
+                try harness.commit([.setProperty(id: hidden, property: .visibility, value: .enumToken(visibility))])
+                let cancels = hidden != Self.cancel && hidden != row
+                let confirms = hidden != Self.close && hidden != row
+                let what = "#\(hidden.value) \(visibility)"
+                #expect(try native(Self.cancel).keyEquivalent == (cancels ? "\u{1b}" : ""), "\(what)")
+                #expect(try (harness.sheet.defaultButtonCell === native(Self.close).cell) == confirms, "\(what)")
+                harness.interactions.removeAll()
+                #expect(try harness.pressEscape() == cancels, "\(what)")
+                #expect(try harness.press("\r", keyCode: 36) == confirms, "\(what)")
+                #expect(harness.interactions == (cancels ? [.activate(nodeID: Self.cancel)] : []) + (confirms ? [.activate(nodeID: Self.close)] : []), "\(what)")
+            }
+            try harness.commit([.clearProperty(id: hidden, property: .visibility)])
+            #expect(try native(Self.cancel).keyEquivalent == "\u{1b}")
+            #expect(try harness.sheet.defaultButtonCell === native(Self.close).cell, "#\(hidden.value) shown again")
+        }
+        // A Button given its first key while it is not shown has it once it is shown.
+        for (button, key) in [(Self.cancel, "escape"), (Self.close, "return")] {
+            /// Whether AppKit would press it: by its native key equivalent, or, for Return, as
+            /// the sheet's default button. (AppKit takes Return off a default button while its
+            /// window is not key, so either one says so.)
+            func answers() throws -> Bool {
+                let native = try native(button)
+                return native.keyEquivalent == (key == "escape" ? "\u{1b}" : "\r")
+                    || key == "return" && harness.sheet.defaultButtonCell === native.cell
+            }
+            try harness.commit([
+                .clearProperty(id: button, property: .shortcut),
+                .setProperty(id: button, property: .visibility, value: .enumToken(.visibilityHidden)),
+            ])
+            #expect(try !answers(), "\(key): no key")
+            try harness.commit([.setProperty(id: button, property: .shortcut, value: .string(key))])
+            #expect(harness.handle(button).dialogKey != nil)
+            #expect(try !answers(), "\(key): given while not shown")
+            #expect(try native(button).keyEquivalent.isEmpty, "\(key): given while not shown")
+            try harness.commit([.clearProperty(id: button, property: .visibility)])
+            #expect(try answers(), "\(key): shown")
+        }
     }
 
     // MARK: - R10

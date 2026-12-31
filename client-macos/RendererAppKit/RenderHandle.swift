@@ -106,6 +106,10 @@ public final class RenderHandle {
     public internal(set) var dialogKey: ShortcutNamedKey?
     /// Whether a Button's `role` is the primary action, whose key equivalent is Return.
     var isPrimaryAction = false
+    /// Whether the committed tree does not show the node (`hidden` or `collapsed`, on it or above
+    /// it): its Button or Toggle then has no native key equivalent. A `hidden` view is only
+    /// transparent to AppKit, which would press it.
+    var withholdsKeyEquivalent = false
     /// The view's own compression resistance, kept while a `shrink` replaces it.
     var ownCompressionResistance: (horizontal: NSLayoutConstraint.Priority, vertical: NSLayoutConstraint.Priority)?
 

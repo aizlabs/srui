@@ -634,14 +634,14 @@ public final class WrappingRowView: NSView {
             spacing * CGFloat(max(0, line.filter(\.solid).count - 1))
         }
 
-        /// The least width a child is of use at on a line with others: a wrapping Text's useful
-        /// width, the least width of a child that shrinks, any other child's natural width.
+        /// The least width a child can be given on a line with others: its natural width when it
+        /// does not shrink (`shrink` 0, or a control without one), the width a wrapping Text is
+        /// still of use at, any other child its least width.
         func leastWidth(_ view: NSView, natural: CGFloat) -> CGFloat {
+            guard Self.shrinkFactor(of: view) > 0 else { return natural }
             let minimum = Self.widthHints(of: view).minimum
-            if Self.wraps(view) {
-                return max(minimum, min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)))
-            }
-            return Self.shrinkFactor(of: view) > 0 ? minimum : natural
+            guard Self.wraps(view) else { return minimum }
+            return max(minimum, min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)))
         }
 
         // 1. Break lines on hypothetical sizes (natural or preferred width within the size hints).

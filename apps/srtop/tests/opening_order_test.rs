@@ -61,6 +61,15 @@ impl Busy {
     }
 }
 
+/// The CPU ticks of the process `pid` in one second at `scan`, of 1000.
+fn ticks_of(pid: u64, scan: u64) -> u64 {
+    if !is_busy(pid) {
+        return 0;
+    }
+    let busy = (pid - 1_000) / 7 / u64::from(BUSY_EVERY);
+    10 + (busy * 7_919 + scan * 104_729 + busy * scan * 31) % 97 * 9
+}
+
 impl ProcessSource for Busy {
     fn status_text(&self) -> &str {
         self.host.status_text()
@@ -79,12 +88,7 @@ impl ProcessSource for Busy {
                 record.key.creation = CreationToken::Opaque(format!("busy-{pid}"));
                 record.display_name = DisplayName::from(format!("process-{index:03}").as_str());
                 record.resident = Observed::Known(u64::from(index + 1) << 20);
-                let busy = u64::from(index / BUSY_EVERY);
-                let ticks = if is_busy(u64::from(pid)) {
-                    10 + (busy * 7_919 + self.scan * 104_729 + busy * self.scan * 31) % 97 * 9
-                } else {
-                    0
-                };
+                let ticks = ticks_of(u64::from(pid), self.scan);
                 record.cpu = if self.scan <= self.warming {
                     CpuUsage::WarmingUp
                 } else {
@@ -254,6 +258,9 @@ fn the_window_opens_by_cpu_and_takes_that_order_with_the_first_shares() {
         let pids = e.pids();
         assert!(pids[..20].iter().all(|pid| is_busy(*pid)), "{pids:?}");
         assert!(ascending(&pids[20..]), "{pids:?}");
+        let mut by_share = pids.clone();
+        by_share.sort_by_key(|pid| (std::cmp::Reverse(ticks_of(*pid, source.scan)), *pid));
+        assert_eq!(pids, by_share, "the busiest of the busy first");
         let before: BTreeSet<_> = rows.into_iter().collect();
         assert_eq!(e.rows().into_iter().collect::<BTreeSet<_>>(), before);
         assert_eq!(lock_view(&e.view).inspector().selected(), Some(item));

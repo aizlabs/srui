@@ -123,35 +123,57 @@ pub fn prefill_scans(seconds: u32, interval: std::time::Duration) -> u32 {
         .clamp(1, MAX_PREFILL_SCANS)
 }
 
-/// The view's clock for a pre-filled fixture: the system's monotonic clock
-/// plus what the pre-fill stepped it ahead by. Each pre-fill scan steps it
-/// one sampling interval, so the scans are an interval apart on every
-/// graph's timeline without waiting for them; afterwards it runs at the
-/// system clock's rate, ahead by the history filled. It never goes back.
+/// The view's clock for a pre-filled fixture. It stands still from its
+/// creation until [`Self::run`], so the pre-fill's scans, each stepping it one
+/// sampling interval ([`Self::advance`]), are exactly an interval apart on
+/// every graph's timeline however long they take to compute; afterwards it
+/// runs at the system clock's rate, ahead by the history filled. It never
+/// goes back.
 #[derive(Debug, Default)]
 pub struct AheadClock {
     base: crate::procfs::SystemMonotonicClock,
-    ahead: std::sync::Mutex<std::time::Duration>,
+    state: std::sync::Mutex<AheadState>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AheadState {
+    /// What the steps add up to.
+    stepped: std::time::Duration,
+    /// The system clock's time when this one began to run; `None` while it
+    /// stands still.
+    running_since: Option<std::time::Duration>,
 }
 
 impl AheadClock {
+    fn state(&self) -> std::sync::MutexGuard<'_, AheadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Steps the clock `step` further ahead.
     pub fn advance(&self, step: std::time::Duration) {
-        let mut ahead = self
-            .ahead
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *ahead = ahead.saturating_add(step);
+        let mut state = self.state();
+        state.stepped = state.stepped.saturating_add(step);
+    }
+
+    /// Has the clock run from where it stands: the pre-fill is over.
+    pub fn run(&self) {
+        use crate::procfs::MonotonicClock;
+        let now = self.base.now();
+        self.state().running_since.get_or_insert(now);
     }
 }
 
 impl crate::procfs::MonotonicClock for AheadClock {
     fn now(&self) -> std::time::Duration {
-        let ahead = *self
-            .ahead
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.base.now().saturating_add(ahead)
+        let state = *self.state();
+        let ran = state
+            .running_since
+            .map_or(std::time::Duration::ZERO, |since| {
+                self.base.now().saturating_sub(since)
+            });
+        state.stepped.saturating_add(ran)
     }
 }
 
@@ -438,12 +460,20 @@ mod prefill_tests {
     }
 
     #[test]
-    fn the_stepped_clock_only_goes_forward_by_what_it_was_stepped() {
+    fn the_stepped_clock_moves_by_its_steps_alone_until_it_runs() {
         let clock = AheadClock::default();
         let before = clock.now();
-        clock.advance(Duration::from_secs(900));
+        // What a scan takes is no part of the history it fills.
+        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_secs(450));
+        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(Duration::from_secs(450));
+        let filled = clock.now();
+        assert_eq!(filled, before + Duration::from_secs(900));
+        clock.run();
+        std::thread::sleep(Duration::from_millis(5));
         let after = clock.now();
-        assert!(after >= before + Duration::from_secs(900));
-        assert!(after < before + Duration::from_secs(960));
+        assert!(after >= filled + Duration::from_millis(5));
+        assert!(after < filled + Duration::from_secs(60));
     }
 }

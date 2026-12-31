@@ -372,8 +372,9 @@ fn sigint_cleans_socket_and_allows_restart() {
 
 /// PX-073-G15: `--prefill-history` (the fake host fixture's only) publishes
 /// the socket once the history is filled, so the first thing a client
-/// receives holds it; and the instance still stops on a normal signal and
-/// releases its socket.
+/// receives holds it, its scans exactly one interval apart whatever they took
+/// to compute; time then passes again; and the instance still stops on a
+/// normal signal and releases its socket.
 #[test]
 fn a_prefilled_fixture_publishes_its_socket_with_its_history_filled() {
     use srui_process_explorer::dashboard::FIRST_MODEL;
@@ -424,20 +425,50 @@ fn a_prefilled_fixture_publishes_its_socket_with_its_history_filled() {
     };
     // The CPU card's one series: the first sample model of the first graph.
     let cpu_samples = ModelId::new(FIRST_MODEL + 1);
-    let held: usize = snapshot
-        .operations
-        .into_iter()
-        .map(|operation| Operation::try_from(operation).unwrap())
-        .map(|operation| match operation {
-            Operation::ModelInsert { id, items, .. } if id == cpu_samples => items.len(),
-            Operation::ModelResetRange { id, items, .. } if id == cpu_samples => items.len(),
-            _ => 0,
-        })
-        .sum();
-    assert_eq!(
-        held, scans,
-        "the catch-up snapshot holds one CPU item per pre-filled scan"
+    // The offsets of the CPU items a transaction brings, in milliseconds.
+    let offsets = |transaction: srui_protocol::Transaction| -> Vec<u64> {
+        transaction
+            .operations
+            .into_iter()
+            .map(|operation| Operation::try_from(operation).unwrap())
+            .flat_map(|operation| match operation {
+                Operation::ModelInsert { id, items, .. }
+                | Operation::ModelResetRange { id, items, .. }
+                    if id == cpu_samples =>
+                {
+                    items
+                }
+                _ => Vec::new(),
+            })
+            .map(|item| item.item_id.get())
+            .collect()
+    };
+    // The live loop runs since before the socket was served, so a slow
+    // machine may have taken a sample of its own by now: the pre-filled ones
+    // come first.
+    let held = offsets(snapshot);
+    assert!(
+        held.len() >= scans,
+        "the catch-up snapshot holds one CPU item per pre-filled scan: {held:?}"
     );
+    assert!(
+        held[..scans].windows(2).all(|two| two[1] - two[0] == 1_000),
+        "{held:?}"
+    );
+    let newest = *held.last().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let live = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no live sample follows the pre-filled ones"
+        );
+        if let Some(Msg::Transaction(transaction)) = client.next().msg {
+            if let Some(offset) = offsets(transaction).last() {
+                break *offset;
+            }
+        }
+    };
+    assert!(live > newest, "time passes once the socket is served");
     drop(client);
     server.stop("-TERM");
     assert!(!socket.exists(), "shutdown left its socket behind");

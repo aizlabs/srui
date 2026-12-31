@@ -831,17 +831,17 @@ struct TableColumnPresentationTests {
         try expectFigure("the name is gone")
     }
 
-    /// The user may drag a Tree's columns into another order, and its adapter gives each its own
-    /// cells wherever it is: alignment, font and width stay with the column too, through a
-    /// refresh and for a row that is scrolled to.
-    @Test
-    func aTreeWhoseColumnsWereDraggedKeepsEachColumnsKindAndWidth() throws {
+    /// The user may drag columns into another order: each keeps its own cells, alignment, font
+    /// and width, and the order stays, through a refresh and for a row that is scrolled to. A
+    /// changed declaration puts its own order back.
+    @Test(arguments: [TypeRef.table, .tree])
+    func draggedColumnsKeepTheirCellsKindWidthAndPlace(nodeType: TypeRef) throws {
         let columns = ["Name", "Kind", "Resident"]
         func cells(_ index: Int, _ resident: String? = nil) -> [Value] {
             [.string("process-\(index)"), .string("a kind of process"), .string(resident ?? (index == 150 ? "123456789012.5 MiB" : "\(index % 9).2 MiB"))]
         }
         let rows = (0..<200).map { cells($0) }
-        let harness = try Harness(store: Self.collection(.tree, columns: columns, rows: rows))
+        let harness = try Harness(store: Self.collection(nodeType, columns: columns, rows: rows))
         defer { harness.window.close() }
         let table = harness.tableView
         let mounted = Self.shape(harness)
@@ -863,6 +863,10 @@ struct TableColumnPresentationTests {
         let figure = try harness.cell(row: 150, column: 0)
         #expect(table.tableColumns[0].width >= Self.needed(figure), "the longer figure widened its own column")
         #expect(Self.shape(harness)["srui.column.Kind"] == mounted["srui.column.Kind"], "and no other text column")
+        #expect(try harness.cell(row: 150, column: 1).stringValue == "process-150")
+        try harness.commit([.setProperty(id: Self.collectionID, property: .columns, value: .list(["Name", "Kind", "Resident \u{2193}"].map { .string($0) }))])
+        #expect(table.tableColumns.map(\.title) == ["Name", "Kind", "Resident \u{2193}"])
+        #expect(try harness.cell(row: 150, column: 2).stringValue == "123456789012.5 MiB")
     }
 
     /// A Tree whose `columns` are cleared looks as one mounted without them.
@@ -960,5 +964,128 @@ struct TableColumnPresentationTests {
         scroll.scrollerStyle = .overlay
         layout(400)
         #expect(scroll.hasHorizontalScroller && abs(scroll.frame.height - height) < 0.5, "an overlay scroller takes none")
+    }
+
+    // MARK: - Third review of #169
+
+    /// Every name that was seen among a column's figures counts, not only the first: the column
+    /// is text until the last of them is gone.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnIsTextWhileAnyNameThatWasSeenIsHeld(nodeType: TypeRef) throws {
+        func item(_ index: Int, _ rate: String) -> ModelItem {
+            ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list([.string("process-\(index)"), .string(rate)]))
+        }
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "Rate"], rows: (0..<200).map {
+            [.string("process-\($0)"), .string($0 == 120 || $0 == 150 ? "3proxy" : "\($0).0 MiB")]
+        }))
+        defer { harness.window.close() }
+        #expect(harness.columnLayout.numericColumns == [false, true], "the names are far down")
+        for row in [120, 150, 0] {
+            harness.tableView.scrollRowToVisible(row)
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        }
+        #expect(harness.columnLayout.numericColumns == [false, false])
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 120, items: [item(120, "1.0 MiB")])])
+        #expect(harness.columnLayout.numericColumns == [false, false], "row 150 still holds a name")
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 150, items: [item(150, "1.0 MiB")])])
+        #expect(harness.columnLayout.numericColumns == [false, true])
+    }
+
+    /// A commit that changes the units, the columns and the rows is read as a whole: no width
+    /// comes from the old rows under the new declarations.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aCommitOfColumnsUnitsAndRowsIsMeasuredAsAFreshMountIs(nodeType: TypeRef) throws {
+        let long = "123456789012345678901234567890"
+        func rows(_ reversed: Bool) -> [[Value]] {
+            (0..<8).map { [.string("disk-\($0)")] + (reversed ? [.string(long), .string("\($0)")] : [.string("\($0)"), .string(long)]) }
+        }
+        // The long figures stay in their place in the row; the headings over them change places.
+        let harness = try Harness(store: Self.collection(
+            nodeType, columns: ["Device", "Queue", "Written"], units: ["none", "count", "bytes"], rows: rows(false)
+        ))
+        defer { harness.window.close() }
+        try harness.commit([
+            .setProperty(id: Self.collectionID, property: .columnUnits, value: Self.units(["none", "bytes", "count"])),
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(["Device", "Written", "Queue"].map { .string($0) })),
+            .modelUpdate(id: Self.modelID, index: 0, items: rows(true).enumerated().map { ModelItem(itemID: ItemId(UInt64($0.offset) + 1), value: .list($0.element)) }),
+        ])
+        let fresh = try Harness(store: harness.store)
+        defer { fresh.window.close() }
+        #expect(Self.shape(harness) == Self.shape(fresh))
+    }
+
+    /// In a table the user has sized a column that comes back has the width it had: hidden for
+    /// losing its heading and its cells, or read as another kind while its cells are out of view.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnThatIsShownAgainKeepsTheUsersWidth(nodeType: TypeRef) throws {
+        func columns(_ tag: String) -> SemanticModel.Operation {
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(["Name", tag].map { .string($0) }))
+        }
+        func item(_ tag: String) -> SemanticModel.Operation {
+            .modelUpdate(id: Self.modelID, index: 1, items: [ModelItem(itemID: ItemId(2), value: .list([.string("one"), .string(tag)]))])
+        }
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "Tag"], rows: (0..<200).map {
+            [.string("process-\($0)"), .string($0 == 1 ? "7" : "")]
+        }))
+        defer { harness.window.close() }
+        let tag = harness.tableView.tableColumns[1]
+        Self.resizeByHand(harness, column: 1, by: 90)
+        let width = tag.width
+        try harness.commit([columns(""), item("")])
+        #expect(tag.isHidden, "nothing to read")
+        try harness.commit([item("8")])
+        #expect(!tag.isHidden && tag.width == width, "\(tag.width), the user gave it \(width)")
+        harness.tableView.scrollRowToVisible(150)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        try harness.commit([.setProperty(id: Self.collectionID, property: .columnUnits, value: Self.units(["none", "count"]))])
+        #expect(!tag.isHidden && tag.width == width, "its cell is out of view, and still there")
+    }
+
+    /// A column added to a table the user has sized is wide enough for its heading and its
+    /// figures, wherever it is inserted, and every other column keeps the user's width.
+    @Test(arguments: [TypeRef.table, .tree], ["A long heading of a new column", "New"])
+    func aColumnAddedToATableTheUserSizedGetsItsOwnWidth(nodeType: TypeRef, title: String) throws {
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "Read", "Written"], rows: (0..<8).map {
+            [.string("disk-\($0)"), .string("\($0).0 MiB"), .string("\($0).0 MiB")]
+        }))
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 1, by: 40)
+        let before = harness.widths
+        let figure = "123456789012345678901.5 MiB"
+        try harness.commit([
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(["Name", title, "Read", "Written"].map { .string($0) })),
+            .modelUpdate(id: Self.modelID, index: 0, items: (0..<8).map {
+                ModelItem(itemID: ItemId($0 + 1), value: .list([.string("disk-\($0)"), .string(figure), .string("\($0).0 MiB"), .string("\($0).0 MiB")]))
+            }),
+        ])
+        #expect([0, 2, 3].map { harness.widths[$0] } == before, "the user's widths: \(harness.widths), before \(before)")
+        let cell = try harness.cell(row: 0, column: 1)
+        #expect(cell.stringValue == figure && harness.widths[1] >= Self.needed(cell) && harness.widths[1] >= harness.headingWidths[1], "\(harness.widths)")
+        // Its width is given once: later figures do not move it.
+        let given = harness.widths
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 0, items: [
+            ModelItem(itemID: ItemId(1), value: .list([.string("disk-0"), .string("9" + figure), .string("0"), .string("0")])),
+        ])])
+        #expect(harness.widths == given)
+    }
+
+    /// Once every column has the user's width no cell is measured any more, in a refresh or a
+    /// scroll, while a column's kind still follows the cells.
+    @Test(arguments: [TypeRef.table, .tree])
+    func noCellIsMeasuredForAWidthThatIsTheUsers(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", "Read"], rows: (0..<200).map {
+            [.string("disk-\($0)"), .string("\u{2014}")]
+        }))
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 0, by: -50)
+        let measured = harness.columnLayout.measuredCellCount
+        #expect(measured > 0)
+        harness.tableView.scrollRowToVisible(150)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 150, items: [
+            ModelItem(itemID: ItemId(151), value: .list([.string("disk-150"), .string("7.0 MiB")])),
+        ])])
+        #expect(harness.columnLayout.numericColumns == [false, true])
+        #expect(harness.columnLayout.measuredCellCount == measured)
     }
 }

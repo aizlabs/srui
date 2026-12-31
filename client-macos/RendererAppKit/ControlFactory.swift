@@ -594,11 +594,8 @@ public final class ControlFactory {
                 let adapter = handle.modelAdapter as? TableCollectionAdapter
                 let hasExplicitColumns = adapter?.hasExplicitColumns ?? false
                 if !hasExplicitColumns {
+                    // The heading; `LayoutRenderer.apply` has its column measured for it.
                     table.tableColumns.first?.title = label ?? defaultLabel(for: handle.nodeType)
-                    // The label is the heading: its column is measured for it (PX-073-G15).
-                    if let node = store?.getNode(handle.nodeID) {
-                        refreshColumnPresentation(in: handle, for: node, store: store)
-                    }
                 }
             }
 
@@ -723,8 +720,7 @@ public final class ControlFactory {
                 if property == .columns {
                     let colStrings = value?.asList?.compactMap { $0.asString }
                     let fallbackTitle = handle.accessibilityMetadata.label ?? defaultLabel(for: handle.nodeType)
-                    reconcileColumns(in: tableView, columns: colStrings, fallbackTitle: fallbackTitle)
-                    adapter.hasExplicitColumns = (colStrings?.isEmpty == false)
+                    adapter.setColumns(colStrings, fallbackTitle: fallbackTitle, tableView: tableView)
                     tableView.reloadData()
                 } else if property == .selectionMode {
                     let mode = value?.asEnumToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
@@ -829,11 +825,11 @@ public final class ControlFactory {
             handle.paddingRoleToken = value?.asEnumToken
             applyContainerPadding(to: handle)
 
-        // A numeric column is right-aligned with tabular figures (PX-073-G15; `TableRendering.swift`).
+        // A numeric column is right-aligned with tabular figures (PX-073-G15; `TableRendering.swift`),
+        // once the collection holds the same commit: `refreshCollection` at mount,
+        // `LayoutRenderer.apply` afterwards.
         case .columnUnits:
-            if let node = store?.getNode(handle.nodeID) {
-                refreshColumnPresentation(in: handle, for: node, store: store)
-            }
+            break
 
         case .role:
             applyRole(value?.asEnumToken, to: handle)
@@ -891,12 +887,12 @@ public final class ControlFactory {
         for node: Node,
         store: SemanticStore
     ) {
+        ((handle.view as? NSScrollView)?.documentView as? ColumnPresentingTable)?.columnLayout.collectionWillChange()
         if let adapter = handle.modelAdapter as? TableCollectionAdapter,
            let tableView = tableView(in: handle) {
             let columnValues = node.getProperty(.columns)?.asList?.compactMap { $0.asString }
             let fallbackTitle = node.getProperty(.label)?.asString ?? defaultLabel(for: handle.nodeType)
-            reconcileColumns(in: tableView, columns: columnValues, fallbackTitle: fallbackTitle)
-            adapter.hasExplicitColumns = (columnValues?.isEmpty == false)
+            adapter.setColumns(columnValues, fallbackTitle: fallbackTitle, tableView: tableView)
 
             let mode = node.getProperty(.selectionMode)?.asEnumToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
             adapter.selectionMode = mode
@@ -974,7 +970,6 @@ public final class ControlFactory {
 
         let columnValues = node.getProperty(.columns)?.asList?.compactMap { $0.asString }
         let fallbackTitle = node.getProperty(.label)?.asString ?? defaultLabel(for: node.nodeType)
-        reconcileColumns(in: tableView, columns: columnValues, fallbackTitle: fallbackTitle)
 
         let modeToken = node.getProperty(.selectionMode)?.asEnumToken
         let selectionMode = modeToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
@@ -988,7 +983,6 @@ public final class ControlFactory {
             rows: rows,
             model: model,
             modelID: modelID,
-            hasExplicitColumns: columnValues?.isEmpty == false,
             selectionMode: selectionMode,
             onSelectionChanged: { [weak self] nodeID, itemID in
                 self?.onInteraction?(.selectionChanged(nodeID: nodeID, itemID: itemID))
@@ -1004,6 +998,7 @@ public final class ControlFactory {
             self?.onInteraction?(.selectionCleared(nodeID: nodeID))
         }
         adapter.allowsUserSelectionChange = { [weak self] in self?.allowsUserSelectionChange ?? true }
+        adapter.setColumns(columnValues, fallbackTitle: fallbackTitle, tableView: tableView)
         tableView.dataSource = adapter
         tableView.delegate = adapter
         scrollView.documentView = tableView

@@ -208,27 +208,31 @@ struct TableColumnSource {
 /// table view.
 ///
 /// Everything is kept by declared column (`TableColumnSource.columns`), never by the place a
-/// native column has now: a Tree's columns stay where the user dragged them, and its adapter
-/// gives each its own cells by identifier. `nativeColumn(_:in:)` and `declaredIndex(of:)` are
-/// the one mapping between the two.
+/// native column has now: columns stay where the user dragged them, and the adapters give each
+/// its own cells by identifier. `nativeColumns(in:)` is the one mapping between the two.
 @MainActor
 public final class TableColumnLayout: NSObject {
     /// What the cells seen so far say of a column without a unit (PX-073-G15): it holds figures
     /// once a cell was one, unless a held cell is text. A figure stays seen while the heading
     /// stays, so a column does not turn back to text because its figures became dashes or were
     /// scrolled away; a text cell counts for as long as its row holds it.
+    // lc-debt: at most `knownTextLimit` text rows are remembered, so a column loses its text
+    // evidence when all of them turn into figures while another one, out of the rows a refresh
+    // reads, does not (it is seen again when it is scrolled to); upgrade path: count the text
+    // cells of each column where the model's operations are applied.
     @MainActor
     struct Evidence {
+        static let knownTextLimit = 16
         var figures = false
-        var text: TableColumnSource.RowKey?
+        var texts: Set<TableColumnSource.RowKey> = []
 
-        var holdsFigures: Bool { figures && text == nil }
+        var holdsFigures: Bool { figures && texts.isEmpty }
 
         mutating func note(_ cell: Value, in row: TableColumnSource.RowKey) {
             guard cell != .null else { return }
             switch TablePresentation.cellKind(of: cell) {
             case .figure: figures = true
-            case .text: if text == nil { text = row }
+            case .text: if texts.count < Self.knownTextLimit { texts.insert(row) }
             case .blank: break
             }
         }
@@ -240,6 +244,8 @@ public final class TableColumnLayout: NSObject {
         var unit: Bool
         var evidence = Evidence()
         var numeric = false
+        /// Whether a cell that was read showed anything.
+        var hasContent = false
         var heading: CGFloat = 0
         /// The widest measured cell's text, 0 without one (a tree's outline indent included).
         var content: CGFloat = 0
@@ -262,7 +268,13 @@ public final class TableColumnLayout: NSObject {
     /// object when its heading changes, though not its identifier. Weak keys, so a removed
     /// column leaves with its entry.
     private let lastHeadings = NSMapTable<NSTableColumn, NSString>.weakToStrongObjects()
+    /// The columns that have been given a width, by this layout or by the user, by column
+    /// object. Once the user has sized a column only a column that is not among them gets one.
+    private let sizedColumns = NSHashTable<NSTableColumn>.weakObjects()
     private var isApplying = false
+    /// Whether the collection is being replaced: its rows are not those of `source` until
+    /// `update` brings the new one.
+    private var isReplacing = false
     /// Rows that came into the table since the last layout pass and are still to be read.
     private var appearedRows = IndexSet()
     /// Whether the last update found a header: a Tree that loses its headings goes back to the
@@ -279,14 +291,9 @@ public final class TableColumnLayout: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// The native column of a declared one, wherever the user dragged it.
-    private func nativeColumn(_ identifier: NSUserInterfaceItemIdentifier, in table: NSTableView) -> NSTableColumn? {
-        table.tableColumn(withIdentifier: identifier)
-    }
-
-    /// The declared place of a native column.
-    private func declaredIndex(of column: NSTableColumn) -> Int? {
-        declared.firstIndex(of: column.identifier)
+    /// The native column of each declared one, wherever the user dragged it.
+    private func nativeColumns(in table: NSTableView) -> [NSUserInterfaceItemIdentifier: NSTableColumn] {
+        Dictionary(table.tableColumns.map { ($0.identifier, $0) }) { first, _ in first }
     }
 
     /// Whether the column declared at `index` is numeric.
@@ -305,21 +312,23 @@ public final class TableColumnLayout: NSObject {
         return (0..<count).first { !isNumeric(column: $0) } ?? count - 1
     }
 
-    /// The column a reusable cell identifier belongs to, if it is a column's.
-    private func column(for identifier: NSUserInterfaceItemIdentifier, in table: NSTableView) -> NSTableColumn? {
+    /// Whether the column a reusable cell identifier belongs to is numeric; `nil` when it is no
+    /// column's.
+    private func kind(for identifier: NSUserInterfaceItemIdentifier, in table: NSTableView) -> Bool? {
         if identifier == OutlineCollectionAdapter.cellIdentifier, let outline = table as? NSOutlineView,
            let column = outline.outlineTableColumn {
-            return column
+            return isNumeric(column)
         }
-        return table.tableColumn(withIdentifier: identifier)
+        if let state = states[identifier] { return state.numeric }
+        return table.tableColumn(withIdentifier: identifier) == nil ? nil : false
     }
 
     /// The cell for `identifier`: the reusable one `made`, or a new label, styled for its column.
     /// Anything that is not a column's cell (a row view, a Tree's outline cell) is `made` as is.
     func cell(_ made: NSView?, for identifier: NSUserInterfaceItemIdentifier, in table: NSTableView) -> NSView? {
-        guard let column = column(for: identifier, in: table) else { return made }
+        guard let numeric = kind(for: identifier, in: table) else { return made }
         if let made {
-            TablePresentation.style(made, numeric: isNumeric(column))
+            TablePresentation.style(made, numeric: numeric)
             return made
         }
         // What the adapters build when the table has nothing to reuse, with a centred cell.
@@ -327,7 +336,7 @@ public final class TableColumnLayout: NSObject {
         field.identifier = identifier
         field.lineBreakMode = .byTruncatingTail
         field.maximumNumberOfLines = 1
-        TablePresentation.style(field, numeric: isNumeric(column))
+        TablePresentation.style(field, numeric: numeric)
         return field
     }
 
@@ -349,16 +358,23 @@ public final class TableColumnLayout: NSObject {
         table.needsLayout = true
     }
 
+    /// The collection is about to be reconciled with a commit: a layout pass AppKit makes in the
+    /// middle of it must not read the new rows by the old declarations. `update` ends this.
+    func collectionWillChange() {
+        isReplacing = true
+    }
+
     /// Reads the rows noted by `rowAppeared`: they can only widen a column whose kind stays.
     func measureAppearedRows(in table: NSTableView) {
-        guard !appearedRows.isEmpty, !isApplying else { return }
+        guard !appearedRows.isEmpty, !isApplying, !isReplacing else { return }
         let indexes = appearedRows
         appearedRows = IndexSet()
         guard let source else { return }
         let rows = indexes.filter { $0 < table.numberOfRows }.compactMap(source.row)
+        let hidden = states.values.filter { !$0.hasContent }.count
         let changed = classify(rows)
-        let grew = measure(rows, columns: declared, source: source)
-        guard grew || !changed.isEmpty else { return }
+        let grew = measure(rows, columns: columnsToMeasure(in: table), source: source)
+        guard grew || !changed.isEmpty || states.values.filter({ !$0.hasContent }).count != hidden else { return }
         applyKinds(changed, source: source, in: table)
         present(in: table)
     }
@@ -411,18 +427,22 @@ public final class TableColumnLayout: NSObject {
         let previous = states
         let numericBefore = Set(declared.filter { previous[$0]?.numeric == true })
         self.source = source
+        isReplacing = false
         declared = source.columns
         states = [:]
+        let native = nativeColumns(in: table)
         for (index, identifier) in declared.enumerated() {
-            guard let column = nativeColumn(identifier, in: table) else { continue }
+            guard let column = native[identifier] else { continue }
             var state = ColumnState(title: column.title, unit: index < source.units.count && source.units[index])
             // What is known of a column holds while its heading does; a text cell only while
             // its row still holds one.
             if let known = previous[identifier], known.title == state.title {
                 (state.numeric, state.content, state.figure) = (known.numeric, known.content, known.figure)
+                state.hasContent = known.hasContent
                 if sameRows {
                     state.evidence.figures = known.evidence.figures
-                    if let row = known.evidence.text, let cells = source.cells(row), index < cells.count {
+                    for row in known.evidence.texts {
+                        guard let cells = source.cells(row), index < cells.count else { continue }
                         state.evidence.note(cells[index], in: row)
                     }
                 }
@@ -440,14 +460,15 @@ public final class TableColumnLayout: NSObject {
         // A column's kind is also read from the collection's first rows, wherever it is scrolled.
         let first = (0..<min(rowCount, TablePresentation.classifiedRowLimit)).filter { !shown.contains($0) }
         let changed = classify(rows + first.compactMap(source.row))
-        measure(rows, columns: declared, source: source)
+        let toMeasure = columnsToMeasure(in: table)
+        measure(rows, columns: toMeasure, source: source)
         // A renamed or new column has no earlier kind to differ from: compared by identifier.
         let numericNow = Set(declared.filter { states[$0]?.numeric == true })
         applyKinds(changed.union(numericNow.symmetricDifference(numericBefore)), source: source, in: table)
-        for identifier in declared {
-            guard let column = nativeColumn(identifier, in: table) else { continue }
+        for index in toMeasure {
             // Its alignment, set above, is part of the cell's size.
-            states[identifier]?.heading = ceil(column.headerCell.cellSize.width)
+            guard let column = native[declared[index]] else { continue }
+            states[declared[index]]?.heading = ceil(column.headerCell.cellSize.width)
         }
 
         // The user's widths stay the user's, but a heading that changed is not cut for it
@@ -476,6 +497,7 @@ public final class TableColumnLayout: NSObject {
             guard var state = states[identifier] else { continue }
             for row in rows where index < row.cells.count {
                 state.evidence.note(row.cells[index], in: row.key)
+                if !state.hasContent, !CollectionCells.cellString(from: row.cells[index]).isEmpty { state.hasContent = true }
             }
             let numeric = state.unit || state.evidence.holdsFigures
             if numeric != state.numeric {
@@ -489,14 +511,25 @@ public final class TableColumnLayout: NSObject {
         return changed
     }
 
-    /// Widens `columns` for the cells of `rows`; never narrows one. Returns whether one grew.
+    /// The declared places of the columns `fit` may still give a width: every one, or, once the
+    /// user has sized a column, those that have none yet. No text of any other is measured.
+    private func columnsToMeasure(in table: NSTableView) -> [Int] {
+        guard userSized else { return Array(declared.indices) }
+        let native = nativeColumns(in: table)
+        return declared.indices.filter { index in native[declared[index]].map { !sizedColumns.contains($0) } ?? false }
+    }
+
+    /// How many cells were measured: a measure costs a text layout, and tests hold it down.
+    private(set) var measuredCellCount = 0
+
+    /// Widens the columns declared at `columns` for the cells of `rows`; never narrows one.
+    /// Returns whether one grew.
     @discardableResult
-    private func measure(
-        _ rows: [TableColumnSource.Row], columns: [NSUserInterfaceItemIdentifier], source: TableColumnSource
-    ) -> Bool {
+    private func measure(_ rows: [TableColumnSource.Row], columns: [Int], source: TableColumnSource) -> Bool {
         var grew = false
-        for identifier in columns {
-            guard let index = declared.firstIndex(of: identifier), var state = states[identifier] else { continue }
+        for index in columns {
+            let identifier = declared[index]
+            guard var state = states[identifier] else { continue }
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: state.numeric ? TablePresentation.numericFont : TablePresentation.textFont,
             ]
@@ -504,6 +537,7 @@ public final class TableColumnLayout: NSObject {
             for row in rows where index < row.cells.count {
                 let text = CollectionCells.cellString(from: row.cells[index])
                 guard !text.isEmpty else { continue }
+                measuredCellCount += 1
                 var width = ceil((text as NSString).size(withAttributes: attributes).width)
                 if index == 0, let indentation = source.outlineIndentation { width += indentation(row.level) }
                 state.content = max(state.content, width)
@@ -534,7 +568,7 @@ public final class TableColumnLayout: NSObject {
             self.styleCells(of: rowView, in: table)
             if row >= 0, row < table.numberOfRows, let sample = source.row(row) { realized.append(sample) }
         }
-        measure(realized, columns: Array(changed), source: source)
+        measure(realized, columns: columnsToMeasure(in: table).filter { changed.contains(declared[$0]) }, source: source)
     }
 
     /// The columns, their widths and the sideways scroller for the table as it is now.
@@ -549,6 +583,7 @@ public final class TableColumnLayout: NSObject {
         isApplying = true
         defer { isApplying = false }
         userSized = false
+        sizedColumns.removeAllObjects()
         if let scroll = table.enclosingScrollView, scroll.hasHorizontalScroller {
             scroll.hasHorizontalScroller = false
             scroll.tile()
@@ -661,12 +696,13 @@ public final class TableColumnLayout: NSObject {
 
     /// Shows the columns that have something to read and gives each its width for the table's
     /// current width. Does nothing before the table has a width or while the user drags a
-    /// divider. Once the user has sized a column no width changes; only a column that is shown
-    /// for the first time gets one.
+    /// divider. Once the user has sized a column no width changes; only a column that has not
+    /// been given one, because it is new or was never shown, gets its own.
     func fit(_ table: NSTableView) {
         guard !isApplying, table.headerView != nil, !isUserResizing(table),
               let clip = table.enclosingScrollView?.contentView, clip.bounds.width > 1 else { return }
-        let columns = declared.compactMap { nativeColumn($0, in: table) }
+        let native = nativeColumns(in: table)
+        let columns = declared.compactMap { native[$0] }
         guard !columns.isEmpty, columns.count == table.numberOfColumns, columns.count == declared.count,
               let flexible = flexibleColumn(of: columns.count) else { return }
         let known = columns.compactMap { states[$0.identifier] }
@@ -676,7 +712,7 @@ public final class TableColumnLayout: NSObject {
         // A column with no heading and nothing in its measured cells is not shown: it would be
         // a sliver with a divider and nothing to read. It returns with its heading or a cell,
         // whoever sized the columns.
-        let empty = known.indices.map { $0 != flexible && known[$0].title.isEmpty && known[$0].content == 0 }
+        let empty = known.indices.map { $0 != flexible && known[$0].title.isEmpty && !known[$0].hasContent }
         let demands = known.indices.map { index -> ColumnDemand in
             let state = known[index]
             guard !empty[index] else { return .none }
@@ -688,9 +724,15 @@ public final class TableColumnLayout: NSObject {
         }
         for (index, column) in columns.enumerated() where column.isHidden != empty[index] {
             column.isHidden = empty[index]
-            if userSized, !empty[index] { column.width = max(column.minWidth, demands[index].natural) }
         }
-        guard !userSized else { return }
+        guard !userSized else {
+            for (index, column) in columns.enumerated() where !empty[index] && !sizedColumns.contains(column) {
+                column.resizingMask = .userResizingMask
+                column.width = max(column.minWidth, demands[index].natural)
+                sizedColumns.add(column)
+            }
+            return
+        }
         let shown = empty.filter { !$0 }.count
         let available = availableWidth(in: table, clip: clip, shown: shown)
         let widths = Self.distribute(demands, flexible: flexible, available: available)
@@ -708,6 +750,7 @@ public final class TableColumnLayout: NSObject {
             if index == flexible, column.maxWidth < 100_000 { column.maxWidth = 100_000 }
             let width = max(column.minWidth, widths[index])
             if abs(column.width - width) > 0.5 { column.width = width }
+            sizedColumns.add(column)
         }
     }
 }
@@ -769,7 +812,9 @@ public final class SemanticOutlineView: NSOutlineView, ColumnPresentingTable {
 extension ControlFactory {
     /// Tells the `TableColumnLayout` of a Table or Tree which columns the node declares, which
     /// of them name a unit, and where to read the rows the collection's adapter holds. Called
-    /// after every change of the collection's rows, columns or `column_units`.
+    /// after every change of the collection's rows, columns or `column_units`, and of the label
+    /// that is the heading of a Table without columns, once the adapter holds the same commit
+    /// (`LayoutRenderer.apply`): new declarations are never read against old rows.
     // lc-debt: every refresh reads up to `measuredRowLimit` rows of every column again (one
     // string measure per cell); upgrade path: read only the rows a model operation changed.
     func refreshColumnPresentation(in handle: RenderHandle, for node: Node, store: SemanticStore?) {

@@ -85,6 +85,28 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
 
     public var isModelBacked: Bool { model != nil }
 
+    /// Column identifiers in declared order while the Table has `columns`; a column's cell is its
+    /// declared one wherever the user dragged it.
+    public private(set) var columnIdentifiers: [NSUserInterfaceItemIdentifier] = []
+    private var declaredIndexes: [NSUserInterfaceItemIdentifier: Int] = [:]
+    /// What `setColumns` last applied.
+    private var configured: (explicit: Bool, headings: [String])?
+
+    /// Applies `columns` to the view and to the cell projection, as
+    /// `OutlineCollectionAdapter.setColumns` does. Unchanged columns are a no-op, so the order
+    /// the user dragged them into stays until the declaration changes.
+    public func setColumns(_ columns: [String]?, fallbackTitle: String, tableView: NSTableView) {
+        let declared = columns?.isEmpty == false ? columns : nil
+        hasExplicitColumns = declared != nil
+        // A Table with columns does not show its fallback title.
+        let headings = declared ?? [fallbackTitle]
+        if let configured, configured == (hasExplicitColumns, headings) { return }
+        configured = (hasExplicitColumns, headings)
+        Self.reconcileColumns(in: tableView, columns: declared, fallbackTitle: fallbackTitle)
+        columnIdentifiers = declared.map(Self.columnIdentifiers(for:)) ?? []
+        declaredIndexes = Dictionary(uniqueKeysWithValues: columnIdentifiers.enumerated().map { ($0.element, $0.offset) })
+    }
+
     /// Inline rows, or cached model rows in index order. Does not densify uncached holes.
     public var materialisedRows: [TableRow] {
         if let model {
@@ -140,6 +162,25 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
     }
 
+    /// The columns that already are one of `identifiers`, and the others, which may be renamed.
+    /// Claimed before any is renamed: a column inserted among them must not take over the next
+    /// one's native column and, with it, its width.
+    static func claimColumns(
+        _ identifiers: [NSUserInterfaceItemIdentifier], from columns: [NSTableColumn]
+    ) -> (matched: [NSUserInterfaceItemIdentifier: NSTableColumn], unused: [NSTableColumn]) {
+        let wanted = Set(identifiers)
+        var matched: [NSUserInterfaceItemIdentifier: NSTableColumn] = [:]
+        var unused: [NSTableColumn] = []
+        for column in columns {
+            if wanted.contains(column.identifier), matched[column.identifier] == nil {
+                matched[column.identifier] = column
+            } else {
+                unused.append(column)
+            }
+        }
+        return (matched, unused)
+    }
+
     public static func reconcileColumns(
         in tableView: NSTableView,
         columns: [String]?,
@@ -147,12 +188,11 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     ) {
         if let columns, !columns.isEmpty {
             let identifiers = columnIdentifiers(for: columns)
-            var unused = tableView.tableColumns
+            var (matched, unused) = claimColumns(identifiers, from: tableView.tableColumns)
             var ordered: [NSTableColumn] = []
 
             for (title, identifier) in zip(columns, identifiers) {
-                if let matchIndex = unused.firstIndex(where: { $0.identifier == identifier }) {
-                    let column = unused.remove(at: matchIndex)
+                if let column = matched.removeValue(forKey: identifier) {
                     column.title = title
                     ordered.append(column)
                 } else if !unused.isEmpty {
@@ -463,7 +503,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     ) -> NSView? {
         guard let tableRow = rowContent(at: row) else { return nil }
         let columnIndex: Int
-        if let tableColumn, let idx = tableView.tableColumns.firstIndex(of: tableColumn) {
+        if let tableColumn, let idx = declaredIndexes[tableColumn.identifier] ?? tableView.tableColumns.firstIndex(of: tableColumn) {
             columnIndex = idx
         } else {
             columnIndex = 0

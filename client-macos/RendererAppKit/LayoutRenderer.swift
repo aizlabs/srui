@@ -275,6 +275,9 @@ public final class LayoutRenderer {
         }
 
         var affectedCollectionNodeIDs: Set<NodeId> = []
+        // Tables and Trees whose units, or label (a Table's heading without `columns`), changed.
+        // Their columns are measured once the collections below hold this commit's rows.
+        var changedColumnNodeIDs: Set<NodeId> = []
         for operation in transaction.operations {
             switch operation {
             case .setProperty(let nodeID, let property, _),
@@ -284,6 +287,7 @@ public final class LayoutRenderer {
                     nodeID,
                     in: newStore
                 ) else { continue }
+                if property == .columnUnits || property == .label { changedColumnNodeIDs.insert(nodeID) }
                 if property == .columnSensitivities {
                     // Replica-only metadata: the renderer draws nothing from it (PX-094-G01).
                     // (`column_units` aligns its columns, PX-073-G15, and is applied below.)
@@ -305,6 +309,7 @@ public final class LayoutRenderer {
                     in: newStore
                 ) else { continue }
                 for property in properties {
+                    if property.property == .columnUnits || property.property == .label { changedColumnNodeIDs.insert(nodeID) }
                     if property.property == .columnSensitivities {
                         continue
                     } else if isCollectionProperty(property.property), !isChoiceNode(nodeID, in: newStore) {
@@ -346,6 +351,11 @@ public final class LayoutRenderer {
             RendererDiagnostics.log(
                 "refreshed collection node=\(nodeID) view=\(ObjectIdentifier(handle.view))"
             )
+        }
+
+        for nodeID in changedColumnNodeIDs.subtracting(affectedCollectionNodeIDs) {
+            guard let handle = registry.handle(for: nodeID), let node = newStore.getNode(nodeID) else { continue }
+            controlFactory.refreshColumnPresentation(in: handle, for: node, store: newStore)
         }
 
         // A collection this commit mounted takes its selection and its hinted row from semantic

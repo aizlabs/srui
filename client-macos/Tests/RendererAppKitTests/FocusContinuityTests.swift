@@ -522,6 +522,33 @@ struct FocusContinuityTests {
         }
     }
 
+    /// A replaced attempt that loses its replica before the snapshot goes on in a new renderer
+    /// (`ConnectionManager.beginAttempt`): the window AppKit made key when the old one closed
+    /// does not keep the keyboard, a window the user went to does.
+    @Test
+    func aNewRendererTakesTheKeyWindowBackUnlessTheUserWentElsewhere() throws {
+        for userWent in [false, true] {
+            let desktop = Desktop()
+            let (a, store) = try Self.session(desktop, surfaces: [1])
+            let (b, _) = try Self.session(desktop, surfaces: [1])
+            let successor = LayoutRenderer(menuBar: ServerMenuBar())
+            defer { for renderer in [a, b, successor] { for handle in renderer.registry.surfaceHandles { handle.window?.close() } } }
+            let other = b.registry.handle(for: 1)!.window!
+            desktop.key = a.registry.handle(for: 1)!.window
+            desktop.next = other
+            try a.mount(store: SemanticStore())
+            let elsewhere = NSWindow()
+            elsewhere.isReleasedWhenClosed = false
+            if userWent { desktop.key = elsewhere }
+            desktop.adopt(successor)
+            successor.adoptLocalWindowPresentation(a.localWindowPresentation)
+            _ = desktop.keyed()
+            try successor.mount(store: store)
+            successor.showWindows()
+            #expect(desktop.keyed() == (userWent ? [] : [1]), "the user went elsewhere: \(userWent)")
+        }
+    }
+
     // MARK: - The order of the stops
 
     /// What Tab stops at with keyboard navigation for all controls on: AppKit asks each view of

@@ -1662,6 +1662,7 @@ public final class LayoutRenderer {
             surfaceFrames: frames,
             focus: focusMemory.merging(focus) { _, current in current },
             wasKey: surfaces,
+            keyWindowAfterClosing: keyWindowAfterClosing.map(WeakWindow.init),
             splitProportions: controlFactory.splitProportionMemory
         )
     }
@@ -1673,8 +1674,17 @@ public final class LayoutRenderer {
         surfaceFrameMemory.merge(presentation.surfaceFrames) { _, adopted in adopted }
         focusMemory.merge(presentation.focus) { _, adopted in adopted }
         closedSurfaces.merge(presentation.wasKey) { _, adopted in adopted }
+        if let left = presentation.keyWindowAfterClosing?.window { keyWindowAfterClosing = left }
         controlFactory.splitProportionMemory.merge(presentation.splitProportions) { _, adopted in adopted }
     }
+}
+
+/// A window of this application that is not kept alive.
+@MainActor
+public final class WeakWindow: Equatable {
+    public private(set) weak var window: NSWindow?
+    public init(_ window: NSWindow) { self.window = window }
+    public nonisolated static func == (lhs: WeakWindow, rhs: WeakWindow) -> Bool { lhs === rhs }
 }
 
 /// Local, never-sent window geometry of one session's renderer (PX-073-G07; §7.6, §22.5).
@@ -1685,16 +1695,21 @@ public struct LocalWindowPresentation: Equatable, Sendable {
     public var focus: [NodeId: RememberedFocus]
     /// Surface node → whether its window was the key one (PX-073-G12).
     public var wasKey: [NodeId: Bool]
+    /// The window AppKit made key when the session's own key window closed: the user did not go
+    /// there, so it does not keep the keyboard from the window that comes back (PX-073-G12).
+    public var keyWindowAfterClosing: WeakWindow?
     /// Split node → pane node → fraction of the panes' length.
     public var splitProportions: [NodeId: [NodeId: Double]]
 
     public init(
         surfaceFrames: [NodeId: NSRect] = [:], focus: [NodeId: RememberedFocus] = [:],
-        wasKey: [NodeId: Bool] = [:], splitProportions: [NodeId: [NodeId: Double]] = [:]
+        wasKey: [NodeId: Bool] = [:], keyWindowAfterClosing: WeakWindow? = nil,
+        splitProportions: [NodeId: [NodeId: Double]] = [:]
     ) {
         self.surfaceFrames = surfaceFrames
         self.focus = focus
         self.wasKey = wasKey
+        self.keyWindowAfterClosing = keyWindowAfterClosing
         self.splitProportions = splitProportions
     }
 }

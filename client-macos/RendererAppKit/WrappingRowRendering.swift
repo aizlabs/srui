@@ -20,8 +20,10 @@
 //   row's width. A child wider than the row by itself is given the row's width.
 // - Children with `grow > 0` (horizontal hugging below 250) share what a line leaves over, so a
 //   group of growing panels widens with its container and wraps into fewer columns when narrow.
-//   Other children keep their natural width; a line's content sits at the container's
-//   horizontal alignment (leading, center, trailing).
+//   Other children keep their natural width; a line's content sits at the Row's own
+//   `horizontal_alignment` (leading, center, trailing) when it has one, and otherwise at its
+//   container's (PX-073-G15: a Row that says `trailing` puts its content at its trailing edge
+//   whatever its Column says).
 // - Lines are stacked by constraints: each line is a layout guide as tall as its tallest child,
 //   the next line starts `spacing` below it, and the row is as tall as its lines. A child's height
 //   (a wrapped Text, a Column whose own Text wraps at the width it was given) is therefore the
@@ -32,9 +34,22 @@
 // - Vertical alignment within a line follows `vertical_alignment` (top, center (default), bottom,
 //   fill), `spacing_role` is the gap between children and between lines, `padding_role` the
 //   inset, as for the stack it replaces. Children that are collapsed (`isHidden`) take no space.
-// - With the default (center) alignment the Texts of one line share a first baseline
-//   (PX-073-G15), so an 11 pt caption and a 13 pt figure read as one line of text: together
-//   they are centred on the line as one block, and every other child is centred by its frame.
+// - A shown child that shows nothing and has no width of its own (`isEmpty`: a Text with no
+//   characters, a Row without padding whose shown children are all such) takes no width and no
+//   gap (PX-073-G15): it stays on its line, and the line breaks and the single-line width are
+//   those of the row without it. Two empty groups at the end of a line used to add two gaps.
+// - A child whose size hints fix its width (`maximum_size` no wider than `minimum_size`) takes
+//   no spare width, and a Row takes none because it holds one (PX-073-G15): a group of a label,
+//   a value and a 48 pt bar is as wide as those, where it used to take its line's spare width.
+// - With the default (center) alignment and with `top` the Texts of one line share a first
+//   baseline (PX-073-G15), so an 11 pt caption and a 13 pt figure read as one line of text:
+//   together they are centred on the line as one block, or sit at its top, and every other
+//   child is centred by its frame, or sits at the top. `top` is what a label beside a value
+//   that may wrap asks for, and the label then reads on the value's first line.
+// - A Row on a Tabs strip's line (PX-073-G15, `TabsRendering.swift`) keeps the strip's width
+//   clear at its leading edge (`leadingReserve`: its lines are broken and aligned in what is
+//   left), and its first line is at least as high as the strip and starts at the row's top
+//   (`firstLineLeastHeight`). Both are 0 for every other Row.
 // - A Text is told the exact width it is placed at (PX-073-G15). A width that differed from
 //   the last one by half a point used to be left alone: the Text then wrapped at the narrower
 //   old width, reported two lines, and the row was two lines high although every child fitted
@@ -142,6 +157,29 @@ public final class WrappingRowView: NSView {
     public var lineAlignment: LineAlignment = .leading {
         didSet { if lineAlignment != oldValue { setNeedsArrange() } }
     }
+    /// The Row's own `horizontal_alignment` (leading, center, trailing), which wins over the
+    /// container's; `nil` when the Row has none (or `fill`), and the container's applies.
+    public var ownLineAlignment: LineAlignment? {
+        didSet { if ownLineAlignment != oldValue { setNeedsArrange() } }
+    }
+    /// Where a line's content sits: the Row's own alignment, else its container's.
+    public var effectiveLineAlignment: LineAlignment { ownLineAlignment ?? lineAlignment }
+    /// Width at the leading edge that the row's lines keep clear: what stands there is not the
+    /// row's (a Tabs strip on whose line a page's first Row sits, `TabsRendering.swift`). The
+    /// lines are broken and aligned in what is left.
+    public var leadingReserve: CGFloat = 0 {
+        didSet { if abs(leadingReserve - oldValue) > 0.01 { setNeedsArrange() } }
+    }
+    /// The least height of the row's first line, for a Row on a Tabs strip's line (0: none).
+    /// While it is set the lines also start at the row's top whatever the row's height (with
+    /// the default, center, alignment they are otherwise centred in a row its container made
+    /// taller), so the first line stays beside the strip.
+    public var firstLineLeastHeight: CGFloat = 0 {
+        didSet { if abs(firstLineLeastHeight - oldValue) > 0.01 { setNeedsArrange() } }
+    }
+    /// The width the row's shown children need on one line, its own insets included (and no
+    /// reserve).
+    public var singleLineNaturalWidth: CGFloat { intrinsicContentSize.width }
 
     /// The children on each line after the last layout pass, in order (collapsed children omitted).
     public private(set) var lines: [[NSView]] = []
@@ -187,8 +225,10 @@ public final class WrappingRowView: NSView {
         var spacing: CGFloat
         var top: CGFloat
         var bottom: CGFloat
+        var firstLine: CGFloat = 0
     }
     private var appliedVerticalKey: VerticalKey?
+    private var appliedCarriers: [ObjectIdentifier?] = []
     private var singleLineWidth: CGFloat = 0
     /// The lines' height at the last layout pass, reported as the intrinsic height.
     private var linesHeight: CGFloat = NSView.noIntrinsicMetric
@@ -236,6 +276,8 @@ public final class WrappingRowView: NSView {
         var current: NSView? = view
         while let candidate = current {
             (candidate as? WrappingRowView)?.setNeedsArrange()
+            // A Tabs decides again whether its shown page's first Row shares the strip's line.
+            (candidate as? SemanticTabsView)?.firstRowMayHaveChanged()
             current = candidate.superview
         }
     }
@@ -246,9 +288,10 @@ public final class WrappingRowView: NSView {
     /// between equally hugging children), so which child a stack stretches does not depend on how
     /// the layout engine got to its state (a property changed in place or a fresh mount).
     public override var intrinsicContentSize: NSSize {
-        let visible = arrangedSubviews.filter { !$0.isHidden }
-        let width = visible.map { naturalSize(of: $0).width }.reduce(0, +)
-            + spacing * CGFloat(max(0, visible.count - 1)) + edgeInsets.left + edgeInsets.right
+        // An empty child (`isEmpty`) takes no width and no gap.
+        let solid = arrangedSubviews.filter { !$0.isHidden && !Self.isEmpty($0) }
+        let width = solid.map { naturalSize(of: $0).width }.reduce(0, +)
+            + spacing * CGFloat(max(0, solid.count - 1)) + edgeInsets.left + edgeInsets.right
         singleLineWidth = width
         return NSSize(width: width, height: linesHeight)
     }
@@ -306,6 +349,21 @@ public final class WrappingRowView: NSView {
         return !field.isEditable && !field.isBezeled
     }
 
+    /// The Text that carries `view`'s first baseline on a line (PX-073-G15): `view` itself when
+    /// it is a Text, or the first shown Text of a one-line Row (a horizontal stack, which holds
+    /// its own Texts to that Text's baseline: `LayoutRenderer.reconcileRowBaseline`). `nil` for
+    /// every other child, and for one that shows nothing (`isEmpty`).
+    static func baselineText(of view: NSView, depth: Int = 0) -> NSView? {
+        guard !isEmpty(view) else { return nil }
+        if isText(view) { return view }
+        guard depth < 8, let stack = view as? NSStackView, stack.orientation == .horizontal,
+              stack.alignment == .centerY || stack.alignment == .top else { return nil }
+        for child in stack.arrangedSubviews where !child.isHidden {
+            if let text = baselineText(of: child, depth: depth + 1) { return text }
+        }
+        return nil
+    }
+
     /// Whether `view` takes what its line leaves over: it grows (`grow > 0`, hugging below 250)
     /// or it is greedy (`takesAvailableWidth`).
     ///
@@ -337,6 +395,10 @@ public final class WrappingRowView: NSView {
     ///   always, whichever way it currently draws).
     private static func flexibility(of view: NSView, depth: Int) -> (takes: Bool, flexible: Bool) {
         guard depth < 64 else { return (false, false) }
+        // A width the size hints fix is a width of its own (PX-073-G15): a 48 pt Progress bar
+        // takes no spare width, and the Row of a label, a value and that bar takes none for it.
+        let hints = widthHints(of: view)
+        if hints.maximum < .greatestFiniteMagnitude, hints.maximum <= hints.minimum + 0.5 { return (false, false) }
         let grows = view.contentHuggingPriority(for: .horizontal) < .defaultLow
         let greedy = view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView
         let shown = !view.isHidden
@@ -370,6 +432,26 @@ public final class WrappingRowView: NSView {
         }
         let takes = shown && (grows || greedy || (horizontal ? shownFlexible : childTakes))
         return (takes, grows || takes || shownFlexible)
+    }
+
+    /// Whether `view` shows nothing and has no width of its own (PX-073-G15): a Text with no
+    /// characters, or a Row (a wrapping row or a one-line stack) without padding whose shown
+    /// children are all such, none of them held to a least width. Such a child takes no width
+    /// and no gap in its row. A Spacer or a Separator is not empty: it takes the spare width.
+    static func isEmpty(_ view: NSView, depth: Int = 0) -> Bool {
+        guard depth < 64, widthHints(of: view).minimum <= 0 else { return false }
+        if isText(view), let field = view as? NSTextField { return field.stringValue.isEmpty }
+        let children: [NSView]
+        let insets: NSEdgeInsets
+        if let row = view as? WrappingRowView {
+            (children, insets) = (row.arrangedSubviews, row.edgeInsets)
+        } else if let stack = view as? NSStackView, stack.orientation == .horizontal {
+            (children, insets) = (stack.arrangedSubviews, stack.edgeInsets)
+        } else {
+            return false
+        }
+        guard insets.left + insets.right <= 0 else { return false }
+        return children.allSatisfy { $0.isHidden || isEmpty($0, depth: depth + 1) }
     }
 
     /// What `view`'s size hints say about its width (`minimum_size`, `maximum_size`,
@@ -540,43 +622,58 @@ public final class WrappingRowView: NSView {
     private func arrange(for width: CGFloat) {
         needsArrange = false
         arrangedWidth = width
-        let available = max(0, width - edgeInsets.left - edgeInsets.right)
+        let reserve = max(0, leadingReserve)
+        let available = max(0, width - edgeInsets.left - edgeInsets.right - reserve)
         let visible = arrangedSubviews.filter { !$0.isHidden }
-        let naturals = visible.map { naturalSize(of: $0).width }
+        // An empty child (`isEmpty`) is no width and no gap: it stays on the line it falls on.
+        let solids = visible.map { !Self.isEmpty($0) }
+        let naturals = zip(visible, solids).map { view, solid in solid ? naturalSize(of: view).width : 0 }
+        typealias Entry = (view: NSView, base: CGFloat, solid: Bool)
+        /// The gaps of a line: one between each two children that are not empty.
+        func gaps(_ line: [Entry]) -> CGFloat {
+            spacing * CGFloat(max(0, line.filter(\.solid).count - 1))
+        }
 
         // 1. Break lines on hypothetical sizes (natural or preferred width within the size hints).
         // A wrapping Text that does not fit stays on its line when a useful width is left there;
         // resolving the line then shrinks it to that width.
-        var breaks: [[(view: NSView, base: CGFloat)]] = []
-        var current: [(view: NSView, base: CGFloat)] = []
+        var breaks: [[Entry]] = []
+        var current: [Entry] = []
         var used: CGFloat = 0
-        for (view, natural) in zip(visible, naturals) {
-            let gap = current.isEmpty ? 0 : spacing
+        for ((view, natural), solid) in zip(zip(visible, naturals), solids) {
+            guard solid else {
+                current.append((view, 0, false))
+                continue
+            }
+            let gap = current.contains(where: \.solid) ? spacing : 0
             if used + gap + natural <= available + 0.5 {
-                current.append((view, natural))
+                current.append((view, natural, true))
                 used += gap + natural
                 continue
             }
             let left = available - used - gap
-            if !current.isEmpty, Self.wraps(view),
+            if current.contains(where: \.solid), Self.wraps(view),
                left >= max(Self.widthHints(of: view).minimum,
                            min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare))) {
-                current.append((view, natural))
+                current.append((view, natural, true))
                 used = available
                 continue
             }
-            if !current.isEmpty {
+            if current.contains(where: \.solid) {
                 // A caption stays with what it captions (PX-073-G15): a line does not end with
-                // a caption Text whose value starts the next one.
-                var carried: [(view: NSView, base: CGFloat)] = []
-                if current.count > 1, let last = current.last, Self.captionViews.contains(last.view) {
-                    carried = [current.removeLast()]
+                // a caption Text whose value starts the next one. (Empty children after the
+                // caption go with it.)
+                var carried: [Entry] = []
+                if current.filter(\.solid).count > 1, let last = current.lastIndex(where: \.solid),
+                   Self.captionViews.contains(current[last].view) {
+                    carried = Array(current[last...])
+                    current.removeSubrange(last...)
                 }
                 breaks.append(current)
                 current = carried
             }
-            current.append((view, natural))
-            used = current.map(\.base).reduce(0, +) + spacing * CGFloat(current.count - 1)
+            current.append((view, natural, true))
+            used = current.map(\.base).reduce(0, +) + gaps(current)
         }
         if !current.isEmpty { breaks.append(current) }
 
@@ -584,23 +681,33 @@ public final class WrappingRowView: NSView {
         var lineList: [[Placement]] = []
         for line in breaks {
             let items = line.map { entry -> FlexItem in
+                guard entry.solid else { return FlexItem(base: 0, minimum: 0, maximum: 0) }
                 let hints = Self.widthHints(of: entry.view)
                 return FlexItem(base: entry.base, minimum: hints.minimum, maximum: max(hints.minimum, hints.maximum),
                                 grow: Self.growFactor(of: entry.view), shrink: Self.shrinkFactor(of: entry.view))
             }
             // A line the break admitted within its half-point tolerance is not short of room:
             // shrinking its Texts by that fraction would wrap each of them.
-            var room = available - spacing * CGFloat(line.count - 1)
+            var room = available - gaps(line)
             let bases = items.map(\.base).reduce(0, +)
             if bases > room, bases <= room + 0.5 { room = bases }
             let widths = Self.resolveFlexibleWidths(items, available: room)
-            let filled = widths.reduce(0, +) + spacing * CGFloat(line.count - 1)
+            let filled = widths.reduce(0, +) + gaps(line)
             let leftover = max(0, available - filled)
-            var x = edgeInsets.left + (lineAlignment == .center ? (leftover / 2).rounded(.down)
-                : lineAlignment == .trailing ? leftover : 0)
+            let side = effectiveLineAlignment
+            var x = edgeInsets.left + reserve + (side == .center ? (leftover / 2).rounded(.down)
+                : side == .trailing ? leftover : 0)
             var placed: [Placement] = []
+            // An empty child sits where the child before it starts (the line's start when it
+            // has none), so it is inside the row whatever its own stack makes of its gaps.
+            var emptyX = x
             for (entry, width) in zip(line, widths) {
+                guard entry.solid else {
+                    placed.append(Placement(view: entry.view, x: emptyX, width: 0))
+                    continue
+                }
                 placed.append(Placement(view: entry.view, x: x, width: width))
+                emptyX = x
                 x += width + spacing
             }
             lineList.append(placed)
@@ -616,10 +723,17 @@ public final class WrappingRowView: NSView {
                 }
             }
         }
-        let key = VerticalKey(alignment: alignment, spacing: spacing, top: edgeInsets.top, bottom: edgeInsets.bottom)
-        guard lineList != placements || appliedVerticalKey != key || lineGuides.isEmpty else { return }
+        let key = VerticalKey(
+            alignment: alignment, spacing: spacing, top: edgeInsets.top, bottom: edgeInsets.bottom,
+            firstLine: firstLineLeastHeight
+        )
+        // The Texts that carry each child's baseline are part of what the constraints say: a
+        // group whose first Text was collapsed hangs on another one, or on none.
+        let carriers = lineList.flatMap { $0.map { Self.baselineText(of: $0.view).map(ObjectIdentifier.init) } }
+        guard lineList != placements || appliedVerticalKey != key || appliedCarriers != carriers || lineGuides.isEmpty else { return }
         placements = lineList
         appliedVerticalKey = key
+        appliedCarriers = carriers
         rebuildConstraints()
     }
 
@@ -649,6 +763,9 @@ public final class WrappingRowView: NSView {
         let insetCenter = (edgeInsets.top - edgeInsets.bottom) / 2
         switch alignment {
         case .top:
+            _ = make(block.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
+        case .center where firstLineLeastHeight > 0:
+            // On a Tabs strip's line: the lines start at the top, beside the strip.
             _ = make(block.topAnchor.constraint(equalTo: topAnchor, constant: edgeInsets.top))
         case .center:
             _ = make(block.centerYAnchor.constraint(equalTo: centerYAnchor, constant: insetCenter), 999)
@@ -682,19 +799,55 @@ public final class WrappingRowView: NSView {
             // (it hugs less). A child without an intrinsic height (a scroll view) stretches to its
             // line (2) rather than being left ambiguous.
             _ = make(guide.heightAnchor.constraint(equalToConstant: 0), index == placements.count - 1 ? 3 : 4)
-            // The line's Texts share a first baseline (center alignment; PX-073-G15): they form
-            // one block, as tall as they are together, centred on the line.
-            let texts = alignment == .center ? line.map(\.view).filter(Self.isText) : []
+            if index == 0, firstLineLeastHeight > 0 {
+                _ = make(guide.heightAnchor.constraint(greaterThanOrEqualToConstant: firstLineLeastHeight), 999)
+            }
+            // The line's Texts share a first baseline (center and top alignment; PX-073-G15):
+            // they form one block, as tall as they are together, centred on the line or at
+            // its top. A caption beside a value that wraps onto several lines (a top-aligned
+            // row) therefore reads on the value's first line, not a point or two above it.
+            // A one-line Row among the line's children (a group of a label and its value) is on
+            // that baseline too, through its first shown Text (`baselineText`): the first such
+            // group of a line is placed by its frame, like any other child, and every later one
+            // hangs its first Text on the line's baseline. Two groups of different heights (one
+            // holds a bar) used to be centred each by its frame, a point apart.
+            let sharesBaseline = alignment == .center || alignment == .top
+            let carriers: [(view: NSView, text: NSView)] = sharesBaseline
+                ? line.compactMap { item in Self.baselineText(of: item.view).map { (item.view, $0) } } : []
             var textBlock: NSLayoutGuide?
-            if texts.count > 1 {
+            if carriers.count > 1 {
                 let block = NSLayoutGuide()
                 addLayoutGuide(block)
                 textGuides.append(block)
                 _ = make(block.leadingAnchor.constraint(equalTo: leadingAnchor))
                 _ = make(block.widthAnchor.constraint(equalToConstant: 0))
-                _ = make(block.centerYAnchor.constraint(equalTo: guide.centerYAnchor), 999)
+                if alignment == .top {
+                    _ = make(block.topAnchor.constraint(equalTo: guide.topAnchor), 999)
+                } else {
+                    _ = make(block.centerYAnchor.constraint(equalTo: guide.centerYAnchor), 999)
+                }
                 _ = make(block.heightAnchor.constraint(equalToConstant: 0), 5)
                 textBlock = block
+            }
+            /// A Text of the line's block: inside it, on the first Text's first baseline. A
+            /// one-line Row after the line's first baseline: its first Text on that baseline,
+            /// its frame's place on the line only a tie-break.
+            func placeInTextBlock(_ view: NSView) -> Bool {
+                guard let textBlock, let first = carriers.first,
+                      let carrier = carriers.first(where: { $0.view === view }) else { return false }
+                guard carrier.view === carrier.text else {
+                    guard carrier.view !== first.view else { return false }
+                    _ = make(carrier.text.firstBaselineAnchor.constraint(equalTo: first.text.firstBaselineAnchor), 999)
+                    _ = make(alignment == .top ? view.topAnchor.constraint(equalTo: guide.topAnchor)
+                        : view.centerYAnchor.constraint(equalTo: guide.centerYAnchor), 10)
+                    return true
+                }
+                _ = make(view.topAnchor.constraint(greaterThanOrEqualTo: textBlock.topAnchor), 999)
+                _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: textBlock.bottomAnchor), 999)
+                if view !== first.text {
+                    _ = make(view.firstBaselineAnchor.constraint(equalTo: first.text.firstBaselineAnchor), 999)
+                }
+                return true
             }
             for item in line {
                 let view = item.view
@@ -706,15 +859,11 @@ public final class WrappingRowView: NSView {
                 _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: guide.bottomAnchor), 999)
                 switch alignment {
                 case .top:
-                    _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor), 999)
+                    if !placeInTextBlock(view) {
+                        _ = make(view.topAnchor.constraint(equalTo: guide.topAnchor), 999)
+                    }
                 case .center:
-                    if let textBlock, let first = texts.first, texts.contains(where: { $0 === view }) {
-                        _ = make(view.topAnchor.constraint(greaterThanOrEqualTo: textBlock.topAnchor), 999)
-                        _ = make(view.bottomAnchor.constraint(lessThanOrEqualTo: textBlock.bottomAnchor), 999)
-                        if view !== first {
-                            _ = make(view.firstBaselineAnchor.constraint(equalTo: first.firstBaselineAnchor), 999)
-                        }
-                    } else {
+                    if !placeInTextBlock(view) {
                         _ = make(view.centerYAnchor.constraint(equalTo: guide.centerYAnchor), 999)
                     }
                 case .bottom:

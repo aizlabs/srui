@@ -51,7 +51,9 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// (`metricsGraphPresentation(for:in:)`, `MetricsRendering.swift`): read from the committed tree
 /// when the graph is mounted and whenever a Row's or Column's `role` changes, in place. The same
 /// role gives the graph its natural height (`applyMetricsGraphContext`). No child of a Column is
-/// wider than the Column less its padding (`reconcileFillConstraints`).
+/// wider than the Column less its padding (`reconcileFillConstraints`). The Texts of a one-line
+/// Row (the stack a Row is in a Grid, a Row or a Split pane) share a first baseline
+/// (`reconcileRowBaseline`), as the Texts of a wrapping Row's line do.
 @MainActor
 public final class LayoutRenderer {
     public let registry: RenderRegistry
@@ -1186,8 +1188,29 @@ public final class LayoutRenderer {
         )
     }
 
+    /// The Texts of a one-line Row share a first baseline (PX-073-G15): the Row a Grid, a Row
+    /// or a Split pane holds is a stack, which centres each child (or puts it at the top) by
+    /// its frame, so an 11 pt caption sat a point or two above the baseline of a 13 pt value.
+    /// With the default (center) alignment and with `top`, every shown Text after the first is
+    /// held on the first one's first baseline; the stack still places the first Text and every
+    /// other child. Rebuilt with the fill constraints: when a child is added, removed, shown or
+    /// collapsed and when the Row's alignment changes. A wrapping Row does the same for each of
+    /// its lines (`WrappingRowRendering.swift`).
+    private func reconcileRowBaseline(for handle: RenderHandle, stack: NSStackView) {
+        NSLayoutConstraint.deactivate(handle.rowBaselineConstraints)
+        handle.rowBaselineConstraints = []
+        guard handle.nodeType == .row, stack.orientation == .horizontal,
+              stack.alignment == .centerY || stack.alignment == .top else { return }
+        let texts = stack.arrangedSubviews.filter { !$0.isHidden && WrappingRowView.isText($0) }
+        guard texts.count > 1, let first = texts.first else { return }
+        let constraints = texts.dropFirst().map { $0.firstBaselineAnchor.constraint(equalTo: first.firstBaselineAnchor) }
+        NSLayoutConstraint.activate(constraints)
+        handle.rowBaselineConstraints = constraints
+    }
+
     private func reconcileFillConstraints(for handle: RenderHandle) {
         guard let stack = handle.view as? NSStackView else { return }
+        reconcileRowBaseline(for: handle, stack: stack)
         let property: PropertyRef
         let shouldFill: Bool
         let inset: CGFloat

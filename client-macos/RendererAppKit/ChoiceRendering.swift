@@ -10,7 +10,10 @@
 //
 // Both controls are self-contained views: they take choices and a selection, report a user's
 // change through `onUserSelection`, and know nothing of `RenderHandle` or the layout, so a
-// toolbar item can host the same views (PX-016-G02).
+// toolbar item can host the same views (PX-016-G02). A Select with nothing selected is blank in
+// content, where its label stands beside it, and shows a placeholder where its host gives it one
+// (`placeholderTitle`: a toolbar item's label, PX-073-G15); it is as wide as its widest choice
+// either way.
 //
 // RendererAppKit is the only AppKit-touching client layer; the choice grammar is platform-neutral
 // data in SemanticModel/Choice.swift.
@@ -289,15 +292,55 @@ public final class SemanticSelectButton: NSPopUpButton {
         showSelection()
     }
 
+    /// What the pop-up says while no choice is selected (PX-073-G15): `nil`, as in content,
+    /// leaves it blank beside its label; a toolbar item, whose label the toolbar does not
+    /// draw, shows the node's `label` there, so the control is never an empty capsule.
+    public var placeholderTitle: String? {
+        didSet { if placeholderTitle != oldValue { showSelection() } }
+    }
+
+    /// Whether the placeholder is what the pop-up shows now.
+    public var showsPlaceholder: Bool {
+        (cell as? NSPopUpButtonCell)?.usesItemFromMenu == false
+    }
+
+    /// The title drawn in the pop-up now: the selected choice's, the placeholder, or none.
+    public var displayedTitle: String {
+        showsPlaceholder ? (placeholderTitle ?? "") : (titleOfSelectedItem ?? "")
+    }
+
     private func showSelection() {
         let index = selectedID.flatMap { id in choices.firstIndex { $0.itemID == id } }
+        let popUpCell = cell as? NSPopUpButtonCell
         // `select(nil)` shows no selected item; `synchronizeTitleAndSelectedItem()` would select
         // the first one instead.
         if let index {
+            popUpCell?.usesItemFromMenu = true
             selectItem(at: index)
+        } else if let placeholderTitle, !placeholderTitle.isEmpty {
+            select(nil)
+            // An item of its own, outside the menu: the menu still holds only the choices.
+            popUpCell?.usesItemFromMenu = false
+            popUpCell?.menuItem = NSMenuItem(title: placeholderTitle, action: nil, keyEquivalent: "")
         } else {
+            popUpCell?.usesItemFromMenu = true
             select(nil)
         }
+        invalidateIntrinsicContentSize()
+    }
+
+    /// As wide as its widest choice, as AppKit sizes a pop-up, also while the placeholder is
+    /// shown (AppKit then sizes it for the placeholder alone): choosing never resizes it and no
+    /// title is cut.
+    public override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        guard showsPlaceholder, let placeholderTitle, let font else { return size }
+        func width(_ title: String) -> CGFloat { (title as NSString).size(withAttributes: [.font: font]).width }
+        // What the pop-up needs besides a title: its bezel and arrows.
+        let chrome = max(0, size.width - width(placeholderTitle))
+        let widest = choices.map { width($0.title) }.max() ?? 0
+        size.width = max(size.width, ceil(chrome + widest))
+        return size
     }
 
     @objc private func itemChosen(_ sender: Any?) {

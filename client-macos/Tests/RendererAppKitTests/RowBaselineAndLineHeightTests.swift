@@ -5,7 +5,9 @@
 // PX-073-G15 R7 (§10, §22.4, §23): two rules of a wrapping Row (`WrappingRowRendering.swift`).
 //
 //  - Text children on one line share a first baseline when the Row's vertical alignment is
-//    absent or `center`, whatever their font sizes; other children stay centred on the line.
+//    absent, `center` or `top`, whatever their font sizes, size hints and text alignment; other
+//    children stay centred on the line (or at its top). A one-line Row (in a Grid or a Row)
+//    does the same (`LayoutRenderer.reconcileRowBaseline`). `bottom` and `fill` place frames.
 //  - A Row of [Text, Spacer(grow), Text] is exactly one text line high whenever its children's
 //    single-line widths fit: at every window width, after a resize from a width where a Text
 //    wrapped, and after a text change.
@@ -269,21 +271,119 @@ struct RowBaselineAndLineHeightTests {
         #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) < 0.5)
     }
 
-    /// `top` and `bottom` place frames, as before: the rule is the default alignment's.
+    /// A top-aligned Row shares the first baseline too (second round): its Texts are one block
+    /// at the top of the line, and a child that is not a Text sits at the top by its frame.
+    /// `bottom` still places frames.
     @Test
-    func aTopAlignedRowPlacesFramesNotBaselines() throws {
-        let (caption, title) = (NodeId(30), NodeId(32))
+    func aTopAlignedRowsTextsShareAFirstBaselineAtTheTopOfTheLine() throws {
+        let (caption, title, button) = (NodeId(30), NodeId(32), NodeId(33))
         let harness = try Harness([
             .createNode(id: Self.surface, nodeType: .surface),
             Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
             Self.node(Self.row, .row, Self.column, [(.verticalAlignment, .enumToken(.verticalAlignmentTop))]),
             Self.node(caption, .text, Self.row, [(.text, .string("CPU")), (.role, .enumToken(.textRoleCaption))]),
             Self.node(title, .text, Self.row, [(.text, .string("Load")), (.role, .enumToken(.textRoleTitle))]),
+            LayoutFitTests.button(button, Self.row, "Details"),
         ])
         defer { harness.window.close() }
         harness.layout(width: 760)
-        #expect(abs(try harness.rect(caption).maxY - harness.rect(title).maxY) < 0.5, "tops are level")
+        #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) < 0.5, "one baseline")
+        let line = try harness.rect(Self.row)
+        #expect(abs(try harness.rect(title).maxY - line.maxY) < 0.5, "the tallest Text is at the line's top")
+        #expect(try harness.rect(caption).maxY < harness.rect(title).maxY - 1, "the caption is lowered to the baseline")
+        #expect(abs(try harness.rect(button).maxY - line.maxY) < 1, "a non-text child sits at the top by its frame")
+
+        // `bottom` places frames, as before; back to `top` and to the default in place.
+        try harness.commit([.setProperty(id: Self.row, property: .verticalAlignment, value: .enumToken(.verticalAlignmentBottom))])
+        #expect(abs(try harness.rect(caption).minY - harness.rect(title).minY) < 0.5, "bottoms are level")
         #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) > 1)
+        try harness.commit([.setProperty(id: Self.row, property: .verticalAlignment, value: .enumToken(.verticalAlignmentTop))])
+        #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) < 0.5)
+        try harness.commit([.clearProperty(id: Self.row, property: .verticalAlignment)])
+        #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, title)) < 0.5)
+    }
+
+    /// The shape of a labelled field: a caption with a fixed width and trailing text beside a
+    /// body value, which may wrap. The label reads on the value's first line.
+    @Test(arguments: [nil, EnumToken.verticalAlignmentCenter, .verticalAlignmentTop])
+    func aFixedWidthTrailingLabelSitsOnItsValuesFirstBaseline(alignment: EnumToken?) throws {
+        let (label, value) = (NodeId(30), NodeId(31))
+        let aligned: [(PropertyRef, Value)] = alignment.map { [(.verticalAlignment, .enumToken($0))] } ?? []
+        let harness = try Harness([
+            .createNode(id: Self.surface, nodeType: .surface),
+            Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+            Self.node(Self.row, .row, Self.column, aligned),
+            Self.node(label, .text, Self.row, [
+                (.text, .string("Owner")), (.role, .enumToken(.textRoleCaption)),
+                (.horizontalAlignment, .enumToken(.horizontalAlignmentTrailing)),
+                (.minimumSize, .size(Size(width: 64, height: 0))),
+                (.maximumSize, .size(Size(width: 64, height: 65_535))),
+            ]),
+            Self.node(value, .text, Self.row, [(.text, .string("postgres"))]),
+        ])
+        defer { harness.window.close() }
+        harness.layout(width: 760)
+        let labelField = try #require(try harness.view(label) as? NSTextField)
+        let valueField = try #require(try harness.view(value) as? NSTextField)
+        #expect(labelField.font?.pointSize == 11 && valueField.font?.pointSize == 13)
+        #expect(abs(try harness.rect(label).width - 64) < 0.5 && labelField.alignment == .right)
+        #expect(abs(try Self.baseline(harness, label) - Self.baseline(harness, value)) < 0.5, "one line of text")
+
+        // A value that wraps onto several lines: the label stays on its first line.
+        try harness.commit([.setProperty(id: value, property: .text, value: .string(
+            String(repeating: "/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main ", count: 6)
+        ))])
+        harness.layout(width: 420)
+        let oneLine = try harness.singleLine(value).height
+        let wrapped = try harness.rect(value)
+        #expect(wrapped.height > oneLine * 2 - 1, "the value wraps: \(wrapped)")
+        #expect(abs(try Self.baseline(harness, label) - Self.baseline(harness, value)) < 0.5, "the value's first line")
+        if alignment == .verticalAlignmentTop {
+            #expect(abs(try harness.rect(value).maxY - harness.rect(Self.row).maxY) < 0.5, "the value starts at the line's top")
+        }
+    }
+
+    /// A one-line Row (the stack a Grid, a Row or a Split pane holds) shares the first baseline
+    /// as a wrapping Row's line does.
+    @Test(arguments: [TypeRef.grid, .row])
+    func theTextsOfAOneLineRowShareAFirstBaseline(container: TypeRef) throws {
+        let (outer, caption, body, button, extra) = (NodeId(40), NodeId(30), NodeId(31), NodeId(33), NodeId(34))
+        let harness = try Harness([
+            .createNode(id: Self.surface, nodeType: .surface),
+            Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+            Self.node(outer, container, Self.column),
+            Self.node(Self.row, .row, outer),
+            Self.node(caption, .text, Self.row, [(.text, .string("Parent")), (.role, .enumToken(.textRoleCaption))]),
+            Self.node(body, .text, Self.row, [(.text, .string("systemd (1)"))]),
+            LayoutFitTests.button(button, Self.row, "Show"),
+        ])
+        defer { harness.window.close() }
+        harness.layout(width: 760)
+        #expect(try harness.view(Self.row) is NSStackView, "a Row in a \(container) is a one-line stack")
+        func expectShared(_ what: String) throws {
+            #expect(abs(try Self.baseline(harness, caption) - Self.baseline(harness, body)) < 0.5, "\(what)")
+            // (The Row itself: the helper cannot evaluate a grid view's own containment guides.)
+            let stack = try harness.view(Self.row)
+            #expect(LayoutFitTests.brokenRequiredConstraints(under: stack).isEmpty, "\(what)")
+        }
+        try expectShared("mounted")
+        #expect(abs(try harness.rect(caption).midY - harness.rect(body).midY) > 0.4, "not merely centred frames")
+        #expect(abs(try harness.rect(button).midY - harness.rect(Self.row).midY) < 1, "a non-text child stays centred")
+        // In place: top, a third Text, a collapsed first Text, and back.
+        try harness.commit([.setProperty(id: Self.row, property: .verticalAlignment, value: .enumToken(.verticalAlignmentTop))])
+        try expectShared("top")
+        try harness.commit([.createNode(id: extra, nodeType: .text, parentID: Self.row, properties: [
+            (.text, .string("running")), (.role, .enumToken(.textRoleHeading)),
+        ])])
+        try expectShared("a third Text")
+        #expect(abs(try Self.baseline(harness, extra) - Self.baseline(harness, body)) < 0.5)
+        try harness.commit([.setProperty(id: caption, property: .visibility, value: .enumToken(.visibilityCollapsed))])
+        #expect(abs(try Self.baseline(harness, extra) - Self.baseline(harness, body)) < 0.5, "without the first Text")
+        try harness.commit([.clearProperty(id: caption, property: .visibility), .clearProperty(id: Self.row, property: .verticalAlignment)])
+        try expectShared("shown again, centred")
+        // `bottom` places frames.
+        try harness.commit([.setProperty(id: Self.row, property: .verticalAlignment, value: .enumToken(.verticalAlignmentBottom))])
+        #expect(abs(try harness.rect(caption).minY - harness.rect(body).minY) < 0.5, "bottoms are level")
     }
 
     static func expectOneLine(_ harness: Harness, _ what: String) throws {

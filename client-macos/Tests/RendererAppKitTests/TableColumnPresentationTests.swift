@@ -7,13 +7,20 @@
 //
 //  - Rows are 22 pt high and alternate; a List is untouched.
 //  - A column is numeric when its `column_units` entry names a unit, or, without one, when the
-//    cells the collection holds are numbers. Its cells and heading are right-aligned and its
+//    cells the collection holds are numbers or figure strings (`12.0/s`, `18.4%`; a dash says
+//    nothing, a name or a date makes it text). Its cells and heading are right-aligned and its
 //    cells use tabular figures; other columns stay left-aligned. A change of the units or of
 //    the rows restyles the same cell views.
 //  - Each column is as wide as its heading and content; the first column that is not numeric
 //    takes the spare width (the last one when all are numeric); no heading is cut while the
 //    table is wide enough for all headings. Widths follow rows and headings, never while the
 //    user drags a divider and never after the user sized a column.
+//  - No figure is ever cut (second round): a numeric column gives up no width however narrow
+//    the table and keeps a digit of headroom; text columns give up padding, then content;
+//    what does not fit scrolls sideways under a horizontal scroller that is there exactly
+//    while the columns are wider than the table. A column of dashes is as wide as its heading.
+//  - A heading that gains or loses a sort arrow (`CPU`, `CPU ↓`) is never cut, also in a table
+//    the user has sized: there only that column is widened.
 //
 // Widths are compared by relation (to a heading's own measure, to each other, to the table's
 // width), never to a number of points.
@@ -161,14 +168,14 @@ struct TableColumnPresentationTests {
         let resident = try harness.cell(row: 2, column: 2)
         try harness.commit([.setProperty(id: Self.collectionID, property: .columnUnits, value: Self.units(["none", "count", "none", "percent"]))])
         #expect(harness.tableView === table)
-        #expect(harness.columnLayout.numericColumns == [true, true, false, true])
+        #expect(harness.columnLayout.numericColumns == [true, true, true, true])
         #expect(name.alignment == .right && name.font == TablePresentation.numericFont, "a unit makes the column numeric")
-        #expect(resident.alignment == .natural && resident.font == TablePresentation.textFont, "`none` over string cells is text")
-        #expect(table.tableColumns.map(\.headerCell.alignment) == [.right, .right, .left, .right])
-        // Cleared: only the cells' own values decide.
+        #expect(resident.alignment == .right && resident.font == TablePresentation.numericFont, "`none` over figure strings is numeric by its cells")
+        #expect(table.tableColumns.map(\.headerCell.alignment) == [.right, .right, .right, .right])
+        // Cleared: only the cells' own values decide. Names are text, figure strings are figures.
         try harness.commit([.clearProperty(id: Self.collectionID, property: .columnUnits)])
-        #expect(harness.columnLayout.numericColumns == [true, false, false, false])
-        #expect(name.alignment == .natural && table.tableColumns.map(\.headerCell.alignment) == [.right, .left, .left, .left])
+        #expect(harness.columnLayout.numericColumns == [true, false, true, true])
+        #expect(name.alignment == .natural && table.tableColumns.map(\.headerCell.alignment) == [.right, .left, .right, .right])
     }
 
     @Test
@@ -177,7 +184,7 @@ struct TableColumnPresentationTests {
         defer { harness.window.close() }
         #expect(harness.columnLayout.numericColumns == [false, false, false, false])
         try harness.commit([.modelInsert(id: Self.modelID, index: 0, items: (0..<5).map { Self.row($0) })])
-        #expect(harness.columnLayout.numericColumns == [true, false, false, false], "integer cells make PID numeric")
+        #expect(harness.columnLayout.numericColumns == [true, false, true, true], "number cells and figure strings make a column numeric")
         #expect(try harness.cell(row: 0, column: 0).alignment == .right)
         // A float column is numeric too; one text cell among the numbers makes the column text.
         try harness.commit([.modelInsert(id: Self.modelID, index: 5, items: [Self.row(5, pid: .float64(1.5))])])
@@ -312,30 +319,352 @@ struct TableColumnPresentationTests {
         #expect(after[4].width >= ceil(after[4].headerCell.cellSize.width) - 0.5)
     }
 
-    /// The pure rule: content gives way before any heading is cut, and the flexible column
-    /// keeps a readable part of its content.
+    // MARK: - e: the pure width rule (PX-073-G15, second round)
+
+    static func text(_ heading: CGFloat, _ content: CGFloat, flexible: Bool = false) -> TableColumnLayout.ColumnDemand {
+        .column(heading: heading, content: content, figure: content, numeric: false, flexible: flexible)
+    }
+
+    static func figures(_ heading: CGFloat, _ figure: CGFloat) -> TableColumnLayout.ColumnDemand {
+        .column(heading: heading, content: figure, figure: figure, numeric: true, flexible: false)
+    }
+
+    /// Text columns: padding gives way first, then the flexible column's content, down to a
+    /// readable part of it; no other text column gives up content, and no heading is cut.
     @Test
-    func contentGivesWayBeforeAHeading() {
-        let headings: [CGFloat] = [40, 50, 70, 40]
-        let contents: [CGFloat] = [60, 300, 90, 55]
+    func paddingThenContentGivesWayBeforeAHeading() {
+        let padding = TablePresentation.cellPadding, least = TablePresentation.leastCellPadding
         let readable = TablePresentation.readableTextWidth
+        let demands = [Self.text(40, 60 - padding), Self.text(50, 300 - padding, flexible: true), Self.text(70, 90 - padding), Self.text(40, 55 - padding)]
+        #expect(demands.map(\.natural) == [60, 300, 90, 55])
+        let tights = demands.map(\.tight)
+        #expect(tights == [60, 300, 90, 55].map { $0 - (padding - least) })
+        #expect(demands.map(\.floor) == [tights[0], readable, tights[2], tights[3]], "only the flexible column gives up content")
+        func widths(_ available: CGFloat) -> [CGFloat] {
+            TableColumnLayout.distribute(demands, flexible: 1, available: available)
+        }
         // Room for everything: the flexible column takes the rest.
-        #expect(TableColumnLayout.distribute(headings: headings, contents: contents, flexible: 1, available: 600)
-            == [60, 395, 90, 55])
-        // Room for some of the content: every column gives some up, none below its heading,
-        // and the flexible one is not squeezed to its heading while the others keep theirs.
-        let tight = TableColumnLayout.distribute(headings: headings, contents: contents, flexible: 1, available: 400)
-        #expect(zip(tight, headings).allSatisfy { $0 >= $1 }, "\(tight)")
+        #expect(widths(600) == [60, 395, 90, 55])
+        // Just short: only padding is given up, and all of it before any content.
+        let barely = widths(tights.reduce(0, +) + 6)
+        #expect(zip(barely, tights).allSatisfy { $0 >= $1 }, "\(barely)")
+        #expect(widths(tights.reduce(0, +)) == tights)
+        // Room for some of the content: the flexible column gives some up, the others none.
+        let tight = widths(400)
+        #expect(zip(tight, demands).allSatisfy { $0 >= $1.floor } && tight[1] < tights[1], "\(tight)")
+        #expect([0, 2, 3].allSatisfy { tight[$0] == tights[$0] }, "a text column that is not the flexible one keeps its content: \(tight)")
         #expect(tight.reduce(0, +) <= 400 && tight.reduce(0, +) > 395, "\(tight)")
-        #expect(tight[1] > readable && tight[0] < 60 && tight[2] < 90 && tight[3] < 55, "\(tight)")
-        // No room: the headings, and the flexible column's readable width.
-        #expect(TableColumnLayout.distribute(headings: headings, contents: contents, flexible: 1, available: 200)
-            == [40, readable, 70, 40])
+        #expect(tight[1] > readable, "\(tight)")
+        // No room: every text column's content, and the flexible column's readable width. The
+        // table overflows, and scrolls sideways.
+        #expect(widths(200) == [tights[0], readable, tights[2], tights[3]])
+        #expect(widths(0) == [tights[0], readable, tights[2], tights[3]])
         // A flexible column whose content is short keeps no more than its content.
-        #expect(TableColumnLayout.distribute(headings: headings, contents: [60, 64, 90, 55], flexible: 1, available: 100)
-            == [40, 64, 70, 40])
+        let short = [Self.text(40, 52), Self.text(50, 60, flexible: true)]
+        #expect(TableColumnLayout.distribute(short, flexible: 1, available: 10) == [52 + least, 60 + least])
         // A cell wider than the bound does not widen its column past it.
-        #expect(TableColumnLayout.distribute(headings: [40, 40], contents: [5000, 10], flexible: 1, available: 2000)[0]
+        #expect(TableColumnLayout.distribute([Self.text(40, 5000), Self.text(40, 10, flexible: true)], flexible: 1, available: 2000)[0]
             == TablePresentation.maximumMeasuredWidth)
+    }
+
+    /// A numeric column is rigid at every table width, and the text columns are at their floors
+    /// before the columns are wider than the table.
+    @Test
+    func aNumericColumnGivesUpNoWidthHoweverNarrowTheTable() {
+        let digit = TablePresentation.digitWidth, padding = TablePresentation.cellPadding
+        #expect(digit > 0)
+        // A figure wider than its heading, a heading wider than its figure, dashes only.
+        let wideFigure = Self.figures(40, 90), wideHeading = Self.figures(80, 30)
+        let dashes = TableColumnLayout.ColumnDemand.column(heading: 64, content: 13, figure: 0, numeric: true, flexible: false)
+        #expect(wideFigure == .init(natural: 90 + digit + padding, tight: 90 + digit + padding, floor: 90 + digit + padding))
+        #expect(wideHeading.natural == 80 && wideHeading.floor == 80)
+        #expect(dashes.natural == 64 && dashes.floor == 64, "dashes only: as wide as its heading, no wider")
+        // A heading shorter than a dash still shows the dash whole.
+        #expect(TableColumnLayout.ColumnDemand.column(heading: 6, content: 13, figure: 0, numeric: true, flexible: false).natural == 13 + padding)
+
+        let demands = [wideFigure, Self.text(50, 300, flexible: true), Self.text(70, 120), wideHeading, dashes]
+        let rigid = [0, 3, 4]
+        let floors = demands.map(\.floor).reduce(0, +)
+        var previous: [CGFloat]?
+        for available in stride(from: CGFloat(1000), through: 0, by: -7) {
+            let widths = TableColumnLayout.distribute(demands, flexible: 1, available: available)
+            for index in rigid {
+                #expect(widths[index] == demands[index].natural, "numeric column \(index) at \(available): \(widths)")
+            }
+            #expect(zip(widths, demands).allSatisfy { $0 >= $1.floor }, "\(available): \(widths)")
+            let total = widths.reduce(0, +)
+            if total > available + 0.5 {
+                // Wider than the table only once nothing more can be given up.
+                #expect(available < floors && widths == demands.map(\.floor), "\(available): \(widths)")
+            } else {
+                #expect(available >= floors)
+                #expect(total > available - 5, "the columns fill the table: \(total) of \(available)")
+            }
+            if let previous {
+                #expect(zip(widths, previous).allSatisfy { $0 <= $1 }, "narrower table, no wider column")
+            }
+            previous = widths
+        }
+        // When every column is numeric the last takes the spare width, and still gives none up.
+        let all = [wideFigure, wideHeading]
+        #expect(TableColumnLayout.distribute(all, flexible: 1, available: 500) == [wideFigure.natural, 500 - wideFigure.natural])
+        #expect(TableColumnLayout.distribute(all, flexible: 1, available: 20) == all.map(\.natural))
+    }
+
+    // MARK: - f: mounted, no figure is cut
+
+    /// A Table (or Tree) of `rows` under `columns`.
+    static func collection(
+        _ nodeType: TypeRef = .table, columns: [String], units unitTokens: [String]? = nil, rows: [[Value]]
+    ) throws -> SemanticStore {
+        var store = try Self.store(nodeType, columns: columns, units: unitTokens, rows: 0)
+        try store.modelInsert(id: modelID, index: 0, items: rows.enumerated().map { index, cells in
+            ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list(cells))
+        })
+        return store
+    }
+
+    static let deviceColumns = ["Device", "Kind", "Read", "Written", "Reads", "Writes", "Busy", "Queue", "Updated"]
+
+    static func deviceRow(_ i: Int, read: String? = nil) -> [Value] {
+        [
+            .string(i % 3 == 0 ? "nvme0n1" : i % 3 == 1 ? "3proxy-volume-\(i)" : "loop\(i)"),
+            .string(i % 2 == 0 ? "partition" : "whole disk"),
+            .string(read ?? "\(300 + i).0 KiB/s"), .string("\(4 + i).1 MiB/s"),
+            .string(i % 4 == 0 ? "\u{2014}" : "\(18 + i).\(i)/s"), .string("\(1_200 + i * 37)/s"),
+            .string("\(i * 7 % 100).4%"), .unsignedInt(UInt64(i)), .string("2026-12-\(10 + i)"),
+        ]
+    }
+
+    /// The width a cell's text needs to be drawn whole in its font.
+    static func needed(_ cell: NSTextField) -> CGFloat {
+        let font = cell.font ?? TablePresentation.textFont
+        return ceil((cell.stringValue as NSString).size(withAttributes: [.font: font]).width) + TablePresentation.leastCellPadding
+    }
+
+    @Test(arguments: [TypeRef.table, .tree])
+    func aColumnOfFigureStringsIsNumericWithoutAUnit(nodeType: TypeRef) throws {
+        // The pure rule, in both directions.
+        for figure in ["2", "12.0/s", "18.4%", "460.0 KiB/s", "0 B", "-3.5", "\u{2212}3.5 %", "+1,024", "7/s"] {
+            #expect(TablePresentation.cellKind(of: .string(figure)) == .figure, "\(figure)")
+        }
+        for text in ["3proxy", "nvme0n1", "2026-12-30", "loop0", "1.5 GiB of 8", "12:30", "KiB", " 2", "2 ", "n/a", "/s"] {
+            #expect(TablePresentation.cellKind(of: .string(text)) == .text, "\(text)")
+        }
+        for blank in ["", "\u{2014}", "-", "\u{2013}"] {
+            #expect(TablePresentation.cellKind(of: .string(blank)) == .blank, "\(blank)")
+        }
+        #expect(TablePresentation.cellKind(of: .unsignedInt(3)) == .figure && TablePresentation.cellKind(of: .bool(true)) == .text)
+        #expect(TablePresentation.holdsFigures([.string("\u{2014}"), .string("12.0/s"), .float64(2)]))
+        #expect(!TablePresentation.holdsFigures([.string("\u{2014}"), .string("")]), "dashes only: no figure makes it numeric")
+        #expect(!TablePresentation.holdsFigures([]))
+        #expect(!TablePresentation.holdsFigures([.string("12.0/s"), .string("3proxy")]), "one name among the figures: text")
+
+        // Mounted, with no `column_units` at all, and with every unit `none`.
+        for units in [nil, Array(repeating: "none", count: Self.deviceColumns.count)] as [[String]?] {
+            let harness = try Harness(store: Self.collection(
+                nodeType, columns: Self.deviceColumns, units: units, rows: (0..<12).map { Self.deviceRow($0) }
+            ), width: 1300)
+            defer { harness.window.close() }
+            let expected = [false, false, true, true, true, true, true, true, false]
+            #expect(harness.columnLayout.numericColumns == expected)
+            #expect(harness.tableView.tableColumns.map(\.headerCell.alignment) == expected.map { $0 ? .right : .left })
+            #expect(try harness.cell(row: 1, column: 2).alignment == .right)
+            #expect(try harness.cell(row: 1, column: 2).font == TablePresentation.numericFont)
+            #expect(try harness.cell(row: 1, column: 8).alignment == .natural, "a date is text")
+            // In place: a name among the figures makes the column text, and its leaving numeric again.
+            // (An outline reloads the rows of a model update, so the cell is asked for again.)
+            try harness.commit([.modelUpdate(id: Self.modelID, index: 3, items: [
+                ModelItem(itemID: ItemId(4), value: .list(Self.deviceRow(3, read: "3proxy"))),
+            ])])
+            #expect(harness.columnLayout.numericColumns[2] == false)
+            let asText = try harness.cell(row: 1, column: 2)
+            #expect(asText.alignment == .natural && asText.font == TablePresentation.textFont)
+            #expect(harness.tableView.tableColumns[2].headerCell.alignment == .left)
+            try harness.commit([.modelUpdate(id: Self.modelID, index: 3, items: [
+                ModelItem(itemID: ItemId(4), value: .list(Self.deviceRow(3, read: "\u{2014}"))),
+            ])])
+            #expect(harness.columnLayout.numericColumns[2] == true, "a dash among the figures says nothing either way")
+            #expect(try harness.cell(row: 1, column: 2).alignment == .right)
+        }
+    }
+
+    @Test(arguments: [TypeRef.table, .tree])
+    func noFigureIsCutInATableNarrowerThanItsNumericColumns(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.collection(
+            nodeType, columns: Self.deviceColumns, rows: (0..<12).map { Self.deviceRow($0) }
+        ), width: 1500)
+        defer { harness.window.close() }
+        let table = harness.tableView
+        let numeric = harness.columnLayout.numericColumns.indices.filter { harness.columnLayout.numericColumns[$0] }
+        try #require(numeric == [2, 3, 4, 5, 6, 7])
+        func clipWidth() -> CGFloat { harness.scrollView.contentView.bounds.width }
+        func expectFiguresWhole(_ what: String) throws {
+            for column in numeric {
+                let width = table.tableColumns[column].width
+                #expect(width >= harness.headingWidths[column], "\(what): heading \(column)")
+                for row in 0..<table.numberOfRows {
+                    let cell = try harness.cell(row: row, column: column)
+                    #expect(width >= Self.needed(cell), "\(what): `\(cell.stringValue)` needs \(Self.needed(cell)) of \(width)")
+                    #expect(cell.frame.width >= Self.needed(cell) - 0.5, "\(what): the cell view itself: \(cell.frame)")
+                }
+            }
+        }
+        // Wide: everything fits, and there is no horizontal scroller.
+        try expectFiguresWhole("wide")
+        let wide = harness.widths
+        #expect(!harness.columnLayout.columnsOverflow(table) && !harness.scrollView.hasHorizontalScroller)
+        #expect(table.frame.width <= clipWidth() + 0.5)
+        // A numeric column keeps a digit of headroom over its widest figure.
+        for column in numeric where column != 7 {
+            let widest = try (0..<table.numberOfRows).map { try harness.cell(row: $0, column: column).stringValue }
+                .filter { !TablePresentation.isBlank($0) }
+                .map { ceil(($0 + "0" as NSString).size(withAttributes: [.font: TablePresentation.numericFont]).width) }.max() ?? 0
+            #expect(wide[column] >= widest + TablePresentation.leastCellPadding, "column \(column): a digit of headroom")
+        }
+
+        // Narrower than the numeric columns alone need: they keep their widths, the text columns
+        // are down to their floors, and what does not fit scrolls sideways.
+        let figuresWidth = numeric.map { wide[$0] }.reduce(0, +)
+        harness.layout(width: max(340, figuresWidth - 80))
+        try #require(clipWidth() < figuresWidth, "the fixture is narrower than its figures: \(clipWidth()) for \(figuresWidth)")
+        try expectFiguresWhole("narrow")
+        for column in numeric {
+            #expect(harness.widths[column] == wide[column], "numeric column \(column) gave up no width")
+        }
+        for column in [0, 1, 8] {
+            #expect(harness.widths[column] < wide[column] || column != 0, "text column \(column)")
+            #expect(harness.widths[column] >= harness.headingWidths[column], "text heading \(column) is whole")
+        }
+        #expect(harness.columnLayout.columnsOverflow(table))
+        #expect(harness.scrollView.hasHorizontalScroller, "what does not fit scrolls sideways")
+        #expect(table.frame.width > clipWidth() + 0.5, "the table is wider than its clip view: \(table.frame.width) in \(clipWidth())")
+        // The header is as wide as the columns and scrolls with them.
+        let header = try #require(table.headerView)
+        #expect(abs(header.frame.width - table.frame.width) < 0.5)
+        // The way a scroll wheel and the scroller scroll: through the scroll view.
+        table.scroll(NSPoint(x: 40, y: 0))
+        let headingX = header.convert(header.headerRect(ofColumn: 4), to: nil).minX
+        let columnX = table.convert(table.rect(ofColumn: 4), to: nil).minX
+        #expect(abs(headingX - columnX) < 0.5, "the header scrolled with the columns: \(headingX) over \(columnX)")
+        #expect(abs(harness.scrollView.contentView.bounds.minX - 40) < 0.5)
+
+        // Wide again: the scroller goes, the same widths come back.
+        harness.layout(width: 1500)
+        #expect(!harness.scrollView.hasHorizontalScroller && harness.widths == wide)
+
+        // A figure that gains a digit after the first measure is not cut.
+        let grown = "1" + (try harness.cell(row: 0, column: 2).stringValue)
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 11, items: [
+            ModelItem(itemID: ItemId(12), value: .list(Self.deviceRow(11, read: "1" + "311.0 KiB/s"))),
+        ])])
+        #expect(try harness.cell(row: 11, column: 2).stringValue.count == grown.count)
+        try expectFiguresWhole("a digit more")
+    }
+
+    /// A numeric column that holds dashes only is as wide as its heading, no wider: a dash gets
+    /// no digit of headroom. (A heading shorter than the dash still shows the dash whole.)
+    @Test
+    func aColumnOfDashesIsAsWideAsItsHeading() throws {
+        let rows: [[Value]] = (0..<6).map {
+            [.string("disk-\($0)"), .string("\u{2014}"), .string("\u{2014}"), .string("\($0 + 1).5 MiB/s")]
+        }
+        let harness = try Harness(store: Self.collection(
+            columns: ["Device", "Written", "W", "Read"],
+            units: ["none", "bytes_per_second", "bytes_per_second", "bytes_per_second"], rows: rows
+        ))
+        defer { harness.window.close() }
+        #expect(harness.columnLayout.numericColumns == [false, true, true, true])
+        #expect(harness.widths[1] == harness.headingWidths[1], "dashes only: \(harness.widths[1]) for a heading of \(harness.headingWidths[1])")
+        let dash = ceil(("\u{2014}" as NSString).size(withAttributes: [.font: TablePresentation.numericFont]).width)
+        #expect(harness.widths[2] == max(harness.headingWidths[2], dash + TablePresentation.cellPadding), "a one-letter heading: \(harness.widths[2])")
+        #expect(harness.widths[2] < dash + TablePresentation.cellPadding + TablePresentation.digitWidth, "no digit of headroom for a dash")
+        #expect(harness.widths[3] > harness.headingWidths[3], "figures widen theirs")
+    }
+
+    /// Once the user has sized a column the widths are the user's at every table width; only the
+    /// horizontal scroller still follows them.
+    @Test
+    func nothingIsComputedOnceTheUserHasSizedAColumn() throws {
+        let harness = try Harness(store: Self.collection(
+            columns: Self.deviceColumns, rows: (0..<12).map { Self.deviceRow($0) }
+        ), width: 1500)
+        defer { harness.window.close() }
+        harness.columnLayout.isUserResizing = { _ in true }
+        harness.tableView.tableColumns[2].width = harness.widths[2] + 31
+        #expect(harness.columnLayout.userSized)
+        harness.columnLayout.isUserResizing = { _ in false }
+        let users = harness.widths
+        harness.layout(width: 500)
+        // AppKit's own autoresizing may still move the column it resizes; ours move none.
+        #expect(harness.widths[2] == users[2] && harness.widths[3] == users[3] && harness.widths[7] == users[7])
+        #expect(harness.scrollView.hasHorizontalScroller == harness.columnLayout.columnsOverflow(harness.tableView))
+        #expect(harness.scrollView.hasHorizontalScroller, "the user's columns are wider than 500 pt")
+        harness.layout(width: 1700)
+        #expect(harness.scrollView.hasHorizontalScroller == harness.columnLayout.columnsOverflow(harness.tableView))
+    }
+
+    // MARK: - g: a heading that changes is never cut
+
+    @Test(arguments: [TypeRef.table, .tree])
+    func aHeadingThatGainsOrLosesASortArrowIsNeverCut(nodeType: TypeRef) throws {
+        func columns(_ cpu: String) -> [SemanticModel.Operation] {
+            [.batchPropertySet(id: Self.collectionID, properties: [
+                (.columns, .list(["PID", "Name", "Resident", cpu].map { .string($0) })),
+                (.columnUnits, Self.units(["none", "none", "bytes", "percent"])),
+            ])]
+        }
+        func commit(_ harness: Harness, _ cpu: String) throws {
+            let operations = columns(cpu)
+            var next = harness.store
+            try next.apply(operations)
+            _ = try harness.renderer.apply(
+                transaction: Transaction(baseRevision: harness.store.revision, operations: operations), newStore: next
+            )
+            harness.store = next
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        }
+        func needed(_ title: String) -> CGFloat {
+            let cell = NSTableHeaderCell(textCell: title)
+            cell.alignment = .right
+            return ceil(cell.cellSize.width)
+        }
+        try #require(needed("CPU \u{2193}") > needed("CPU"), "the arrow needs room")
+
+        // A table nobody sized: the column is measured again for its new heading.
+        let plain = try Harness(store: Self.store(nodeType, rows: 4))
+        defer { plain.window.close() }
+        for title in ["CPU \u{2193}", "CPU \u{2191}", "CPU", "CPU \u{2193}"] {
+            try commit(plain, title)
+            let column = try #require(plain.tableView.tableColumns.last)
+            #expect(column.title == title && column.headerCell.alignment == .right)
+            #expect(column.width >= needed(title), "\(title): \(column.width) for \(needed(title))")
+            #expect(column.width >= ceil(column.headerCell.cellSize.width))
+        }
+
+        // A table the user sized, with the CPU column exactly as wide as `CPU`: only that column
+        // is widened, to its new heading; the others keep the user's widths.
+        let sized = try Harness(store: Self.store(nodeType, rows: 4))
+        defer { sized.window.close() }
+        sized.columnLayout.isUserResizing = { _ in true }
+        try #require(sized.tableView.tableColumns.count == 4)
+        sized.tableView.tableColumns[0].width = sized.widths[0] + 23
+        sized.tableView.tableColumns[3].width = needed("CPU")
+        #expect(sized.columnLayout.userSized)
+        sized.columnLayout.isUserResizing = { _ in false }
+        let users = sized.widths
+        try commit(sized, "CPU \u{2193}")
+        #expect(sized.tableView.tableColumns[3].title == "CPU \u{2193}")
+        #expect(sized.widths[3] >= needed("CPU \u{2193}"), "the arrow is not cut: \(sized.widths[3])")
+        #expect(sized.widths[0] == users[0] && sized.widths[2] == users[2], "the user's other widths stay")
+        // Losing the arrow narrows nothing, and an unchanged heading moves nothing.
+        let withArrow = sized.widths
+        try commit(sized, "CPU")
+        #expect(sized.widths[3] == withArrow[3] && sized.widths[0] == users[0])
+        sized.columnLayout.isUserResizing = { _ in true }
+        sized.tableView.tableColumns[3].width = 12
+        sized.columnLayout.isUserResizing = { _ in false }
+        try sized.commit([.modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .unsignedInt(7))])])
+        #expect(sized.widths[3] == 12, "a heading that did not change is the user's to cut")
     }
 }

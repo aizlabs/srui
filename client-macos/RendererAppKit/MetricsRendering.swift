@@ -28,7 +28,12 @@
 // from the committed tree at mount and whenever an ancestor's role changes, in place). Plain
 // means no value axis, no tick or grid labels and no background of its own: at most two faint
 // guide lines, the line with a soft area fill under it for one series and lines only for
-// several. One series has no legend (the server states the figure in a Text beside the
+// several. A guide line is the system separator colour as it is, barely there on a card in
+// either appearance; so are the full chart's grid lines. An axis that declares its bounds (a
+// `share` axis) is drawn between exactly those; an auto-scaled one (`zero_based`, `signed`) is
+// drawn in a plain graph up to a nice number at least a tenth above its largest shown value, so
+// a trace never lies on the plot's top edge (`plainValueRange`; the full chart's range and tick
+// labels are the layout's own, unchanged). One series has no legend (the server states the figure in a Text beside the
 // graph); several have one headline row above the plot, an entry per series: colour key, the
 // series' short label in the secondary colour, its newest value emphasised. The compact text
 // mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
@@ -645,6 +650,69 @@ public final class MetricsGraphView: NSView {
         )
     }
 
+    /// How far above its largest shown value an auto-scaled axis of a plain graph reaches, at
+    /// least: a tenth.
+    static let plainHeadroom = 1.1
+    /// The leading figures of a nice bound, per decade.
+    static let niceSteps: [Double] = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
+
+    /// The smallest nice number (a step of `niceSteps` times a power of ten) that is at least
+    /// `value`; `value` itself when it is not positive and finite.
+    static func niceBound(atLeast value: Double) -> Double {
+        guard value > 0, value.isFinite else { return value }
+        let magnitude = pow(10, floor(log10(value)))
+        guard magnitude > 0, magnitude.isFinite else { return value }
+        let leading = value / magnitude
+        let step = niceSteps.first { $0 >= leading - 1e-9 } ?? 10
+        return step * magnitude
+    }
+
+    /// The values a plain graph draws between its plot's bottom and top edge for an axis whose
+    /// layout range is `range` (PX-073-G15). A `share` axis declares its bounds and keeps them
+    /// exactly. An auto-scaled axis (`zero_based`, `signed`), whose layout range ends at its
+    /// largest shown value, gets headroom: a nice number at least `plainHeadroom` times that
+    /// value, and the same below zero for a `signed` axis that shows negative values. The bound
+    /// is nice so that it holds still while samples arrive under it.
+    public static func plainValueRange(_ range: MetricsAxisRange, axis: MetricsAxis) -> ClosedRange<Double> {
+        guard axis.intent != .share, range.upper > range.lower else {
+            return range.lower...Swift.max(range.lower, range.upper)
+        }
+        let upper = range.upper > 0 ? niceBound(atLeast: range.upper * plainHeadroom) : range.upper
+        let lower = range.lower < 0 ? -niceBound(atLeast: -range.lower * plainHeadroom) : range.lower
+        return lower...upper
+    }
+
+    /// The values drawn at the plot's bottom and top edge for `axis` now: the layout's range for
+    /// the full chart, `plainValueRange` for a plain graph. `nil` without a snapshot or for a
+    /// secondary axis the graph does not have.
+    public func drawnValueRange(for axis: MetricsSeriesAxis) -> ClosedRange<Double>? {
+        guard let snapshot, let layout = currentLayout() else { return nil }
+        let range: MetricsAxisRange
+        let spec: MetricsAxis
+        switch axis {
+        case .primary:
+            (range, spec) = (layout.primaryRange, snapshot.primaryAxis)
+        case .secondary:
+            guard let secondary = layout.secondaryRange, let secondarySpec = snapshot.secondaryAxis else { return nil }
+            (range, spec) = (secondary, secondarySpec)
+        }
+        guard presentation == .plain else { return range.lower...Swift.max(range.lower, range.upper) }
+        return Self.plainValueRange(range, axis: spec)
+    }
+
+    /// Maps a layout height (0 at the layout range's lower bound, `height` at its upper) to the
+    /// height drawn for `drawn`: `offset + scale * y`.
+    private static func verticalMap(
+        from range: MetricsAxisRange, to drawn: ClosedRange<Double>, height: Double
+    ) -> (offset: CGFloat, scale: CGFloat) {
+        let span = drawn.upperBound - drawn.lowerBound
+        guard span > 0, range.upper > range.lower else { return (0, 1) }
+        return (
+            CGFloat((range.lower - drawn.lowerBound) / span * height),
+            CGFloat((range.upper - range.lower) / span)
+        )
+    }
+
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
@@ -679,6 +747,22 @@ public final class MetricsGraphView: NSView {
         }
         // One series in a plain graph: a soft fill under its line.
         let fillsArea = presentation == .plain && layout.series.count == 1
+        // A plain graph leaves headroom above an auto-scaled axis's largest value.
+        var primaryMap: (offset: CGFloat, scale: CGFloat) = (0, 1)
+        var secondaryMap: (offset: CGFloat, scale: CGFloat) = (0, 1)
+        if presentation == .plain {
+            primaryMap = Self.verticalMap(
+                from: layout.primaryRange,
+                to: Self.plainValueRange(layout.primaryRange, axis: snapshot.primaryAxis), height: layout.height
+            )
+            if let range = layout.secondaryRange, let axis = snapshot.secondaryAxis {
+                secondaryMap = Self.verticalMap(
+                    from: range, to: Self.plainValueRange(range, axis: axis), height: layout.height
+                )
+            } else {
+                secondaryMap = primaryMap
+            }
+        }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: rect).addClip()
         var traceStyles: [MetricsSeriesStyle] = []
@@ -686,6 +770,8 @@ public final class MetricsGraphView: NSView {
             let style = MetricsSeriesStyle.forSeries(at: index)
             traceStyles.append(style)
             let color = style.color
+            let map = series.axis == .secondary ? secondaryMap : primaryMap
+            func drawnY(_ y: Double) -> CGFloat { map.offset + map.scale * CGFloat(y) }
             for gap in series.gaps {
                 let span = NSRect(x: rect.minX + gap.startX, y: rect.minY, width: Swift.max(1, gap.endX - gap.startX), height: rect.height)
                 color.withAlphaComponent(0.08).setFill()
@@ -701,7 +787,7 @@ public final class MetricsGraphView: NSView {
             color.setFill()
             for segment in series.segments {
                 if segment.count == 1, let point = segment.first {
-                    let dot = NSRect(x: rect.minX + point.x - 2, y: rect.minY + point.y - 2, width: 4, height: 4)
+                    let dot = NSRect(x: rect.minX + point.x - 2, y: rect.minY + drawnY(point.y) - 2, width: 4, height: 4)
                     NSBezierPath(ovalIn: dot).fill()
                     continue
                 }
@@ -711,14 +797,14 @@ public final class MetricsGraphView: NSView {
                     path.setLineDash(dash, count: dash.count, phase: 0)
                 }
                 for (pointIndex, point) in segment.enumerated() {
-                    let p = NSPoint(x: rect.minX + point.x, y: rect.minY + point.y)
+                    let p = NSPoint(x: rect.minX + point.x, y: rect.minY + drawnY(point.y))
                     if pointIndex == 0 { path.move(to: p) } else { path.line(to: p) }
                 }
                 if fillsArea, let first = segment.first, let last = segment.last {
                     // Down to the plot's floor under this segment only: a gap stays a gap.
                     let area = NSBezierPath()
                     for (pointIndex, point) in segment.enumerated() {
-                        let p = NSPoint(x: rect.minX + point.x, y: rect.minY + point.y)
+                        let p = NSPoint(x: rect.minX + point.x, y: rect.minY + drawnY(point.y))
                         if pointIndex == 0 { area.move(to: p) } else { area.line(to: p) }
                     }
                     area.line(to: NSPoint(x: rect.minX + last.x, y: rect.minY))
@@ -752,7 +838,8 @@ public final class MetricsGraphView: NSView {
         lastLegend = MetricsLegendLayout()
         lastTickLabels = ([], [])
         let guides: [CGFloat] = rect.height >= 40 ? [0.5, 1] : [1]
-        NSColor.separatorColor.withAlphaComponent(0.6).setStroke()
+        // The system colour as it is: a guide is barely there (PX-073-G15).
+        NSColor.separatorColor.setStroke()
         for fraction in guides {
             // Inside the plot, so the upper line is not clipped away.
             let y = (rect.minY + fraction * rect.height - 0.5).rounded(.down) + 0.5
@@ -853,7 +940,7 @@ public final class MetricsGraphView: NSView {
             let grid = NSBezierPath()
             grid.move(to: NSPoint(x: rect.minX, y: y))
             grid.line(to: NSPoint(x: rect.maxX, y: y))
-            NSColor.separatorColor.withAlphaComponent(0.4).setStroke()
+            NSColor.separatorColor.setStroke()
             grid.stroke()
         }
         // Never this Mac's clock without its zone: the window's length, and `now` or a UTC time.

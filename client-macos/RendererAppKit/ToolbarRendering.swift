@@ -14,7 +14,9 @@
 // - Button: a toolbar-bezel push button; with an `icon`, the icon in place of the title;
 // - Toggle: a push-on/push-off toolbar button that stays pressed while its `value` is true;
 // - ChoiceGroup: a segmented control (`SemanticChoiceGroupView`);
-// - Select: a pop-up button (`SemanticSelectButton`);
+// - Select: a pop-up button (`SemanticSelectButton`), as wide as its widest choice, showing
+//   the selected choice's title, or the node's `label` while nothing is selected (PX-073-G15:
+//   the toolbar draws no label beside an item, so it is never a blank capsule);
 // - TextInput with the search role: an `NSSearchToolbarItem` whose search field is the node's
 //   editor, so it sends TEXT_EDIT as in content and its `shortcut` focuses it;
 // - Spacer: AppKit's flexible space.
@@ -445,6 +447,9 @@ extension ControlFactory {
         item.label = label
         item.paletteLabel = label
         item.toolTip = handle.view.toolTip
+        // The toolbar draws no label beside an item: a Select with nothing selected says what
+        // it is in its own title (PX-073-G15).
+        (handle.view as? SemanticSelectButton)?.placeholderTitle = label.isEmpty ? nil : label
         if let priority = Self.toolbarVisibilityPriority(of: handle), item.visibilityPriority != priority {
             item.visibilityPriority = priority
         }

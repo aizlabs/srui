@@ -45,7 +45,7 @@ public final class ActionTrampoline: NSObject {
 /// Creates native controls for the required §7.3 tier, and for Split, ChoiceGroup, Select, Tabs,
 /// Dialog, Menu and Toolbar (`SplitRendering.swift`, `ChoiceRendering.swift`, `TabsRendering.swift`,
 /// `DialogRendering.swift`, `MenuRendering.swift`, `ToolbarRendering.swift`), and applies scalar
-/// properties in place. A Menu, a menu item and the Toolbar have no view of their own; a toolbar
+/// properties in place. A RichText is a text view as high as its text (`RichTextRendering.swift`). A Menu, a menu item and the Toolbar have no view of their own; a toolbar
 /// item is the control the node is in content, restyled (`makeShellHandle(for:store:)`). Both
 /// need the store the node is in, to see its parent.
 @MainActor
@@ -280,26 +280,9 @@ public final class ControlFactory {
             result = (label, nil, nil, nil)
 
         case .richText:
-            let scrollView = NSScrollView(frame: .zero)
-            scrollView.hasVerticalScroller = true
-            scrollView.hasHorizontalScroller = false
-            scrollView.drawsBackground = false
-            let textView = NSTextView(frame: .zero)
-            textView.isEditable = false
-            textView.isSelectable = true
-            textView.drawsBackground = false
-            textView.isVerticallyResizable = true
-            textView.isHorizontallyResizable = false
-            textView.autoresizingMask = [.width]
-            textView.textContainer?.widthTracksTextView = true
-            textView.textContainer?.containerSize = NSSize(
-                width: 0,
-                height: CGFloat.greatestFiniteMagnitude
-            )
-            textView.textContainerInset = NSSize(width: 0, height: 4)
-            scrollView.documentView = textView
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
-            result = (scrollView, nil, nil, nil)
+            // As high as its text, up to a bound, and its text starts where a Text's does
+            // (PX-073-G15, `RichTextRendering.swift`).
+            result = (RichTextScrollView(), nil, nil, nil)
 
         case .button:
             let button = HoverFeedbackButton(title: "Button", target: nil, action: nil)
@@ -1298,6 +1281,14 @@ public final class ControlFactory {
             case .verticalAlignmentBottom: row.alignment = .bottom
             case .verticalAlignmentFill: row.alignment = .fill
             default: break
+            }
+            // The Row's own horizontal alignment says where its lines' content sits and wins
+            // over its container's (PX-073-G15); absent or `fill`, the container's applies.
+            switch handle.layoutMetadata.horizontalAlignment {
+            case .horizontalAlignmentLeading: row.ownLineAlignment = .leading
+            case .horizontalAlignmentCenter: row.ownLineAlignment = .center
+            case .horizontalAlignmentTrailing: row.ownLineAlignment = .trailing
+            default: row.ownLineAlignment = nil
             }
             return
         }

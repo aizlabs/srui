@@ -9,7 +9,8 @@
 // same rows, cells and headings as one mounted without them. `column_sensitivities` is
 // replica-only metadata. `column_units` is presentation since PX-073-G15: a column whose unit is
 // not `none` is right-aligned with tabular figures, restyled in place, which can change a
-// column's width (`TableColumnPresentationTests` covers the rule). Suites 10 and 12 run this file.
+// column's width; so is a column without a unit whose cells are figures
+// (`TableColumnPresentationTests` covers the rule). Suites 10 and 12 run this file.
 //
 
 import AppKit
@@ -172,7 +173,7 @@ struct ColumnMetadataRenderingTests {
             // Change them in one batch.
             [
                 .batch(id: Self.collectionID, properties: [
-                    (.columnUnits, Self.units(["count", "none", "percent"])),
+                    (.columnUnits, Self.units(["count", "count", "percent"])),
                     (.columnSensitivities, Self.sensitivities([.sensitive, .sensitive, .public])),
                 ]),
             ],
@@ -182,10 +183,11 @@ struct ColumnMetadataRenderingTests {
                 .clearProperty(id: Self.collectionID, property: .columnSensitivities),
             ],
         ]
-        // PX-073-G15: the third column is numeric while its unit is `percent`, and the first
-        // while its unit is `count`; without units the string cells make no column numeric.
+        // PX-073-G15: the PID and CPU columns hold figure strings (`100`, `3.0`) and are numeric
+        // whatever their unit; the Command column holds names and is numeric only while its unit
+        // is `count`.
         let expectedAlignments: [[NSTextAlignment]] = [
-            [.left, .left, .right], [.right, .left, .right], [.left, .left, .left],
+            [.right, .left, .right], [.right, .right, .right], [.right, .left, .right],
         ]
         for (operations, alignments) in zip(commits, expectedAlignments) {
             try harness.commit(operations)
@@ -221,9 +223,10 @@ struct ColumnMetadataRenderingTests {
         let b = declared.observe()
         #expect(a.headings == b.headings)
         #expect(a.identifiers == b.identifiers)
-        // PX-073-G15: the declared `percent` column is right-aligned; nothing else differs.
-        #expect(plain.headingAlignments == [.left, .left, .left])
-        #expect(declared.headingAlignments == [.left, .left, .right])
+        // PX-073-G15: the figure columns are right-aligned by their cells with or without the
+        // declared `percent`; nothing differs.
+        #expect(plain.headingAlignments == [.right, .left, .right])
+        #expect(declared.headingAlignments == [.right, .left, .right])
         #expect(a.rows == b.rows)
         #expect(a.cells == b.cells)
         #expect(a.selection == b.selection)

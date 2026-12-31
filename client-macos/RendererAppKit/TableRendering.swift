@@ -11,23 +11,41 @@
 //   alternating backgrounds; the header is the size AppKit gives it. A cell's text is centred
 //   in its row.
 // - A column is numeric when its `column_units` entry names a unit (anything but `none`), or,
-//   without one, when the cells the collection holds for it are numbers (integer or float
-//   values; a column with no rows yet and no unit is text until rows arrive). A numeric
-//   column's cells and heading are right-aligned and its cells use tabular (monospaced-digit)
-//   figures. Every other column stays left-aligned. Setting, changing or clearing
-//   `column_units` restyles the existing cells in place.
+//   without one, when the cells the collection holds for it are figures: every held cell is a
+//   number (an integer or float value), a figure string (a number, optionally followed by a
+//   unit: `2`, `18.4%`, `12.0/s`, `460.0 KiB/s`, `0 B`), a lone dash or empty, and at least one
+//   of them is a number or a figure string (`TablePresentation.holdsFigures`; a name such as
+//   `3proxy` or `nvme0n1` and a date such as `2026-12-30` are text, and a column with no rows
+//   yet and no unit is text until rows arrive). A numeric column's cells and heading are
+//   right-aligned and its cells use tabular (monospaced-digit) figures. Every other column
+//   stays left-aligned. Setting, changing or clearing `column_units` restyles the existing
+//   cells in place.
 // - Column widths: each column is as wide as its heading and the cells of the rows in view
-//   (the first rows before the table is laid out), at most `maximumMeasuredWidth`. The first
-//   column that is not numeric takes the spare width; when every column is numeric the last one
-//   does. When the table is narrower than its columns ask for, they give up their content
-//   width in proportion before any heading is cut, and the flexible column keeps
-//   `readableTextWidth` of its content; what still does not fit scrolls sideways. A column with
+//   (the first rows before the table is laid out); a text column at most
+//   `maximumMeasuredWidth`. The first column that is not numeric takes the spare width; when
+//   every column is numeric the last one does.
+// - No figure is ever cut (`TableColumnLayout.ColumnDemand`, `distribute`): a numeric column
+//   is never narrower than its heading, nor than its widest measured figure with one digit of
+//   headroom, and it gives up no width, however narrow the table. A column of dashes only is
+//   as wide as its heading. When the table is narrower than its columns ask for, the text
+//   columns' padding goes down to the least that keeps neighbours apart, then the flexible
+//   column, which holds the names, gives up content down to `readableTextWidth` of it. No
+//   other text column gives up content: a cell of a few words (`partition of nvme0n1`) cut
+//   to its heading's width read `p…` in a window of the default size. What still does not
+//   fit scrolls sideways: the table
+//   is then wider than its clip view, its header scrolls with it, and its scroll view has a
+//   horizontal scroller exactly while that is so (also when the widths are the user's).
+// - A column with
 //   no heading and nothing in its measured cells is hidden until it has either. Widths are computed again when rows or headings change and when the
 //   table's width changes; a column only widens for new rows (it never narrows while its
 //   heading stays, so a refreshing figure does not make the columns jitter), and it starts over
 //   when its heading changes. Nothing is computed while the user drags a column divider, and
 //   never again once the user has resized a column by hand: the widths are then the user's.
-// - Sort indicators are not drawn here: the server writes them into the heading text.
+// - Sort indicators are not drawn here: the server writes them into the heading text (`CPU`
+//   becomes `CPU ↓`; the registry has no sort property a native indicator could follow). A
+//   heading that changes is never cut for it: the column is measured again for its new heading,
+//   and in a table the user has sized, where nothing is measured, the one column whose heading
+//   changed is widened to it when it is narrower (never narrowed, and no other column moves).
 //
 // The adapters (`Collections`) build each cell by asking the table view for a reusable view
 // first; `SemanticTableView` and `SemanticOutlineView` answer with a styled cell, so the
@@ -59,12 +77,66 @@ public enum TablePresentation {
     static let readableTextWidth: CGFloat = 96
     /// A label's own text inset on both sides, and a little air.
     static let cellPadding: CGFloat = 8
+    /// A label's own text inset on both sides and nothing more: the least a column keeps
+    /// around its widest cell's text without cutting it.
+    static let leastCellPadding: CGFloat = 4
+    /// One tabular digit: the headroom of a numeric column.
+    static let digitWidth = ceil(("0" as NSString).size(withAttributes: [.font: numericFont]).width)
     /// The disclosure control of a tree-shaped outline cell.
     static let disclosureWidth: CGFloat = 18
 
     static func applyChrome(to tableView: NSTableView) {
         tableView.rowHeight = rowHeight
         tableView.usesAlternatingRowBackgroundColors = true
+    }
+
+    /// A number, optionally followed by a unit: `2`, `-3.5`, `1,024`, `18.4%`, `12.0/s`,
+    /// `460.0 KiB/s`, `0 B`. The unit is one word after one space, or starts at `%` or `/`.
+    private static let figurePattern = try? NSRegularExpression(
+        pattern: #"^[+\-\u2212]?\d[\d.,]*( [^\s\d]\S*|[%/]\S*)?$"#
+    )
+    /// The strings a table shows where it has no figure.
+    private static let dashes: Set<String> = ["\u{2014}", "-", "\u{2013}"]
+
+    /// Whether a cell's string shows no figure: empty, or a lone dash.
+    static func isBlank(_ text: String) -> Bool {
+        text.isEmpty || dashes.contains(text)
+    }
+
+    /// What a held cell is to the value rule of a column without a unit.
+    enum CellKind: Equatable {
+        /// A number value or a figure string.
+        case figure
+        /// An empty string or a lone dash: it says nothing either way.
+        case blank
+        case text
+    }
+
+    static func cellKind(of value: Value) -> CellKind {
+        switch value {
+        case .signedInt, .unsignedInt, .float64:
+            return .figure
+        case .string(let text):
+            if text.isEmpty || dashes.contains(text) { return .blank }
+            let whole = NSRange(text.startIndex..., in: text)
+            return figurePattern?.firstMatch(in: text, range: whole) != nil ? .figure : .text
+        default:
+            return .text
+        }
+    }
+
+    /// Whether a column that names no unit is numeric by what it holds (PX-073-G15): none of
+    /// `cells` (its held cells, nulls left out) is text, and at least one is a figure.
+    static func holdsFigures(_ cells: [Value]) -> Bool {
+        var figures = false
+        for cell in cells {
+            switch cellKind(of: cell) {
+            case .text: return false
+            case .figure: figures = true
+            case .blank: break
+            }
+        }
+        return figures
     }
 
     /// Aligns a cell and gives it tabular figures when its column is numeric.
@@ -116,14 +188,21 @@ public final class TableColumnLayout: NSObject {
     /// Whether the user is dragging a column divider now. Replaceable for tests, which cannot
     /// drag one.
     var isUserResizing: @MainActor (NSTableView) -> Bool = { ($0.headerView?.resizedColumn ?? -1) >= 0 }
-
     private struct Natural {
         var title: String
         var numeric: Bool
         var heading: CGFloat
+        /// The widest measured cell's text, 0 without one (a tree's outline indent included).
         var content: CGFloat
+        /// The widest measured cell's text that is not blank (a lone dash): what a numeric
+        /// column gives a digit of headroom.
+        var figure: CGFloat
     }
     private var naturals: [NSUserInterfaceItemIdentifier: Natural] = [:]
+    /// The heading each column had at the last update, by column object: a column keeps its
+    /// object when its heading changes, though not its identifier. Weak keys, so a removed
+    /// column leaves with its entry.
+    private let lastHeadings = NSMapTable<NSTableColumn, NSString>.weakToStrongObjects()
     private var isApplying = false
     private weak var table: NSTableView?
     private weak var observedClip: NSView?
@@ -185,6 +264,13 @@ public final class TableColumnLayout: NSObject {
         center.addObserver(
             self, selector: #selector(columnDidResize(_:)), name: NSTableView.columnDidResizeNotification, object: table
         )
+        // An outline view posts its own notification for the same thing: without it a Tree
+        // never learned that the user had sized a column.
+        if table is NSOutlineView {
+            center.addObserver(
+                self, selector: #selector(columnDidResize(_:)), name: NSOutlineView.columnDidResizeNotification, object: table
+            )
+        }
         guard let clip = table.superview as? NSClipView else { return }
         clip.postsFrameChangedNotifications = true
         observedClip = clip
@@ -194,13 +280,16 @@ public final class TableColumnLayout: NSObject {
     }
 
     @objc private func columnDidResize(_ notification: Notification) {
-        guard !isApplying, let table, isUserResizing(table) else { return }
-        userSized = true
+        guard !isApplying, let table else { return }
+        if isUserResizing(table) { userSized = true }
+        // The user's own widths can leave the columns wider than the table, or fit them again.
+        if userSized { reconcileSidewaysScroller(of: table) }
     }
 
     @objc private func clipFrameDidChange(_ notification: Notification) {
         guard let table else { return }
         fit(table)
+        reconcileSidewaysScroller(of: table)
     }
 
     /// Takes the columns' kinds and the cells to measure after rows, headings or units changed.
@@ -228,63 +317,153 @@ public final class TableColumnLayout: NSObject {
         for column in columns where column.isHidden && !column.title.isEmpty {
             column.isHidden = false
         }
-        guard !userSized else { return }
+        // The user's widths stay the user's, but a heading that changed is not cut for it
+        // (PX-073-G15): a sort arrow the server wrote into it is state and must be readable.
+        if userSized {
+            isApplying = true
+            for column in columns where !column.isHidden {
+                guard let previous = lastHeadings.object(forKey: column), previous as String != column.title else { continue }
+                let needed = ceil(column.headerCell.cellSize.width)
+                if column.width < needed { column.width = needed }
+            }
+            isApplying = false
+        }
+        for column in columns {
+            lastHeadings.setObject(column.title as NSString, forKey: column)
+        }
+        guard !userSized else {
+            reconcileSidewaysScroller(of: table)
+            return
+        }
         var kept: [NSUserInterfaceItemIdentifier: Natural] = [:]
         for (index, column) in columns.enumerated() {
             let isNumber = isNumeric(column: index)
             let font = isNumber ? TablePresentation.numericFont : TablePresentation.textFont
             var content: CGFloat = 0
+            var figure: CGFloat = 0
             if index < samples.count {
                 for text in samples[index] where !text.isEmpty {
-                    content = max(content, (text as NSString).size(withAttributes: [.font: font]).width)
+                    let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+                    content = max(content, width)
+                    if !TablePresentation.isBlank(text) { figure = max(figure, width) }
                 }
             }
-            content = content > 0 ? ceil(content) + TablePresentation.cellPadding : 0
-            if index == 0 { content += outlineIndent }
+            if index == 0, outlineIndent > 0 {
+                content += outlineIndent
+                if figure > 0 { figure += outlineIndent }
+            }
             var natural = Natural(
                 title: column.title, numeric: isNumber,
-                heading: ceil(column.headerCell.cellSize.width), content: content
+                heading: ceil(column.headerCell.cellSize.width), content: content, figure: figure
             )
             // A column only widens while its heading stays: a refreshing figure does not make
             // the columns jitter.
             if let previous = naturals[column.identifier], previous.title == natural.title,
                previous.numeric == natural.numeric {
                 natural.content = max(previous.content, natural.content)
+                natural.figure = max(previous.figure, natural.figure)
             }
             kept[column.identifier] = natural
         }
         naturals = kept
         fit(table)
+        reconcileSidewaysScroller(of: table)
     }
 
-    /// The widths of the columns for `available` points. With room for every heading and
-    /// cell, the flexible column takes the rest. Without it, every column gives up content
-    /// width in proportion, down to its heading; the flexible column, which holds the names,
-    /// keeps `readableTextWidth` of its content, so a name is not cut to its heading's width
-    /// while the figures beside it stay whole. What still does not fit scrolls sideways.
-    static func distribute(
-        headings: [CGFloat], contents: [CGFloat], flexible: Int, available: CGFloat
-    ) -> [CGFloat] {
-        var widths = zip(headings, contents).map { heading, content in
-            max(heading, min(content, TablePresentation.maximumMeasuredWidth))
+    /// What one column asks of the table's width (PX-073-G15): the width it wants, the width it
+    /// has once its padding is down to the least, and the width it never goes below.
+    struct ColumnDemand: Equatable {
+        var natural: CGFloat
+        var tight: CGFloat
+        var floor: CGFloat
+
+        /// A hidden column's: nothing.
+        static let none = ColumnDemand(natural: 0, tight: 0, floor: 0)
+
+        /// - `heading`: the heading's width; no column is narrower.
+        /// - `content`: the widest measured cell's text, 0 without one.
+        /// - `figure`: the widest measured cell's text that is not blank, 0 without one.
+        ///
+        /// A numeric column is rigid: its heading, or its widest figure with one digit of
+        /// headroom (figures are tabular, so a value that gains a digit still fits) and the
+        /// padding, whichever is wider; a column of dashes only is its heading (or the dash).
+        /// It gives nothing up, so no figure is ever cut. A text column wants its content
+        /// (at most `maximumMeasuredWidth`) with the padding and gives the padding up down to
+        /// `leastCellPadding`; only the flexible column, which holds the names, then gives up
+        /// content, down to `readableTextWidth` of it. Every other text column keeps its
+        /// content: the table scrolls sideways before a cell of it is cut.
+        @MainActor
+        static func column(
+            heading: CGFloat, content: CGFloat, figure: CGFloat, numeric: Bool, flexible: Bool
+        ) -> ColumnDemand {
+            if numeric {
+                let figures = figure > 0 ? figure + TablePresentation.digitWidth + TablePresentation.cellPadding : 0
+                let blanks = content > 0 ? content + TablePresentation.cellPadding : 0
+                let width = max(heading, figures, blanks)
+                return ColumnDemand(natural: width, tight: width, floor: width)
+            }
+            let most = TablePresentation.maximumMeasuredWidth
+            let natural = max(heading, content > 0 ? min(content + TablePresentation.cellPadding, most) : 0)
+            let tight = max(heading, content > 0 ? min(content + TablePresentation.leastCellPadding, most) : 0)
+            let floor = flexible ? max(heading, min(tight, TablePresentation.readableTextWidth)) : tight
+            return ColumnDemand(natural: natural, tight: tight, floor: floor)
         }
-        let total = widths.reduce(0, +)
-        guard total > available else {
-            widths[flexible] += (available - total).rounded(.down)
+    }
+
+    /// The widths of the columns for `available` points. With room for what every column
+    /// wants, the flexible column takes the rest. Without it: first the columns' padding goes
+    /// down to the least that keeps a cell's text off its neighbour's, in proportion; then the
+    /// flexible column gives up content towards its floor (no other text column has any to give:
+    /// its floor is its content). A numeric column's three widths are one, so it is never touched. What still does not fit is left wider than
+    /// `available`: the table then scrolls sideways.
+    static func distribute(_ demands: [ColumnDemand], flexible: Int, available: CGFloat) -> [CGFloat] {
+        var widths = demands.map(\.natural)
+        var deficit = widths.reduce(0, +) - available
+        guard deficit > 0 else {
+            if widths.indices.contains(flexible) { widths[flexible] += (-deficit).rounded(.down) }
             return widths
         }
-        let floors = widths.indices.map { index in
-            index == flexible
-                ? max(headings[index], min(widths[index], TablePresentation.readableTextWidth))
-                : headings[index]
+        for bound in [\ColumnDemand.tight, \ColumnDemand.floor] {
+            let room = widths.indices.map { max(0, widths[$0] - demands[$0][keyPath: bound]) }
+            let total = room.reduce(0, +)
+            guard total > 0 else { continue }
+            let share = min(1, deficit / total)
+            for index in widths.indices {
+                widths[index] -= room[index] * share
+            }
+            deficit -= total * share
+            if deficit <= 0.001 { break }
         }
-        let reducible = zip(widths, floors).map { $0 - $1 }.reduce(0, +)
-        guard reducible > 0 else { return widths }
-        let share = min(1, (total - available) / reducible)
-        for index in widths.indices {
-            widths[index] = (widths[index] - (widths[index] - floors[index]) * share).rounded(.down)
+        // Whole points, and never below a floor (every floor is a whole number of points).
+        return widths.indices.map { max(demands[$0].floor, widths[$0].rounded(.down)) }
+    }
+
+    /// The clip view's width less what the table's style puts beside its columns and the gap
+    /// each shown column carries.
+    private func availableWidth(in table: NSTableView, clip: NSClipView, shown: Int) -> CGFloat {
+        let inset = table.numberOfColumns > 0 ? max(0, table.rect(ofColumn: 0).minX) : 0
+        return clip.bounds.width - 2 * inset - CGFloat(shown) * table.intercellSpacing.width
+    }
+
+    /// Whether the shown columns are wider than the table's clip view.
+    public func columnsOverflow(_ table: NSTableView) -> Bool {
+        guard let clip = table.enclosingScrollView?.contentView, clip.bounds.width > 1 else { return false }
+        let shown = table.tableColumns.filter { !$0.isHidden }
+        guard !shown.isEmpty else { return false }
+        return shown.map(\.width).reduce(0, +) > availableWidth(in: table, clip: clip, shown: shown.count) + 0.5
+    }
+
+    /// The table's scroll view shows a horizontal scroller when, and only when, its columns are
+    /// wider than its clip view (PX-073-G15): what does not fit scrolls sideways, header and
+    /// all, whoever sized the columns. A table without a header is not sized here and is left
+    /// alone.
+    func reconcileSidewaysScroller(of table: NSTableView) {
+        guard table.headerView != nil, let scroll = table.enclosingScrollView,
+              scroll.contentView.bounds.width > 1 else { return }
+        let sideways = columnsOverflow(table)
+        if scroll.hasHorizontalScroller != sideways {
+            scroll.hasHorizontalScroller = sideways
         }
-        return widths
     }
 
     /// Gives each column its width for the table's current width. Does nothing before the table
@@ -307,22 +486,25 @@ public final class TableColumnLayout: NSObject {
             column.isHidden = empty[index]
         }
         let shown = empty.filter { !$0 }.count
-        // What the table's style puts beside its columns, and the gap each column carries.
-        let inset = table.numberOfColumns > 0 ? max(0, table.rect(ofColumn: 0).minX) : 0
-        let available = clip.bounds.width - 2 * inset - CGFloat(shown) * table.intercellSpacing.width
-        let widths = Self.distribute(
-            // A column's own least width (an outline column's) is a floor like its heading.
-            headings: columns.enumerated().map { empty[$0] ? 0 : max(naturals[$1.identifier]?.heading ?? 0, $1.minWidth) },
-            contents: columns.enumerated().map { empty[$0] ? 0 : naturals[$1.identifier]?.content ?? 0 },
-            flexible: flexible,
-            available: available
-        )
+        let available = availableWidth(in: table, clip: clip, shown: shown)
+        let demands = columns.enumerated().map { index, column -> ColumnDemand in
+            guard !empty[index], let natural = naturals[column.identifier] else { return .none }
+            return .column(
+                // A column's own least width (an outline column's) is a floor like its heading.
+                heading: max(natural.heading, column.minWidth), content: natural.content, figure: natural.figure,
+                numeric: natural.numeric, flexible: index == flexible
+            )
+        }
+        let widths = Self.distribute(demands, flexible: flexible, available: available)
+        let overflows = widths.reduce(0, +) > available + 0.5
         // AppKit's own resizing agrees with this while the table is resized live.
         if table.columnAutoresizingStyle != .uniformColumnAutoresizingStyle {
             table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         }
         for (index, column) in columns.enumerated() where !empty[index] {
-            let mask: NSTableColumn.ResizingOptions = index == flexible
+            // While the columns are wider than the table nothing is spare: AppKit must not
+            // squeeze the flexible column to make them fit.
+            let mask: NSTableColumn.ResizingOptions = index == flexible && !overflows
                 ? [.autoresizingMask, .userResizingMask] : [.userResizingMask]
             if column.resizingMask != mask { column.resizingMask = mask }
             if index == flexible, column.maxWidth < 100_000 { column.maxWidth = 100_000 }
@@ -392,13 +574,6 @@ extension ControlFactory {
             if case .list(let items) = value { return items }
             return [value]
         }
-        func isNumber(_ value: Value) -> Bool {
-            switch value {
-            case .signedInt, .unsignedInt, .float64: true
-            default: false
-            }
-        }
-
         // A unit decides first; without one, the cells the collection holds decide.
         let held: [[Value]] = model.map { model in
             model.iterCachedItems().prefix(TablePresentation.classifiedRowLimit).map { cells($0.1.value) }
@@ -408,7 +583,7 @@ extension ControlFactory {
             let present = held.compactMap { row in
                 column < row.count && row[column] != .null ? row[column] : nil
             }
-            return !present.isEmpty && present.allSatisfy(isNumber)
+            return TablePresentation.holdsFigures(present)
         }
 
         var samples = [[String]](repeating: [], count: columnCount)

@@ -2110,6 +2110,8 @@ extension ProcessExplorerShellTests {
     /// (`window::card_name`: the panel's, in one word), which are also the titles of the View menu's
     /// Graphs items and the rows of the Customize Layout sheet's Graphs list.
     fileprivate static let panelGroupNames = ["CPU", "Memory", "Disk", "Network"]
+    /// The View menu's Graphs items that show and hide them, in card order.
+    fileprivate static let cardItemIDs = [NodeId(399), NodeId(400), NodeId(401), NodeId(402)]
     /// The labelled groups of the approved regions (window-chrome.md §§4, 7).
     fileprivate static let windowGroupNames = [
         "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "History",
@@ -2131,7 +2133,7 @@ extension ProcessExplorerShellTests {
     @MainActor
     func dashboardPanelsAreNativeAccessibilityGroups() async throws {
         try await Self.withAutomationExplorer(
-            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
         ) { client in
             try await client.waitUntilReady(
                 NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.chromeMenuGraphsRestoreID, Self.customizeDoneID,
@@ -2206,6 +2208,39 @@ extension ProcessExplorerShellTests {
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
             }
             try audit(hidden: [], when: "restored")
+
+            // PX-073-G10 (checklist run 2, item 11): every set of shown cards there is, one item of
+            // the View menu's Graphs changed at a time (a Gray code), down to one card and to
+            // none. No group is named like its only child group in any of them, and each shown card
+            // is the group it was.
+            var hiddenCards: Set<Int> = []
+            for step in 1...16 {
+                let card = step == 16 ? 3 : step.trailingZeroBitCount
+                let hide = hiddenCards.insert(card).inserted
+                if !hide { hiddenCards.remove(card) }
+                _ = try await control(Self.cardItemIDs[card]).setValue(.bool(!hide))
+                let column = Self.panelColumnIDs[card]
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "\(Self.panelGroupNames[card]) \(hide ? "hidden" : "shown")") {
+                    registry.view(for: column)?.isHiddenOrHasHiddenAncestor == hide
+                        && inspector.snapshot().node(Self.cardItemIDs[card])?.value == .bool(!hide)
+                }
+                let shown = (0..<4).filter { !hiddenCards.contains($0) }.map { Self.panelGroupNames[$0] }
+                try audit(hidden: Set(hiddenCards.map { Self.panelColumnIDs[$0] }), when: "cards shown: \(shown)")
+            }
+            #expect(hiddenCards.isEmpty, "every set was visited, and the default one again")
+            // The three pages and their inspectors, with and without a selection.
+            for (name, page, table) in Self.windowFirstRows.map({ ($0.name, $0.page, $0.table) }) {
+                try await Self.showPage(client, page)
+                let native = try #require((registry.view(for: table) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) rows") { native.numberOfRows > 0 }
+                try Self.expectWindowGroups(client, when: "\(name), nothing selected")
+                native.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): its inspector has more to say") {
+                    client.tap.events.last?.wire.nodeID == table.value
+                }
+                _ = try await client.waitForSettlement(of: client.tap.events.count)
+                try Self.expectWindowGroups(client, when: "\(name), a row selected")
+            }
 
             let settled = try await client.waitForSettlement(of: client.tap.events.count)
             #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")

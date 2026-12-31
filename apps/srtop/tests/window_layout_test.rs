@@ -16,7 +16,8 @@
 //! * No visible text of the approved regions is longer than 120 characters,
 //!   and each explanation of section 6.3 is an `accessible_description` and
 //!   in an About dialog (§10 check 4).
-//! * No group has the same label as its only child (§10 check 7).
+//! * No group has the same label as its only child (§10 check 7), in every
+//!   layout of the cards and on every page (PX-073-G10).
 //! * Every time names UTC.
 //! * The content buttons of the approved regions are exactly the design's;
 //!   every other button is on the temporary Commands page.
@@ -1249,35 +1250,143 @@ fn no_visible_text_is_long_and_each_explanation_is_help_and_in_an_about_dialog()
     assert!(Panel::ALL.iter().all(|panel| !presented(&e, *panel)));
 }
 
+impl Explorer {
+    /// `node`'s label when it has one that names it.
+    fn name(&self, node: NodeId) -> Option<String> {
+        match self.property(node, PropertyRef::LABEL) {
+            Some(Value::String(text)) if !text.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The groups assistive technology finds directly inside `node`: its shown
+    /// labelled Rows and Columns, through the containers that have no label
+    /// and so are not there for it.
+    fn groups_inside(&self, node: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        for child in self.children(node) {
+            let group = [TypeRef::ROW, TypeRef::COLUMN].contains(&self.kind(child));
+            if !self.shown(child) {
+                continue;
+            } else if group && self.name(child).is_some() {
+                found.push(child);
+            } else {
+                found.extend(self.groups_inside(child));
+            }
+        }
+        found
+    }
+
+    /// No shown group is named like its only child, or like the only group it
+    /// holds (window-chrome.md §10 check 7); returns how many groups with one
+    /// child or one group inside were compared.
+    fn assert_no_name_is_said_twice(&self, when: &str) -> usize {
+        let mut compared = 0;
+        for node in self.nodes() {
+            let Some(own) = self.name(node).filter(|_| self.shown(node)) else {
+                continue;
+            };
+            for only in [self.children(node), self.groups_inside(node)] {
+                let [only] = only.as_slice() else { continue };
+                compared += 1;
+                assert_ne!(
+                    Some(&own),
+                    self.name(*only).as_ref(),
+                    "{when}: {node:?} and the only one inside it, {only:?}"
+                );
+            }
+        }
+        compared
+    }
+
+    /// Each card in the band, in order, is one group under its panel's name.
+    fn assert_cards(&self, shown: &[Panel], when: &str) {
+        let columns: Vec<_> = shown.iter().map(|panel| panel.ids().column).collect();
+        assert_eq!(self.children(window::GRAPH_BAND), columns, "{when}");
+        for panel in shown {
+            let column = panel.ids().column;
+            assert_eq!(self.kind(column), TypeRef::COLUMN, "{when}");
+            assert_eq!(self.label(column), window::card_name(*panel), "{when}");
+        }
+    }
+}
+
+/// PX-073-G10 (checklist run 2, item 11): in every layout of the cards that
+/// hiding, showing and moving them reaches (each of the 24 orders, with each
+/// of the 16 sets of cards shown), no group is named like the only one inside
+/// it, and every shown card is the group it was.
 #[test]
-fn no_group_has_the_same_label_as_its_only_child() {
+fn no_group_is_named_like_its_only_child_in_any_card_layout() {
     let mut e = Explorer::start();
-    // With one card left in the band too (checklist run 2, item 11).
+    let mut order = Panel::ALL;
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut layouts = std::collections::BTreeSet::new();
+    let mut compared = 0;
+    // Neighbours swapped one pair at a time, through every order of four.
+    let swaps = [
+        2, 1, 0, 2, 0, 1, 2, 0, 2, 1, 0, 2, 0, 1, 2, 0, 2, 1, 0, 2, 0, 1, 2,
+    ];
+    for swap in std::iter::once(None).chain(swaps.map(Some)) {
+        if let Some(at) = swap {
+            e.click(order[at].controls().later);
+            order.swap(at, at + 1);
+        }
+        // One card toggled at a time, through every set and back to all shown.
+        for step in 1..=16_u32 {
+            let place = if step == 16 { 3 } else { step.trailing_zeros() };
+            let panel = Panel::ALL[place as usize];
+            e.click(panel.controls().visibility);
+            if !hidden.remove(&place) {
+                hidden.insert(place);
+            }
+            let shown: Vec<_> = order
+                .into_iter()
+                .filter(|panel| {
+                    !hidden
+                        .iter()
+                        .any(|place| Panel::ALL[*place as usize] == *panel)
+                })
+                .collect();
+            let when = format!("cards {shown:?}");
+            e.assert_cards(&shown, &when);
+            compared += e.assert_no_name_is_said_twice(&when);
+            layouts.insert(format!("{order:?} {hidden:?}"));
+        }
+        assert!(hidden.is_empty());
+    }
+    assert_eq!(layouts.len(), 24 * 16, "every layout was visited");
+    assert!(compared >= layouts.len(), "{compared} groups were compared");
+}
+
+/// The same on each page, with and without a row selected, so in each
+/// inspector, with all cards shown, one card, and the graphs hidden.
+#[test]
+fn no_group_is_named_like_its_only_child_on_any_page() {
+    let mut e = Explorer::start();
+    let mut selected = false;
+    loop {
+        for page in [Page::Processes, Page::Disks, Page::Network] {
+            e.show_page(page);
+            e.assert_no_name_is_said_twice(&format!("{page:?}, selected {selected}"));
+        }
+        if selected {
+            break;
+        }
+        selected = true;
+        e.select_process(4410);
+        let disk = e.row(DISK_MODEL, 0, &Value::String("nvme0n1".into()));
+        e.select(DISK_TABLE, disk);
+        let interface = e.row(NETWORK_MODEL, 0, &Value::String("ens5".into()));
+        e.select(NETWORK_TABLE, interface);
+    }
     for panel in [Panel::Cpu, Panel::Memory, Panel::Disk] {
         e.click(panel.controls().visibility);
     }
-    assert_eq!(
-        e.children(window::GRAPH_BAND),
-        [Panel::Network.ids().column]
-    );
-    let label = |e: &Explorer, node: NodeId| match e.property(node, PropertyRef::LABEL) {
-        Some(Value::String(text)) if !text.is_empty() => Some(text),
-        _ => None,
-    };
-    let mut groups = 0;
-    for node in e.nodes() {
-        let children = e.children(node);
-        let (Some(own), [only]) = (label(&e, node), children.as_slice()) else {
-            continue;
-        };
-        groups += 1;
-        assert_ne!(
-            Some(own),
-            label(&e, *only),
-            "{node:?} and its only child {only:?}"
-        );
-    }
-    assert!(groups >= 5, "{groups} groups with one child were checked");
+    let compared = e.assert_no_name_is_said_twice("one card, everything selected");
+    assert!(compared >= 5, "{compared} groups were compared");
+    e.click(window::GRAPHS_TOGGLE);
+    assert!(!e.shown(window::GRAPH_BAND));
+    e.assert_no_name_is_said_twice("the graphs hidden");
 }
 
 /// Every `HH:MM:SS` in `text` is followed by ` UTC`.

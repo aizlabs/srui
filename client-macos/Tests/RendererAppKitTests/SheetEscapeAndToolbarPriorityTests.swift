@@ -236,14 +236,26 @@ struct SheetEscapeAndToolbarPriorityTests {
                 #expect(try harness.pressEscape() == cancels, "\(what)")
                 #expect(try harness.press("\r", keyCode: 36) == confirms, "\(what)")
                 #expect(harness.interactions == (cancels ? [.activate(nodeID: Self.cancel)] : []) + (confirms ? [.activate(nodeID: Self.close)] : []), "\(what)")
-                // A key given to a Button while it is not shown waits too.
-                try harness.commit([.setProperty(id: hidden == Self.close ? Self.close : Self.cancel, property: .shortcut,
-                                                 value: .string(hidden == Self.close ? "return" : "escape"))])
-                #expect(try native(Self.cancel).keyEquivalent == (cancels ? "\u{1b}" : ""), "\(what), set again")
             }
             try harness.commit([.clearProperty(id: hidden, property: .visibility)])
             #expect(try native(Self.cancel).keyEquivalent == "\u{1b}")
             #expect(try harness.sheet.defaultButtonCell === native(Self.close).cell, "#\(hidden.value) shown again")
+        }
+        // A Button given its first key while it is not shown has it once it is shown.
+        for (button, key) in [(Self.cancel, "escape"), (Self.close, "return")] {
+            func answers() throws -> Bool {
+                try key == "escape" ? native(button).keyEquivalent == "\u{1b}" : harness.sheet.defaultButtonCell === native(button).cell
+            }
+            try harness.commit([
+                .clearProperty(id: button, property: .shortcut),
+                .setProperty(id: button, property: .visibility, value: .enumToken(.visibilityHidden)),
+            ])
+            #expect(try !answers(), "\(key): no key")
+            try harness.commit([.setProperty(id: button, property: .shortcut, value: .string(key))])
+            #expect(harness.handle(button).dialogKey != nil)
+            #expect(try !answers(), "\(key): given while not shown")
+            try harness.commit([.clearProperty(id: button, property: .visibility)])
+            #expect(try answers(), "\(key): shown")
         }
     }
 

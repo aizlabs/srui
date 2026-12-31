@@ -50,7 +50,19 @@
 //!   `METER_EARLIER_*`, `METER_LATER_*`, `METER_MODE_*`, `METERS_HEADER`,
 //!   `METERS_RESTORE`) with `ACTIVATE` (PX-070), or a Live/History view button
 //!   (`HISTORY_LIVE`, `HISTORY_SHOW`, `HISTORY_OLDEST`, `HISTORY_EARLIER`,
-//!   `HISTORY_LATER`, `HISTORY_NEWEST`) with `ACTIVATE` (PX-091), or, in `src/lib.rs` only, exactly `panel_confirm` with
+//!   `HISTORY_LATER`, `HISTORY_NEWEST`) with `ACTIVATE` (PX-091), or a panel
+//!   layout button (`PANEL_VISIBILITY_*`, `PANEL_EARLIER_*`, `PANEL_LATER_*`,
+//!   `PANELS_RESTORE`; PX-073-G03) or one of the window's own buttons
+//!   (`GRAPHS_TOGGLE`, `FILTER_BAR_DONE`, `CARD_INFO_*`,
+//!   `ABOUT_DONE_*`) with `ACTIVATE`, or exactly `FILTER_BAR_TOGGLE` with
+//!   `VALUE_CHANGED` or `PAGES`, `DISK_TABLE` or `NETWORK_TABLE` with
+//!   `SELECTION_CHANGED` (PX-073-G16), or one of the window's commands
+//!   (PX-073-G14) in its own shape: a toolbar button, a menu command, a
+//!   context-menu command or a sheet's button (`COMMAND_BUTTON_CONSTANTS`)
+//!   with `ACTIVATE`, a menu check item or a toolbar toggle
+//!   (`COMMAND_CHECK_CONSTANTS`) with `VALUE_CHANGED`, a choice control or
+//!   the Customize Layout sheet's list (`COMMAND_CHOICE_CONSTANTS`) with
+//!   `SELECTION_CHANGED`, or, in `src/lib.rs` only, exactly `panel_confirm` with
 //!   `ACTIVATE`, the confirmation panels' Confirm handlers (PX-030), whose
 //!   gate reaches one of the two production executors pinned below;
 //!   `on_result`, `on_text_edit`, `on_expansion_changed`
@@ -1635,19 +1647,14 @@ const METER_BUTTON_CONSTANTS: &[&str] = &[
     "METERS_RESTORE",
 ];
 
-/// The dashboard panels' presentation buttons (PX-073-G01), whose `ACTIVATE`
-/// handlers switch a panel between compact and expanded: a body's visibility,
-/// a button's label and the panel's metrics-profile series. Like the meter
-/// layout buttons', they touch no row and no process. The panel layout
-/// buttons (PX-073-G03) hide, show, move or restore the panels, and the
-/// device panels' Show series/Hide series buttons add or remove the series
-/// of the device the server resolved as selected in its table: structure,
-/// labels and series only, through the same layout path.
+/// The dashboard's panel layout buttons (PX-073-G03), whose `ACTIVATE`
+/// handlers hide, show, move or restore the panels: structure, labels and
+/// series only, through the one layout path. Like the meter layout
+/// buttons', they touch no row and no process. PX-073-G01's presentation
+/// buttons (`PANEL_TOGGLE_*`) and the device panels' Show series/Hide
+/// series buttons (`DISK_SERIES`, `NETWORK_SERIES`) are gone with
+/// PX-073-G16, and so are their allowances.
 const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
-    "PANEL_TOGGLE_CPU",
-    "PANEL_TOGGLE_MEMORY",
-    "PANEL_TOGGLE_DISK",
-    "PANEL_TOGGLE_NETWORK",
     "PANEL_VISIBILITY_CPU",
     "PANEL_EARLIER_CPU",
     "PANEL_LATER_CPU",
@@ -1661,8 +1668,157 @@ const DASHBOARD_BUTTON_CONSTANTS: &[&str] = &[
     "PANEL_EARLIER_NETWORK",
     "PANEL_LATER_NETWORK",
     "PANELS_RESTORE",
-    "DISK_SERIES",
-    "NETWORK_SERIES",
+];
+
+/// The window's own buttons (PX-073-G16), whose `ACTIVATE` handlers change
+/// only what the window shows: the graph band (`GRAPHS_TOGGLE`), the filter
+/// bar (`FILTER_BAR_DONE`), and
+/// which card's About dialog is presented (`CARD_INFO_*`, `ABOUT_DONE_*`).
+/// Each is a visibility, a label or an icon of the window's nodes, resolved
+/// against the state the server holds; none reads an event argument, and
+/// none touches a row, a selection, a filter or a process.
+const WINDOW_BUTTON_CONSTANTS: &[&str] = &[
+    "GRAPHS_TOGGLE",
+    "FILTER_BAR_DONE",
+    "CARD_INFO_CPU",
+    "CARD_INFO_MEMORY",
+    "CARD_INFO_DISK",
+    "CARD_INFO_NETWORK",
+    "ABOUT_DONE_CPU",
+    "ABOUT_DONE_MEMORY",
+    "ABOUT_DONE_DISK",
+    "ABOUT_DONE_NETWORK",
+];
+
+/// The window's command buttons (PX-073-G14), whose `ACTIVATE` handlers are
+/// the toolbar's buttons, the View and Process menus' commands, the context
+/// menus' commands and the sheets' buttons. Each calls the function its
+/// shell control calls (`refresh::pause_toggled`, `refresh::tag_requested`,
+/// `ProcessView::click_meter` and so on), flips a state of the window
+/// itself, or presents or dismisses a sheet. `TERMINATE_CANCEL` discards a
+/// prepared request through the gate's own cancel; `INSPECTOR_TERMINATE`
+/// and the other Terminate… items only present the sheet, in which the
+/// request is prepared and confirmed by `ACTION_PREPARE` and a panel's
+/// Confirm as before. None signals, opens for control or reconfigures a
+/// process.
+const COMMAND_BUTTON_CONSTANTS: &[&str] = &[
+    "TB_PAUSE",
+    "MV_PAUSE",
+    "TB_REFRESH",
+    "MV_REFRESH",
+    "MV_INTERVAL_OTHER",
+    "INTERVAL_OK",
+    "INTERVAL_CANCEL",
+    "MV_HISTORY_OLDEST",
+    "MV_HISTORY_EARLIER",
+    "MV_HISTORY_LATER",
+    "MV_HISTORY_NEWEST",
+    "MV_COMPARE_MARK",
+    "MV_COMPARE_CLEAR",
+    "MV_COLUMNS_RESTORE",
+    "MV_METERS_HIDE",
+    "MV_METERS_RESTORE",
+    "MV_GRAPHS_RESTORE",
+    "MV_GRAPHS",
+    "MV_INSPECTOR",
+    "MP_FILTER_BAR",
+    "MV_DISKS",
+    "MV_NETWORK",
+    "MP_FIND_NEXT",
+    "MP_FIND_PREVIOUS",
+    "TB_TAG",
+    "MP_TAG",
+    "CT_TAG",
+    "CR_TAG",
+    "MP_TAG_DESCENDANTS",
+    "CT_TAG_DESCENDANTS",
+    "CR_TAG_DESCENDANTS",
+    "MP_TAGS_CLEAR",
+    "TB_TERMINATE",
+    "MP_TERMINATE",
+    "CT_TERMINATE",
+    "CR_TERMINATE",
+    "INSPECTOR_TERMINATE",
+    "MV_CUSTOMIZE",
+    "CUSTOMIZE_UP",
+    "CUSTOMIZE_DOWN",
+    "CUSTOMIZE_RESTORE",
+    "CUSTOMIZE_DONE",
+    "TERMINATE_CANCEL",
+    "MV_SAVED_SAVE",
+    "MV_SAVED_RENAME",
+    "VIEW_NAME_SAVE",
+    "VIEW_NAME_CANCEL",
+    "MV_SAVED_DELETE",
+    "MV_SAVED_RESTORE",
+];
+
+/// The window's check items and toggles (PX-073-G14), whose
+/// `VALUE_CHANGED` handlers are a menu's check items and the toolbar's two
+/// toggles. Each stands for a shell checkbox or a shell Show/Hide button
+/// and calls its function; only the report's boolean is read, where the
+/// shell's own handler reads it.
+const COMMAND_CHECK_CONSTANTS: &[&str] = &[
+    "MV_INTERVAL_250",
+    "MV_INTERVAL_500",
+    "MV_INTERVAL_1000",
+    "MV_INTERVAL_2000",
+    "MV_INTERVAL_5000",
+    "MV_INTERVAL_10000",
+    "MV_INTERVAL_30000",
+    "MV_INTERVAL_60000",
+    "MV_LIVE",
+    "MV_HISTORY",
+    "MV_MINE",
+    "MV_ALL",
+    "MV_TREE",
+    "MV_FOLLOW",
+    "MV_USER_THREADS",
+    "MV_KERNEL_THREADS",
+    "MV_SORT_PID",
+    "MV_SORT_NAME",
+    "MV_SORT_RESIDENT",
+    "MV_SORT_CPU",
+    "MV_COLUMN_PID",
+    "MV_COLUMN_NAME",
+    "MV_COLUMN_RESIDENT",
+    "MV_COLUMN_CPU",
+    "MV_METER_CPU",
+    "MV_METER_MEMORY",
+    "MV_METER_SWAP",
+    "MV_METER_LOAD",
+    "MV_METER_UPTIME",
+    "MV_METER_PROCESSES",
+    "MV_GRAPH_CPU",
+    "MV_GRAPH_MEMORY",
+    "MV_GRAPH_DISK",
+    "MV_GRAPH_NETWORK",
+    "TB_GRAPHS",
+    "TB_INSPECTOR",
+    "CUSTOMIZE_SHOWN",
+    "MV_SAVED_1",
+    "MV_SAVED_2",
+    "MV_SAVED_3",
+    "MV_SAVED_4",
+    "MV_SAVED_5",
+    "MV_SAVED_6",
+    "MV_SAVED_7",
+    "MV_SAVED_8",
+];
+
+/// The window's choice controls (PX-073-G14), whose `SELECTION_CHANGED`
+/// handlers read one `ItemId` and keep it only when it is one of the
+/// control's own fixed alternatives: Live or History, my processes or all
+/// users, a saved view slot the server listed, a list of the Customize
+/// Layout sheet, one of that list's rows, a meter's bar or text. None names
+/// a process, a PID or a row of the process list.
+const COMMAND_CHOICE_CONSTANTS: &[&str] = &[
+    "TB_MODE",
+    "TB_SCOPE",
+    "CUSTOMIZE_SECTION",
+    "CUSTOMIZE_TABLE",
+    "CUSTOMIZE_STYLE",
+    "TB_SAVED_VIEW",
 ];
 
 /// The Live/History view's buttons (PX-091), whose `ACTIVATE` handlers choose
@@ -1737,6 +1893,8 @@ fn is_sort_button_activation(tokens: &[Tok]) -> bool {
             || SAVED_VIEW_BUTTON_CONSTANTS.contains(&name)
             || METER_BUTTON_CONSTANTS.contains(&name)
             || DASHBOARD_BUTTON_CONSTANTS.contains(&name)
+            || WINDOW_BUTTON_CONSTANTS.contains(&name)
+            || COMMAND_BUTTON_CONSTANTS.contains(&name)
             || HISTORY_VIEW_BUTTON_CONSTANTS.contains(&name)
     ) && event.as_deref() == Some("ACTIVATE")
 }
@@ -1837,8 +1995,13 @@ fn is_follow_toggle(tokens: &[Tok]) -> bool {
 /// (PX-019), whose boolean chooses which tasks the collection holds and
 /// whether the next sample reads threads. None signals, opens for control or
 /// reconfigures a process. The disk and network tables' `SELECTION_CHANGED`
-/// (PX-073-G03) resolve one published device row for its panel's Show
-/// series/Hide series button, and touch no process either.
+/// (PX-073-G03) resolve one published device row, whose device its page's
+/// inspector then shows (PX-073-G16), and touch no process either. The
+/// window's two inputs (PX-073-G16) are the filter bar's toggle, whose
+/// `VALUE_CHANGED` boolean shows or hides the bar, and the pages'
+/// `SELECTION_CHANGED`, whose `ItemId` must be one of the four page nodes
+/// and only says which page the status bar describes: neither touches a
+/// row, a filter or a process.
 const VIEW_AND_TREE_INPUTS: &[(&str, &str)] = &[
     ("VIEW_TOGGLE", "VALUE_CHANGED"),
     ("TREE", "SELECTION_CHANGED"),
@@ -1847,6 +2010,8 @@ const VIEW_AND_TREE_INPUTS: &[(&str, &str)] = &[
     ("KERNEL_THREADS_TOGGLE", "VALUE_CHANGED"),
     ("DISK_TABLE", "SELECTION_CHANGED"),
     ("NETWORK_TABLE", "SELECTION_CHANGED"),
+    ("FILTER_BAR_TOGGLE", "VALUE_CHANGED"),
+    ("PAGES", "SELECTION_CHANGED"),
 ];
 
 /// Whether an `on(..)` argument list is exactly one of
@@ -1876,6 +2041,8 @@ fn is_view_or_tree_input(tokens: &[Tok]) -> bool {
     VIEW_AND_TREE_INPUTS
         .iter()
         .any(|(allowed_node, allowed_event)| node == *allowed_node && event == *allowed_event)
+        || (event == "VALUE_CHANGED" && COMMAND_CHECK_CONSTANTS.contains(&node.as_str()))
+        || (event == "SELECTION_CHANGED" && COMMAND_CHOICE_CONSTANTS.contains(&node.as_str()))
 }
 
 /// Every violation in the production tokens of one source file.
@@ -2775,6 +2942,177 @@ fn the_source_audit_reports_every_known_bypass() {
             "session.on(TAGS_CLEAR, events[i], |_, _| {});",
             "handler",
         ),
+        // PX-073-G16: the panel layout buttons and the window's own controls
+        // are allowed only in their exact shapes; the retired presentation
+        // and Show series buttons are allowed in none.
+        (
+            "a retired presentation button",
+            "session.on(PANEL_TOGGLE_CPU, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a retired Show series button",
+            "session.on(DISK_SERIES, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a panel button from a loop",
+            "for (button, action) in PANEL_BUTTONS { session.on(button, ACTIVATE, |_, _| {}); }",
+            "handler",
+        ),
+        (
+            "the graphs button by path",
+            "session.on(window::GRAPHS_TOGGLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a computed info button",
+            "session.on(window::card(panel).info, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the graphs button under a value change",
+            "session.on(GRAPHS_TOGGLE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the graph band as a button",
+            "session.on(GRAPH_BAND, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the filter bar toggle under ACTIVATE",
+            "session.on(FILTER_BAR_TOGGLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the pages under a value change",
+            "session.on(PAGES, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a page as the pages",
+            "session.on(PAGE_PROCESSES, SELECTION_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a device table under ACTIVATE",
+            "session.on(DISK_TABLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        // PX-073-G14: the window's commands are allowed only in their exact
+        // shapes; one negative case per shape, and every constant under
+        // every other event and by path below.
+        (
+            "a toolbar button under a value change",
+            "session.on(TB_PAUSE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a menu command under a selection change",
+            "session.on(MV_REFRESH, SELECTION_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a context-menu command under a value change",
+            "session.on(CT_TERMINATE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a sheet's button under a text edit",
+            "session.on(VIEW_NAME_SAVE, TEXT_EDIT, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the inspector's Terminate under a value change",
+            "session.on(INSPECTOR_TERMINATE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a menu check item under ACTIVATE",
+            "session.on(MV_TREE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a toolbar toggle under ACTIVATE",
+            "session.on(TB_GRAPHS, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a sheet's checkbox under a selection change",
+            "session.on(CUSTOMIZE_SHOWN, SELECTION_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a toolbar choice under a value change",
+            "session.on(TB_MODE, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the saved view pop-up under ACTIVATE",
+            "session.on(TB_SAVED_VIEW, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the Customize Layout list under ACTIVATE",
+            "session.on(CUSTOMIZE_TABLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the Customize Layout list's disclosure",
+            "session.on(CUSTOMIZE_TABLE, EXPANSION_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a command by path",
+            "session.on(chrome::MV_PAUSE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a command from a table",
+            "for (item, field) in SORT_ITEMS { session.on(item, VALUE_CHANGED, |_, _| {}); }",
+            "handler",
+        ),
+        (
+            "a saved view item from its slot",
+            "session.on(SAVED_ITEMS[slot], VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the toolbar itself",
+            "session.on(TOOLBAR, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a menu as a command",
+            "session.on(MENU_VIEW, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a submenu as a check item",
+            "session.on(MV_SORT, VALUE_CHANGED, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a context menu as a command",
+            "session.on(CM_TABLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a sheet as a button",
+            "session.on(TERMINATE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "a sheet's row as a button",
+            "session.on(CUSTOMIZE_BUTTONS, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
+        (
+            "the retired inspector button",
+            "session.on(INSPECTOR_TOGGLE, ACTIVATE, |_, _| {});",
+            "handler",
+        ),
         (
             "the SDK's disclosure handler",
             "tree.on_expansion_changed(&session, |_, _| {});",
@@ -2805,6 +3143,38 @@ fn the_source_audit_reports_every_known_bypass() {
         "bypasses the audit misses:\n{}",
         missed.join("\n")
     );
+
+    // PX-073-G14: every command constant is admitted with its own event
+    // type alone, as a bare constant alone.
+    const EVENTS: [&str; 5] = [
+        "ACTIVATE",
+        "VALUE_CHANGED",
+        "SELECTION_CHANGED",
+        "TEXT_EDIT",
+        "EXPANSION_CHANGED",
+    ];
+    let mut commands = BTreeSet::new();
+    for (constants, own) in [
+        (COMMAND_BUTTON_CONSTANTS, "ACTIVATE"),
+        (COMMAND_CHECK_CONSTANTS, "VALUE_CHANGED"),
+        (COMMAND_CHOICE_CONSTANTS, "SELECTION_CHANGED"),
+    ] {
+        for constant in constants {
+            assert!(commands.insert(*constant), "{constant} is listed once");
+            for event in EVENTS {
+                let snippet = format!("session.on({constant}, {event}, |_, _| {{}});");
+                assert_eq!(reported(&snippet, "handler"), event != own, "{snippet}");
+            }
+            for snippet in [
+                format!("session.on(chrome::{constant}, {own}, |_, _| {{}});"),
+                format!("session.on(&{constant}, {own}, |_, _| {{}});"),
+                format!("session.on({constant}, events::{own}, |_, _| {{}});"),
+                format!("session.on(nodes[{constant}], {own}, |_, _| {{}});"),
+            ] {
+                assert!(reported(&snippet, "handler"), "{snippet}");
+            }
+        }
+    }
 
     // What srtop really writes, and comments and literals of every kind.
     for innocent in [
@@ -2855,6 +3225,23 @@ fn the_source_audit_reports_every_known_bypass() {
         "session.on(TAG_TOGGLE, ACTIVATE, move |session, _| { refresh::tag_requested(&toggle, session, refresh::TagRequest::Toggle); });",
         "session.on(TAG_DESCENDANTS, ACTIVATE, move |session, _| { refresh::tag_requested(&descendants, session, refresh::TagRequest::Descendants); });",
         "session.on(TAGS_CLEAR, ACTIVATE, move |session, _| { refresh::tag_requested(&clear, session, refresh::TagRequest::Clear); });",
+        // the panel layout buttons' and the window's registrations, as
+        // PX-073-G03 and PX-073-G16 install them
+        "session.on(PANEL_EARLIER_CPU, ACTIVATE, handler(Earlier(Panel::Cpu)));",
+        "session.on(PANELS_RESTORE, ACTIVATE, handler(RestoreDefaults));",
+        "session.on(GRAPHS_TOGGLE, ACTIVATE, window(|dashboard| WindowChange::Graphs(!dashboard.graphs_shown())));",
+        "session.on(CARD_INFO_DISK, ACTIVATE, window(|_| WindowChange::About(Some(Panel::Disk))));",
+        "session.on(ABOUT_DONE_DISK, ACTIVATE, window(|_| WindowChange::About(None)));",
+        "session.on(FILTER_BAR_TOGGLE, VALUE_CHANGED, move |session, event| { let _ = (session, event); });",
+        "session.on(PAGES, SELECTION_CHANGED, move |session, event| { let _ = (session, event); });",
+        "session.on(DISK_TABLE, SELECTION_CHANGED, move |session, event| { refresh::device_selected(&disk_selection, session, event); });",
+        // the window's commands, as PX-073-G14 installs them
+        "session.on(TB_PAUSE, ACTIVATE, command(|view, session, _| refresh::pause_toggled(view, session)));",
+        "session.on(MV_TREE, VALUE_CHANGED, stated(MV_TREE, |view, session, event| refresh::view_toggled(view, session, event)));",
+        "session.on(TB_SCOPE, SELECTION_CHANGED, stated(TB_SCOPE, |view, session, event| { let _ = (view, session, event); }));",
+        "session.on(MV_SAVED_3, VALUE_CHANGED, slot(2, MV_SAVED_3));",
+        "session.on(CUSTOMIZE_TABLE, SELECTION_CHANGED, command(|view, session, event| { let _ = (view, session, event); }));",
+        "session.on(TERMINATE_CANCEL, ACTIVATE, move |session, _| { actions::cancel_requested(&cancel_gate, &cancel_view, session); });",
         "let kind = std::fs::symlink_metadata(&path)?;",
         "use std::fs::File;",
         "use std::os::unix::fs::MetadataExt;",

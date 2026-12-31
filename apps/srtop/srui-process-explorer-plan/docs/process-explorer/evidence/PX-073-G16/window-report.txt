@@ -1,0 +1,7 @@
+1728x1084: window 1728x1020; meter line y 940..964 x 4..1724; graph band y 748..936 x 4..1724; pages y 40..744 x 4..1724; status bar y 4..36 x 4..1724; table rows in view 25; clipped sideways: none
+760x560: window 760x578; meter line y 474..522 x 4..756; graph band y 374..470 x 4..756; pages y 40..370 x 4..756; status bar y 4..36 x 4..756; table rows in view 10; clipped sideways: none
+760 wide, graphs shown: asked for 560 pt high, the window's least height is 578.0 pt (content 526.0 pt under a title bar and toolbar of 52.0 pt), with 10 table rows in view
+accessibility groups named like their only child group: none
+760x560 graphs hidden: window 760.0 x 560.0 pt; clipped sideways: none
+760x560 graphs hidden: table rows in view 13 (were 10); meter line ["Disk 320.0 KiB/s read · 4.4 MiB/s written", "Network 1.7 MiB/s in · 263.7 KiB/s out"]
+1728x1084 graphs hidden: table rows in view 33 (were 26); meter line ["Disk 380.0 KiB/s read · 5.1 MiB/s written", "Network 1.9 MiB/s in · 237.3 KiB/s out"]

@@ -1,0 +1,151 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G14",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "the commands of srtop's dashboard window moved to the places window-chrome.md sections 5 and 6 give them: a Toolbar, the View and Process menus, the process list's context menus and four sheets, from the standard Menu, Toolbar, ChoiceGroup, Select, Toggle, Button, Table and Dialog nodes only (D1 §§7.2, 7.4, 7.6, 7.7, 22.4, 23); no protocol, registry or node-type change, no new command, collector or metric, no change to what a command does; the temporary Commands page removed",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "WC": "docs/process-explorer/design/window-chrome.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G14-001",
+   "feature": "The Surface holds a Toolbar whose items are, left to right, Pause (Resume while paused) and Refresh (Buttons with an icon and a text label), Live | History and My processes | All users (two-segment ChoiceGroups), a flexible Spacer, Tag and Terminate… (icon Buttons), the Saved view Select whose choices are the saved views and whose selection is the active one, the Graphs and Inspector Toggles, and the filter TextInput with the search role, which is the shell's own filter field moved, with its handler, text and focus shortcut. Each item is enabled exactly when the shell control it stands for is and calls that control's handler. An item whose feature is off (no --actions, no settings file, no process history) is collapsed, never absent",
+   "scope": "apps/srtop/src/chrome.rs create_operations, targets; apps/srtop/src/dashboard.rs Dashboard::create; apps/srtop/src/lib.rs install_window_commands, install_saved_view_commands",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-002",
+   "feature": "The Surface holds two menu-bar Menus. View: Pause Updates, Refresh Now, Update Interval (eight presets, one checked, and Other…), Live and History (one checked), History Time (the recorded-time and comparison commands), My Processes Only and All Users (one checked), As Process Tree, Follow Selected Process, Show User Threads, Show Kernel Threads, Sort By (the key checked, its title carrying the direction; choosing it again reverses the order), Columns, Meters and Graphs (a check item per column, meter and card, and Restore Default …), Hide Graphs, Hide Inspector, Customize Layout…, Show Disks, Show Network, Saved Views (a check item per view, Save as New View…, Rename Active View…, Delete Active View, Restore Default Views). Process: Find Next, Find Previous, Show Filter Bar, Tag or Untag Selected, Tag Selected and Descendants, Clear All Tags, Terminate…. A check item is a Toggle and a command a Button; each takes its enabled state, its help and its check mark from the shell control it stands for and calls that control's handler",
+   "scope": "apps/srtop/src/chrome.rs; apps/srtop/src/lib.rs install_window_commands, install_saved_view_commands",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-003",
+   "feature": "The process table and the process tree each hold a context Menu: Tag or Untag, Tag with Descendants, Terminate…. They are the Process menu's commands and act on the server's resolved selection, which a client makes the clicked row before the menu opens",
+   "scope": "apps/srtop/src/chrome.rs CM_TABLE, CM_TREE; apps/srtop/src/lib.rs install_window_commands",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-004",
+   "feature": "Four sheets (Dialog nodes kept in the tree and presented by one visibility set; a window presents one at a time; default Buttons hold the bare return shortcut and Cancel Buttons escape; every Text of a sheet has a maximum width of 420 points to wrap at). Customize Layout: a three-way ChoiceGroup (Meters, Graphs, Columns), a Table of that list in its layout's order with what is hidden last, and for the selected row Shown, Bar or Text (meters with a bar), Move Up and Move Down, then Restore Defaults and Done; each control is the shell's own layout button for that item. Terminate: the selected process, the action controls' own two status lines, a prepared request's confirmation, Cancel (discards a prepared request and closes; reads Done after a request was confirmed) and Prepare itself as the default button. The view name (Save as New View…, Rename Active View…): the shell's name field and saved views status line, Cancel and Save; a refused name keeps the sheet. Update Interval: the shell's interval field and sampling status, Cancel and Apply; a refused value keeps the sheet. Cancel changes nothing but the field it empties or puts back",
+   "scope": "apps/srtop/src/chrome.rs Sheet, Section, Item, Arrange; apps/srtop/src/dashboard.rs WindowChange::Sheet, Section, Select, TerminateDone, customize_operations; apps/srtop/src/refresh.rs customize, customize_restore, apply_interval_preset; apps/srtop/src/lib.rs install_window_commands, install_saved_view_commands, install_actions",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-005",
+   "feature": "State is mirrored, not restated: the shell's command rows stay in the published tree, collapsed on a Tabs page that never has a tab, each still published by the rules it always had; chrome::targets reads them from the store and says what every toolbar item, menu item and sheet control shows, and chrome::operations commits the difference in the window's own transaction or after a handler. A check item or choice the user just changed is sent the value the server holds whether it changed or not, so a repeated or refused change is put back (D1 §6.3)",
+   "scope": "apps/srtop/src/chrome.rs targets, operations, apply, sync_saved_views; apps/srtop/src/dashboard.rs Dashboard::update_window, commands; apps/srtop/src/refresh.rs sync_chrome",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-006",
+   "feature": "One node, one shortcut (D1 §7.7): each command's shortcut is on its menu-bar item and on no other node (⌥⌘P, ⌘R, ⌥⌘U, ⌘T, ⇧⌘F, ⌘1 to ⌘4, ⌥⌘R, ⌘G, ⇧⌘G, ⇧⌘T, ⇧⌘D); the four that move keyboard focus stay on their field or collection and no menu lists them (⌥⌘F the toolbar's filter field, ⌘F the Find field, ⌘L the process table or tree, ⌘I the command line); ⌥⌘I and ⌥⌘N are the View menu's Show Disks and Show Network, which set the Tabs value. No shortcut is added",
+   "scope": "apps/srtop/src/chrome.rs SHORTCUTS, FOCUS_SHORTCUTS; apps/srtop/src/dashboard.rs Dashboard::create, WindowChange::ShowPage",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-007",
+   "feature": "The three Graphs controls (the meter line's disclosure Button, the toolbar Toggle, View › Hide Graphs) are one state changed in one transaction that sets one visibility, and all three say it; so are the two Inspector controls and the two filter bar controls",
+   "scope": "apps/srtop/src/dashboard.rs Dashboard::window_targets; apps/srtop/src/lib.rs install_window_commands",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-008",
+   "feature": "The temporary Commands page is gone. In the content, with Live chosen, the filter bar hidden and four cards shown, the only Buttons are Graphs, four info buttons, Previous, Next, and the inspector's Tag and Terminate…; Go and Done are in the filter bar. History is a page with a tab only while History is chosen; Alerts and Explanations are pages with a tab only where srtop was started with them",
+   "scope": "apps/srtop/src/window.rs; apps/srtop/src/dashboard.rs Dashboard::create, page_parent, has_tab; apps/srtop/src/refresh.rs install_history_view, install_alerts_with, install_explanations",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G14-009",
+   "feature": "The no-process-control audit admits each new handler in its exact shape only: a command constant with ACTIVATE, a check item or toggle constant with VALUE_CHANGED, a choice control or the Customize Layout list with SELECTION_CHANGED, each a bare constant with a bare event; every constant under every other event, by path, by reference and computed is reported",
+   "scope": "apps/srtop/tests/no_process_control_test.rs COMMAND_BUTTON_CONSTANTS, COMMAND_CHECK_CONSTANTS, COMMAND_CHOICE_CONSTANTS",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G14",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G14.md"
+   ]
+  }
+ ]
+}

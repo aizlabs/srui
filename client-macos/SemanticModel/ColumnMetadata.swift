@@ -18,9 +18,14 @@
 // the last operation of a transaction that touches any of the three, so a commit that changes
 // `columns` alone to another length is refused.
 //
-// The renderer draws nothing from either: the replica keeps them so a local client command
-// (export) can read them through `columnMetadata(of:)`. A collection without them is undeclared
-// for every column, never public.
+// The replica keeps both so a local client command (export) can read them through
+// `columnMetadata(of:)`. A renderer draws nothing from a column's sensitivity; a column's unit
+// tells it the column holds numbers, which it may align and set in tabular figures without
+// changing any cell's text (PX-073-G15). A column without a unit (`none`, or no `column_units`
+// at all) may still be numeric to a renderer: one whose held cells are figure strings (`2`,
+// `18.4%`, `12.0/s`, `460.0 KiB/s`, a lone dash or nothing, with at least one figure among them)
+// is aligned and set the same way, from the cells alone; a unit only says so before any row
+// arrives. A collection without them is undeclared for every column, never public.
 //
 
 import Foundation

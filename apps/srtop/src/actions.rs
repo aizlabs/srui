@@ -241,6 +241,10 @@ pub const TERMINATE_DESCRIPTION: &str =
 pub const CONFIRM_DESCRIPTION: &str =
     "Confirms the prepared request for the process it names, which the server checks again first.";
 pub const CANCEL_LABEL: &str = "Cancel";
+/// A confirmation's Confirm button in a sheet's button row, where the
+/// question above it names the process (PX-073-G15).
+pub const SHEET_CONFIRM_DRY_RUN: &str = "Confirm Dry Run";
+pub const SHEET_CONFIRM_TERMINATE: &str = "Terminate";
 pub const CANCEL_DESCRIPTION: &str = "Discards the prepared request without acting on it.";
 pub const READ_ONLY_STATUS: &str =
     "Read-only: this server refuses every process action; nothing can be prepared or sent";
@@ -266,6 +270,15 @@ pub const MAX_OBSERVED_BYTES: usize = 512;
 pub const MAX_ACTION_LOG_BYTES: usize = 160;
 /// The observed-outcome line while no sent request was watched (PX-031).
 pub const OBSERVED_IDLE: &str = "Observed outcome: no sent request is being watched";
+
+/// Whether `status`, an actions status line, only restates a prepared
+/// request that waits for Confirm (`Prepared #1: …. Confirm within 30 s or
+/// Cancel; …`): what a sheet that shows the question and the deadline does
+/// not repeat. A prepared request on hold is not that: its line says why
+/// Confirm is unavailable.
+pub fn restates_prepared(status: &str) -> bool {
+    status.starts_with("Prepared #") && !status.contains(", on hold: ")
+}
 
 /// Whether this server may act on processes at all (PX-028, PX-030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +544,11 @@ pub trait ActionTargets {
     fn resuming(&self) -> bool;
     /// The process instance the server resolved as selected.
     fn selected(&self) -> Option<ProcessKey>;
+    /// Whether that instance has a row published now: a filtered process, or
+    /// the record of one that left, has none, and no command names it.
+    fn selection_published(&self) -> bool {
+        self.selected().is_some()
+    }
     /// What the latest scan says about `key`.
     fn state_of(&self, key: &ProcessKey) -> TargetState;
     /// How many samples the view has applied (PX-031): strictly increasing,
@@ -1165,8 +1183,17 @@ pub struct ActionGate {
     /// said ([`target_of`], PX-031-G01): Prepare and Confirm are published
     /// disabled while this is `Some`.
     target: Option<Refusal>,
+    /// Whether this gate is in a sheet and no published row is selected, as
+    /// last recorded ([`Self::hold_for`]): Prepare is then published disabled.
+    unselected: bool,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
+    /// The width a confirmation's question wraps at, where the controls
+    /// are in a sheet (PX-073-G14): a layout hint (§10).
+    question_width: Option<f64>,
+    /// Where a confirmation's Confirm button is created when not beside its
+    /// question: a sheet's button row (PX-073-G15).
+    confirm_parent: Option<NodeId>,
     published: Option<ActionsView>,
     /// The slot of the panel this gate last committed to the store.
     shown: Option<u32>,
@@ -1220,7 +1247,10 @@ impl ActionGate {
             report: Report::Idle,
             hold: None,
             target: None,
+            unselected: false,
             parent: None,
+            question_width: None,
+            confirm_parent: None,
             published: None,
             shown: None,
             observation_window: DEFAULT_OBSERVATION_WINDOW,
@@ -1399,6 +1429,12 @@ impl ActionGate {
     pub fn hold_for(&mut self, targets: &dyn ActionTargets) {
         self.hold = gate_of(targets);
         self.target = target_of(targets);
+        // In the dashboard's window (a gate placed in a sheet) Prepare, and
+        // with it every Terminate… item, is published disabled while no
+        // published row is selected (PX-073-G15, second round). Prepare refuses
+        // such a request itself ([`Refusal::NothingSelected`]), here as in
+        // the shell, where the button stays enabled as it always was.
+        self.unselected = self.confirm_parent.is_some() && !targets.selection_published();
     }
 
     /// Why the controls are on hold, as last recorded.
@@ -1456,6 +1492,12 @@ impl ActionGate {
 
     pub fn mode(&self) -> ActionMode {
         self.mode
+    }
+
+    /// How long a prepared intent may be confirmed ([`Self::with_lifetime`];
+    /// [`DEFAULT_INTENT_LIFETIME`] unless set).
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime
     }
 
     /// How many confirmation panels this gate may show: one Confirm handler
@@ -1631,6 +1673,7 @@ impl ActionGate {
         }
         let key = targets
             .selected()
+            .filter(|_| self.confirm_parent.is_none() || targets.selection_published())
             .ok_or_else(|| refused(Refusal::NothingSelected))?;
         let target = self.admit(targets, &key, account).map_err(refused)?;
         if self.next_slot >= self.panel_slots {
@@ -1761,7 +1804,7 @@ impl ActionGate {
         }
         // Navigation withdraws an intent (PX-030): confirming acts only on
         // the process the selection still names.
-        if !intent.still_selected(targets) {
+        if !self.still_named(intent, targets) {
             return Err(Refusal::Navigated);
         }
         if let Some(hold) = gate_of(targets) {
@@ -1798,6 +1841,14 @@ impl ActionGate {
         }
     }
 
+    /// Whether the selection still names `intent`'s process: in the window,
+    /// as a row published now, which is what Prepare needed too. A process a
+    /// filter has since hidden is no longer the one the user looks at.
+    fn still_named(&self, intent: &ActionIntent, targets: &dyn ActionTargets) -> bool {
+        intent.still_selected(targets)
+            && (self.confirm_parent.is_none() || targets.selection_published())
+    }
+
     /// Why `intent` can no longer be confirmed, if it cannot.
     fn withdrawal(&self, intent: &ActionIntent, targets: &dyn ActionTargets) -> Option<Refusal> {
         if let Err(reason) = self.writable() {
@@ -1806,7 +1857,7 @@ impl ActionGate {
         if self.clock.now().0 >= intent.expires_at {
             return Some(Refusal::Expired);
         }
-        if !intent.still_selected(targets) {
+        if !self.still_named(intent, targets) {
             return Some(Refusal::Navigated);
         }
         // History is no hold (PX-091): an intent prepared on the live rows
@@ -1867,6 +1918,29 @@ impl ActionGate {
     /// The question the panel asks about `intent`: the exact process and
     /// its owner, and what Confirm does.
     fn question(&self, intent: &ActionIntent) -> String {
+        // In a sheet the question is one line that names the process and
+        // its owner; what Confirm sends and how long it stays open is the
+        // sheet's secondary line (PX-073-G15, second round).
+        if self.confirm_parent.is_some() {
+            let whom: Vec<String> = intent
+                .targets
+                .iter()
+                .map(|target| match target.who().split_once(" · ") {
+                    Some((pid, name)) => {
+                        format!("{name} ({pid}), owned by UID {}", target.owner)
+                    }
+                    None => format!("{}, owned by UID {}", target.who(), target.owner),
+                })
+                .collect();
+            let whom = whom.join("; ");
+            return match self.mode {
+                ActionMode::DryRun | ActionMode::ReadOnly => format!(
+                    "Record a dry-run request to {} {whom}?",
+                    intent.operation.verb()
+                ),
+                ActionMode::Terminate => format!("Send SIGTERM to {whom}?"),
+            };
+        }
         let owner = intent
             .targets
             .first()
@@ -1886,6 +1960,14 @@ impl ActionGate {
     }
 
     fn confirm_label(&self, intent: &ActionIntent) -> String {
+        // In a sheet's button row the question above it names the process;
+        // the button says what it does (PX-073-G15).
+        if self.confirm_parent.is_some() {
+            return match self.mode {
+                ActionMode::DryRun | ActionMode::ReadOnly => SHEET_CONFIRM_DRY_RUN.to_string(),
+                ActionMode::Terminate => SHEET_CONFIRM_TERMINATE.to_string(),
+            };
+        }
         match self.mode {
             ActionMode::DryRun | ActionMode::ReadOnly => {
                 format!("Confirm dry run: {}", intent.subject())
@@ -2017,12 +2099,15 @@ impl ActionGate {
         // stays.
         let actionable =
             writable && self.hold.is_none() && unavailable.is_none() && target.is_none();
+        // Prepare alone also waits for a selection in the window; a shown
+        // Confirm has its own process and is withdrawn with the selection.
+        let preparable = actionable && !self.unselected;
         let observed = match &self.watch {
             Some(watch) => watch.describe(self.observation_window),
             None => OBSERVED_IDLE.to_string(),
         };
         ActionsView {
-            prepare_enabled: actionable,
+            prepare_enabled: preparable,
             prepare_description: self.prepare_description_for(target),
             cancel_enabled: writable && pending.is_some(),
             status: bounded(&status, MAX_ACTIONS_STATUS_BYTES),
@@ -2039,6 +2124,18 @@ impl ActionGate {
         }
     }
 
+    /// Places every confirmation in a sheet (PX-073-G14, PX-073-G15): its
+    /// question wraps at `width` points, where a sheet is otherwise as wide
+    /// as its longest line, and its Confirm button is created under
+    /// `confirm_parent`, the sheet's button row, rather than beside the
+    /// question. The button is the panel's own: the same node, bound to the
+    /// same slot's handler, created and deleted with its question. Call it
+    /// before [`Self::create_controls`].
+    pub fn place_in_sheet(&mut self, width: f64, confirm_parent: NodeId) {
+        self.question_width = Some(width);
+        self.confirm_parent = Some(confirm_parent);
+    }
+
     /// Creates the fixed action controls under `parent`, in one transaction,
     /// as this gate's state calls for. Confirmation panels are created under
     /// the same parent, after them, as intents are prepared.
@@ -2049,6 +2146,8 @@ impl ActionGate {
     ) -> Result<(), SessionError> {
         let view = self.view();
         let base = self.panel_base;
+        let width = self.question_width;
+        let confirm_parent = self.confirm_parent;
         let prepare_label = self.prepare_label();
         session.transaction(|ui| {
             Row::builder(ACTIONS_ROW)
@@ -2087,7 +2186,7 @@ impl ActionGate {
                 .role(TextRole::Status)
                 .create(ui)?;
             if let Some(panel) = &view.panel {
-                create_panel(ui, parent, base, panel)?;
+                create_panel(ui, parent, base, panel, width, confirm_parent)?;
             }
             Ok(())
         })?;
@@ -2216,10 +2315,26 @@ impl ActionGate {
                     // Another intent, or none: the old panel goes, with its
                     // button, and a new one gets fresh node IDs.
                     if let Some(was) = was {
-                        ui.delete(PanelIds::at(base, was.slot).row)?;
+                        let ids = PanelIds::at(base, was.slot);
+                        // A Confirm button placed apart from its question
+                        // goes with it.
+                        let apart = ui
+                            .get_node(ids.confirm)
+                            .is_some_and(|confirm| confirm.parent_id != Some(ids.row));
+                        if apart {
+                            ui.delete(ids.confirm)?;
+                        }
+                        ui.delete(ids.row)?;
                     }
                     if let Some(now) = now {
-                        create_panel(ui, parent, base, now)?;
+                        create_panel(
+                            ui,
+                            parent,
+                            base,
+                            now,
+                            self.question_width,
+                            self.confirm_parent,
+                        )?;
                     }
                 }
             }
@@ -2257,19 +2372,36 @@ fn create_panel(
     parent: NodeId,
     base: u64,
     panel: &PanelView,
+    question_width: Option<f64>,
+    confirm_parent: Option<NodeId>,
 ) -> Result<(), srui_semantic_tree::StoreError> {
     let ids = PanelIds::at(base, panel.slot);
-    Row::builder(ids.row)
-        .parent(parent)
-        .spacing_role(SpacingRole::Normal)
-        .create(ui)?;
+    // In a sheet the question is above its Confirm button, so the two never
+    // add up to more than the sheet's width.
+    if question_width.is_some() {
+        srui_sdk::Column::builder(ids.row)
+            .parent(parent)
+            .spacing_role(SpacingRole::Normal)
+            .create(ui)?;
+    } else {
+        Row::builder(ids.row)
+            .parent(parent)
+            .spacing_role(SpacingRole::Normal)
+            .create(ui)?;
+    }
     Text::builder(ids.question)
         .parent(ids.row)
         .text(panel.question.as_str())
         .role(TextRole::Warning)
         .create(ui)?;
+    if let Some(width) = question_width {
+        ui.apply_op(&srui_sdk::Column::op_set_maximum_size_for(
+            ids.question,
+            srui_sdk::Size::new(width, f64::from(u16::MAX)),
+        ))?;
+    }
     Button::builder(ids.confirm)
-        .parent(ids.row)
+        .parent(confirm_parent.unwrap_or(ids.row))
         .label(panel.confirm_label.as_str())
         .accessible_description(CONFIRM_DESCRIPTION)
         .create(ui)?;
@@ -2414,6 +2546,8 @@ mod tests {
         scans: u64,
         exited: Vec<ProcessKey>,
         departed: Vec<ProcessKey>,
+        /// Whether a filter hides the selected row.
+        hidden: bool,
     }
 
     impl Fake {
@@ -2449,6 +2583,9 @@ mod tests {
         }
         fn selected(&self) -> Option<ProcessKey> {
             self.selected.clone()
+        }
+        fn selection_published(&self) -> bool {
+            self.selected.is_some() && !self.hidden
         }
         fn state_of(&self, key: &ProcessKey) -> TargetState {
             self.states
@@ -2496,6 +2633,33 @@ mod tests {
             .expect("prepared");
         gate.pending.as_mut().unwrap().confirmable_from = Some(10);
         id
+    }
+
+    /// In the window's sheet a request is for a published row: Confirm is
+    /// refused for one that is hidden by then, even before the view had the
+    /// gate withdraw it, and Prepare is too. The shell asks for a selection
+    /// alone, as it always did.
+    #[test]
+    fn a_hidden_row_confirms_nothing_in_the_window() {
+        for sheet in [true, false] {
+            let recording = Arc::new(Recording::default());
+            let clock = Arc::new(ManualClock::default());
+            let mut gate = gate(&recording, &clock);
+            if sheet {
+                gate.place_in_sheet(400.0, NodeId::new(1));
+            }
+            let (mut fake, _) = mine(300);
+            let id = prepared(&mut gate, &fake);
+            fake.hidden = true;
+            let refused = matches!(
+                gate.confirm(&fake, CLIENT, 10),
+                ActionOutcome::Refused { intent: Some(refused), reason: Refusal::Navigated }
+                    if refused == id
+            );
+            assert_eq!(refused, sheet);
+            let prepared = gate.prepare(&fake, CLIENT, ActionOperation::Terminate);
+            assert_eq!(prepared.is_err(), sheet);
+        }
     }
 
     #[test]

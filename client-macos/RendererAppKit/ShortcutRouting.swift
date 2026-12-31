@@ -165,6 +165,21 @@ public final class ShortcutRouter {
         return root.window
     }
 
+    /// Whether `nodeID`, or a node above it, is `hidden` or `collapsed` in the committed tree. A
+    /// Dialog's own `visibility` says whether its sheet is up, and a sheet that is not gets no
+    /// keys: what is in it is not hidden by that.
+    func isHiddenInCommittedTree(_ nodeID: NodeId) -> Bool {
+        var current = store.getNode(nodeID)
+        while let checked = current {
+            let visibility = checked.getProperty(.visibility)?.asEnumToken
+            if checked.nodeType != .dialog, visibility == .visibilityHidden || visibility == .visibilityCollapsed {
+                return true
+            }
+            current = checked.parentID.flatMap { store.getNode($0) }
+        }
+        return false
+    }
+
     /// Why the committed semantic state keeps `nodeID` from acting, or `nil`: it is disabled, it
     /// or a node above it is `hidden` or `collapsed`, a Menu that holds it is disabled, or it sits
     /// on a Tabs page that is not shown. A menu item asks this too before it acts, whichever path
@@ -212,6 +227,32 @@ public final class ShortcutRouter {
         if let refusal = refusal(for: handle, in: window) {
             lastRefusal = refusal
             RendererDiagnostics.log("shortcut node=\(handle.nodeID) not dispatched: \(refusal)")
+            return false
+        }
+        lastRefusal = nil
+        return dispatch(handle, in: window)
+    }
+
+    /// Escape in the sheet of `dialogID`, when no shortcut and no view took it: activates the
+    /// Dialog's Button when it has exactly one in the committed tree, shown or not, and that one
+    /// holds the `return` dialog key (`DialogRendering.swift`). It is dispatched as Return would
+    /// be, after the same checks (the key window, marked text, the committed state).
+    func activateOnlyButton(ofDialog dialogID: NodeId, for event: NSEvent, in window: NSWindow) -> Bool {
+        guard event.type == .keyDown, event.keyCode == 53,
+              event.modifierFlags.intersection(AppKitShortcutBinding.relevantModifiers).isEmpty else { return false }
+        var buttons: [NodeId] = []
+        var pending = [dialogID]
+        while let id = pending.popLast() {
+            guard let node = store.getNode(id) else { continue }
+            if node.nodeType == .button { buttons.append(id) }
+            pending += node.orderedChildren
+        }
+        guard buttons.count == 1, let handle = registry.handle(for: buttons[0]), handle.dialogKey == .return else {
+            return false
+        }
+        if let refusal = refusal(for: handle, in: window) {
+            lastRefusal = refusal
+            RendererDiagnostics.log("escape for node=\(handle.nodeID) not dispatched: \(refusal)")
             return false
         }
         lastRefusal = nil
@@ -310,11 +351,19 @@ final class SurfaceContentView: NSView {
         scrollAnchors.restore(in: self)
     }
 
+    /// Asked last, when neither the router nor any view under this one took the key equivalent
+    /// (a Dialog's sheet answers Escape here, `DialogRendering.swift`).
+    var unhandledKeyEquivalent: (@MainActor (NSEvent, NSWindow) -> Bool)?
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let window, keyEquivalentHandler?(event, window) == true {
             return true
         }
-        return super.performKeyEquivalent(with: event)
+        if super.performKeyEquivalent(with: event) {
+            return true
+        }
+        guard let window else { return false }
+        return unhandledKeyEquivalent?(event, window) ?? false
     }
 
     override func keyDown(with event: NSEvent) {

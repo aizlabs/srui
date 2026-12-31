@@ -2,11 +2,15 @@
 // ColumnMetadataRenderingTests.swift
 // RendererAppKitTests
 //
-// Native AppKit evidence that per-column units and sensitivity (`column_units`,
-// `column_sensitivities`; PX-094-G01, §8, §22, §23) are replica-only metadata: setting, changing
-// and clearing them in a live NSTableView or NSOutlineView rebuilds no view and changes no cell,
-// heading, selection or scroll position, and a collection mounted with them renders exactly like
-// one mounted without them. Suites 10 and 12 run this file.
+// Native AppKit evidence for per-column units and sensitivity (`column_units`,
+// `column_sensitivities`; PX-094-G01, §8, §22, §23): setting, changing and clearing them in a
+// live NSTableView or NSOutlineView rebuilds no view and changes no cell text, heading text,
+// column identity, selection or scroll position, and a collection mounted with them holds the
+// same rows, cells and headings as one mounted without them. `column_sensitivities` is
+// replica-only metadata. `column_units` is presentation since PX-073-G15: a column whose unit is
+// not `none` is right-aligned with tabular figures, restyled in place, which can change a
+// column's width; so is a column without a unit whose cells are figures
+// (`TableColumnPresentationTests` covers the rule). Suites 10 and 12 run this file.
 //
 
 import AppKit
@@ -64,6 +68,20 @@ struct ColumnMetadataRenderingTests {
             let cells: [[String]]
             let selection: IndexSet
             let scrollOrigin: NSPoint
+
+            /// Everything but the columns' widths, which a unit may change (PX-073-G15).
+            var withoutWidths: Observed {
+                Observed(
+                    scrollView: scrollView, tableView: tableView, adapter: adapter, headings: headings,
+                    identifiers: identifiers, widths: [], rows: rows, cells: cells, selection: selection,
+                    scrollOrigin: scrollOrigin
+                )
+            }
+        }
+
+        /// The alignment of each column's heading.
+        var headingAlignments: [NSTextAlignment] {
+            tableView.tableColumns.map(\.headerCell.alignment)
         }
 
         func observe() -> Observed {
@@ -135,7 +153,7 @@ struct ColumnMetadataRenderingTests {
     }
 
     @Test(arguments: [TypeRef.table, .tree])
-    func settingChangingAndClearingTheListsRebuildsNothingAndChangesNothingVisible(nodeType: TypeRef) throws {
+    func settingChangingAndClearingTheListsRebuildsNothingAndChangesNoCellHeadingSelectionOrScroll(nodeType: TypeRef) throws {
         let harness = try Harness(store: Self.store(nodeType, metadata: false))
         defer { harness.tearDown() }
         harness.tableView.selectRowIndexes(IndexSet(integer: 3), byExtendingSelection: false)
@@ -155,7 +173,7 @@ struct ColumnMetadataRenderingTests {
             // Change them in one batch.
             [
                 .batch(id: Self.collectionID, properties: [
-                    (.columnUnits, Self.units(["count", "none", "percent"])),
+                    (.columnUnits, Self.units(["count", "count", "percent"])),
                     (.columnSensitivities, Self.sensitivities([.sensitive, .sensitive, .public])),
                 ]),
             ],
@@ -165,16 +183,27 @@ struct ColumnMetadataRenderingTests {
                 .clearProperty(id: Self.collectionID, property: .columnSensitivities),
             ],
         ]
-        for operations in commits {
+        // PX-073-G15: the PID and CPU columns hold figure strings (`100`, `3.0`) and are numeric
+        // whatever their unit; the Command column holds names and is numeric only while its unit
+        // is `count`.
+        let expectedAlignments: [[NSTextAlignment]] = [
+            [.right, .left, .right], [.right, .right, .right], [.right, .left, .right],
+        ]
+        for (operations, alignments) in zip(commits, expectedAlignments) {
             try harness.commit(operations)
             #expect(harness.classifications.allSatisfy { !$0.isStructureAffecting }, "no remount")
             #expect(harness.classifications.allSatisfy {
-                if case .metadataOnly(Self.collectionID, let property) = $0 {
-                    return isColumnMetadataProperty(property)
+                switch $0 {
+                case .metadataOnly(Self.collectionID, .columnSensitivities): true
+                case .appearanceRole(Self.collectionID, .columnUnits): true
+                default: false
                 }
-                return false
             })
-            #expect(harness.observe() == before, "no view rebuilt; cells, headings, selection, scroll unchanged")
+            #expect(
+                harness.observe().withoutWidths == before.withoutWidths,
+                "no view rebuilt; cells, headings, identities, selection, scroll unchanged"
+            )
+            #expect(harness.headingAlignments == alignments, "a unit right-aligns its column, in place")
             #expect(harness.interactions == interactions, "no event")
             #expect(harness.rangeRequests.count == requests, "nothing requested")
         }
@@ -185,7 +214,7 @@ struct ColumnMetadataRenderingTests {
     }
 
     @Test(arguments: [TypeRef.table, .tree])
-    func aCollectionMountedWithTheListsRendersLikeOneWithout(nodeType: TypeRef) throws {
+    func aCollectionMountedWithTheListsHoldsTheSameRowsCellsAndHeadingsAsOneWithout(nodeType: TypeRef) throws {
         let plain = try Harness(store: Self.store(nodeType, metadata: false))
         defer { plain.tearDown() }
         let declared = try Harness(store: Self.store(nodeType, metadata: true))
@@ -194,22 +223,31 @@ struct ColumnMetadataRenderingTests {
         let b = declared.observe()
         #expect(a.headings == b.headings)
         #expect(a.identifiers == b.identifiers)
-        #expect(a.widths == b.widths)
+        // PX-073-G15: the figure columns are right-aligned by their cells with or without the
+        // declared `percent`; nothing differs.
+        #expect(plain.headingAlignments == [.right, .left, .right])
+        #expect(declared.headingAlignments == [.right, .left, .right])
         #expect(a.rows == b.rows)
         #expect(a.cells == b.cells)
         #expect(a.selection == b.selection)
     }
 
     @Test
-    func everyOperationKindClassifiesTheListsAsMetadataOnly() {
+    func everyOperationKindClassifiesSensitivitiesAsMetadataAndUnitsAsAppearance() {
         let id = Self.collectionID
-        for property in [PropertyRef.columnUnits, .columnSensitivities] {
+        // PX-073-G15: `column_units` restyles its columns in place (§23 appearance); the
+        // sensitivities stay replica-only metadata. Neither is ever structural.
+        let expected: [(PropertyRef, DirtyClassification)] = [
+            (.columnUnits, .appearanceRole(nodeID: id, property: .columnUnits)),
+            (.columnSensitivities, .metadataOnly(nodeID: id, property: .columnSensitivities)),
+        ]
+        for (property, classification) in expected {
             #expect(DirtyClassifier.classify(.setProperty(id: id, property: property, value: .list([])))
-                == [.metadataOnly(nodeID: id, property: property)])
+                == [classification])
             #expect(DirtyClassifier.classify(.clearProperty(id: id, property: property))
-                == [.metadataOnly(nodeID: id, property: property)])
+                == [classification])
             #expect(DirtyClassifier.classify(.batch(id: id, properties: [(property, .list([]))]))
-                == [.metadataOnly(nodeID: id, property: property)])
+                == [classification])
         }
         // `columns` itself keeps its existing in-place refresh path.
         #expect(DirtyClassifier.classify(.setProperty(id: id, property: .columns, value: .list([])))

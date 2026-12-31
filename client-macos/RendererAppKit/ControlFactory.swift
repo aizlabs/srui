@@ -45,7 +45,7 @@ public final class ActionTrampoline: NSObject {
 /// Creates native controls for the required §7.3 tier, and for Split, ChoiceGroup, Select, Tabs,
 /// Dialog, Menu and Toolbar (`SplitRendering.swift`, `ChoiceRendering.swift`, `TabsRendering.swift`,
 /// `DialogRendering.swift`, `MenuRendering.swift`, `ToolbarRendering.swift`), and applies scalar
-/// properties in place. A Menu, a menu item and the Toolbar have no view of their own; a toolbar
+/// properties in place. A RichText is a text view as high as its text (`RichTextRendering.swift`). A Menu, a menu item and the Toolbar have no view of their own; a toolbar
 /// item is the control the node is in content, restyled (`makeShellHandle(for:store:)`). Both
 /// need the store the node is in, to see its parent.
 @MainActor
@@ -102,6 +102,10 @@ public final class ControlFactory {
     /// Key-equivalent hook every Surface window's content view consults first (PX-016-G01).
     /// `LayoutRenderer` points it at its `ShortcutRouter`.
     public var shortcutKeyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?
+
+    /// Escape hook of a Dialog's sheet, asked when nothing in the sheet took the key (PX-073-G15).
+    /// `LayoutRenderer` points it at `ShortcutRouter.activateOnlyButton(ofDialog:for:in:)`.
+    var dialogEscapeHandler: (@MainActor (NSEvent, NodeId, NSWindow) -> Bool)?
 
     /// Whether a menu item's node may act now: `false` while the committed tree keeps it from
     /// acting (`ShortcutRouter.committedRefusal(for:)`: it, a Menu that holds it, or a node above
@@ -174,7 +178,8 @@ public final class ControlFactory {
             case .metricsSeriesGraph:
                 let view = MetricsGraphView(frame: .zero)
                 view.utcOffsetSeconds = metricsUTCOffsetSeconds
-                view.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+                // The graph's least height follows its presentation (48 full, 32 plain).
+                view.leastHeightConstraint.isActive = true
                 result = (view, nil, nil, nil)
             }
         case .fallback:
@@ -182,7 +187,7 @@ public final class ControlFactory {
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.distribution = .fill
-            stack.spacing = 8
+            stack.spacing = SemanticSpacing.normal
             result = (stack, nil, nil, nil)
         case .rejected(let error):
             throw error
@@ -194,8 +199,11 @@ public final class ControlFactory {
             surfaceView.orientation = .vertical
             surfaceView.alignment = .leading
             surfaceView.distribution = .fill
-            surfaceView.spacing = 14
-            surfaceView.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+            surfaceView.spacing = SemanticSpacing.windowDefaultSpacing
+            let surfacePadding = SemanticSpacing.windowDefaultPadding
+            surfaceView.edgeInsets = NSEdgeInsets(
+                top: surfacePadding, left: surfacePadding, bottom: surfacePadding, right: surfacePadding
+            )
             let window = NSWindow(
                 contentRect: initialFrame,
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -240,7 +248,7 @@ public final class ControlFactory {
                 stack.orientation = .horizontal
                 stack.alignment = .centerY
                 stack.distribution = .fill
-                stack.spacing = 8
+                stack.spacing = SemanticSpacing.normal
                 result = (stack, nil, nil, nil)
             }
 
@@ -249,13 +257,13 @@ public final class ControlFactory {
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.distribution = .fill
-            stack.spacing = 8
+            stack.spacing = SemanticSpacing.normal
             result = (stack, nil, nil, nil)
 
         case .grid:
             let grid = NSGridView(views: [[NSView]]())
-            grid.rowSpacing = 8
-            grid.columnSpacing = 8
+            grid.rowSpacing = SemanticSpacing.normal
+            grid.columnSpacing = SemanticSpacing.normal
             result = (grid, nil, nil, nil)
 
         case .spacer:
@@ -276,26 +284,9 @@ public final class ControlFactory {
             result = (label, nil, nil, nil)
 
         case .richText:
-            let scrollView = NSScrollView(frame: .zero)
-            scrollView.hasVerticalScroller = true
-            scrollView.hasHorizontalScroller = false
-            scrollView.drawsBackground = false
-            let textView = NSTextView(frame: .zero)
-            textView.isEditable = false
-            textView.isSelectable = true
-            textView.drawsBackground = false
-            textView.isVerticallyResizable = true
-            textView.isHorizontallyResizable = false
-            textView.autoresizingMask = [.width]
-            textView.textContainer?.widthTracksTextView = true
-            textView.textContainer?.containerSize = NSSize(
-                width: 0,
-                height: CGFloat.greatestFiniteMagnitude
-            )
-            textView.textContainerInset = NSSize(width: 0, height: 4)
-            scrollView.documentView = textView
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
-            result = (scrollView, nil, nil, nil)
+            // As high as its text, up to a bound, and its text starts where a Text's does
+            // (PX-073-G15, `RichTextRendering.swift`).
+            result = (RichTextScrollView(), nil, nil, nil)
 
         case .button:
             let button = HoverFeedbackButton(title: "Button", target: nil, action: nil)
@@ -321,7 +312,12 @@ public final class ControlFactory {
             // which sizes it (PX-016-G02); in content it is a text field at least 180 points wide.
             let field: NSTextField = inToolbar ? NSSearchField(frame: .zero) : NSTextField(frame: .zero)
             if !inToolbar {
-                field.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+                // Just under required, so a `maximum_size` hint narrower than this (a field for
+                // a few digits) wins without a conflict and the field is the width its row
+                // places it at (PX-073-G15).
+                let least = field.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.textInputLeastWidth)
+                least.priority = .init(999)
+                least.isActive = true
             }
             let adapter = NativeTextEditorAdapter(
                 nodeID: node.id,
@@ -357,7 +353,11 @@ public final class ControlFactory {
             progress.minValue = 0
             progress.maxValue = 1
             progress.isIndeterminate = false
-            progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+            // A bar's default least width. Below required, so a `maximum_size` hint (§10) can
+            // ask for a narrower bar, such as a compact meter's (PX-073-G16).
+            let leastWidth = progress.widthAnchor.constraint(greaterThanOrEqualToConstant: 150)
+            leastWidth.priority = .defaultHigh
+            leastWidth.isActive = true
             result = (progress, nil, nil, nil)
 
         case .image:
@@ -369,7 +369,8 @@ public final class ControlFactory {
             result = (imageView, nil, nil, nil)
 
         case .scroll:
-            // Keeps what it shows across layout changes (PX-073-G11, `ScrollAnchorRendering.swift`).
+            // Keeps what it shows across layout changes (PX-073-G11, `ScrollAnchorRendering.swift`),
+            // and its content starts at the top (PX-073-G16, `TopAlignedClipView`).
             let scrollView = SemanticScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.hasHorizontalScroller = false
@@ -380,7 +381,7 @@ public final class ControlFactory {
             documentStack.orientation = .vertical
             documentStack.alignment = .leading
             documentStack.distribution = .fill
-            documentStack.spacing = 8
+            documentStack.spacing = SemanticSpacing.normal
             documentStack.translatesAutoresizingMaskIntoConstraints = false
             scrollView.documentView = documentStack
             // Holds the document to the scroll view's width; a Split pane replaces these two
@@ -574,6 +575,8 @@ public final class ControlFactory {
             handle.view.setAccessibilityLabel(label)
             if handle.nodeType == .row || handle.nodeType == .column {
                 applyContainerGrouping(label: label, to: handle)
+                // A labelled group whose role is Importance `emphasized` is a card (PX-073-G15).
+                refreshCard(of: handle)
             }
             handle.window?.title = label ?? "SRUI"
             // A Dialog's label is its sheet's title, which accessibility announces (§22.8).
@@ -591,6 +594,7 @@ public final class ControlFactory {
                 let adapter = handle.modelAdapter as? TableCollectionAdapter
                 let hasExplicitColumns = adapter?.hasExplicitColumns ?? false
                 if !hasExplicitColumns {
+                    // The heading; `LayoutRenderer.apply` has its column measured for it.
                     table.tableColumns.first?.title = label ?? defaultLabel(for: handle.nodeType)
                 }
             }
@@ -716,8 +720,7 @@ public final class ControlFactory {
                 if property == .columns {
                     let colStrings = value?.asList?.compactMap { $0.asString }
                     let fallbackTitle = handle.accessibilityMetadata.label ?? defaultLabel(for: handle.nodeType)
-                    reconcileColumns(in: tableView, columns: colStrings, fallbackTitle: fallbackTitle)
-                    adapter.hasExplicitColumns = (colStrings?.isEmpty == false)
+                    adapter.setColumns(colStrings, fallbackTitle: fallbackTitle, tableView: tableView)
                     tableView.reloadData()
                 } else if property == .selectionMode {
                     let mode = value?.asEnumToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
@@ -775,10 +778,16 @@ public final class ControlFactory {
             }
 
         case .shrink:
-            let priority: NSLayoutConstraint.Priority =
-                (numericValue(value) ?? 0) > 0 ? .defaultLow : .defaultHigh
-            handle.view.setContentCompressionResistancePriority(priority, for: .horizontal)
-            handle.view.setContentCompressionResistancePriority(priority, for: .vertical)
+            // The view's own resistance before any `shrink` (a wrapping Row's and a graph's are
+            // not AppKit's defaults), so that clearing `shrink` is what a mount without it gives.
+            let own = handle.ownCompressionResistance ?? (
+                handle.view.contentCompressionResistancePriority(for: .horizontal),
+                handle.view.contentCompressionResistancePriority(for: .vertical)
+            )
+            handle.ownCompressionResistance = value == nil ? nil : own
+            let priority = numericValue(value).map { $0 > 0 ? NSLayoutConstraint.Priority.defaultLow : .defaultHigh }
+            handle.view.setContentCompressionResistancePriority(priority ?? own.horizontal, for: .horizontal)
+            handle.view.setContentCompressionResistancePriority(priority ?? own.vertical, for: .vertical)
             if let weight = numericValue(value) {
                 WrappingRowView.shrinkWeights.setObject(NSNumber(value: weight), forKey: handle.view)
             } else {
@@ -796,7 +805,12 @@ public final class ControlFactory {
 
         case .preferredSize:
             handle.layoutMetadata.preferredSize = value?.asSize
-            replaceSizeConstraints(for: property, size: value?.asSize, relation: .preferred, handle: handle)
+            // A Surface's `preferred_size` is the content size its window opens with
+            // (`LayoutRenderer.applyInitialFrame`, PX-073-G15), never a constraint: the user's
+            // resize wins, and a later change of the hint does not resize an open window.
+            if handle.window == nil {
+                replaceSizeConstraints(for: property, size: value?.asSize, relation: .preferred, handle: handle)
+            }
             (handle.view.superview as? SplitPaneView)?.preferredSize = value?.asSize
 
         case .splitAxis:
@@ -804,29 +818,18 @@ public final class ControlFactory {
             (handle.view as? SemanticSplitView)?.apply(axis: effectiveSplitAxis(value) ?? .sideBySide)
 
         case .spacingRole:
-            let spacing = spacing(for: value?.asEnumToken)
-            if let stack = handle.view as? NSStackView {
-                stack.spacing = spacing
-            } else if let row = handle.view as? WrappingRowView {
-                row.spacing = spacing
-            } else if let grid = handle.view as? NSGridView {
-                grid.rowSpacing = spacing
-                grid.columnSpacing = spacing
-            }
+            handle.spacingRoleToken = value?.asEnumToken
+            applyContainerSpacing(to: handle)
 
         case .paddingRole:
-            let padding = spacing(for: value?.asEnumToken)
-            if let row = handle.view as? WrappingRowView {
-                row.edgeInsets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
-            }
-            if let stack = handle.view as? NSStackView {
-                stack.edgeInsets = NSEdgeInsets(
-                    top: padding,
-                    left: padding,
-                    bottom: padding,
-                    right: padding
-                )
-            }
+            handle.paddingRoleToken = value?.asEnumToken
+            applyContainerPadding(to: handle)
+
+        // A numeric column is right-aligned with tabular figures (PX-073-G15; `TableRendering.swift`),
+        // once the collection holds the same commit: `refreshCollection` at mount,
+        // `LayoutRenderer.apply` afterwards.
+        case .columnUnits:
+            break
 
         case .role:
             applyRole(value?.asEnumToken, to: handle)
@@ -884,12 +887,12 @@ public final class ControlFactory {
         for node: Node,
         store: SemanticStore
     ) {
+        ((handle.view as? NSScrollView)?.documentView as? ColumnPresentingTable)?.columnLayout.collectionWillChange()
         if let adapter = handle.modelAdapter as? TableCollectionAdapter,
            let tableView = tableView(in: handle) {
             let columnValues = node.getProperty(.columns)?.asList?.compactMap { $0.asString }
             let fallbackTitle = node.getProperty(.label)?.asString ?? defaultLabel(for: handle.nodeType)
-            reconcileColumns(in: tableView, columns: columnValues, fallbackTitle: fallbackTitle)
-            adapter.hasExplicitColumns = (columnValues?.isEmpty == false)
+            adapter.setColumns(columnValues, fallbackTitle: fallbackTitle, tableView: tableView)
 
             let mode = node.getProperty(.selectionMode)?.asEnumToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
             adapter.selectionMode = mode
@@ -917,6 +920,8 @@ public final class ControlFactory {
             adapter.selectionMode = mode
             applySelectionMode(mode, to: outlineView)
         }
+        // Rows or headings changed: which columns are numeric, and how wide each is (PX-073-G15).
+        refreshColumnPresentation(in: handle, for: node, store: store)
     }
 
     private func applyResourceProperty(_ hash: ResourceHash?, to handle: RenderHandle) {
@@ -955,12 +960,16 @@ public final class ControlFactory {
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
 
-        let tableView = NSTableView(frame: .zero)
+        // A Table's native view styles its own cells and sizes its columns (PX-073-G15;
+        // `TableRendering.swift`); a List is the plain one-column table it always was.
+        let tableView = node.nodeType == .list ? NSTableView(frame: .zero) : SemanticTableView(frame: .zero)
         TableCollectionAdapter.applyChrome(isList: node.nodeType == .list, to: tableView)
+        if node.nodeType != .list {
+            TablePresentation.applyChrome(to: tableView)
+        }
 
         let columnValues = node.getProperty(.columns)?.asList?.compactMap { $0.asString }
         let fallbackTitle = node.getProperty(.label)?.asString ?? defaultLabel(for: node.nodeType)
-        reconcileColumns(in: tableView, columns: columnValues, fallbackTitle: fallbackTitle)
 
         let modeToken = node.getProperty(.selectionMode)?.asEnumToken
         let selectionMode = modeToken.flatMap(StandardSelectionMode.init(enumToken:)) ?? .none
@@ -974,7 +983,6 @@ public final class ControlFactory {
             rows: rows,
             model: model,
             modelID: modelID,
-            hasExplicitColumns: columnValues?.isEmpty == false,
             selectionMode: selectionMode,
             onSelectionChanged: { [weak self] nodeID, itemID in
                 self?.onInteraction?(.selectionChanged(nodeID: nodeID, itemID: itemID))
@@ -990,6 +998,7 @@ public final class ControlFactory {
             self?.onInteraction?(.selectionCleared(nodeID: nodeID))
         }
         adapter.allowsUserSelectionChange = { [weak self] in self?.allowsUserSelectionChange ?? true }
+        adapter.setColumns(columnValues, fallbackTitle: fallbackTitle, tableView: tableView)
         tableView.dataSource = adapter
         tableView.delegate = adapter
         scrollView.documentView = tableView
@@ -1009,8 +1018,9 @@ public final class ControlFactory {
         let scrollView = NSScrollView(frame: .zero)
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
-        let outlineView = NSOutlineView(frame: .zero)
+        let outlineView = SemanticOutlineView(frame: .zero)
         outlineView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        TablePresentation.applyChrome(to: outlineView)
         let columnValues = node.getProperty(.columns)?.asList?.compactMap { $0.asString }
 
         let modelID = node.modelRef
@@ -1195,10 +1205,27 @@ public final class ControlFactory {
 
     private func applyRole(_ token: EnumToken?, to handle: RenderHandle) {
         handle.roleToken = token
-        // A toolbar item keeps the toolbar's bezel whatever its role (PX-016-G02).
-        defer { refreshButtonFace(of: handle) }
+        // A toolbar item keeps the toolbar's bezel whatever its role (PX-016-G02); a quiet
+        // Button or Toggle with an icon has no bezel; a labelled group whose role is Importance
+        // `emphasized` is a card (PX-073-G15).
+        defer {
+            refreshButtonFace(of: handle)
+            refreshCard(of: handle)
+        }
         let textRole = token.flatMap(StandardTextRole.init(enumToken:))
         let actionRole = token.flatMap(StandardActionRole.init(enumToken:))
+        // A wrapping Row keeps a caption on the line of what follows it (PX-073-G15).
+        if handle.nodeType == .text {
+            let wasCaption = WrappingRowView.captionViews.contains(handle.view)
+            if textRole == .caption {
+                WrappingRowView.captionViews.add(handle.view)
+            } else {
+                WrappingRowView.captionViews.remove(handle.view)
+            }
+            if wasCaption != (textRole == .caption) {
+                WrappingRowView.contentDidChange(in: handle.view)
+            }
+        }
 
         // A cleared role must restore defaults, otherwise the previous role's styling sticks.
         if textRole != nil || token == nil {
@@ -1210,15 +1237,16 @@ public final class ControlFactory {
             case .body:
                 (NSFont.systemFont(ofSize: 13), .labelColor)
             case .caption:
-                (NSFont.systemFont(ofSize: 11), .secondaryLabelColor)
+                (NSFont.systemFont(ofSize: 11), SemanticPalette.secondaryText)
             case .code:
                 (NSFont.monospacedSystemFont(ofSize: 13, weight: .regular), .labelColor)
+            // Small and secondary, like a caption (PX-073-G15): a status line is not content.
             case .status:
-                (NSFont.systemFont(ofSize: 13, weight: .medium), .secondaryLabelColor)
+                (NSFont.systemFont(ofSize: 11), SemanticPalette.secondaryText)
             case .warning:
-                (NSFont.systemFont(ofSize: 13, weight: .semibold), .systemOrange)
+                (NSFont.systemFont(ofSize: 13, weight: .semibold), SemanticPalette.warningText)
             case .error:
-                (NSFont.systemFont(ofSize: 13, weight: .semibold), .systemRed)
+                (NSFont.systemFont(ofSize: 13, weight: .semibold), SemanticPalette.errorText)
             }
             (handle.view as? NSTextField)?.font = style.font
             (handle.view as? NSTextField)?.textColor = style.color
@@ -1247,11 +1275,7 @@ public final class ControlFactory {
         }
         // Return is the primary action's key equivalent, unless a dialog key says otherwise.
         handle.isPrimaryAction = actionRole == .primary
-        if handle.nodeType == .button {
-            refreshKeyEquivalent(of: handle)
-        } else {
-            button.keyEquivalent = actionRole == .primary ? "\r" : ""
-        }
+        refreshKeyEquivalent(of: handle)
     }
 
     private func applyAlignment(to handle: RenderHandle) {
@@ -1262,6 +1286,25 @@ public final class ControlFactory {
             case .verticalAlignmentBottom: row.alignment = .bottom
             case .verticalAlignmentFill: row.alignment = .fill
             default: break
+            }
+            // The Row's own horizontal alignment says where its lines' content sits and wins
+            // over its container's (PX-073-G15); absent or `fill`, the container's applies.
+            switch handle.layoutMetadata.horizontalAlignment {
+            case .horizontalAlignmentLeading: row.ownLineAlignment = .leading
+            case .horizontalAlignmentCenter: row.ownLineAlignment = .center
+            case .horizontalAlignmentTrailing: row.ownLineAlignment = .trailing
+            default: row.ownLineAlignment = nil
+            }
+            return
+        }
+        // A Text aligns its text within its own frame (PX-073-G15): where a `minimum_size`
+        // makes the frame wider than the text, `trailing` and `center` say where the text sits
+        // (a column of right-aligned labels). Leading, fill and absent keep the natural edge.
+        if handle.nodeType == .text, let field = handle.view as? NSTextField {
+            switch handle.layoutMetadata.horizontalAlignment {
+            case .horizontalAlignmentTrailing: field.alignment = .right
+            case .horizontalAlignmentCenter: field.alignment = .center
+            default: field.alignment = .natural
             }
             return
         }
@@ -1335,8 +1378,18 @@ public final class ControlFactory {
         handle.propertyConstraints[property] = constraints
     }
 
+    /// A TextInput's least width in content, where no `maximum_size` hint asks for less.
+    static let textInputLeastWidth: CGFloat = 180
+
     /// Identifies the constraints of `minimum_size`, `maximum_size` and `preferred_size`.
     static let sizeHintIdentifier = "srui.size-hint"
+
+    /// A `Scroll`'s clip view: flipped, so its document is placed from the top. AppKit's own
+    /// clip view is not, which puts a short document at the bottom of the scroll view and
+    /// opens a long one scrolled to its end.
+    final class TopAlignedClipView: NSClipView {
+        override var isFlipped: Bool { true }
+    }
 
     /// Whether a Row in a vertical container is a `WrappingRowView` (PX-070-G04). Only tests turn
     /// it off, to render the one-line `NSStackView` row a wrapping row must match whenever it fits
@@ -1446,12 +1499,51 @@ public final class ControlFactory {
         return view
     }
 
-    private func spacing(for token: EnumToken?) -> CGFloat {
-        switch token {
-        case .spacingRoleNone, .paddingRoleNone: 0
-        case .spacingRoleTight, .paddingRoleTight: 4
-        case .spacingRoleRelaxed, .paddingRoleRelaxed: 16
-        default: 8
+    /// The gap between a container's children: its `spacing_role` on the scale of
+    /// `SemanticSpacing`, or without one the container's default (a Surface's and a Dialog's
+    /// window default, `normal` for every other container). The same after a clear as after a
+    /// mount of a node that never had the property.
+    func applyContainerSpacing(to handle: RenderHandle) {
+        let isWindowContent = handle.nodeType == .surface || handle.nodeType == .dialog
+        let spacing = SemanticSpacing.points(for: handle.spacingRoleToken)
+            ?? (isWindowContent ? SemanticSpacing.windowDefaultSpacing : SemanticSpacing.normal)
+        if let stack = handle.view as? NSStackView {
+            stack.spacing = spacing
+        } else if let row = handle.view as? WrappingRowView {
+            row.spacing = spacing
+        } else if let grid = handle.view as? NSGridView {
+            grid.rowSpacing = spacing
+            grid.columnSpacing = spacing
+        } else if let document = scrollDocumentStack(of: handle) {
+            document.spacing = spacing
         }
+    }
+
+    /// The inset of a container's content: its `padding_role` on the scale of `SemanticSpacing`,
+    /// or without one the container's default (a Surface's and a Dialog's window default,
+    /// `normal` for a card, none for every other container).
+    func applyContainerPadding(to handle: RenderHandle) {
+        let isWindowContent = handle.nodeType == .surface || handle.nodeType == .dialog
+        let fallback = isWindowContent ? SemanticSpacing.windowDefaultPadding
+            : isCard(handle) ? SemanticSpacing.normal : SemanticSpacing.none
+        let padding = SemanticSpacing.points(for: handle.paddingRoleToken) ?? fallback
+        let insets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
+        if let row = handle.view as? WrappingRowView {
+            row.edgeInsets = insets
+        } else if let stack = handle.view as? NSStackView {
+            stack.edgeInsets = insets
+        } else if let document = scrollDocumentStack(of: handle) {
+            document.edgeInsets = insets
+            // A container in a Scroll takes the visible width less the inset.
+            for fill in handle.scrollFillConstraints {
+                fill.constant = -2 * padding
+            }
+        }
+    }
+
+    /// The stack a standard Scroll's children are arranged in.
+    func scrollDocumentStack(of handle: RenderHandle) -> NSStackView? {
+        guard handle.nodeType == .scroll else { return nil }
+        return (handle.view as? NSScrollView)?.documentView as? NSStackView
     }
 }

@@ -106,6 +106,12 @@ public final class RenderHandle {
     public internal(set) var dialogKey: ShortcutNamedKey?
     /// Whether a Button's `role` is the primary action, whose key equivalent is Return.
     var isPrimaryAction = false
+    /// Whether the committed tree does not show the node (`hidden` or `collapsed`, on it or above
+    /// it): its Button or Toggle then has no native key equivalent. A `hidden` view is only
+    /// transparent to AppKit, which would press it.
+    var withholdsKeyEquivalent = false
+    /// The view's own compression resistance, kept while a `shrink` replaces it.
+    var ownCompressionResistance: (horizontal: NSLayoutConstraint.Priority, vertical: NSLayoutConstraint.Priority)?
 
     /// Where the node stands in its window's shell, when it is not ordinary content
     /// (PX-016-G02): a Menu, a menu item, the Toolbar or a toolbar item. `nil` for content.
@@ -134,6 +140,22 @@ public final class RenderHandle {
     /// Whether a Toggle is drawn as a push-on/push-off button (it has an icon, or is a toolbar
     /// item) rather than as a checkbox.
     var isPushToggle = false
+    /// Whether a Button or Toggle is drawn without a bezel: it has an icon and its role is
+    /// ActionRole `quiet` (PX-073-G15, `IconRendering.swift`).
+    var isBorderlessIcon = false
+    /// The node's `spacing_role` and `padding_role` tokens, kept so a container's gap and inset
+    /// are computed in one place whichever property, label or role changed.
+    var spacingRoleToken: EnumToken?
+    var paddingRoleToken: EnumToken?
+    /// The view that draws a card behind a Row's or Column's children, while the node is a card
+    /// (PX-073-G15, `CardRendering.swift`).
+    var cardBackground: CardBackgroundView?
+    /// The width constraints that hold a Scroll's container children to its visible width; their
+    /// constant follows the Scroll's `padding_role`.
+    var scrollFillConstraints: [NSLayoutConstraint] = []
+    /// What holds the Texts of a one-line Row (a stack) on one first baseline (PX-073-G15,
+    /// `LayoutRenderer.reconcileRowBaseline`).
+    var rowBaselineConstraints: [NSLayoutConstraint] = []
 
     internal var propertyConstraints: [PropertyRef: [NSLayoutConstraint]] = [:]
 

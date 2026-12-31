@@ -98,8 +98,9 @@ struct CollectionRangeSocketIntegrationTests {
         let adapter = try #require(handle.modelAdapter as? TableCollectionAdapter)
         let tableBefore = tableView
 
-        #expect(type(of: tableView) == NSTableView.self)
-        #expect(exactViewCount(NSTableView.self, in: scroll) == 1)
+        // The generic client's own table view (PX-073-G15: compact rows, numeric alignment).
+        #expect(type(of: tableView) == SemanticTableView.self)
+        #expect(exactViewCount(SemanticTableView.self, in: scroll) == 1)
         #expect(exactViewCount(NSOutlineView.self, in: scroll) == 0)
         #expect(adapter.numberOfRows(in: tableView) == 500_000)
         #expect(scroll.hasVerticalScroller)

@@ -6,8 +6,8 @@ public enum DirtyClassification: Equatable, Sendable {
     case layoutAffecting(nodeID: NodeId, property: PropertyRef)
     case accessibilityOnly(nodeID: NodeId, property: PropertyRef)
     case resourceArrival(nodeID: NodeId, property: PropertyRef)
-    /// Replica-only metadata the renderer draws nothing from (`column_units`,
-    /// `column_sensitivities`, PX-094-G01): no view is rebuilt or touched.
+    /// Replica-only metadata the renderer draws nothing from (`column_sensitivities`,
+    /// PX-094-G01): no view is rebuilt or touched.
     case metadataOnly(nodeID: NodeId, property: PropertyRef)
     case modelContent(modelID: ModelId)
     case structureAffecting(operation: Operation)
@@ -90,10 +90,15 @@ public enum DirtyClassifier {
         case .resource:
             return .resourceArrival(nodeID: nodeID, property: property)
 
-        // Column units and sensitivity are kept by the replica for local client commands
-        // (export); setting, changing or clearing them changes no cell, heading, selection or
-        // scroll position (PX-094-G01; §8, §23).
-        case .columnUnits, .columnSensitivities:
+        // A column's unit makes it numeric: its cells and heading are right-aligned with
+        // tabular figures, restyled in place (PX-073-G15; §8, §23). No cell text, heading text,
+        // selection or scroll position changes.
+        case .columnUnits:
+            return .appearanceRole(nodeID: nodeID, property: property)
+
+        // Column sensitivity is kept by the replica for local client commands (export);
+        // setting, changing or clearing it changes nothing drawn (PX-094-G01; §8, §23).
+        case .columnSensitivities:
             return .metadataOnly(nodeID: nodeID, property: property)
 
         default:

@@ -1,0 +1,29 @@
+opens at 1280.0 x 852.0 pt (content 1280.0 x 800.0 pt)
+saved views: the toolbar's pop-up shows "Default", 72.0 pt wide, among 11 shown toolbar items at 1280.0 pt
+default 1280x852 Processes: tab strip x 16..224 y 555..579; first Row's content x 932..1264 y 555..579, on the strip's line (both fit side by side: true); 92 headings and cells measured, cut: none; table 995 pt in 995 pt
+default 1280x852 Disks: tab strip x 16..224 y 555..579; first Row's content x 973..1264 y 560..574, on the strip's line (both fit side by side: true); 169 headings and cells measured, cut: none; table 1192 pt in 995 pt, scrolls sideways
+default 1280x852 Network: tab strip x 16..224 y 555..579; first Row's content x 966..1264 y 560..574, on the strip's line (both fit side by side: true); 36 headings and cells measured, cut: none; table 995 pt in 995 pt
+default 1280x852 meter line: label and value baselines [769.0, 769.0, 769.0, 769.0, 769.0, 769.0, 769.0, 769.0] (within 0.0 pt of each other), the word Graphs 0.0 pt off the first; label to value [4.0, 4.0, 4.0, 4.0] pt, group to group [16.0, 16.0, 16.0] pt; groups [20.0, 20.0, 16.0, 16.0] pt high
+sorted by CPU: headings ["PID", "Name", "Resident", "CPU ↓"]
+Memory card: series ["Used"], axis share with top 7969177600.0 ("of 7.4 GiB · swap none"), drawn range 0.0...7969177600.0, newest value 3113371904.0 at 39% of the height
+1728x1084 Processes: tab strip x 16..224 y 787..811; first Row's content x 1380..1712 y 787..811, on the strip's line (both fit side by side: true); 136 headings and cells measured, cut: none; table 1354 pt in 1354 pt
+1728x1084 Disks: tab strip x 16..224 y 787..811; first Row's content x 1421..1712 y 792..806, on the strip's line (both fit side by side: true); 169 headings and cells measured, cut: none; table 1354 pt in 1354 pt
+1728x1084 Network: tab strip x 16..224 y 787..811; first Row's content x 1414..1712 y 792..806, on the strip's line (both fit side by side: true); 36 headings and cells measured, cut: none; table 1354 pt in 1354 pt
+1728x1084 meter line: label and value baselines [1001.0, 1001.0, 1001.0, 1001.0, 1001.0, 1001.0, 1001.0, 1001.0] (within 0.0 pt of each other), the word Graphs 0.0 pt off the first; label to value [4.0, 4.0, 4.0, 4.0] pt, group to group [16.0, 16.0, 16.0] pt; groups [20.0, 20.0, 16.0, 16.0] pt high
+1728x1084: window 1728x1084; meter line y 996..1016 x 16..1712; graph band y 819..988 x 16..1712; pages y 38..811 x 16..1712; status bar y 16..30 x 16..1712; table rows in view 32; clipped sideways: none
+760x560 Processes: tab strip x 16..224 y 292..316; first Row's content x 412..744 y 292..316, on the strip's line (both fit side by side: true); 33 headings and figure cells measured, cut: none; table 485 pt in 485 pt
+760x560 Disks: tab strip x 16..224 y 292..316; first Row's content x 453..744 y 297..311, on the strip's line (both fit side by side: true); 110 headings and figure cells measured, cut: none; table 1192 pt in 485 pt, scrolls sideways
+760x560 Network: tab strip x 16..224 y 292..316; first Row's content x 446..744 y 297..311, on the strip's line (both fit side by side: true); 24 headings and figure cells measured, cut: none; table 848 pt in 485 pt, scrolls sideways
+760x560 meter line: label and value baselines [477.0, 477.0, 477.0, 477.0, 477.0, 477.0, 477.0, 477.0] (within 0.0 pt of each other), the word Graphs 0.0 pt off the first; label to value [4.0, 4.0, 4.0, 4.0] pt, group to group [16.0, 16.0, 16.0] pt; groups [20.0, 20.0, 16.0, 16.0] pt high
+760x560: window 760x560; meter line y 472..492 x 16..744; graph band y 324..464 x 16..744; pages y 38..316 x 16..744; status bar y 16..30 x 16..744; table rows in view 10; clipped sideways: none
+760 wide, graphs shown: asked for 560 pt high, the window's least height is 560.0 pt (content 508.0 pt under a title bar and toolbar of 52.0 pt), with 10 table rows in view
+760x560: Scroll #276 showed its content from 55.0 pt below its top after the resize (it keeps its largest leaf in view); scrolled back to its top for the image
+accessibility groups named like their only child group: none
+760x560 graphs hidden: window 760.0 x 560.0 pt; clipped sideways: none
+760x560 graphs hidden: table rows in view 15 (were 10); meter line ["Disk 400.0 KiB/s read · 5.4 MiB/s written", "Network 1.9 MiB/s in · 228.5 KiB/s out"]
+1728x1084 graphs hidden: table rows in view 36 (were 32); meter line ["Disk 440.0 KiB/s read · 4.9 MiB/s written", "Network 2.0 MiB/s in · 210.9 KiB/s out"]
+filter bar by a click right after the Processes tab's, with Processes shown: events for nodes [270], all processed; bar shown true, toggle on, menu item "Hide Filter Bar"
+filter bar by a click right after the Processes tab's, coming from Disks: events for nodes [260, 260, 270], all processed; bar shown true, toggle on, menu item "Hide Filter Bar"
+760x560 Disks: Scroll #285 showed its content from 63.0 pt below its top after the resize (it keeps its largest leaf in view); scrolled back to its top for the image
+History page: 1 row(s), first ["4410", "rdash-busy", "97.5%", "3.2 MiB", "running", "01:40:33.791 UTC", "before the window", "2c6b0407", "01:25:04.351 UTC", ""]; 20 headings and cells measured, cut: none
+nothing selected: the inspector shows nodes [487, 488]; Tag and Terminate… enabled (toolbar node, control; menu items): [false, false, false, false, false, false, false]; content buttons [44, 45, 231, 246, 250, 254, 258]

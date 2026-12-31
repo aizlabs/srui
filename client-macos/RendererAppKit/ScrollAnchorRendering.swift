@@ -72,6 +72,11 @@ public final class SemanticScrollView: NSScrollView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // The content starts at the top (PX-073-G16): a document shorter than the scroll view
+        // sits at its top, and a longer one opens at its first line. AppKit's own clip view is
+        // not flipped, which puts a short document at the foot and opens a long one at its end.
+        // Set before the clip view is observed; the anchoring below reads `isFlipped`.
+        contentView = ControlFactory.TopAlignedClipView(frame: .zero)
         contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(
             self, selector: #selector(clipBoundsDidChange(_:)),
@@ -168,7 +173,9 @@ public final class SemanticScrollView: NSScrollView {
         // lc-debt: every child of each entered container is tested on every capture (each
         // commit and resize); upgrade path: bisect a stack's arranged children by position.
         func collect(in container: NSView, viewport: NSRect) {
-            for subview in container.subviews where !subview.isHidden {
+            // A card's background is as large as its card and keeps its top while the content in
+            // front of it moves: it says nothing of what the user reads.
+            for subview in container.subviews where !subview.isHidden && !(subview is CardBackgroundView) {
                 let visible = subview.frame.intersection(viewport)
                 guard visible.width > 0.5, visible.height > 0.5 else { continue }
                 if Self.isContainer(subview) {

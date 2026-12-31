@@ -13,6 +13,15 @@
 // (`SemanticModel/Dialog.swift`). It emits no event and has no close control of its own: the
 // server dismisses it by collapsing or removing it.
 //
+// Escape (PX-073-G15; §7.7, §22.5): a sheet that only says something must not trap the
+// keyboard. In a sheet with exactly one Button in the committed tree, shown or not, Escape
+// activates that Button when it holds the `return` dialog key (a "Done"), exactly as Return
+// does: through the `ShortcutRouter`, with every check it makes for a dialog key
+// (`ShortcutRouter.activateOnlyButton`). This client cannot tell a Button that dismisses from
+// one that acts, so a sheet with a second Button is never answered for: there Escape is the
+// Button's that holds `escape`, and nobody's without one. A server that offers a choice
+// publishes a cancel Button holding `escape`.
+//
 // RendererAppKit is the only AppKit-touching client layer.
 import AppKit
 import SemanticModel
@@ -26,7 +35,11 @@ public final class DialogSheetController: NSObject {
     /// The window the sheet is attached to, while presented.
     public private(set) weak var parentWindow: NSWindow?
 
-    init(nodeID: NodeId, content: NSStackView, keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?) {
+    init(
+        nodeID: NodeId, content: NSStackView,
+        keyEquivalentHandler: (@MainActor (NSEvent, NSWindow) -> Bool)?,
+        unhandledKeyEquivalent: (@MainActor (NSEvent, NSWindow) -> Bool)? = nil
+    ) {
         self.nodeID = nodeID
         let frame = NSRect(x: 0, y: 0, width: 420, height: 120)
         let sheet = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
@@ -50,6 +63,7 @@ public final class DialogSheetController: NSObject {
         ])
         self.sheet = sheet
         super.init()
+        contentView.unhandledKeyEquivalent = unhandledKeyEquivalent
     }
 
     /// The least width of a dialog's sheet, in points.
@@ -118,13 +132,17 @@ extension ControlFactory {
         content.orientation = .vertical
         content.alignment = .leading
         content.distribution = .fill
-        content.spacing = 14
-        content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        content.spacing = SemanticSpacing.windowDefaultSpacing
+        let padding = SemanticSpacing.windowDefaultPadding
+        content.edgeInsets = NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding)
         let controller = DialogSheetController(
             nodeID: node.id,
             content: content,
             keyEquivalentHandler: { [weak self] event, window in
                 self?.shortcutKeyEquivalentHandler?(event, window) ?? false
+            },
+            unhandledKeyEquivalent: { [weak self, nodeID = node.id] event, window in
+                self?.dialogEscapeHandler?(event, nodeID, window) ?? false
             }
         )
         return (content, controller)
@@ -136,10 +154,15 @@ extension ControlFactory {
     }
 
     /// The native key equivalent of a Button: its dialog key (`return`, `escape`), else Return
-    /// for the primary action role, else none. Both `shortcut` and `role` write it, so neither
-    /// clears what the other set.
+    /// for the primary action role (a Toggle's too), else none. Both `shortcut` and `role` write
+    /// it, so neither clears what the other set. None while the committed tree does not show it.
     func refreshKeyEquivalent(of handle: RenderHandle) {
-        guard handle.nodeType == .button, let button = handle.view as? NSButton else { return }
+        guard handle.nodeType == .button || handle.nodeType == .toggle,
+              let button = handle.view as? NSButton else { return }
+        guard !handle.withholdsKeyEquivalent else {
+            button.keyEquivalent = ""
+            return
+        }
         switch handle.dialogKey {
         case .return?: button.keyEquivalent = "\r"
         case .escape?: button.keyEquivalent = "\u{1b}"
@@ -150,6 +173,20 @@ extension ControlFactory {
 }
 
 extension LayoutRenderer {
+    /// Takes the native key equivalent off every Button and Toggle the committed tree does not
+    /// show, and gives it back to those it shows. After each mount and after a commit that can
+    /// change either.
+    // lc-debt: scans every mounted handle once per such commit (type checks, and a walk up the
+    // tree for the few that have a key); upgrade path: keep the handles with a key in a set.
+    func reconcileKeyEquivalents() {
+        for handle in registry.allHandles where handle.dialogKey != nil || handle.isPrimaryAction {
+            let withheld = shortcutRouter.isHiddenInCommittedTree(handle.nodeID)
+            guard withheld != handle.withholdsKeyEquivalent else { continue }
+            handle.withholdsKeyEquivalent = withheld
+            controlFactory.refreshKeyEquivalent(of: handle)
+        }
+    }
+
     /// Presents every Dialog whose node is presented and whose window is on screen, and dismisses
     /// every other one (§22.4). Called after each mount, after the windows are shown, and after a
     /// commit changes a Dialog's `visibility` or creates a Dialog in place (PX-073-G11); it

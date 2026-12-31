@@ -394,6 +394,8 @@ fn view(name: &str, columns: &[ProcessField]) -> SavedView {
         threads: ThreadSettings::default(),
         meters: srui_process_explorer::meters::MeterLayout::default(),
         panels: srui_process_explorer::panel_layout::PanelLayout::default(),
+        graphs: true,
+        inspector: true,
     }
 }
 
@@ -1030,9 +1032,10 @@ fn an_unknown_first_line_shape_is_never_replaced() {
     let dir = TempDir::new("shape");
     let (store, old, _) = two_saves(&dir);
     for (head, reason) in [
-        ("srtop-settings 5\r\n", ReadOnly::NewerVersion(5)),
-        ("srtop-settings 5 \n", ReadOnly::NewerVersion(5)),
-        ("srtop-settings 5.0\n", ReadOnly::NewerVersion(5)),
+        ("srtop-settings 6\r\n", ReadOnly::NewerVersion(6)),
+        ("srtop-settings 6 \n", ReadOnly::NewerVersion(6)),
+        ("srtop-settings 6.0\n", ReadOnly::NewerVersion(6)),
+        ("srtop-settings 5\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 4\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 3\r\n", ReadOnly::UnknownFormat),
         ("srtop-settings 2\r\n", ReadOnly::UnknownFormat),
@@ -1625,6 +1628,10 @@ fn no_intent_confirmation_selection_or_process_identity_is_ever_saved() {
             "disk-series",
             "network-series",
             "panels",
+            // PX-073-G16: whether the graph band and the inspectors are
+            // shown, on or off, never a size or a divider position.
+            "graphs",
+            "inspector",
             "owner",
             "source",
             "sort",

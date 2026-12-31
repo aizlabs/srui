@@ -85,6 +85,40 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
 
     public var isModelBacked: Bool { model != nil }
 
+    /// Column identifiers in declared order while the Table has `columns`; a column's cell is its
+    /// declared one wherever the user dragged it.
+    public private(set) var columnIdentifiers: [NSUserInterfaceItemIdentifier] = []
+    private var declaredIndexes: [NSUserInterfaceItemIdentifier: Int] = [:]
+    /// What `setColumns` last applied.
+    private var configured: (explicit: Bool, headings: [String])?
+    /// Whether a native column shows another declared one than when the realized cells were
+    /// built, though no row changed. A heading that only reads differently moves no cell.
+    private var cellsMoved = false
+
+    /// Applies `columns` to the view and to the cell projection, as
+    /// `OutlineCollectionAdapter.setColumns` does. Unchanged columns are a no-op, so the order
+    /// the user dragged them into stays until the declaration changes.
+    public func setColumns(_ columns: [String]?, fallbackTitle: String, tableView: NSTableView) {
+        let declared = columns?.isEmpty == false ? columns : nil
+        hasExplicitColumns = declared != nil
+        // A Table with columns does not show its fallback title.
+        let headings = declared ?? [fallbackTitle]
+        if let configured, configured == (hasExplicitColumns, headings) { return }
+        configured = (hasExplicitColumns, headings)
+        let shownBefore = declaredColumns(of: tableView)
+        Self.reconcileColumns(in: tableView, columns: declared, fallbackTitle: fallbackTitle)
+        columnIdentifiers = declared.map(Self.columnIdentifiers(for:)) ?? []
+        declaredIndexes = Dictionary(columnIdentifiers.enumerated().map { ($0.element, $0.offset) }) { first, _ in first }
+        if declaredColumns(of: tableView) != shownBefore { cellsMoved = true }
+    }
+
+    /// The declared column each native one shows.
+    private func declaredColumns(of tableView: NSTableView) -> [ObjectIdentifier: Int] {
+        Dictionary(uniqueKeysWithValues: tableView.tableColumns.enumerated().map { place, column in
+            (ObjectIdentifier(column), declaredIndexes[column.identifier] ?? place)
+        })
+    }
+
     /// Inline rows, or cached model rows in index order. Does not densify uncached holes.
     public var materialisedRows: [TableRow] {
         if let model {
@@ -122,14 +156,18 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// The identifier of the `occurrence`th column headed `title`. No heading spells out that of
+    /// a repeated one (a first one's always starts `srui.column.`), so a column keeps its own,
+    /// and its width, whatever other headings come beside it.
     public static func columnIdentifier(for title: String, occurrence: Int = 1) -> NSUserInterfaceItemIdentifier {
         let key = title.isEmpty ? "column" : title
         if occurrence <= 1 {
             return NSUserInterfaceItemIdentifier("srui.column.\(key)")
         }
-        return NSUserInterfaceItemIdentifier("srui.column.\(key).\(occurrence)")
+        return NSUserInterfaceItemIdentifier("srui.column#\(occurrence).\(key)")
     }
 
+    /// One identifier per heading, all different whatever the headings are.
     public static func columnIdentifiers(for titles: [String]) -> [NSUserInterfaceItemIdentifier] {
         var seen: [String: Int] = [:]
         return titles.map { title in
@@ -140,6 +178,25 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
     }
 
+    /// The columns that already are one of `identifiers`, and the others, which may be renamed.
+    /// Claimed before any is renamed: a column inserted among them must not take over the next
+    /// one's native column and, with it, its width.
+    static func claimColumns(
+        _ identifiers: [NSUserInterfaceItemIdentifier], from columns: [NSTableColumn]
+    ) -> (matched: [NSUserInterfaceItemIdentifier: NSTableColumn], unused: [NSTableColumn]) {
+        let wanted = Set(identifiers)
+        var matched: [NSUserInterfaceItemIdentifier: NSTableColumn] = [:]
+        var unused: [NSTableColumn] = []
+        for column in columns {
+            if wanted.contains(column.identifier), matched[column.identifier] == nil {
+                matched[column.identifier] = column
+            } else {
+                unused.append(column)
+            }
+        }
+        return (matched, unused)
+    }
+
     public static func reconcileColumns(
         in tableView: NSTableView,
         columns: [String]?,
@@ -147,12 +204,11 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     ) {
         if let columns, !columns.isEmpty {
             let identifiers = columnIdentifiers(for: columns)
-            var unused = tableView.tableColumns
+            var (matched, unused) = claimColumns(identifiers, from: tableView.tableColumns)
             var ordered: [NSTableColumn] = []
 
             for (title, identifier) in zip(columns, identifiers) {
-                if let matchIndex = unused.firstIndex(where: { $0.identifier == identifier }) {
-                    let column = unused.remove(at: matchIndex)
+                if let column = matched.removeValue(forKey: identifier) {
                     column.title = title
                     ordered.append(column)
                 } else if !unused.isEmpty {
@@ -245,6 +301,12 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
             contentHeight: CollectionScrollEmbedding.tableContentHeight(tableView)
         )
         attachViewportObservation(scrollView: scrollView, tableView: tableView)
+    }
+
+    /// The horizontal scroller may have come, gone or changed its style: a table that is as
+    /// high as its rows makes room for it (`CollectionScrollEmbedding.fitHeight`).
+    public func refreshFitHeight(of table: NSTableView) {
+        CollectionScrollEmbedding.refreshFitHeight(of: table, constraint: fitHeightConstraint)
     }
 
     public func attachViewportObservation(scrollView: NSScrollView, tableView: NSTableView) {
@@ -457,7 +519,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     ) -> NSView? {
         guard let tableRow = rowContent(at: row) else { return nil }
         let columnIndex: Int
-        if let tableColumn, let idx = tableView.tableColumns.firstIndex(of: tableColumn) {
+        if let tableColumn, let idx = declaredIndexes[tableColumn.identifier] ?? tableView.tableColumns.firstIndex(of: tableColumn) {
             columnIndex = idx
         } else {
             columnIndex = 0
@@ -609,8 +671,13 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     }
 
     private func applyRowUpdate(from oldRows: [TableRow], to newRows: [TableRow], tableView: NSTableView) {
+        defer { cellsMoved = false }
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
         if oldRows.map(\.itemID) == newRows.map(\.itemID), oldRows.count == newRows.count {
+            if cellsMoved {
+                lastRowUpdate = .contentReload(reloadRealizedRows(in: tableView))
+                return
+            }
             let changed = IndexSet(oldRows.indices.filter { oldRows[$0].cells != newRows[$0].cells })
             if changed.isEmpty || columnIndexes.isEmpty {
                 lastRowUpdate = .none

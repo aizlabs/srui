@@ -62,6 +62,16 @@
 //! table, and, with `--process-history`, the drill-down graph under the
 //! inspector. It is opt-in, so the R1 package and its idle-wire evidence are
 //! unchanged (dashboard.md section 1); PX-073-G02 gates its release.
+//!
+//! `--prefill-history SECONDS` (PX-073-G15, only with `--fake-host
+//! --dashboard`, 1 to 900) fills the fixture's recorded history before the
+//! socket is published: one scan per sampling interval of SECONDS (at most
+//! 900 scans, a series' bound), on a clock stepped ahead for each, with the
+//! fixture's busy process (PID 4410), disk `nvme0n1` and interface `ens5`
+//! selected so the inspector graphs record too. The socket appears only
+//! once that is done (about 17 s for 900 scans in a debug build), so
+//! whoever waits for it finds the graphs filled. For looking at the window
+//! and for captures; refused with any other source.
 use srui_process_explorer::{
     actions::{
         ActionGate, ActionMode, DryRunExecutor, ProcessActions, DEFAULT_PROTECTED_PIDS,
@@ -69,6 +79,10 @@ use srui_process_explorer::{
     },
     alerts::{parse_rules, Rule, ALERT_RULE_OPTION, MAX_ALERT_RULES},
     history::{HistoryConfig, HISTORY_OPTION},
+    hostfixture::{
+        parse_prefill_seconds, prefill_scans, AheadClock, PREFILL_DISK, PREFILL_INTERFACE,
+        PREFILL_OPTION, PREFILL_PID,
+    },
     initialize, install_actions, install_alerts, install_column_handlers, install_dashboard,
     install_explanations, install_filter_handlers, install_follow_handlers, install_history_view,
     install_inspector, install_meter_handlers, install_owner_handlers, install_sampling_handlers,
@@ -99,6 +113,10 @@ use std::{
 use tokio::{net::UnixListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+/// Why `--prefill-history` was refused.
+const PREFILL_REFUSAL: &str = "--prefill-history needs --fake-host and --dashboard: only the \
+     fake host fixture's history is ever filled ahead of time";
+
 /// Which process source, if any, this instance collects from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Collection {
@@ -120,6 +138,9 @@ enum Collection {
     Sequence,
     Live,
     Scale(usize),
+    /// The PX-073-G16 fixture: a deterministic host with disks and
+    /// interfaces, for looking at the dashboard's window.
+    Host,
 }
 
 /// How this instance's action controls are set up, when it has them.
@@ -156,6 +177,9 @@ struct Features<'a> {
     /// The explanations view (PX-096): `Some(guide)` installs it, with the
     /// guided demo's steps when `guide`.
     explanations: Option<bool>,
+    /// The seconds of history to pre-fill before the socket is served
+    /// (`--prefill-history`): the fake host fixture's only.
+    prefill: Option<u32>,
 }
 
 /// Publishes the first snapshot and starts the refresh loop for one source.
@@ -177,10 +201,17 @@ where
         dashboard,
         alerts,
         explanations,
+        prefill,
     } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
     let (mut view, snapshot) = ProcessView::start_with_interval(session, &mut source, interval)?;
+    // A pre-filled fixture's scans are an interval apart on a clock this
+    // instance steps ahead, from its very first scan on.
+    let ahead = prefill.map(|_| Arc::new(AheadClock::default()));
+    if let Some(clock) = &ahead {
+        view = view.with_clock(Arc::clone(clock) as _);
+    }
     // The opt-in history starts its recording before the socket is served
     // (PX-090), so every client sees this instance's recording.
     if let Some(config) = history {
@@ -263,6 +294,21 @@ where
     if let Some(guide) = explanations {
         install_explanations(session, &view, guide)?;
     }
+    // `--prefill-history`: the fixture's scans that fill the graphs, taken
+    // now, before the socket is served, with the fixture's busy process,
+    // disk and interface selected so their own histories are recorded too.
+    if let (Some(seconds), Some(clock)) = (prefill, &ahead) {
+        srui_process_explorer::refresh::lock_view(&view).prefill(
+            session,
+            &mut source,
+            &|step| clock.advance(step),
+            prefill_scans(seconds, interval),
+            interval,
+            (PREFILL_PID, PREFILL_DISK, PREFILL_INTERFACE),
+        )?;
+        // From here on time passes as it does.
+        clock.run();
+    }
     let session = Arc::clone(session);
     let shutdown = shutdown.child_token();
     connections.spawn(poll(view, source, session, interval, shutdown));
@@ -275,10 +321,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
         return Err("usage: srtop --socket PATH [--smoke-fixture] \
              [--fake-source | --fake-repeated-names | --fake-follow | --fake-tree | --fake-threads \
-             | --fake-sequence \
+             | --fake-sequence | --fake-host \
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
              [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
+             [--prefill-history SECONDS] \
              [--alert-rule RULE]... [--explanations] [--guided-demo] \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
@@ -292,6 +339,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = SettingsChoice::Default;
     let mut history = None;
     let mut dashboard = false;
+    let mut prefill = None;
     let mut explanations = false;
     let mut guided_demo = false;
     let mut alert_rules: Vec<String> = Vec::new();
@@ -300,7 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(value) = args.next() {
         let select = |current: &mut Collection, chosen| {
             if *current != Collection::None {
-                return Err("choose one of --fake-source, --fake-repeated-names, --fake-follow, --fake-tree, --fake-threads, --fake-sequence, --live-source (or --procfs) or --scale-source");
+                return Err("choose one of --fake-source, --fake-repeated-names, --fake-follow, --fake-tree, --fake-threads, --fake-sequence, --fake-host, --live-source (or --procfs) or --scale-source");
             }
             *current = chosen;
             Ok(())
@@ -313,6 +361,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("--fake-tree") => select(&mut collection, Collection::Tree)?,
             Some("--fake-threads") => select(&mut collection, Collection::Threads)?,
             Some("--fake-sequence") => select(&mut collection, Collection::Sequence)?,
+            Some("--fake-host") => select(&mut collection, Collection::Host)?,
             Some("--live-source") | Some("--procfs") => select(&mut collection, Collection::Live)?,
             Some("--scale-source") => {
                 let count: usize = args
@@ -359,6 +408,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings = SettingsChoice::Disabled;
             }
             Some("--dashboard") if !dashboard => dashboard = true,
+            Some(PREFILL_OPTION) if prefill.is_none() => {
+                // Whole seconds within the graphs' window, never clamped.
+                let seconds = args
+                    .next()
+                    .ok_or("missing --prefill-history SECONDS")?
+                    .to_str()
+                    .and_then(parse_prefill_seconds)
+                    .ok_or("--prefill-history SECONDS must be whole seconds from 1 to 900")?;
+                prefill = Some(seconds);
+            }
             Some("--explanations") if !explanations => explanations = true,
             Some("--guided-demo") if !guided_demo => guided_demo = true,
             Some(HISTORY_OPTION) if history.is_none() => {
@@ -436,6 +495,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dashboard && collection == Collection::None {
         return Err("--dashboard needs a process source".into());
     }
+    // Only the deterministic host fixture is ever scanned ahead of time: a
+    // real source's history is what was sampled when it was sampled.
+    if prefill.is_some() && (collection != Collection::Host || !dashboard) {
+        return Err(PREFILL_REFUSAL.into());
+    }
     // The explanations read the process history (PX-096).
     if (explanations || guided_demo) && history.is_none() {
         return Err("--explanations and --guided-demo need --process-history".into());
@@ -487,6 +551,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dashboard,
         alerts: &alert_rules,
         explanations,
+        prefill,
     };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;
@@ -496,10 +561,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let parent = prepare_private_socket_parent(&socket_path, uid)?;
     // Never replace another instance's socket, including a stale socket.
-    let listener = UnixListener::from_std(parent.bind()?)?;
-    let identity = parent
-        .socket_identity()?
-        .ok_or("socket vanished after bind")?;
+    let bind = || -> Result<_, Box<dyn std::error::Error>> {
+        let listener = UnixListener::from_std(parent.bind()?)?;
+        let identity = parent
+            .socket_identity()?
+            .ok_or("socket vanished after bind")?;
+        Ok((listener, identity))
+    };
+    // A pre-filled fixture (`--prefill-history`) publishes its socket only
+    // once its history is filled, so whoever waits for the socket finds the
+    // graphs filled and no connection waits on the scans. Every other
+    // instance publishes it here, before it collects anything.
+    let mut bound = if prefill.is_none() {
+        Some(bind()?)
+    } else {
+        None
+    };
     let mut config = SessionConfig::default();
     if let Some(capacity) = journal_capacity {
         config.journal_capacity = capacity;
@@ -558,6 +635,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &shutdown,
             &mut connections,
         ),
+        // PX-073-G16: a deterministic host with disks and interfaces.
+        Collection::Host => collect(
+            &session,
+            srui_process_explorer::hostfixture::HostFixtureSource::default(),
+            interval,
+            &features,
+            &shutdown,
+            &mut connections,
+        ),
         // Read-only sampling of the host's process filesystem; no process
         // controls are installed.
         Collection::Live => collect(
@@ -585,11 +671,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = initialized {
         shutdown.cancel();
         while connections.join_next().await.is_some() {}
-        if parent.socket_identity()? == Some(identity) {
-            parent.remove_socket()?;
+        if let Some((_, identity)) = &bound {
+            if parent.socket_identity()?.as_ref() == Some(identity) {
+                parent.remove_socket()?;
+            }
         }
         return Err(error);
     }
+    let (listener, identity) = match bound.take().map_or_else(bind, Ok) {
+        Ok(bound) => bound,
+        // The pre-filled fixture's socket could not be published: nothing
+        // of this instance's is left behind.
+        Err(error) => {
+            shutdown.cancel();
+            while connections.join_next().await.is_some() {}
+            return Err(error);
+        }
+    };
     // Only the explicitly requested fixture installs this local test trigger.
     let mut title_signal = if fixture {
         Some(tokio::signal::unix::signal(

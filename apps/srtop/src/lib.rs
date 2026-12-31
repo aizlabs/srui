@@ -26,6 +26,7 @@ pub mod actions;
 pub mod alerts;
 pub mod alerts_view;
 pub mod catalogue;
+pub mod chrome;
 pub mod command;
 pub mod dashboard;
 pub mod devtable;
@@ -39,6 +40,7 @@ pub mod handle;
 pub mod history;
 pub mod history_compare;
 pub mod history_view;
+pub mod hostfixture;
 pub mod hostmem;
 pub mod inspector;
 pub mod lastseen;
@@ -65,6 +67,7 @@ pub mod tags;
 pub mod terminate;
 pub mod threads;
 pub mod tree;
+pub mod window;
 
 use srui_sdk::*;
 use srui_sessiond::{Session, SessionError};
@@ -676,33 +679,44 @@ pub fn install_meter_handlers(session: &Session, view: &refresh::SharedView) {
     session.on(METERS_RESTORE, ACTIVATE, handler(RestoreDefaults));
 }
 
-/// Installs the host dashboard and its drill-down (PX-073-G01) and the
-/// panels' presentation buttons' `ACTIVATE` handlers.
+/// Installs the host dashboard, its window (PX-073-G16) and its drill-down
+/// (PX-073-G01), and the `ACTIVATE` handlers of the panel layout buttons and
+/// of the window's own controls.
 ///
 /// Registers the metrics profile and its commit validator before writing any
 /// profile content, so call it before the socket is served (§15,
 /// PX-072-G01), after the process history is turned on (if it is) and before
-/// the saved views and action controls, which it places in the process pane.
-/// A click names only its panel, fixed here; nothing the client sent is
-/// read, and no row, selection, filter or process is touched.
+/// the saved views and action controls, which it places on the temporary
+/// Commands page and in the inspector. A click names only its control, fixed
+/// here; nothing the client sent is read but a tab report's page and the
+/// filter-bar toggle's boolean, and no row, selection, filter or process is
+/// touched.
 pub fn install_dashboard(
     session: &Session,
     view: &refresh::SharedView,
 ) -> Result<(), SessionError> {
+    use chrome::Sheet;
     use dashboard::{
-        Panel, DISK_SERIES, NETWORK_SERIES, PANELS_RESTORE, PANEL_EARLIER_CPU, PANEL_EARLIER_DISK,
+        Panel, WindowChange, PANELS_RESTORE, PANEL_EARLIER_CPU, PANEL_EARLIER_DISK,
         PANEL_EARLIER_MEMORY, PANEL_EARLIER_NETWORK, PANEL_LATER_CPU, PANEL_LATER_DISK,
-        PANEL_LATER_MEMORY, PANEL_LATER_NETWORK, PANEL_TOGGLE_CPU, PANEL_TOGGLE_DISK,
-        PANEL_TOGGLE_MEMORY, PANEL_TOGGLE_NETWORK, PANEL_VISIBILITY_CPU, PANEL_VISIBILITY_DISK,
+        PANEL_LATER_MEMORY, PANEL_LATER_NETWORK, PANEL_VISIBILITY_CPU, PANEL_VISIBILITY_DISK,
         PANEL_VISIBILITY_MEMORY, PANEL_VISIBILITY_NETWORK,
     };
     use disks::DISK_TABLE;
     use network::NETWORK_TABLE;
-    use panel_layout::PanelAction::{self, Earlier, Later, Presentation, RestoreDefaults};
+    use panel_layout::PanelAction::{self, Earlier, Later, RestoreDefaults};
+    use window::{
+        ABOUT_DONE_CPU, ABOUT_DONE_DISK, ABOUT_DONE_MEMORY, ABOUT_DONE_NETWORK, CARD_INFO_CPU,
+        CARD_INFO_DISK, CARD_INFO_MEMORY, CARD_INFO_NETWORK, FILTER_BAR_DONE, FILTER_BAR_TOGGLE,
+        GRAPHS_TOGGLE, PAGES,
+    };
     refresh::lock_view(view).install_dashboard(session)?;
-    // PX-073-G01's presentation buttons and PX-073-G03's layout buttons:
-    // each click names only its action, fixed here, and goes through the
-    // one layout path (`ProcessView::click_panel`).
+    // PX-073-G03's layout buttons: each click names only its action, fixed
+    // here, and goes through the one layout path
+    // (`ProcessView::click_panel`). Every registration names its node by a
+    // constant and its event type, which is the shape the no-process-control
+    // audit reads (`tests/no_process_control_test.rs`): one line per button
+    // of `dashboard::PANEL_BUTTONS`.
     let handler = |action: PanelAction| {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, _: &srui_protocol::Event| {
@@ -711,26 +725,6 @@ pub fn install_dashboard(
             }
         }
     };
-    session.on(
-        PANEL_TOGGLE_CPU,
-        ACTIVATE,
-        handler(Presentation(Panel::Cpu)),
-    );
-    session.on(
-        PANEL_TOGGLE_MEMORY,
-        ACTIVATE,
-        handler(Presentation(Panel::Memory)),
-    );
-    session.on(
-        PANEL_TOGGLE_DISK,
-        ACTIVATE,
-        handler(Presentation(Panel::Disk)),
-    );
-    session.on(
-        PANEL_TOGGLE_NETWORK,
-        ACTIVATE,
-        handler(Presentation(Panel::Network)),
-    );
     session.on(
         PANEL_VISIBILITY_CPU,
         ACTIVATE,
@@ -772,19 +766,114 @@ pub fn install_dashboard(
         handler(Later(Panel::Network)),
     );
     session.on(PANELS_RESTORE, ACTIVATE, handler(RestoreDefaults));
-    // The device panels' Show series/Hide series buttons act on the device
-    // the server resolved as selected in their table, never on anything the
-    // click carries.
-    let series = |panel: Panel| {
+    // The window's own controls (PX-073-G16): the Graphs disclosure button,
+    // each card's info button and its About dialog's Done, the filter bar's
+    // toggle and Done, and the temporary inspector button. Each change is
+    // resolved against the state the server holds when the click is applied.
+    let window = |change: fn(&dashboard::Dashboard) -> WindowChange| {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, _: &srui_protocol::Event| {
-            if let Err(error) = refresh::lock_view(&view).click_device_series(session, panel) {
-                eprintln!("srtop: device series not published: {error}");
+            let mut view = refresh::lock_view(&view);
+            let Some(change) = view.dashboard().map(change) else {
+                return;
+            };
+            if let Err(error) = view.set_window(session, change) {
+                eprintln!("srtop: window not published: {error}");
             }
         }
     };
-    session.on(DISK_SERIES, ACTIVATE, series(Panel::Disk));
-    session.on(NETWORK_SERIES, ACTIVATE, series(Panel::Network));
+    session.on(
+        GRAPHS_TOGGLE,
+        ACTIVATE,
+        window(|dashboard| WindowChange::Graphs(!dashboard.graphs_shown())),
+    );
+    session.on(
+        FILTER_BAR_DONE,
+        ACTIVATE,
+        window(|_| WindowChange::FilterBar(false)),
+    );
+    // Each card's info button presents its About dialog; each dialog's Done
+    // dismisses the one presented.
+    session.on(
+        CARD_INFO_CPU,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(Some(Sheet::About(Panel::Cpu)))),
+    );
+    session.on(
+        CARD_INFO_MEMORY,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(Some(Sheet::About(Panel::Memory)))),
+    );
+    session.on(
+        CARD_INFO_DISK,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(Some(Sheet::About(Panel::Disk)))),
+    );
+    session.on(
+        CARD_INFO_NETWORK,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(Some(Sheet::About(Panel::Network)))),
+    );
+    session.on(
+        ABOUT_DONE_CPU,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(None)),
+    );
+    session.on(
+        ABOUT_DONE_MEMORY,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(None)),
+    );
+    session.on(
+        ABOUT_DONE_DISK,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(None)),
+    );
+    session.on(
+        ABOUT_DONE_NETWORK,
+        ACTIVATE,
+        window(|_| WindowChange::Sheet(None)),
+    );
+    // The toggle reports the state the client flipped it to; the server
+    // always publishes the state it holds, so a refused or repeated report
+    // puts the control back (§6.3).
+    let filter_bar = std::sync::Arc::clone(view);
+    session.on(FILTER_BAR_TOGGLE, VALUE_CHANGED, move |session, event| {
+        let shown = srui_semantic_tree::Event::try_from(event.clone())
+            .ok()
+            .and_then(|event| event.bool_arg());
+        let mut view = refresh::lock_view(&filter_bar);
+        let shown = shown.unwrap_or_else(|| {
+            !view
+                .dashboard()
+                .is_some_and(dashboard::Dashboard::filter_bar_shown)
+        });
+        let change = WindowChange::FilterBar(shown);
+        toggle_window(&mut view, session, change, FILTER_BAR_TOGGLE);
+    });
+    // The shown page is local presentation state the client reports
+    // (§22.5): the server records a page of this `Tabs` (the SDK refuses
+    // any other node) so the status bar names what that page lists.
+    let pages = std::sync::Arc::clone(view);
+    session.on(PAGES, SELECTION_CHANGED, move |session, event| {
+        let page = srui_semantic_tree::Event::try_from(event.clone())
+            .ok()
+            .and_then(|event| event.selection_change())
+            .and_then(|change| match change {
+                SelectionChange::Item(item) => window::Page::of_node(NodeId::new(item.get())),
+                SelectionChange::Cleared => None,
+            });
+        let Some(page) = page else {
+            return;
+        };
+        if let Err(error) = refresh::lock_view(&pages).set_window(session, WindowChange::Page(page))
+        {
+            eprintln!("srtop: page not published: {error}");
+        }
+    });
+    // The device selected in a page's table is the one its inspector shows:
+    // only the report's `ItemId` is read, and only a row the server
+    // published in that table is kept.
     let disk_selection = std::sync::Arc::clone(view);
     session.on(DISK_TABLE, SELECTION_CHANGED, move |session, event| {
         refresh::device_selected(&disk_selection, session, event);
@@ -793,7 +882,791 @@ pub fn install_dashboard(
     session.on(NETWORK_TABLE, SELECTION_CHANGED, move |session, event| {
         refresh::device_selected(&network_selection, session, event);
     });
+    install_window_commands(session, view);
     Ok(())
+}
+
+/// What a window command's handler calls: the dispatch function of the
+/// shell control it stands for, given that control's view and the event.
+type Dispatch = fn(&refresh::SharedView, &Session, &srui_protocol::Event);
+
+/// The `ItemId` a `SELECTION_CHANGED` report carries, if it carries one.
+fn selected_item(event: &srui_protocol::Event) -> Option<ItemId> {
+    match srui_semantic_tree::Event::try_from(event.clone())
+        .ok()?
+        .selection_change()?
+    {
+        SelectionChange::Item(item) => Some(item),
+        SelectionChange::Cleared => None,
+    }
+}
+
+/// Applies one change to the window's own state, logging a failure.
+fn change_window(view: &refresh::SharedView, session: &Session, change: dashboard::WindowChange) {
+    if let Err(error) = refresh::lock_view(view).set_window(session, change) {
+        eprintln!("srtop: window not published: {error}");
+    }
+}
+
+/// Installs the handlers of the toolbar, the View and Process menus, the
+/// context menus and the sheets (PX-073-G14; window-chrome.md §§5, 6).
+///
+/// Every command is the one a shell control already offers: its handler
+/// calls that control's dispatch function (`refresh::pause_toggled`,
+/// [`sort_clicked`], `ProcessView::click_meter` and so on) and nothing of
+/// its own, so the enabled rule, the refusal text and the effect are the
+/// shell control's. A check item and a choice control then send the value
+/// the server holds, which puts a refused or repeated change back (§6.3).
+/// What is read from an event is what the shell's own handlers read: a
+/// boolean, a choice of the control's own, or nothing. A choice names a
+/// fixed alternative (Live or History, mine or all, a list of the Customize
+/// Layout sheet, one of its rows), never a PID, a row of the process list
+/// or a path; no handler touches a process.
+fn install_window_commands(session: &Session, view: &refresh::SharedView) {
+    use catalogue::ProcessField;
+    use chrome::*;
+    use dashboard::{Panel, WindowChange};
+    use history_view::{Mode, Step};
+    use meters::{Meter, MeterAction};
+    use owner::OwnerChoice;
+    use panel_layout::PanelAction;
+    use window::{Page, INSPECTOR_TERMINATE};
+
+    // A command: the shell control's dispatch function.
+    let command = |dispatch: Dispatch| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, event: &srui_protocol::Event| {
+            dispatch(&view, session, event);
+            refresh::lock_view(&view).retry_window(session);
+        }
+    };
+    // A check item or a choice control: the same, then its value as the
+    // server holds it.
+    let stated = |item: NodeId, dispatch: Dispatch| {
+        let view = std::sync::Arc::clone(view);
+        move |session: &Session, event: &srui_protocol::Event| {
+            dispatch(&view, session, event);
+            let mut view = refresh::lock_view(&view);
+            view.retry_window(session);
+            view.sync_chrome(session, Some(item));
+        }
+    };
+
+    // Sampling.
+    session.on(
+        TB_PAUSE,
+        ACTIVATE,
+        command(|view, session, _| refresh::pause_toggled(view, session)),
+    );
+    session.on(
+        MV_PAUSE,
+        ACTIVATE,
+        command(|view, session, _| refresh::pause_toggled(view, session)),
+    );
+    session.on(
+        TB_REFRESH,
+        ACTIVATE,
+        command(|view, session, _| refresh::refresh_requested(view, session)),
+    );
+    session.on(
+        MV_REFRESH,
+        ACTIVATE,
+        command(|view, session, _| refresh::refresh_requested(view, session)),
+    );
+    session.on(
+        MV_INTERVAL_250,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_250, |view, session, _| {
+            interval_preset(view, session, 250)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_500,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_500, |view, session, _| {
+            interval_preset(view, session, 500)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_1000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_1000, |view, session, _| {
+            interval_preset(view, session, 1_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_2000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_2000, |view, session, _| {
+            interval_preset(view, session, 2_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_5000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_5000, |view, session, _| {
+            interval_preset(view, session, 5_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_10000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_10000, |view, session, _| {
+            interval_preset(view, session, 10_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_30000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_30000, |view, session, _| {
+            interval_preset(view, session, 30_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_60000,
+        VALUE_CHANGED,
+        stated(MV_INTERVAL_60000, |view, session, _| {
+            interval_preset(view, session, 60_000)
+        }),
+    );
+    session.on(
+        MV_INTERVAL_OTHER,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Interval)))
+        }),
+    );
+    // Apply is Apply interval: an accepted interval closes the sheet, a
+    // refused one stays with its reason on the status line.
+    session.on(
+        INTERVAL_OK,
+        ACTIVATE,
+        command(|view, session, _| {
+            let mut view = refresh::lock_view(view);
+            match view.apply_interval(session) {
+                Ok(Ok(_)) => {
+                    if let Err(error) = view.set_window(session, WindowChange::Sheet(None)) {
+                        eprintln!("srtop: window not published: {error}");
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(error) => eprintln!("srtop: interval not published: {error}"),
+            }
+        }),
+    );
+    session.on(
+        INTERVAL_CANCEL,
+        ACTIVATE,
+        command(|view, session, _| {
+            let mut view = refresh::lock_view(view);
+            if let Err(error) = view.reset_interval_input(session) {
+                eprintln!("srtop: interval field not published: {error}");
+            }
+            if let Err(error) = view.set_window(session, WindowChange::Sheet(None)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }),
+    );
+
+    // Live or History, and History's recorded time.
+    session.on(
+        TB_MODE,
+        SELECTION_CHANGED,
+        stated(TB_MODE, |view, session, event| match selected_item(event) {
+            Some(MODE_LIVE) => history_mode(view, session, Mode::Live),
+            Some(MODE_HISTORY) => history_mode(view, session, Mode::History),
+            _ => {}
+        }),
+    );
+    session.on(
+        MV_LIVE,
+        VALUE_CHANGED,
+        stated(MV_LIVE, |view, session, _| {
+            history_mode(view, session, Mode::Live)
+        }),
+    );
+    session.on(
+        MV_HISTORY,
+        VALUE_CHANGED,
+        stated(MV_HISTORY, |view, session, _| {
+            history_mode(view, session, Mode::History)
+        }),
+    );
+    session.on(
+        MV_HISTORY_OLDEST,
+        ACTIVATE,
+        command(|view, session, _| history_step(view, session, Step::Oldest)),
+    );
+    session.on(
+        MV_HISTORY_EARLIER,
+        ACTIVATE,
+        command(|view, session, _| history_step(view, session, Step::Earlier)),
+    );
+    session.on(
+        MV_HISTORY_LATER,
+        ACTIVATE,
+        command(|view, session, _| history_step(view, session, Step::Later)),
+    );
+    session.on(
+        MV_HISTORY_NEWEST,
+        ACTIVATE,
+        command(|view, session, _| history_step(view, session, Step::Newest)),
+    );
+    session.on(
+        MV_COMPARE_MARK,
+        ACTIVATE,
+        command(|view, session, _| history_compare(view, session, true)),
+    );
+    session.on(
+        MV_COMPARE_CLEAR,
+        ACTIVATE,
+        command(|view, session, _| history_compare(view, session, false)),
+    );
+
+    // Whose processes.
+    session.on(
+        TB_SCOPE,
+        SELECTION_CHANGED,
+        stated(TB_SCOPE, |view, session, event| {
+            match selected_item(event) {
+                Some(SCOPE_MINE) => refresh::owner_chosen(view, session, OwnerChoice::Current),
+                Some(SCOPE_ALL) => refresh::owner_chosen(view, session, OwnerChoice::AllVisible),
+                _ => {}
+            }
+        }),
+    );
+    session.on(
+        MV_MINE,
+        VALUE_CHANGED,
+        stated(MV_MINE, |view, session, _| {
+            refresh::owner_chosen(view, session, OwnerChoice::Current)
+        }),
+    );
+    session.on(
+        MV_ALL,
+        VALUE_CHANGED,
+        stated(MV_ALL, |view, session, _| {
+            refresh::owner_chosen(view, session, OwnerChoice::AllVisible)
+        }),
+    );
+
+    // The checkboxes.
+    session.on(
+        MV_TREE,
+        VALUE_CHANGED,
+        stated(MV_TREE, |view, session, event| {
+            refresh::view_toggled(view, session, event)
+        }),
+    );
+    session.on(
+        MV_FOLLOW,
+        VALUE_CHANGED,
+        stated(MV_FOLLOW, |view, session, event| {
+            refresh::follow_toggled(view, session, event)
+        }),
+    );
+    session.on(
+        MV_USER_THREADS,
+        VALUE_CHANGED,
+        stated(MV_USER_THREADS, |view, session, event| {
+            refresh::user_threads_toggled(view, session, event)
+        }),
+    );
+    session.on(
+        MV_KERNEL_THREADS,
+        VALUE_CHANGED,
+        stated(MV_KERNEL_THREADS, |view, session, event| {
+            refresh::kernel_threads_toggled(view, session, event)
+        }),
+    );
+
+    // Sort By: choosing the checked column again reverses the order.
+    session.on(
+        MV_SORT_PID,
+        VALUE_CHANGED,
+        stated(MV_SORT_PID, |view, session, _| {
+            sort_clicked(view, session, ProcessField::Pid)
+        }),
+    );
+    session.on(
+        MV_SORT_NAME,
+        VALUE_CHANGED,
+        stated(MV_SORT_NAME, |view, session, _| {
+            sort_clicked(view, session, ProcessField::Name)
+        }),
+    );
+    session.on(
+        MV_SORT_RESIDENT,
+        VALUE_CHANGED,
+        stated(MV_SORT_RESIDENT, |view, session, _| {
+            sort_clicked(view, session, ProcessField::Resident)
+        }),
+    );
+    session.on(
+        MV_SORT_CPU,
+        VALUE_CHANGED,
+        stated(MV_SORT_CPU, |view, session, _| {
+            sort_clicked(view, session, ProcessField::Cpu)
+        }),
+    );
+
+    // Columns, Meters and Graphs: each item is its Show/Hide button.
+    session.on(
+        MV_COLUMN_PID,
+        VALUE_CHANGED,
+        stated(MV_COLUMN_PID, |view, session, _| {
+            column_clicked(view, session, ColumnAction::Toggle(ProcessField::Pid))
+        }),
+    );
+    session.on(
+        MV_COLUMN_NAME,
+        VALUE_CHANGED,
+        stated(MV_COLUMN_NAME, |view, session, _| {
+            column_clicked(view, session, ColumnAction::Toggle(ProcessField::Name))
+        }),
+    );
+    session.on(
+        MV_COLUMN_RESIDENT,
+        VALUE_CHANGED,
+        stated(MV_COLUMN_RESIDENT, |view, session, _| {
+            column_clicked(view, session, ColumnAction::Toggle(ProcessField::Resident))
+        }),
+    );
+    session.on(
+        MV_COLUMN_CPU,
+        VALUE_CHANGED,
+        stated(MV_COLUMN_CPU, |view, session, _| {
+            column_clicked(view, session, ColumnAction::Toggle(ProcessField::Cpu))
+        }),
+    );
+    session.on(
+        MV_COLUMNS_RESTORE,
+        ACTIVATE,
+        command(|view, session, _| column_clicked(view, session, ColumnAction::RestoreDefaults)),
+    );
+    session.on(
+        MV_METER_CPU,
+        VALUE_CHANGED,
+        stated(MV_METER_CPU, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Cpu))
+        }),
+    );
+    session.on(
+        MV_METER_MEMORY,
+        VALUE_CHANGED,
+        stated(MV_METER_MEMORY, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Memory))
+        }),
+    );
+    session.on(
+        MV_METER_SWAP,
+        VALUE_CHANGED,
+        stated(MV_METER_SWAP, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Swap))
+        }),
+    );
+    session.on(
+        MV_METER_LOAD,
+        VALUE_CHANGED,
+        stated(MV_METER_LOAD, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Load))
+        }),
+    );
+    session.on(
+        MV_METER_UPTIME,
+        VALUE_CHANGED,
+        stated(MV_METER_UPTIME, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Uptime))
+        }),
+    );
+    session.on(
+        MV_METER_PROCESSES,
+        VALUE_CHANGED,
+        stated(MV_METER_PROCESSES, |view, session, _| {
+            meter_clicked(view, session, MeterAction::Toggle(Meter::Processes))
+        }),
+    );
+    session.on(
+        MV_METERS_HIDE,
+        ACTIVATE,
+        command(|view, session, _| meter_clicked(view, session, MeterAction::Header)),
+    );
+    session.on(
+        MV_METERS_RESTORE,
+        ACTIVATE,
+        command(|view, session, _| meter_clicked(view, session, MeterAction::RestoreDefaults)),
+    );
+    session.on(
+        MV_GRAPH_CPU,
+        VALUE_CHANGED,
+        stated(MV_GRAPH_CPU, |view, session, _| {
+            panel_clicked(view, session, PanelAction::Visibility(Panel::Cpu))
+        }),
+    );
+    session.on(
+        MV_GRAPH_MEMORY,
+        VALUE_CHANGED,
+        stated(MV_GRAPH_MEMORY, |view, session, _| {
+            panel_clicked(view, session, PanelAction::Visibility(Panel::Memory))
+        }),
+    );
+    session.on(
+        MV_GRAPH_DISK,
+        VALUE_CHANGED,
+        stated(MV_GRAPH_DISK, |view, session, _| {
+            panel_clicked(view, session, PanelAction::Visibility(Panel::Disk))
+        }),
+    );
+    session.on(
+        MV_GRAPH_NETWORK,
+        VALUE_CHANGED,
+        stated(MV_GRAPH_NETWORK, |view, session, _| {
+            panel_clicked(view, session, PanelAction::Visibility(Panel::Network))
+        }),
+    );
+    session.on(
+        MV_GRAPHS_RESTORE,
+        ACTIVATE,
+        command(|view, session, _| panel_clicked(view, session, PanelAction::RestoreDefaults)),
+    );
+
+    // The window's own state: the graph band, the inspectors, the filter
+    // bar and the pages. A toolbar toggle reports the state it was flipped
+    // to; a menu command flips the state the server holds.
+    session.on(
+        TB_GRAPHS,
+        VALUE_CHANGED,
+        command(|view, session, event| {
+            let mut view = refresh::lock_view(view);
+            let shown = reported_bool(event).unwrap_or_else(|| !view.window_shown().0);
+            toggle_window(&mut view, session, WindowChange::Graphs(shown), TB_GRAPHS);
+        }),
+    );
+    session.on(
+        TB_INSPECTOR,
+        VALUE_CHANGED,
+        command(|view, session, event| {
+            let mut view = refresh::lock_view(view);
+            let shown = reported_bool(event).unwrap_or_else(|| !view.window_shown().1);
+            toggle_window(
+                &mut view,
+                session,
+                WindowChange::Inspector(shown),
+                TB_INSPECTOR,
+            );
+        }),
+    );
+    session.on(
+        MV_GRAPHS,
+        ACTIVATE,
+        command(|view, session, _| {
+            let mut view = refresh::lock_view(view);
+            let shown = !view.window_shown().0;
+            if let Err(error) = view.set_window(session, WindowChange::Graphs(shown)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }),
+    );
+    session.on(
+        MV_INSPECTOR,
+        ACTIVATE,
+        command(|view, session, _| {
+            let mut view = refresh::lock_view(view);
+            let shown = !view.window_shown().1;
+            if let Err(error) = view.set_window(session, WindowChange::Inspector(shown)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }),
+    );
+    session.on(
+        MP_FILTER_BAR,
+        ACTIVATE,
+        command(|view, session, _| {
+            let mut view = refresh::lock_view(view);
+            let shown = !view
+                .dashboard()
+                .is_some_and(dashboard::Dashboard::filter_bar_shown);
+            if let Err(error) = view.set_window(session, WindowChange::FilterBar(shown)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }),
+    );
+    session.on(
+        MV_DISKS,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::ShowPage(Page::Disks))
+        }),
+    );
+    session.on(
+        MV_NETWORK,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::ShowPage(Page::Network))
+        }),
+    );
+
+    // Find, tags and the Terminate sheet.
+    session.on(
+        MP_FIND_NEXT,
+        ACTIVATE,
+        command(|view, session, event| {
+            refresh::search_stepped(view, session, event, search::SearchStep::Next)
+        }),
+    );
+    session.on(
+        MP_FIND_PREVIOUS,
+        ACTIVATE,
+        command(|view, session, event| {
+            refresh::search_stepped(view, session, event, search::SearchStep::Previous)
+        }),
+    );
+    session.on(
+        TB_TAG,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        }),
+    );
+    session.on(
+        MP_TAG,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        }),
+    );
+    session.on(
+        CT_TAG,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        }),
+    );
+    session.on(
+        CR_TAG,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        }),
+    );
+    session.on(
+        MP_TAG_DESCENDANTS,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        }),
+    );
+    session.on(
+        CT_TAG_DESCENDANTS,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        }),
+    );
+    session.on(
+        CR_TAG_DESCENDANTS,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        }),
+    );
+    session.on(
+        MP_TAGS_CLEAR,
+        ACTIVATE,
+        command(|view, session, _| {
+            refresh::tag_requested(view, session, refresh::TagRequest::Clear)
+        }),
+    );
+    session.on(
+        TB_TERMINATE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
+        }),
+    );
+    session.on(
+        MP_TERMINATE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
+        }),
+    );
+    session.on(
+        CT_TERMINATE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
+        }),
+    );
+    session.on(
+        CR_TERMINATE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
+        }),
+    );
+    session.on(
+        INSPECTOR_TERMINATE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
+        }),
+    );
+
+    // The Customize Layout sheet. Its list's selection is local presentation
+    // state the client reports (§22.5): only a row of the shown list is kept.
+    session.on(
+        MV_CUSTOMIZE,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::Sheet(Some(Sheet::Customize)))
+        }),
+    );
+    session.on(
+        CUSTOMIZE_SECTION,
+        SELECTION_CHANGED,
+        stated(CUSTOMIZE_SECTION, |view, session, event| {
+            if let Some(section) = selected_item(event).and_then(Section::of_item) {
+                change_window(view, session, WindowChange::Section(section));
+            }
+        }),
+    );
+    session.on(
+        CUSTOMIZE_TABLE,
+        SELECTION_CHANGED,
+        command(|view, session, event| {
+            let mut view = refresh::lock_view(view);
+            let section = view.dashboard().map(|dashboard| dashboard.customizing().0);
+            let item = selected_item(event)
+                .and_then(Item::of_item)
+                .filter(|item| Some(item.section()) == section);
+            if let Err(error) = view.set_window(session, WindowChange::Select(item)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }),
+    );
+    session.on(
+        CUSTOMIZE_SHOWN,
+        VALUE_CHANGED,
+        stated(CUSTOMIZE_SHOWN, |view, session, _| {
+            customize(view, session, Arrange::Shown)
+        }),
+    );
+    // The style is chosen, not flipped: choosing the one in force does
+    // nothing.
+    session.on(
+        CUSTOMIZE_STYLE,
+        SELECTION_CHANGED,
+        stated(CUSTOMIZE_STYLE, |view, session, event| {
+            let chosen = selected_item(event);
+            let held = session.with_store(|store| {
+                store
+                    .get_node(CUSTOMIZE_STYLE)
+                    .and_then(|node| node.get_property(PropertyRef::VALUE))
+                    .and_then(Value::as_item_id)
+            });
+            if chosen.is_some() && chosen != held && matches!(chosen, Some(STYLE_BAR | STYLE_TEXT))
+            {
+                customize(view, session, Arrange::Style);
+            }
+        }),
+    );
+    session.on(
+        CUSTOMIZE_UP,
+        ACTIVATE,
+        command(|view, session, _| customize(view, session, Arrange::Up)),
+    );
+    session.on(
+        CUSTOMIZE_DOWN,
+        ACTIVATE,
+        command(|view, session, _| customize(view, session, Arrange::Down)),
+    );
+    session.on(
+        CUSTOMIZE_RESTORE,
+        ACTIVATE,
+        command(|view, session, _| {
+            if let Err(error) = refresh::lock_view(view).customize_restore(session) {
+                eprintln!("srtop: layout not published: {error}");
+            }
+        }),
+    );
+    session.on(
+        CUSTOMIZE_DONE,
+        ACTIVATE,
+        command(|view, session, _| change_window(view, session, WindowChange::Sheet(None))),
+    );
+}
+
+/// Applies `change`, which the user made by flipping `toggle`. The commit
+/// that applies it says the toggle's value too; a change that did not commit,
+/// or changed nothing, has the value the server holds sent back (§6.3).
+fn toggle_window(
+    view: &mut refresh::ProcessView,
+    session: &Session,
+    change: dashboard::WindowChange,
+    toggle: NodeId,
+) {
+    match view.set_window(session, change) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => eprintln!("srtop: window not published: {error}"),
+    }
+    view.restate_toggle(session, toggle);
+}
+
+/// The boolean a `VALUE_CHANGED` report carries, if it carries one.
+fn reported_bool(event: &srui_protocol::Event) -> Option<bool> {
+    srui_semantic_tree::Event::try_from(event.clone())
+        .ok()
+        .and_then(|event| event.bool_arg())
+}
+
+/// One Update Interval preset: the interval field's own path.
+fn interval_preset(view: &refresh::SharedView, session: &Session, milliseconds: u64) {
+    if let Err(error) = refresh::lock_view(view).apply_interval_preset(session, milliseconds) {
+        eprintln!("srtop: interval not published: {error}");
+    }
+}
+
+/// Live or History, as the Live and History buttons choose it.
+fn history_mode(view: &refresh::SharedView, session: &Session, mode: history_view::Mode) {
+    if let Err(error) = refresh::lock_view(view).choose_history_mode(session, mode) {
+        eprintln!("srtop: history view not published: {error}");
+    }
+}
+
+/// One step of History's recorded time, as its time buttons take it.
+fn history_step(view: &refresh::SharedView, session: &Session, step: history_view::Step) {
+    if let Err(error) = refresh::lock_view(view).step_history(session, step) {
+        eprintln!("srtop: history view not published: {error}");
+    }
+}
+
+/// Compare from this time, or Clear comparison.
+fn history_compare(view: &refresh::SharedView, session: &Session, mark: bool) {
+    let mut view = refresh::lock_view(view);
+    let published = if mark {
+        view.mark_comparison(session)
+    } else {
+        view.clear_comparison(session)
+    };
+    if let Err(error) = published {
+        eprintln!("srtop: history comparison not published: {error}");
+    }
+}
+
+/// One click on a panel layout button, or on what stands for it.
+fn panel_clicked(view: &refresh::SharedView, session: &Session, action: panel_layout::PanelAction) {
+    if let Err(error) = refresh::lock_view(view).click_panel(session, action) {
+        eprintln!("srtop: panel layout not published: {error}");
+    }
+}
+
+/// One control of the Customize Layout sheet.
+fn customize(view: &refresh::SharedView, session: &Session, arrange: chrome::Arrange) {
+    if let Err(error) = refresh::lock_view(view).customize(session, arrange) {
+        eprintln!("srtop: layout not published: {error}");
+    }
 }
 
 // The alerts list's nodes stay below the action panels' range (PX-093);
@@ -1130,6 +2003,13 @@ pub fn install_actions(
     view: &refresh::SharedView,
     gate: &actions::SharedActions,
 ) -> Result<(), SessionError> {
+    let window = dashboard::is_installed(session);
+    if window {
+        // First: in the sheet Prepare waits for a selection, so the gate has
+        // to know where it is before the view tells it what is selected.
+        actions::lock_actions(gate)
+            .place_in_sheet(chrome::SHEET_TEXT_WIDTH, chrome::TERMINATE_BUTTONS);
+    }
     // The view tells the gate when its rows stop or start being the latest
     // scan (paused, resuming, current), so the controls follow it.
     refresh::ProcessView::attach_actions(view, session, gate);
@@ -1137,13 +2017,55 @@ pub fn install_actions(
     // its node in that range, which no other run of srtop uses.
     let (slots, base) = {
         let mut gate = actions::lock_actions(gate);
-        // Under the process pane once the dashboard is installed (PX-073-G01).
-        gate.create_controls(session, dashboard::process_parent(session))?;
+        // In the Terminate sheet once the dashboard's window is installed
+        // (PX-073-G14): the two status lines, a prepared intent's
+        // confirmation under them, and Prepare as the sheet's default
+        // button. Each keeps its node, handler and enabled rule. The shell's
+        // Cancel is not shown: the sheet's own Cancel discards a prepared
+        // request through the same function and closes the sheet.
+        let parent = if window {
+            chrome::TERMINATE_BODY
+        } else {
+            COLUMN
+        };
+        gate.create_controls(session, parent)?;
+        if window {
+            let short = gate.prepare_label() == actions::PREPARE_LABEL;
+            session.transaction(|ui| {
+                for line in [ACTIONS_STATUS, ACTIONS_OBSERVED] {
+                    ui.apply_op(&Operation::move_node(
+                        line,
+                        Some(chrome::TERMINATE_BODY),
+                        None,
+                    ))?;
+                    ui.apply_op(&chrome::sheet_text_width(line))?;
+                }
+                ui.apply_op(&Operation::move_node(
+                    ACTION_PREPARE,
+                    Some(chrome::TERMINATE_BUTTONS),
+                    None,
+                ))?;
+                ui.set(
+                    ACTION_PREPARE,
+                    PropertyRef::SHORTCUT,
+                    Dialog::DEFAULT_SHORTCUT,
+                )?;
+                if short {
+                    ui.set(ACTION_PREPARE, LABEL, chrome::PREPARE_TITLE)?;
+                }
+                ui.apply_op(&Operation::move_node(
+                    ACTIONS_ROW,
+                    Some(window::PARKED),
+                    None,
+                ))
+            })?;
+        }
         (gate.panel_slots(), gate.panel_base())
     };
     let (prepare_gate, prepare_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
     session.on(ACTION_PREPARE, ACTIVATE, move |session, event| {
         actions::prepare_requested(&prepare_gate, &prepare_view, session, event);
+        refresh::lock_view(&prepare_view).sync_chrome(session, None);
     });
     for slot in 0..slots {
         let panel_confirm = actions::PanelIds::at(base, slot).confirm;
@@ -1151,12 +2073,31 @@ pub fn install_actions(
             (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
         session.on(panel_confirm, ACTIVATE, move |session, event| {
             actions::confirm_requested(&confirm_gate, &confirm_view, session, event, slot);
+            // In the Terminate sheet, Cancel reads Done from now on.
+            change_window(
+                &confirm_view,
+                session,
+                dashboard::WindowChange::TerminateDone,
+            );
         });
     }
     let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
     session.on(ACTION_CANCEL, ACTIVATE, move |session, _| {
         actions::cancel_requested(&cancel_gate, &cancel_view, session);
+        refresh::lock_view(&cancel_view).sync_chrome(session, None);
     });
+    if dashboard::is_installed(session) {
+        // The Terminate sheet's Cancel (PX-073-G14): the shell's Cancel,
+        // which discards a prepared request, and then the sheet closes.
+        use chrome::TERMINATE_CANCEL;
+        let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
+        session.on(TERMINATE_CANCEL, ACTIVATE, move |session, _| {
+            actions::cancel_requested(&cancel_gate, &cancel_view, session);
+            change_window(&cancel_view, session, dashboard::WindowChange::Sheet(None));
+        });
+        // Terminate… follows Prepare from the first publication.
+        refresh::lock_view(view).sync_chrome(session, None);
+    }
     Ok(())
 }
 
@@ -1178,18 +2119,39 @@ pub fn install_saved_views(
 ) -> Result<(), SessionError> {
     {
         let mut views = saved_views::lock_saved_views(saved);
-        // Under the process pane once the dashboard is installed (PX-073-G01).
+        // Not shown once the dashboard's window is installed: the
+        // toolbar's pop-up and the Saved Views menu take the slots' state
+        // and call their handlers (PX-073-G14). The name field and the
+        // status line are the view-name sheet's.
         views.create_controls(session, dashboard::process_parent(session))?;
+        if dashboard::is_installed(session) {
+            session.transaction(|ui| {
+                for (index, line) in [SAVED_VIEW_NAME_INPUT, SAVED_VIEWS_STATUS]
+                    .into_iter()
+                    .enumerate()
+                {
+                    // Under the sheet's first line, above its buttons.
+                    ui.apply_op(&Operation::move_node(
+                        line,
+                        Some(chrome::VIEW_NAME),
+                        Some(index + 1),
+                    ))?;
+                }
+                ui.apply_op(&chrome::sheet_text_width(SAVED_VIEWS_STATUS))
+            })?;
+        }
         views.apply_active(session, &mut refresh::lock_view(view))?;
     }
     let slot = |index: usize| {
         let (saved, view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
         move |session: &Session, _: &srui_protocol::Event| {
             let mut views = saved_views::lock_saved_views(&saved);
-            let applied = views.apply_slot(session, &mut refresh::lock_view(&view), index);
+            let mut view = refresh::lock_view(&view);
+            let applied = views.apply_slot(session, &mut view, index);
             if let Err(error) = applied {
                 eprintln!("srtop: saved view not applied: {error}");
             }
+            view.sync_chrome(session, None);
         }
     };
     session.on(SAVED_VIEW_SLOT_1, ACTIVATE, slot(0));
@@ -1214,10 +2176,14 @@ pub fn install_saved_views(
     let (created, read) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
     session.on(SAVED_VIEW_CREATE, ACTIVATE, move |session, _| {
         let mut views = saved_views::lock_saved_views(&created);
-        if let Err(error) = views.create(session, &refresh::lock_view(&read)) {
+        let view = refresh::lock_view(&read);
+        if let Err(error) = views.create(session, &view) {
             eprintln!("srtop: saved view not created: {error}");
         }
+        view.sync_chrome(session, None);
     });
+    // Rename and Delete are handed the saved views alone, which publish
+    // the window's pop-up and menu with their own controls (PX-073-G14).
     let renamed = std::sync::Arc::clone(saved);
     session.on(SAVED_VIEW_RENAME, ACTIVATE, move |session, _| {
         if let Err(error) = saved_views::lock_saved_views(&renamed).rename(session) {
@@ -1233,11 +2199,150 @@ pub fn install_saved_views(
     let (restored, reset) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
     session.on(SAVED_VIEWS_RESTORE, ACTIVATE, move |session, _| {
         let mut views = saved_views::lock_saved_views(&restored);
-        if let Err(error) = views.restore_defaults(session, &mut refresh::lock_view(&reset)) {
+        let mut view = refresh::lock_view(&reset);
+        if let Err(error) = views.restore_defaults(session, &mut view) {
             eprintln!("srtop: default views not restored: {error}");
         }
+        view.sync_chrome(session, None);
     });
+    if dashboard::is_installed(session) {
+        install_saved_view_commands(session, view, saved);
+    }
     Ok(())
+}
+
+/// Installs the saved views' window commands (PX-073-G14): the toolbar's
+/// pop-up, the Saved Views menu and the view-name sheet. Each calls the
+/// function its shell button calls ([`install_saved_views`]) on the same
+/// saved views; a slot is named by the control, never by the client, and a
+/// pop-up choice is one of the slots the server listed.
+fn install_saved_view_commands(
+    session: &Session,
+    view: &refresh::SharedView,
+    saved: &saved_views::SharedSavedViews,
+) {
+    use chrome::*;
+    use dashboard::WindowChange;
+    // The saved views, then the view: the order every holder takes them.
+    let apply = |saved: &saved_views::SharedSavedViews,
+                 view: &refresh::SharedView,
+                 session: &Session,
+                 index: usize,
+                 item: NodeId| {
+        let mut views = saved_views::lock_saved_views(saved);
+        let mut view = refresh::lock_view(view);
+        if let Err(error) = views.apply_slot(session, &mut view, index) {
+            eprintln!("srtop: saved view not applied: {error}");
+        }
+        if let Err(error) = views.restate(session, item) {
+            eprintln!("srtop: window commands not published: {error}");
+        }
+        view.sync_chrome(session, None);
+    };
+    let slot = |index: usize, item: NodeId| {
+        let (saved, view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+        move |session: &Session, _: &srui_protocol::Event| {
+            apply(&saved, &view, session, index, item);
+        }
+    };
+    session.on(MV_SAVED_1, VALUE_CHANGED, slot(0, MV_SAVED_1));
+    session.on(MV_SAVED_2, VALUE_CHANGED, slot(1, MV_SAVED_2));
+    session.on(MV_SAVED_3, VALUE_CHANGED, slot(2, MV_SAVED_3));
+    session.on(MV_SAVED_4, VALUE_CHANGED, slot(3, MV_SAVED_4));
+    session.on(MV_SAVED_5, VALUE_CHANGED, slot(4, MV_SAVED_5));
+    session.on(MV_SAVED_6, VALUE_CHANGED, slot(5, MV_SAVED_6));
+    session.on(MV_SAVED_7, VALUE_CHANGED, slot(6, MV_SAVED_7));
+    session.on(MV_SAVED_8, VALUE_CHANGED, slot(7, MV_SAVED_8));
+    let (chosen_saved, chosen_view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+    session.on(
+        TB_SAVED_VIEW,
+        SELECTION_CHANGED,
+        move |session, event| match selected_item(event).and_then(saved_slot) {
+            Some(index) => apply(&chosen_saved, &chosen_view, session, index, TB_SAVED_VIEW),
+            None => {
+                let restated =
+                    saved_views::lock_saved_views(&chosen_saved).restate(session, TB_SAVED_VIEW);
+                if let Err(error) = restated {
+                    eprintln!("srtop: window commands not published: {error}");
+                }
+            }
+        },
+    );
+    // Save as New View… and Rename Active View… open the view-name sheet
+    // with an empty name; its Save is the shell's Save as new view or
+    // Rename active view, by which of the two opened it.
+    let open = |name_use: NameUse| {
+        let (saved, view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+        move |session: &Session, _: &srui_protocol::Event| {
+            let mut views = saved_views::lock_saved_views(&saved);
+            if let Err(error) = views.set_name_input(session, "") {
+                eprintln!("srtop: view name not published: {error}");
+            }
+            change_window(
+                &view,
+                session,
+                WindowChange::Sheet(Some(Sheet::ViewName(name_use))),
+            );
+        }
+    };
+    session.on(MV_SAVED_SAVE, ACTIVATE, open(NameUse::Save));
+    session.on(MV_SAVED_RENAME, ACTIVATE, open(NameUse::Rename));
+    let (named_saved, named_view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+    session.on(VIEW_NAME_SAVE, ACTIVATE, move |session, _| {
+        let mut views = saved_views::lock_saved_views(&named_saved);
+        let mut view = refresh::lock_view(&named_view);
+        let name_use = match view.dashboard().and_then(dashboard::Dashboard::sheet) {
+            Some(Sheet::ViewName(name_use)) => name_use,
+            _ => return,
+        };
+        // A name that was taken is cleared from the field; a refused one
+        // stays, with the reason on the status line, and so does the sheet.
+        // It also stays when the settings were saved and not published: Save
+        // then only publishes them, and closes it.
+        let taken = views.publication_due() || !views.name_input().is_empty();
+        let published = match name_use {
+            NameUse::Save => views.create(session, &view),
+            NameUse::Rename => views.rename(session),
+        };
+        if let Err(error) = &published {
+            eprintln!("srtop: saved view not published: {error}");
+        }
+        if published.is_ok() && taken && views.name_input().is_empty() {
+            if let Err(error) = view.set_window(session, WindowChange::Sheet(None)) {
+                eprintln!("srtop: window not published: {error}");
+            }
+        }
+        view.sync_chrome(session, None);
+    });
+    let (cancelled_saved, cancelled_view) =
+        (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+    session.on(VIEW_NAME_CANCEL, ACTIVATE, move |session, _| {
+        let mut views = saved_views::lock_saved_views(&cancelled_saved);
+        if let Err(error) = views.set_name_input(session, "") {
+            eprintln!("srtop: view name not published: {error}");
+        }
+        change_window(&cancelled_view, session, WindowChange::Sheet(None));
+    });
+    // Delete is handed the saved views alone, as the shell's is.
+    let deleted_saved = std::sync::Arc::clone(saved);
+    session.on(MV_SAVED_DELETE, ACTIVATE, move |session, _| {
+        if let Err(error) = saved_views::lock_saved_views(&deleted_saved).delete(session) {
+            eprintln!("srtop: saved view not deleted: {error}");
+        }
+    });
+    let (restored_saved, restored_view) =
+        (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
+    session.on(MV_SAVED_RESTORE, ACTIVATE, move |session, _| {
+        let mut views = saved_views::lock_saved_views(&restored_saved);
+        let mut view = refresh::lock_view(&restored_view);
+        if let Err(error) = views.restore_defaults(session, &mut view) {
+            eprintln!("srtop: default views not restored: {error}");
+        }
+        view.sync_chrome(session, None);
+    });
+    // The pop-up and the menu list the views since their controls were
+    // published; the view-name sheet's Save follows them.
+    refresh::lock_view(view).sync_chrome(session, None);
 }
 
 /// One click on `field`'s sort button.

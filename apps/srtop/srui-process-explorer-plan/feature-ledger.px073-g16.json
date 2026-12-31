@@ -1,0 +1,129 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G16",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "srtop's dashboard window rebuilt in the approved layout (window-chrome.md option C; D1 §§7, 10, 12, 22, 23): the meter line, the graph band, the Tabs pages Processes, Disks and Network each a Split of its table and its inspector, and the status bar, from standard nodes and the metrics profile's graphs only; no protocol, registry or node-type change, no new collector, metric or command; commands the layout has no place for stay on a temporary Commands page until PX-073-G14; four generic layout rules of the AppKit renderer the regions rely on",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "WC": "docs/process-explorer/design/window-chrome.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G16-001",
+   "feature": "With --dashboard the shell's column holds, top to bottom, the meter line (Row \"Host summary\": the Graphs disclosure Button with its icon and a Text beside it, then one compact meter per shown meter in the meter layout's order, a phrase each and a small Progress for CPU and memory), the graph band (one labelled Row of one labelled card per shown panel: name, info Button, current figures, the panel's graph with its fallback table), the Tabs pages and the status bar (row count, selection and the filters in force on the left; sample time in UTC, interval and source on the right). The server sends no geometry: sizes are layout hints only. Every shell node is kept and re-parented, never deleted; the two-pane layout's node ids are never reused",
+   "scope": "apps/srtop/src/window.rs; apps/srtop/src/dashboard.rs Dashboard::create, window_targets, update_window; apps/srtop/src/refresh.rs window_chrome, sync_window",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-002",
+   "feature": "Showing or hiding the graphs is one transaction of scalar sets with exactly one visibility set, on the band's node, from the Graphs disclosure button; the button's icon and accessible name follow, and while the band is collapsed the meter line also states the disk and network rates, so no current figure is lost. Nothing is created, deleted or moved, every graph keeps recording, and the selection is untouched. The state is part of a saved view",
+   "scope": "apps/srtop/src/dashboard.rs WindowChange::Graphs, update_window; apps/srtop/src/lib.rs install_dashboard",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-003",
+   "feature": "Tabs pages Processes (the Find row directly under the strip: filter field, match count, Find field, Previous, Next, filter-bar Toggle; the filter bar, collapsed by default: Go to PID with its Go button, User, PIDs, Done; a Split of the table or tree and the process inspector), Disks and Network (one status line, a Split of the device table and its inspector). A page keeps its table, selection and scroll position while another is shown; a page report changes only the Tabs value and the status bar's left side. The device tables no longer carry Rate baseline and Identity",
+   "scope": "apps/srtop/src/dashboard.rs Dashboard::create, WindowChange::Page, WindowChange::FilterBar; apps/srtop/src/devtable.rs without_inspector_columns, window_columns; apps/srtop/src/search.rs count_text",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-004",
+   "feature": "Inspectors: the process inspector shows the selected process's lines, its command line, History as two graphs on one time axis (CPU share; resident memory, each with one value axis) under one caption, then Tag and Terminate… with the two action status lines; the Disks and Network inspectors show the selected device's name, kind and host-total status, identity, totals, rate baseline and its two series, put there by the table selection in exactly one structural transaction and replaced by the next selection. A card's graph keeps its panel's aggregates only. The inspectors' visibility is part of a saved view (settings version 5; versions 1 to 4 migrate to shown)",
+   "scope": "apps/srtop/src/dashboard.rs create_drill, sync_drill, device_lines, device_graph_spec; apps/srtop/src/refresh.rs select_device; apps/srtop/src/panel_layout.rs as_shown, selecting_device; apps/srtop/src/settings.rs; apps/srtop/src/saved_views.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-005",
+   "feature": "No visible text of the approved regions is longer than 120 characters. Each explanation of window-chrome.md section 6.3 is its group's accessible_description and is in the card's About dialog, which its info button presents and Done dismisses (one at a time); the paragraphs that were visible text are the dialogs' content or are parked in a collapsed column. No group is labelled like its only child. Every time in text and in accessibility text is UTC and says so. The per-panel Compact/Expand buttons and the per-device Show series buttons are gone",
+   "scope": "apps/srtop/src/window.rs card_description, MAX_VISIBLE_TEXT_CHARS; apps/srtop/src/dashboard.rs visible, WindowChange::About, PARKED_NODES",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-006",
+   "feature": "Temporary Commands page (removed by PX-073-G14): every command the approved regions have no place for (sampling and the interval field, Live/History, scope, sort, columns, meters, panels, saved views, tags, the checkboxes, the action Cancel, the inspector toggle) keeps its node, handler, enabled rule and shortcut on a fourth tab page; a page that is not shown is not semantically hidden, so its buttons' shortcuts still dispatch. The content buttons of the approved regions are exactly Graphs, one info button per card, Previous, Next, Go, Done, Tag and Terminate…",
+   "scope": "apps/srtop/src/window.rs PAGE_COMMANDS, COMMANDS; apps/srtop/src/dashboard.rs Dashboard::create, process_parent; apps/srtop/src/lib.rs install_actions",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-007",
+   "feature": "Generic AppKit renderer rules the regions rely on, none of them srtop-specific: a maximum_size hint narrows a Progress bar below the renderer's default least width; a Scroll's content starts at the top (a flipped clip view); a metrics graph's natural height and a wrapping Row's reported height yield before a window refuses to get shorter (compression resistance below the window's size hold), while a control's own height is never squeezed. In the unchanged generic client the window fits 760 by 560 with nothing clipped sideways and ten table rows in view with the graphs shown",
+   "scope": "client-macos/RendererAppKit/ControlFactory.swift (Progress least width, TopAlignedClipView); MetricsRendering.swift heightCompressionPriority; WrappingRowRendering.swift linesCompressionPriority",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G16-008",
+   "feature": "Deterministic host fixture for looking at the window where there is no /proc: srtop --fake-host (36 processes, four logical CPUs, memory and no swap, load, uptime, twelve block devices, three interfaces; every figure a pure function of the scan number; its status line says it is a fixture), and apps/srtop/run.sh dashboard, which opens the dashboard's window over it",
+   "scope": "apps/srtop/src/hostfixture.rs; apps/srtop/src/main.rs --fake-host; apps/srtop/run.sh dashboard",
+   "source_refs": [
+    "WC"
+   ],
+   "owner": "PX-073-G16",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G16.md"
+   ]
+  }
+ ]
+}

@@ -14,7 +14,9 @@
 // - Button: a toolbar-bezel push button; with an `icon`, the icon in place of the title;
 // - Toggle: a push-on/push-off toolbar button that stays pressed while its `value` is true;
 // - ChoiceGroup: a segmented control (`SemanticChoiceGroupView`);
-// - Select: a pop-up button (`SemanticSelectButton`);
+// - Select: a pop-up button (`SemanticSelectButton`), as wide as its widest choice, showing
+//   the selected choice's title, or the node's `label` while nothing is selected (PX-073-G15:
+//   the toolbar draws no label beside an item, so it is never a blank capsule);
 // - TextInput with the search role: an `NSSearchToolbarItem` whose search field is the node's
 //   editor, so it sends TEXT_EDIT as in content and its `shortcut` focuses it;
 // - Spacer: AppKit's flexible space.
@@ -25,6 +27,14 @@
 // customize the toolbar. An item whose `visibility` is `hidden` or `collapsed` is taken out of the
 // toolbar and put back in its place. While the session is stale every item is not enabled,
 // the search field included (`ControlFactory.holdsActionWhileStale(_:)`).
+//
+// Overflow priority (PX-073-G15; §22.5): when the window is too narrow for every item, AppKit
+// moves items to its overflow menu by `NSToolbarItem.visibilityPriority`. An item's Importance
+// `role` is that priority: `de_emphasized` items go first (low), `emphasized` ones last (high),
+// every other item in between (standard). A search field, whose role is InputRole `search` and
+// so cannot also be an Importance, stays longest of all: AppKit gives an `NSSearchToolbarItem`
+// a priority of its own above high and keeps it there, so the renderer leaves it alone. A
+// committed change of the role changes the priority of the same native item.
 //
 // A structural commit is applied in place (PX-073-G11, `ShellStructureRendering.swift`): a created
 // Toolbar is put on its window and a deleted one taken off it; a created item is inserted at its
@@ -415,8 +425,20 @@ extension ControlFactory {
         applyEnabledState(to: child)
     }
 
+    /// When a toolbar item goes to AppKit's overflow menu (PX-073-G15): by its Importance `role`,
+    /// `de_emphasized` first and `emphasized` last. `nil` for a search field, whose native item
+    /// AppKit already keeps above `high`.
+    static func toolbarVisibilityPriority(of handle: RenderHandle) -> NSToolbarItem.VisibilityPriority? {
+        if handle.view is NSSearchField { return nil }
+        switch handle.roleToken.flatMap(StandardImportance.init(enumToken:)) {
+        case .emphasized: return .high
+        case .deEmphasized: return .low
+        case .normal, nil: return .standard
+        }
+    }
+
     /// Brings a toolbar item's native item in step with its node after a property changed: its
-    /// label, tooltip, enabled state and whether the toolbar shows it.
+    /// label, tooltip, overflow priority, enabled state and whether the toolbar shows it.
     func refreshToolbarItem(of handle: RenderHandle) {
         guard handle.shellPlacement == .toolbarItem else { return }
         handle.toolbarController?.setShown(!handle.isSemanticallyHidden, for: handle.nodeID)
@@ -425,6 +447,12 @@ extension ControlFactory {
         item.label = label
         item.paletteLabel = label
         item.toolTip = handle.view.toolTip
+        // The toolbar draws no label beside an item: a Select with nothing selected says what
+        // it is in its own title (PX-073-G15).
+        (handle.view as? SemanticSelectButton)?.placeholderTitle = label.isEmpty ? nil : label
+        if let priority = Self.toolbarVisibilityPriority(of: handle), item.visibilityPriority != priority {
+            item.visibilityPriority = priority
+        }
         (item as? HostedToolbarItem)?.overflow?.refresh()
         if let control = handle.view as? NSControl {
             item.isEnabled = control.isEnabled

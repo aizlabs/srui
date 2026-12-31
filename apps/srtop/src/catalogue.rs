@@ -445,6 +445,23 @@ pub fn declared_sensitivities(definitions: &[MetricDefinition]) -> Vec<ColumnSen
         .collect()
 }
 
+/// The `column_units` the dashboard window's table of `definitions`
+/// declares (PX-073-G15, second round): each column's catalogued token
+/// ([`Unit::column_unit`]) and `none` where the closed set has no exact one
+/// (an operation or a packet rate), never a near miss such as `hertz`.
+pub fn window_units(definitions: &[MetricDefinition]) -> Vec<srui_sdk::ColumnUnit> {
+    definitions
+        .iter()
+        .map(|definition| {
+            BUILTIN
+                .into_iter()
+                .find(|spec| spec.definition.id == definition.id)
+                .and_then(|spec| spec.unit.column_unit())
+                .unwrap_or(srui_sdk::ColumnUnit::None)
+        })
+        .collect()
+}
+
 /// What one collection of a field costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CollectionCost {

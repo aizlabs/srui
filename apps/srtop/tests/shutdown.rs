@@ -369,3 +369,107 @@ fn a_paused_or_retimed_instance_stops_and_releases_its_socket() {
 fn sigint_cleans_socket_and_allows_restart() {
     assert_restart_after("-INT");
 }
+
+/// PX-073-G15: `--prefill-history` (the fake host fixture's only) publishes
+/// the socket once the history is filled, so the first thing a client
+/// receives holds it, its scans exactly one interval apart whatever they took
+/// to compute; time then passes again; and the instance still stops on a
+/// normal signal and releases its socket.
+#[test]
+fn a_prefilled_fixture_publishes_its_socket_with_its_history_filled() {
+    use srui_process_explorer::dashboard::FIRST_MODEL;
+    use srui_semantic_tree::{ModelId, Operation};
+    let directory = SocketDirectory::new();
+    let socket = directory.0.join("s.sock");
+    let scans = 30;
+    let mut server = Server::start_with(
+        &socket,
+        &[
+            "--fake-host",
+            "--dashboard",
+            "--process-history",
+            "60",
+            "--no-settings",
+            "--refresh-interval-ms",
+            "1000",
+            "--prefill-history",
+            "30",
+        ],
+    );
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut client = Client {
+        stream,
+        buffer: Vec::new(),
+        seq: 0,
+    };
+    client.send(&SruiMessage {
+        msg: Some(Msg::ClientHello(ClientHello {
+            core_version: CORE_VERSION.to_string(),
+            profiles: vec![
+                "org.srui.standard-widgets/1".to_string(),
+                "io.github.aizlabs.srui.metrics/1".to_string(),
+            ],
+            client_instance_id: CLIENT_INSTANCE.to_vec(),
+            ..ClientHello::default()
+        })),
+    });
+    let snapshot = loop {
+        if let Some(Msg::Transaction(transaction)) = client.next().msg {
+            if transaction.base_revision == 0 {
+                break transaction;
+            }
+        }
+    };
+    // The CPU card's one series: the first sample model of the first graph.
+    let cpu_samples = ModelId::new(FIRST_MODEL + 1);
+    // The offsets of the CPU items a transaction brings, in milliseconds.
+    let offsets = |transaction: srui_protocol::Transaction| -> Vec<u64> {
+        transaction
+            .operations
+            .into_iter()
+            .map(|operation| Operation::try_from(operation).unwrap())
+            .flat_map(|operation| match operation {
+                Operation::ModelInsert { id, items, .. }
+                | Operation::ModelResetRange { id, items, .. }
+                    if id == cpu_samples =>
+                {
+                    items
+                }
+                _ => Vec::new(),
+            })
+            .map(|item| item.item_id.get())
+            .collect()
+    };
+    // The live loop runs since before the socket was served, so a slow
+    // machine may have taken a sample of its own by now: the pre-filled ones
+    // come first.
+    let held = offsets(snapshot);
+    assert!(
+        held.len() >= scans,
+        "the catch-up snapshot holds one CPU item per pre-filled scan: {held:?}"
+    );
+    assert!(
+        held[..scans].windows(2).all(|two| two[1] - two[0] == 1_000),
+        "{held:?}"
+    );
+    let newest = *held.last().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let live = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no live sample follows the pre-filled ones"
+        );
+        if let Some(Msg::Transaction(transaction)) = client.next().msg {
+            if let Some(offset) = offsets(transaction).last() {
+                break *offset;
+            }
+        }
+    };
+    assert!(live > newest, "time passes once the socket is served");
+    drop(client);
+    server.stop("-TERM");
+    assert!(!socket.exists(), "shutdown left its socket behind");
+}

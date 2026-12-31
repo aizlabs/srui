@@ -1,0 +1,100 @@
+View
+    Pause Updates  [⌥⌘P]  enabled
+    Refresh Now  [⌘R]  enabled
+    Update Interval  enabled  (submenu)
+      250 ms  enabled
+    ✓ 500 ms  enabled
+      1 s  enabled
+      2 s  enabled
+      5 s  enabled
+      10 s  enabled
+      30 s  enabled
+      60 s  enabled
+      ----
+      Other…  enabled
+    ----
+  ✓ Live  enabled
+    History  enabled
+    History Time  enabled  (submenu)
+      Oldest Sample  not enabled
+      Earlier Sample  not enabled
+      Later Sample  not enabled
+      Newest Sample  not enabled
+      ----
+      Compare from This Time  not enabled
+      Clear Comparison  not enabled
+    ----
+    My Processes Only  enabled
+  ✓ All Users  [⌥⌘U]  enabled
+    ----
+    As Process Tree  [⌘T]  enabled
+    Follow Selected Process  [⇧⌘F]  enabled
+    Show User Threads  enabled
+  ✓ Show Kernel Threads  enabled
+    ----
+    Sort By  enabled  (submenu)
+      PID  [⌘1]  enabled
+      Name  [⌘2]  enabled
+      Resident  [⌘3]  enabled
+    ✓ CPU ↓  [⌘4]  enabled
+    Columns  enabled  (submenu)
+    ✓ PID  enabled
+    ✓ Name  enabled
+    ✓ Resident  enabled
+    ✓ CPU  enabled
+      ----
+      Restore Default Columns  [⌥⌘R]  not enabled
+    Meters  enabled  (submenu)
+    ✓ CPU  enabled
+    ✓ Memory  enabled
+    ✓ Swap  enabled
+    ✓ Load  enabled
+    ✓ Uptime  enabled
+    ✓ Processes  enabled
+      ----
+      Hide All Meters  enabled
+      Restore Default Meters  not enabled
+    Graphs  enabled  (submenu)
+    ✓ CPU  enabled
+    ✓ Memory  enabled
+    ✓ Disk  enabled
+    ✓ Network  enabled
+      ----
+      Restore Default Graphs  not enabled
+    ----
+    Hide Graphs  enabled
+    Hide Inspector  enabled
+    Customize Layout…  enabled
+    ----
+    Show Disks  [⌥⌘I]  enabled
+    Show Network  [⌥⌘N]  enabled
+    ----
+    Saved Views  enabled  (submenu)
+    ✓ Default  enabled
+      View 2  not enabled, not shown
+      View 3  not enabled, not shown
+      View 4  not enabled, not shown
+      View 5  not enabled, not shown
+      View 6  not enabled, not shown
+      View 7  not enabled, not shown
+      View 8  not enabled, not shown
+      ----
+      Save as New View…  enabled
+      Rename Active View…  enabled
+      Delete Active View  not enabled
+      Restore Default Views  not enabled
+Process
+    Find Next  [⌘G]  not enabled
+    Find Previous  [⇧⌘G]  not enabled
+    Show Filter Bar  enabled
+    ----
+    Tag or Untag Selected  [⇧⌘T]  enabled
+    Tag Selected and Descendants  [⇧⌘D]  enabled
+    Clear All Tags  enabled
+    ----
+    Terminate…  enabled
+Process table context menu
+    Tag or Untag  enabled
+    Tag with Descendants  enabled
+    ----
+    Terminate…  enabled

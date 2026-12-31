@@ -1388,7 +1388,7 @@ fn the_dashboard_is_opt_in_and_needs_a_process_source() {
         assert_eq!(
             client
                 .replica
-                .get_node(srui_process_explorer::dashboard::SPLIT)
+                .get_node(srui_process_explorer::window::PAGES)
                 .is_some(),
             installed,
             "{options:?}"
@@ -1396,7 +1396,7 @@ fn the_dashboard_is_opt_in_and_needs_a_process_source() {
         assert_eq!(
             client
                 .replica
-                .get_node(srui_process_explorer::dashboard::PANEL_TOGGLE_CPU)
+                .get_node(srui_process_explorer::dashboard::PANEL_VISIBILITY_CPU)
                 .is_some(),
             installed,
             "{options:?}"

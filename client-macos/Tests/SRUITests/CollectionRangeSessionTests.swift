@@ -76,7 +76,8 @@ struct CollectionRangeSessionTests {
         let tableView = try #require(scroll.documentView as? NSTableView)
         let adapter = try #require(handle.modelAdapter as? TableCollectionAdapter)
         let tableBefore = tableView
-        #expect(type(of: tableView) == NSTableView.self)
+        // The generic client's own table view (PX-073-G15: compact rows, numeric alignment).
+        #expect(type(of: tableView) == SemanticTableView.self)
         #expect(adapter.numberOfRows(in: tableView) == 500_000)
 
         let loading = try #require(

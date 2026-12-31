@@ -29,6 +29,7 @@
 //! A change is kept only when the settings file took it: a failed or refused
 //! save leaves the views as they were and says why.
 
+use crate::chrome;
 use crate::refresh::ProcessView;
 use crate::settings::{
     NameError, SavedOwner, SavedView, Settings, ViewName, MAX_VIEWS, MAX_VIEW_NAME_BYTES,
@@ -94,6 +95,9 @@ pub fn capture(view: &ProcessView, name: ViewName) -> SavedView {
         // PX-073-G03: the dashboard's panel layout, or without one the
         // layout of the view applied last.
         panels: view.panel_layout(),
+        // PX-073-G16: whether the graph band and the inspectors are shown.
+        graphs: view.window_shown().0,
+        inspector: view.window_shown().1,
     }
 }
 
@@ -114,6 +118,9 @@ pub fn apply(
     // controls take: one transaction, nothing when it is already shown; a
     // saved device is shown once a sample lists the same instance.
     view.set_panel_layout(session, saved.panels.clone())?;
+    // The graph band and the inspectors (PX-073-G16): one visibility each,
+    // nothing when already as saved.
+    view.set_window_shown(session, saved.graphs, saved.inspector)?;
     if let Some(order) = saved.sort.filter(|order| view.sort() != Some(*order)) {
         view.set_sort(session, order)?;
     }
@@ -378,8 +385,36 @@ impl SavedViews {
         Ok(())
     }
 
-    /// Publishes what changed in the controls, in one transaction.
+    /// Publishes what changed in the controls, the name field and the
+    /// window's pop-up and menu, in one transaction; a failure stays due
+    /// ([`Self::publication_due`]).
     fn publish(&mut self, session: &Session) -> Result<(), SessionError> {
+        self.publish_restating(session, None)
+    }
+
+    /// What the window's pop-up and menu state (PX-073-G14).
+    fn commands(&self, view: &ControlsView) -> chrome::SavedCommands {
+        chrome::SavedCommands {
+            names: self
+                .settings
+                .views
+                .iter()
+                .take(MAX_VIEWS)
+                .map(|view| view.name.to_string())
+                .collect(),
+            active: self.settings.active,
+            enabled: [view.create, view.rename, view.delete, view.restore],
+        }
+    }
+
+    /// [`Self::publish`], with the value of `restated` sent whether it
+    /// changed or not: the check item or the choice a user just changed, so a
+    /// refused or repeated change is put back (§6.3).
+    fn publish_restating(
+        &mut self,
+        session: &Session,
+        restated: Option<NodeId>,
+    ) -> Result<(), SessionError> {
         if !self.created {
             return Ok(());
         }
@@ -387,7 +422,12 @@ impl SavedViews {
         let Some(published) = self.published.clone() else {
             return Ok(());
         };
-        if published == target {
+        let window = session.with_store(|store| {
+            let targets = chrome::saved_view_targets(store, Some(&self.commands(&target)));
+            chrome::operations(store, &targets, restated)
+        });
+        let name = (field_value(session) != self.name_input).then(|| self.name_input.clone());
+        if published == target && window.is_empty() && name.is_none() {
             return Ok(());
         }
         session.transaction(|ui| {
@@ -427,23 +467,30 @@ impl SavedViews {
             if target.status != published.status {
                 ui.set(SAVED_VIEWS_STATUS, TEXT, target.status.as_str())?;
             }
+            if let Some(name) = &name {
+                ui.set(SAVED_VIEW_NAME_INPUT, VALUE, name.as_str())?;
+            }
+            for operation in &window {
+                ui.apply_op(operation)?;
+            }
             Ok(())
         })?;
         self.published = Some(target);
         Ok(())
     }
 
-    /// Sets the name field to `text` in the store when it holds other text.
-    fn publish_name(&mut self, session: &Session, text: &str) -> Result<(), SessionError> {
-        self.name_input = text.to_string();
-        if !self.created || field_value(session) == text {
-            return Ok(());
-        }
-        session.transaction(|ui| {
-            ui.set(SAVED_VIEW_NAME_INPUT, VALUE, text)?;
-            Ok(())
-        })?;
-        Ok(())
+    /// Whether the controls still say what was before the latest request: its
+    /// publication failed, while its settings stand (and are in the file).
+    /// The next request publishes them and does nothing else: it was chosen by
+    /// what the controls said, and the file is not written again.
+    pub fn publication_due(&self) -> bool {
+        self.created && self.published.as_ref() != Some(&self.view())
+    }
+
+    /// Sends the value the server holds for `item`, a check item of the menu
+    /// or the pop-up a user just changed.
+    pub fn restate(&mut self, session: &Session, item: NodeId) -> Result<(), SessionError> {
+        self.publish_restating(session, Some(item))
     }
 
     /// The name field's new text, kept up to [`MAX_NAME_INPUT_BYTES`] on a
@@ -453,7 +500,8 @@ impl SavedViews {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        self.publish_name(session, &text[..end])
+        self.name_input = text[..end].to_string();
+        self.publish(session)
     }
 
     /// Saves `next` and keeps it when the settings file took it; otherwise
@@ -502,6 +550,10 @@ impl SavedViews {
         view: &mut ProcessView,
         slot: usize,
     ) -> Result<(), SessionError> {
+        if self.publication_due() {
+            // The slots may not be the ones the user chose from.
+            return self.publish(session);
+        }
         let Some(saved) = self.settings.views.get(slot).cloned() else {
             // An empty slot is disabled, so validation refuses its click;
             // nothing is applied if one arrives all the same.
@@ -544,7 +596,14 @@ impl SavedViews {
 
     /// Saves what `view` presents now as a new view named by the name field,
     /// and makes it active. `view` is only read.
+    ///
+    /// The settings file is written once. When the publication that follows
+    /// fails, the new view stands and only the publication is due
+    /// ([`Self::publication_due`]).
     pub fn create(&mut self, session: &Session, view: &ProcessView) -> Result<(), SessionError> {
+        if self.publication_due() {
+            return self.publish(session);
+        }
         match self.named() {
             Err(message) => self.last = Some(message),
             Ok(_) if self.settings.views.len() >= MAX_VIEWS => {
@@ -558,7 +617,7 @@ impl SavedViews {
                 next.views.push(capture(view, name.clone()));
                 next.active = Some(next.views.len() - 1);
                 if self.commit(next, format!("Saved view “{name}”")) {
-                    self.publish_name(session, "")?;
+                    self.name_input.clear();
                 }
             }
         }
@@ -566,8 +625,12 @@ impl SavedViews {
     }
 
     /// Renames the active view to the name field's text. Touches nothing but
-    /// the views.
+    /// the views. A publication still due is made instead, as in
+    /// [`Self::create`].
     pub fn rename(&mut self, session: &Session) -> Result<(), SessionError> {
+        if self.publication_due() {
+            return self.publish(session);
+        }
         let Some(active) = self.settings.active else {
             self.last = Some("No view is active to rename".into());
             return self.publish(session);
@@ -586,7 +649,7 @@ impl SavedViews {
                 let mut next = self.settings.clone();
                 let was = std::mem::replace(&mut next.views[active].name, name.clone());
                 if self.commit(next, format!("Renamed view “{was}” to “{name}”")) {
-                    self.publish_name(session, "")?;
+                    self.name_input.clear();
                 }
             }
         }
@@ -595,8 +658,12 @@ impl SavedViews {
 
     /// Deletes the active view; no view is active afterwards and nothing is
     /// applied. The last view cannot be deleted. Touches nothing but the
-    /// views.
+    /// views. A publication still due is made instead, as in
+    /// [`Self::create`].
     pub fn delete(&mut self, session: &Session) -> Result<(), SessionError> {
+        if self.publication_due() {
+            return self.publish(session);
+        }
         match self.settings.active {
             None => self.last = Some("No view is active to delete".into()),
             Some(_) if self.settings.views.len() <= 1 => {
@@ -612,12 +679,17 @@ impl SavedViews {
         self.publish(session)
     }
 
-    /// Replaces every view with the default view, saves it and applies it.
+    /// Replaces every view with the default view, saves it and applies it. A
+    /// publication still due is made instead, as in [`Self::create`]: a second
+    /// write would replace the backup, which holds the views before the first.
     pub fn restore_defaults(
         &mut self,
         session: &Session,
         view: &mut ProcessView,
     ) -> Result<(), SessionError> {
+        if self.publication_due() {
+            return self.publish(session);
+        }
         let next = Settings::defaults(&self.settings.source);
         if self.commit(next, "Restored the default views".into()) {
             if let Some(saved) = self.settings.active_view().cloned() {

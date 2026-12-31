@@ -12,6 +12,31 @@
 // page's views stay in the window while another page is shown, only hidden, so a table on a
 // hidden page keeps its selection and scroll position and its adapter keeps running.
 //
+// The strip and a page's first Row on one line (PX-073-G15; §10, §22.5): when the shown
+// page is a Column whose first shown child is a Row with its own `horizontal_alignment` of
+// `trailing`, and the strip, a gap (`stripSpacing`) and that Row's content fit side by side
+// in the Tabs' width, the page starts level with the strip instead of under it. The Row
+// still spans the page's width and still is the page's own view, in its Column: it keeps
+// the strip's width clear at its leading edge (`WrappingRowView.leadingReserve`), puts its
+// content at its trailing edge, and its first line is at least as high as the strip and
+// starts at the Row's top (`firstLineLeastHeight`), so the two are one line and what
+// follows the Row starts under both. Otherwise the page starts under the strip as before.
+// Details:
+//
+// - A collapsed Row is not a first shown child: the next shown child decides (a `hidden` Row
+//   keeps its space and so its place). A page that is not a Column, or whose first shown
+//   child is anything else, starts under the strip.
+// - It is decided for the page that is shown, from that page's own first child, at every
+//   layout pass of the Tabs: when its width changes, when another page is shown, and when a
+//   commit changes the page's children, the Row's alignment or visibility, or the natural
+//   width of anything in the Row (`firstRowMayHaveChanged`, from
+//   `WrappingRowView.contentDidChange`). Nothing of it is sent.
+// - The strip is the frontmost view of the Tabs, so a click on a segment lands on the strip
+//   although the Row's (empty) leading part lies under it; the Row's controls are clear of
+//   it. A page that is not shown is hidden and takes no click. The strip stands left of the
+//   Row's content on the same line, so the key-view loop, which follows geometry, visits the
+//   strip and then the Row.
+//
 // RendererAppKit is the only AppKit-touching client layer.
 import AppKit
 import SemanticModel
@@ -27,13 +52,25 @@ public final class TabsPageView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
+        // A page keeps its lines' height (PX-073-G15): every page of a Tabs is as tall as the
+        // page area, so with a required `content.bottom == page.bottom` a short page's Text
+        // (hugging 750) held the area to its own height and crushed a taller page's lines to
+        // nothing, as in a Scroll, where nothing else gives the area a height. The content
+        // must end inside the page (required) and fills it when it can stretch (749, under a
+        // Text's hugging): a page that cannot stretch stays at the top at its own height.
+        let fill = content.bottomAnchor.constraint(equalTo: bottomAnchor)
+        fill.priority = Self.fillPriority
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: leadingAnchor),
             content.trailingAnchor.constraint(equalTo: trailingAnchor),
             content.topAnchor.constraint(equalTo: topAnchor),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
+            fill,
         ])
     }
+
+    /// How strongly a page's content fills its page: just under a Text's own hugging (750).
+    static let fillPriority = NSLayoutConstraint.Priority(rawValue: 749)
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
@@ -81,17 +118,103 @@ public final class SemanticTabsView: NSView {
         strip.cell?.setAccessibilityRole(.tabGroup)
         strip.translatesAutoresizingMaskIntoConstraints = false
         pageContainer.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(strip)
+        // The strip is in front of the pages: where a page's first Row shares its line, a
+        // click on a segment must land on the strip.
         addSubview(pageContainer)
+        addSubview(strip)
+        stripAtTop = strip.topAnchor.constraint(equalTo: topAnchor)
+        pageUnderStrip = pageContainer.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: Self.stripSpacing)
+        pageLevelWithStrip = pageContainer.topAnchor.constraint(equalTo: topAnchor)
         NSLayoutConstraint.activate([
             strip.leadingAnchor.constraint(equalTo: leadingAnchor),
-            strip.topAnchor.constraint(equalTo: topAnchor),
+            stripAtTop,
             strip.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            pageContainer.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: 8),
+            pageUnderStrip,
             pageContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
             pageContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
             pageContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+
+    // MARK: - The strip and a page's first Row on one line (PX-073-G15)
+
+    /// The gap between the strip and what follows it: the page under it, or the content of a
+    /// first Row beside it.
+    static let stripSpacing: CGFloat = 8
+
+    private var stripAtTop: NSLayoutConstraint!
+    private var pageUnderStrip: NSLayoutConstraint!
+    private var pageLevelWithStrip: NSLayoutConstraint!
+    /// The Row that shares the strip's line now.
+    private weak var sharedRow: WrappingRowView?
+
+    /// Whether the shown page's first Row sits on the strip's line (after the last layout pass).
+    public var firstRowSharesStripLine: Bool { sharedRow != nil && pageLevelWithStrip.isActive }
+
+    /// The shown page's first shown child, when the page is a Column and that child is a Row
+    /// whose own `horizontal_alignment` is `trailing`. A Row that shows no child has no line to
+    /// put beside the strip, so nothing after it would stay clear of the strip.
+    func trailingFirstRow() -> (row: WrappingRowView, column: NSStackView)? {
+        guard let shown = shownPageID, let page = pageView(for: shown),
+              let column = page.subviews.first as? NSStackView, column.orientation == .vertical, !column.isHidden,
+              let row = column.arrangedSubviews.first(where: { !$0.isHidden }) as? WrappingRowView,
+              row.ownLineAlignment == .trailing,
+              row.arrangedSubviews.contains(where: { !$0.isHidden }) else { return nil }
+        return (row, column)
+    }
+
+    /// Something that decides the first Row's place may have changed (the page's children, the
+    /// Row's alignment or visibility, a natural width in it): decided again at the next layout.
+    func firstRowMayHaveChanged() {
+        needsLayout = true
+    }
+
+    public override func layout() {
+        placeFirstRow()
+        super.layout()
+    }
+
+    /// Puts the shown page level with the strip when its first Row can share the strip's line,
+    /// and under the strip otherwise. No constraint ties the strip to the Row: the Row is told
+    /// what to keep clear and how high its first line is at least, and the strip is moved down
+    /// by the Column's own top inset, so the two are one line whatever happens to the Row.
+    // lc-debt: every layout pass of a Tabs whose shown page starts with a trailing Row measures
+    // that Row's children once more (`singleLineNaturalWidth`, as the Row's own arrange does);
+    // upgrade path: the per-child natural-size cache `WrappingRowView.arrange` already asks for.
+    private func placeFirstRow() {
+        var share: (row: WrappingRowView, reserve: CGFloat, top: CGFloat)?
+        if let (row, column) = trailingFirstRow(), bounds.width > 0, strip.segmentCount > 0 {
+            let insets = column.edgeInsets
+            // The Row starts at the Column's inset; the strip at the Tabs' leading edge.
+            let reserve = max(0, ceil(strip.fittingSize.width) + Self.stripSpacing - insets.left)
+            let rowWidth = bounds.width - insets.left - insets.right
+            if reserve + row.singleLineNaturalWidth <= rowWidth + 0.5 {
+                share = (row, reserve, insets.top)
+            }
+        }
+        if let previous = sharedRow, previous !== share?.row {
+            previous.leadingReserve = 0
+            previous.firstLineLeastHeight = 0
+        }
+        sharedRow = share?.row
+        guard let share else {
+            if stripAtTop.constant != 0 { stripAtTop.constant = 0 }
+            if !pageUnderStrip.isActive {
+                pageLevelWithStrip.isActive = false
+                pageUnderStrip.isActive = true
+            }
+            return
+        }
+        // The strip's own height, as an alignment rect: the Row's first line is that high at
+        // least, its content centred in it, so what follows the Row starts under both.
+        let stripSize = strip.fittingSize
+        share.row.leadingReserve = share.reserve
+        share.row.firstLineLeastHeight = ceil(strip.alignmentRect(forFrame: NSRect(origin: .zero, size: stripSize)).height)
+        if stripAtTop.constant != share.top { stripAtTop.constant = share.top }
+        if !pageLevelWithStrip.isActive {
+            pageUnderStrip.isActive = false
+            pageLevelWithStrip.isActive = true
+        }
     }
 
     @available(*, unavailable)
@@ -209,6 +332,8 @@ public final class SemanticTabsView: NSView {
         }
         let shownIndex = pages.firstIndex { $0.view.nodeID == shown }
         strip.setAccessibilityValue(shownIndex.map(title(at:)))
+        // Another page, another first child; other titles, another strip width.
+        firstRowMayHaveChanged()
     }
 
     @objc private func tabChosen(_ sender: NSSegmentedControl) {

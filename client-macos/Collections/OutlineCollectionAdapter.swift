@@ -252,10 +252,12 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
             let identifiers = TableCollectionAdapter.columnIdentifiers(for: columns)
             outlineColumn.identifier = identifiers[0]
             outlineColumn.title = columns[0]
+            var matched: [NSUserInterfaceItemIdentifier: NSTableColumn]
+            (matched, others) = TableCollectionAdapter.claimColumns(Array(identifiers.dropFirst()), from: others)
             for (title, identifier) in zip(columns.dropFirst(), identifiers.dropFirst()) {
                 let column: NSTableColumn
-                if let match = others.firstIndex(where: { $0.identifier == identifier }) {
-                    column = others.remove(at: match)
+                if let match = matched.removeValue(forKey: identifier) {
+                    column = match
                 } else if !others.isEmpty {
                     column = others.removeFirst()
                     column.identifier = identifier
@@ -681,6 +683,12 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
             contentHeight: CollectionScrollEmbedding.tableContentHeight(outlineView)
         )
         attachViewportObservation(scrollView: scrollView, outlineView: outlineView)
+    }
+
+    /// The horizontal scroller may have come, gone or changed its style: a table that is as
+    /// high as its rows makes room for it (`CollectionScrollEmbedding.fitHeight`).
+    public func refreshFitHeight(of table: NSTableView) {
+        CollectionScrollEmbedding.refreshFitHeight(of: table, constraint: fitHeightConstraint)
     }
 
     public func attachViewportObservation(scrollView: NSScrollView, outlineView: NSOutlineView) {

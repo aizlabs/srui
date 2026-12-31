@@ -3068,10 +3068,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G17 — Open the dashboard's window with the busiest process first
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G15
+**Read:** D1 §§6.2, 8, 22; dashboard.md section 7; docs/process-explorer/design/window-chrome.md section 4; PX-009, PX-069 and PX-073-G15 completion notes
+
+##### Build
+
+With `--dashboard`, the first publication lists the processes by CPU share, descending: the heading reads `CPU ↓`, View › Sort By checks CPU, and the saved-view state agrees. This holds without a settings file, for the built-in Default view of an absent or unusable one (PX-069), and after Restore Default Views. Equal shares are in PID order, so idle rows do not move; before a scan has measured any share every row is in PID order, and the first shares give the CPU order under the same item IDs, with the selection kept. A pause keeps the order. A stored view, and a sort the user stored in one, is never changed: a `Default` an earlier srtop stored with PID ascending cannot be told from one the user saved under that name, so it stays until the user restores the default views. The shell without `--dashboard` opens as before. Measure the bytes and operations per steady sample of the process table in both orders on the fake host and on a synthetic host of 400 processes of which 20 change share every second.
+
+##### Out of scope
+
+No new sort key, no client-side sorting, no smoothing or hysteresis of the order, no migration of stored settings, no change to the shell without `--dashboard`.
+
+##### Verification / acceptance criteria
+
+Tests: the opening order, heading and Sort By state with and without a settings file, in process and in the first snapshot of the running binary; PID order until a share is measured, then the busy rows first with every item ID and the selection kept; idle rows in PID order after every sample; the order unchanged through a pause; a stored view keeps its order, Restore Default Views gives the new one; the shell without the window unchanged. The table's traffic on the synthetic host is less than one and a half times that of the PID order, a moved row adds a bounded number of bytes, and every transaction stays within the store's and the frame's limits.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G17.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

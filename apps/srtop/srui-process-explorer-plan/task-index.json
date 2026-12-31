@@ -4047,6 +4047,27 @@
       ]
     },
     {
+      "id": "PX-073-G17",
+      "key": "open-by-cpu",
+      "title": "Open the dashboard's window with the busiest process first",
+      "depends_on": [
+        "PX-073-G15"
+      ],
+      "gate": "none",
+      "build": "With `--dashboard`, the first publication lists the processes by CPU share, descending: the heading reads `CPU ↓`, View › Sort By checks CPU, and the saved-view state agrees. This holds without a settings file, for the built-in Default view of an absent or unusable one (PX-069), and after Restore Default Views. Equal shares are in PID order, so idle rows do not move; before a scan has measured any share every row is in PID order, and the first shares give the CPU order under the same item IDs, with the selection kept. A pause keeps the order. A stored view, and a sort the user stored in one, is never changed: a `Default` an earlier srtop stored with PID ascending cannot be told from one the user saved under that name, so it stays until the user restores the default views. The shell without `--dashboard` opens as before. Measure the bytes and operations per steady sample of the process table in both orders on the fake host and on a synthetic host of 400 processes of which 20 change share every second.",
+      "verify": "Tests: the opening order, heading and Sort By state with and without a settings file, in process and in the first snapshot of the running binary; PID order until a share is measured, then the busy rows first with every item ID and the selection kept; idle rows in PID order after every sample; the order unchanged through a pause; a stored view keeps its order, Restore Default Views gives the new one; the shell without the window unchanged. The table's traffic on the synthetic host is less than one and a half times that of the PID order, a moved row adds a bounded number of bytes, and every transaction stays within the store's and the frame's limits.",
+      "out": "No new sort key, no client-side sorting, no smoothing or hysteresis of the order, no migration of stored settings, no change to the shell without `--dashboard`.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§6.2, 8, 22; dashboard.md section 7; docs/process-explorer/design/window-chrome.md section 4; PX-009, PX-069 and PX-073-G15 completion notes",
+      "sources": "",
+      "file": "tickets/PX-073-G17-open-by-cpu.md",
+      "deps": [
+        "visual-pass"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -4068,7 +4089,8 @@
         "PX-073-G11",
         "PX-073-G12",
         "PX-016-G03",
-        "PX-073-G16"
+        "PX-073-G16",
+        "PX-073-G17"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -4098,7 +4120,8 @@
         "layout-change-continuity",
         "keyboard-focus-continuity",
         "dialog-choice-select-tabs",
-        "window-layout"
+        "window-layout",
+        "open-by-cpu"
       ]
     },
     {
@@ -4206,6 +4229,7 @@
     "PX-073-G12",
     "PX-073-G10",
     "PX-073-G15",
+    "PX-073-G17",
     "PX-073-G06",
     "PX-091",
     "PX-092",

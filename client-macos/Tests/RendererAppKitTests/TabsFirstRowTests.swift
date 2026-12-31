@@ -562,6 +562,24 @@ struct TabsFirstRowTests {
         #expect(abs(gap.trailing) < 1, "`fill` says nothing about a line's content: the Column's trailing: \(gap)")
     }
 
+    /// A page, or a first Row, that is a card paints its whole width: it stands under the strip,
+    /// which it would hide. In place too, both ways.
+    @Test
+    func aPageThatPaintsStandsUnderTheStrip() throws {
+        let harness = try Harness()
+        defer { harness.window.close() }
+        try harness.commit([.setProperty(id: Self.findRow, property: .label, value: .string("Find"))])
+        for painted in [Self.processes, Self.findRow] {
+            try harness.commit([.setProperty(id: painted, property: .role, value: .enumToken(.importanceEmphasized))])
+            let background = try #require(try harness.view(painted).subviews.first { $0 is CardBackgroundView })
+            #expect(!harness.tabsView.firstRowSharesStripLine, "#\(painted.value)")
+            let strip = harness.rect(harness.tabsView.strip)
+            #expect(!harness.rect(background).insetBy(dx: 0.5, dy: 0.5).intersects(strip), "#\(painted.value): the strip is drawn on nothing")
+            try harness.commit([.clearProperty(id: painted, property: .role)])
+            #expect(harness.tabsView.firstRowSharesStripLine, "#\(painted.value), plain again")
+        }
+    }
+
     /// A first Row that shows no child has no line beside the strip: the page starts under the
     /// strip, so what follows the Row is clear of it.
     @Test

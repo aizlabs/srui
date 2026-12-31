@@ -118,8 +118,10 @@ public final class SemanticTabsView: NSView {
         strip.cell?.setAccessibilityRole(.tabGroup)
         strip.translatesAutoresizingMaskIntoConstraints = false
         pageContainer.translatesAutoresizingMaskIntoConstraints = false
-        // The strip before the pages: Tab visits the views of a window in this order, and the
-        // strip comes before what it chooses (PX-073-G12). A click on it is its own (`hitTest`).
+        // The strip before the pages: Tab visits the views of a window in this order, and AppKit
+        // recalculates it by itself, so the strip has to come before what it chooses here
+        // (PX-073-G12). The pages are then drawn over the strip: a page that paints does not share
+        // its line (`trailingFirstRow`), and a click on the strip is its own (`hitTest`).
         addSubview(strip)
         addSubview(pageContainer)
         stripAtTop = strip.topAnchor.constraint(equalTo: topAnchor)
@@ -160,13 +162,15 @@ public final class SemanticTabsView: NSView {
 
     /// The shown page's first shown child, when the page is a Column and that child is a Row
     /// whose own `horizontal_alignment` is `trailing`. A Row that shows no child has no line to
-    /// put beside the strip, so nothing after it would stay clear of the strip.
+    /// put beside the strip, so nothing after it would stay clear of the strip; and a page or a
+    /// Row that is a card paints its whole width, over the strip.
     func trailingFirstRow() -> (row: WrappingRowView, column: NSStackView)? {
         guard let shown = shownPageID, let page = pageView(for: shown),
               let column = page.subviews.first as? NSStackView, column.orientation == .vertical, !column.isHidden,
               let row = column.arrangedSubviews.first(where: { !$0.isHidden }) as? WrappingRowView,
               row.ownLineAlignment == .trailing,
-              row.arrangedSubviews.contains(where: { !$0.isHidden }) else { return nil }
+              row.arrangedSubviews.contains(where: { !$0.isHidden }),
+              !(column.subviews + row.subviews).contains(where: { $0 is CardBackgroundView }) else { return nil }
         return (row, column)
     }
 

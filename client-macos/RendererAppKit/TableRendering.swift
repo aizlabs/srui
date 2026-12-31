@@ -204,6 +204,14 @@ public final class TableColumnLayout: NSObject {
     /// column leaves with its entry.
     private let lastHeadings = NSMapTable<NSTableColumn, NSString>.weakToStrongObjects()
     private var isApplying = false
+    /// The cell strings of a row as the table's adapter holds it now and its outline level;
+    /// `nil` for a row that is not loaded. Set by `ControlFactory.refreshColumnPresentation`.
+    var rowSample: (@MainActor (Int) -> (cells: [String], level: Int)?)?
+    /// Rows that came into the table since the last layout pass and are still to be measured.
+    private var appearedRows = IndexSet()
+    /// What a tree-shaped outline puts before its first column's text at a level; `nil` for
+    /// every other table.
+    var outlineIndentation: (@MainActor (Int) -> CGFloat)?
     private weak var table: NSTableView?
     private weak var observedClip: NSView?
 
@@ -254,6 +262,45 @@ public final class TableColumnLayout: NSObject {
         for column in 0..<min(rowView.numberOfColumns, table.numberOfColumns) {
             TablePresentation.style(rowView.view(atColumn: column) as? NSView, numeric: isNumeric(column: column))
         }
+    }
+
+    /// Notes a row AppKit just built a view for. A commit measures the rows in view; a row that
+    /// is scrolled to later is measured when it appears, in the same layout pass, so no figure
+    /// further down is cut and a column that was hidden for being empty shows its first cell.
+    func rowAppeared(_ row: Int, in table: NSTableView) {
+        guard !userSized, rowSample != nil, !naturals.isEmpty else { return }
+        appearedRows.insert(row)
+        table.needsLayout = true
+    }
+
+    /// Widens the columns for the rows noted by `rowAppeared`; never narrows one.
+    func measureAppearedRows(in table: NSTableView) {
+        guard !appearedRows.isEmpty, !isApplying else { return }
+        let rows = appearedRows
+        appearedRows = IndexSet()
+        guard !userSized, let rowSample else { return }
+        let columns = table.tableColumns
+        var grew = false
+        for row in rows where row < table.numberOfRows {
+            guard let sample = rowSample(row) else { continue }
+            for (index, text) in sample.cells.prefix(columns.count).enumerated() where !text.isEmpty {
+                guard var natural = naturals[columns[index].identifier] else { continue }
+                let font = natural.numeric ? TablePresentation.numericFont : TablePresentation.textFont
+                var width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+                if index == 0, let outlineIndentation {
+                    width += outlineIndentation(sample.level)
+                }
+                let figure = TablePresentation.isBlank(text) ? 0 : width
+                guard width > natural.content || figure > natural.figure else { continue }
+                natural.content = max(natural.content, width)
+                natural.figure = max(natural.figure, figure)
+                naturals[columns[index].identifier] = natural
+                grew = true
+            }
+        }
+        guard grew else { return }
+        fit(table)
+        reconcileSidewaysScroller(of: table)
     }
 
     /// Observes what changes the widths without a commit: the table's width, and the user.
@@ -526,6 +573,12 @@ public final class SemanticTableView: NSTableView, ColumnPresentingTable {
     public override func didAdd(_ rowView: NSTableRowView, forRow row: Int) {
         super.didAdd(rowView, forRow: row)
         columnLayout.styleCells(of: rowView, in: self)
+        columnLayout.rowAppeared(row, in: self)
+    }
+
+    public override func layout() {
+        super.layout()
+        columnLayout.measureAppearedRows(in: self)
     }
 
     public override func viewDidMoveToSuperview() {
@@ -546,6 +599,12 @@ public final class SemanticOutlineView: NSOutlineView, ColumnPresentingTable {
     public override func didAdd(_ rowView: NSTableRowView, forRow row: Int) {
         super.didAdd(rowView, forRow: row)
         columnLayout.styleCells(of: rowView, in: self)
+        columnLayout.rowAppeared(row, in: self)
+    }
+
+    public override func layout() {
+        super.layout()
+        columnLayout.measureAppearedRows(in: self)
     }
 
     public override func viewDidMoveToSuperview() {
@@ -614,8 +673,28 @@ extension ControlFactory {
             }
         }
         var outlineIndent: CGFloat = 0
+        layout.outlineIndentation = nil
         if outlineAdapter?.isHierarchical == true, let outline = table as? NSOutlineView {
-            outlineIndent = CGFloat(deepest) * outline.indentationPerLevel + TablePresentation.disclosureWidth
+            let perLevel = outline.indentationPerLevel
+            let indentation: @MainActor (Int) -> CGFloat = { CGFloat($0) * perLevel + TablePresentation.disclosureWidth }
+            layout.outlineIndentation = indentation
+            outlineIndent = indentation(Int(clamping: deepest))
+        }
+        // Rows scrolled to later are measured as they appear, from what the adapter holds then.
+        let modelBacked = model != nil
+        if let outlineAdapter {
+            layout.rowSample = { [weak outlineAdapter, weak table] row in
+                guard let outlineAdapter,
+                      let item = (table as? NSOutlineView)?.item(atRow: row) as? OutlineCollectionAdapter.Item,
+                      !modelBacked || item.itemID != nil else { return nil }
+                return (item.cells, outlineAdapter.outlineLevel(forRow: row))
+            }
+        } else if let tableAdapter = handle.modelAdapter as? TableCollectionAdapter {
+            layout.rowSample = { [weak tableAdapter] row in
+                guard let content = tableAdapter?.rowContent(at: row),
+                      !modelBacked || content.itemID != nil else { return nil }
+                return (content.cells, 0)
+            }
         }
         layout.update(numeric: numeric, samples: samples, outlineIndent: outlineIndent, in: table)
     }

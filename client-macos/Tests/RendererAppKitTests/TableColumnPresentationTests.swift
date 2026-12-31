@@ -667,4 +667,66 @@ struct TableColumnPresentationTests {
         try sized.commit([.modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .unsignedInt(7))])])
         #expect(sized.widths[3] == 12, "a heading that did not change is the user's to cut")
     }
+
+    // MARK: - Review findings on #169
+
+    /// Rows already in the model are measured when they are scrolled to: no commit arrives, yet a
+    /// longer figure further down is whole and a column whose first cells are empty appears.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aRowScrolledToIsMeasuredWithoutACommit(nodeType: TypeRef) throws {
+        let columns = ["PID", "Name", "Resident", ""]
+        var store = try Self.store(nodeType, columns: columns, units: ["none", "none", "bytes", "none"], rows: 0)
+        var items: [ModelItem] = []
+        for index in 0..<200 {
+            let figure = index == 150 ? "123456789012.5 MiB" : "\(index % 9).2 MiB"
+            let cells: [Value] = [
+                .unsignedInt(UInt64(index)), .string("process-\(index)"), .string(figure), .string(index == 150 ? "tagged" : ""),
+            ]
+            items.append(ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list(cells)))
+        }
+        try store.modelInsert(id: Self.modelID, index: 0, items: items)
+        let harness = try Harness(store: store, width: 700)
+        defer { harness.window.close() }
+        let table = harness.tableView
+        let before = harness.widths
+        #expect(table.tableColumns[3].isHidden, "nothing in the rows in view, and no heading")
+
+        table.scrollRowToVisible(150)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        let figure = try harness.cell(row: 150, column: 2)
+        #expect(figure.stringValue == "123456789012.5 MiB")
+        #expect(harness.widths[2] >= Self.needed(figure), "\(harness.widths[2]) for \(Self.needed(figure))")
+        #expect(harness.widths[2] > before[2])
+        #expect(!table.tableColumns[3].isHidden, "its first cell is in view")
+
+        // Scrolling back narrows nothing, so the columns do not move about.
+        let after = harness.widths
+        table.scrollRowToVisible(0)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        #expect(harness.widths == after)
+    }
+
+    /// A refresh of the rows leaves the sideways scroller of a table that is too narrow.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aRefreshKeepsTheSidewaysScrollerWhileTheColumnsOverflow(nodeType: TypeRef) throws {
+        let harness = try Harness(store: Self.store(nodeType), width: 900)
+        defer { harness.window.close() }
+        // Figures alone wider than the least width of a Table's view (320 pt).
+        let wide: [Value] = [.unsignedInt(1), .string("wide"), .string("12345678901234567890.5 MiB"), .string("1234567890.5%")]
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 1, items: [ModelItem(itemID: ItemId(2), value: .list(wide))])])
+        harness.layout(width: 160)
+        try #require(harness.columnLayout.columnsOverflow(harness.tableView))
+        #expect(harness.scrollView.hasHorizontalScroller)
+        for round in 0..<3 {
+            try harness.commit([.modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, name: "renamed-\(round)")])])
+            #expect(harness.scrollView.hasHorizontalScroller, "refresh \(round)")
+        }
+        let headings: Value = .list(["PID", "Name", "Resident", "CPU ↓"].map { .string($0) })
+        try harness.commit([.batchPropertySet(id: Self.collectionID, properties: [
+            (.columns, headings), (.columnUnits, Self.units(["none", "none", "bytes", "percent"])),
+        ])])
+        #expect(harness.scrollView.hasHorizontalScroller, "a changed heading")
+        harness.layout(width: 900)
+        #expect(!harness.scrollView.hasHorizontalScroller, "everything fits again")
+    }
 }

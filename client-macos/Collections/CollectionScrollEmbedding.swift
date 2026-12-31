@@ -28,7 +28,9 @@ enum CollectionScrollEmbedding {
     ) {
         let fitToContent = nested && !modelBacked
         scrollView.hasVerticalScroller = !fitToContent
-        scrollView.hasHorizontalScroller = false
+        // The horizontal scroller is not this function's: a table that is too narrow for its
+        // columns has one (`TableColumnLayout.reconcileSidewaysScroller`), and this runs again
+        // with every refresh of its rows.
         scrollView.verticalScrollElasticity = fitToContent ? .none : .automatic
         scrollView.horizontalScrollElasticity = .none
         scrollView.borderType = fitToContent ? .noBorder : .bezelBorder

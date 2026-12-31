@@ -3907,9 +3907,15 @@ fn an_outage_the_graphs_refused_is_said_by_the_window() {
     e.refuse(gaps);
     let read = e.text(window::METER_CPU_TEXT);
     e.click(TB_PAUSE);
+    // Publishing works again, and the graphs still end in a sample: a pause
+    // holds them all the same.
+    e.allow();
+    assert_eq!(lock_view(&e.view).dashboard_stale_due(), None);
     e.stale_timer_at(20_000);
     assert_eq!(e.text(window::METER_CPU_TEXT), read);
-    e.allow();
+    assert!(e
+        .text(window::STATUS_RIGHT)
+        .starts_with("Paused · Sampled "));
     e.click(TB_PAUSE);
     e.refresh_at(21_000);
     assert_eq!(e.text(window::METER_CPU_TEXT), "warming up");
@@ -4462,4 +4468,161 @@ fn the_history_caption_states_the_whole_retention() {
         let caption = e.text(window::HISTORY_CAPTION);
         assert!(caption.ends_with(kept), "{seconds}: {caption}");
     }
+}
+
+/// Refuses the disk section of a sample, and with it all that follows it.
+fn disk_rows(operation: &Operation) -> bool {
+    matches!(operation, Operation::ModelUpdate { id, .. } if *id == disks::DISK_MODEL)
+}
+
+/// A resumed scan that reached no graph replaced nothing: the figures are
+/// still the paused ones and say so, and go stale when no scan follows.
+#[test]
+fn a_resume_lasts_until_the_dashboard_holds_a_sample() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.refresh_at(3_000);
+    let read = e.figures();
+    e.click(TB_PAUSE);
+    *e.clock.0.lock().unwrap() = Duration::from_millis(60_000);
+    e.click(TB_PAUSE);
+    e.refuse(disk_rows);
+    e.refresh_failing_at(60_500);
+    assert!(
+        e.text(window::STATUS_RIGHT)
+            .starts_with("Resuming · Sampled "),
+        "{}",
+        e.text(window::STATUS_RIGHT)
+    );
+    assert_eq!(e.figures(), read);
+    e.allow();
+    e.stale_timer_at(62_999);
+    assert_eq!(e.figures(), read);
+    e.stale_timer_at(63_000);
+    assert_eq!(e.figures(), ["stale"; 9]);
+    assert!(e
+        .text(window::STATUS_RIGHT)
+        .starts_with("Resuming · Stale · Sampled "));
+    e.refresh_at(64_000);
+    assert!(e.text(window::STATUS_RIGHT).starts_with("Sampled "));
+}
+
+/// The inspected process's figures are its graphs' sample's, beside them and
+/// under the time the status bar states, though its newer row committed.
+#[test]
+fn the_inspected_figures_are_the_sample_the_graphs_hold() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.refresh_at(3_000);
+    let row = |e: &Explorer| {
+        e.rows_of(MODEL)
+            .into_iter()
+            .find(|row| row.iter().any(|cell| cell == "rdash-busy"))
+            .unwrap()
+    };
+    let (held, listed) = (e.figures(), row(&e));
+    e.refuse(disk_rows);
+    e.refresh_failing_at(4_000);
+    assert_ne!(row(&e), listed, "the newer row committed");
+    assert_eq!(e.figures(), held);
+    e.allow();
+    e.refresh_at(5_000);
+    assert_ne!(e.figures(), held);
+}
+
+/// Rows a scan could not commit are counted once a republication commits
+/// them.
+#[test]
+fn a_republication_that_brings_a_scans_rows_brings_its_count() {
+    let mut e = Explorer::start();
+    e.alter(|snapshot| {
+        let mut added = snapshot.records[0].clone();
+        added.key.pid = Observed::Known(9_999);
+        added.key.creation = CreationToken::Opaque("added".into());
+        added.display_name = DisplayName::from("newcomer");
+        snapshot.records.push(added);
+    });
+    e.refuse(|operation| matches!(operation, Operation::ModelInsert { id, .. } if *id == MODEL));
+    e.refresh_failing_at(3_000);
+    assert!(e.text(window::STATUS_LEFT).starts_with("36 processes · "));
+    e.allow();
+    e.type_text(FILTER_INPUT, "newcomer");
+    assert!(
+        e.text(window::STATUS_LEFT)
+            .starts_with("1 of 37 processes · "),
+        "{}",
+        e.text(window::STATUS_LEFT)
+    );
+}
+
+/// A device page says of its devices what its own table lists, whichever of
+/// the other parts of that sample committed.
+#[test]
+fn a_device_pages_summary_is_its_tables() {
+    let mut e = Explorer::start();
+    e.show_page(Page::Disks);
+    let page = window::device_page(Panel::Disk).unwrap();
+    let disk = e.device(disks::DISK_MODEL, "nvme0n1");
+    e.select(disks::DISK_TABLE, disk);
+    let totals = window::device_inspector(Panel::Disk)
+        .unwrap()
+        .field(3)
+        .value;
+    let read = e.text(totals);
+    e.alter(|snapshot| {
+        if let Ok(disks) = &mut snapshot.system.disks {
+            let mut added = disks.devices[11].clone();
+            added.counters.name = "loop9".to_string();
+            added.counters.minor = 109;
+            disks.devices.push(added);
+            disks.not_read = 1;
+            disks.truncated = true;
+        }
+    });
+    e.refuse(|operation| {
+        matches!(operation, Operation::ModelUpdate { id, .. } if *id == network::NETWORK_MODEL)
+    });
+    e.refresh_failing_at(3_000);
+    assert!(
+        e.text(page.status)
+            .starts_with("13 devices · host total unavailable"),
+        "{}",
+        e.text(page.status)
+    );
+    assert_eq!(e.text(window::STATUS_LEFT), "13 devices · 1 selected");
+    let subtitle = window::device_inspector(Panel::Disk).unwrap().subtitle;
+    assert!(e.text(subtitle).contains("not summed"));
+    // What it measured is still the graphs' sample's.
+    assert_eq!(e.text(totals), read);
+    // And the device that has no figure there yet has none here.
+    let added = e.device(disks::DISK_MODEL, "loop9");
+    e.select(disks::DISK_TABLE, added);
+    assert_eq!(e.text(page.name), "loop9");
+    assert_eq!(e.text(totals), "Not sampled");
+}
+
+/// A promotion followed by its withdrawal, both still on their way, ends in
+/// no selection: a row selected before either arrived is promoted, also when
+/// it is the one the promotion named.
+#[test]
+fn a_selection_made_before_a_withdrawn_promotion_is_promoted_again() {
+    let mut e = Explorer::start();
+    let first = e.device(disks::DISK_MODEL, "nvme0n1");
+    let other = e.device(disks::DISK_MODEL, "loop0");
+    e.select(disks::DISK_TABLE, first);
+    e.click(MV_SAVED_SAVE);
+    e.type_text(SAVED_VIEW_NAME_INPUT, "First");
+    e.click(VIEW_NAME_SAVE);
+    e.select(disks::DISK_TABLE, other);
+    let before = e.session.current_revision();
+    e.flip(MV_SAVED_2);
+    e.flip(MV_SAVED_1);
+    assert_eq!(e.promoted(disks::DISK_TABLE), None);
+    e.send_observed(
+        disks::DISK_TABLE,
+        TypeRef::EVENT_SELECTION_CHANGED,
+        vec![(PropertyRef::VALUE, Value::ItemId(first))],
+        before,
+    );
+    assert_eq!(e.promoted(disks::DISK_TABLE), Some(first.get()));
 }

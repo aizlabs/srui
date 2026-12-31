@@ -885,6 +885,25 @@ impl Tracked {
     }
 }
 
+/// Whether a pause holds the window's figures, by what the dashboard itself
+/// published and not by what the sampler was last asked: a resumed scan that
+/// reached no graph has replaced nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Paused,
+    /// Resumed at this offset, and no scan recorded since.
+    Resuming(u64),
+}
+
+impl Hold {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Paused => "Paused",
+            Self::Resuming(_) => "Resuming",
+        }
+    }
+}
+
 /// Whether the host figures the window states are current: the newest scan's
 /// outcome for every figure at once, by the rule each series' own newest item
 /// follows ([`Tracked`]). It answers for the figures no series records (the
@@ -894,10 +913,10 @@ struct Freshness {
     /// Why no figure is current (`stale`, or a failed scan); `None` while the
     /// newest scan was accepted.
     outage: Option<GapReason>,
-    /// Whether the view is paused, or resumed and not sampled since. The
-    /// person paused to read the figures, so they stay what they were, the
-    /// word for an outage included; the status bar says so and dates them.
-    paused: bool,
+    /// Whether a pause holds the figures. The person paused to read them, so
+    /// they stay what they were, the word for an outage included; the status
+    /// bar says so and dates them.
+    hold: Option<Hold>,
     /// The offset of the newest accepted scan, and of the newest scan.
     last_good: Option<u64>,
     last_scan: u64,
@@ -915,7 +934,7 @@ impl Freshness {
         if accepted {
             *self = Self {
                 outage: None,
-                paused: false,
+                hold: None,
                 last_good: Some(offset),
                 last_scan: offset,
                 stale_marked: false,
@@ -923,7 +942,7 @@ impl Freshness {
             };
         } else {
             self.outage = Some(GapReason::CollectorError);
-            self.paused = false;
+            self.hold = None;
             self.last_scan = offset;
         }
     }
@@ -932,15 +951,28 @@ impl Freshness {
     /// accepted scan and after any scan since, as a series does
     /// ([`Tracked::stale_deadline`]), unless they are stale or held by a pause.
     fn stale_deadline(&self, interval_ms: u64) -> Option<u64> {
-        if self.stale_marked || self.paused {
+        if self.stale_marked {
             return None;
         }
         let after = interval_ms.saturating_mul(STALE_AFTER_INTERVALS);
-        Some(
-            self.last_good?
-                .saturating_add(after)
-                .max(self.last_scan + 1),
-        )
+        let deadline = self
+            .last_good?
+            .saturating_add(after)
+            .max(self.last_scan + 1);
+        Some(deadline.max(self.earliest_stale(interval_ms)?))
+    }
+
+    /// Before which offset nothing goes stale, graphs included, or `None`
+    /// while nothing does: never while paused, and after a resume not before
+    /// three intervals had room for a scan.
+    fn earliest_stale(&self, interval_ms: u64) -> Option<u64> {
+        match self.hold {
+            None => Some(0),
+            Some(Hold::Paused) => None,
+            Some(Hold::Resuming(at)) => {
+                Some(at.saturating_add(interval_ms.saturating_mul(STALE_AFTER_INTERVALS)))
+            }
+        }
     }
 
     /// Why a rate is not current: the outage, or the first scan after a
@@ -3313,7 +3345,7 @@ impl Dashboard {
                     refresh_device_summary(m, state, epoch, interval_ms)?;
                 }
                 staged.rebaseline = true;
-                staged.freshness.paused = true;
+                staged.freshness.hold = Some(Hold::Paused);
                 staged.sync_drill(m, interval, history, target)
             })?;
             staged.follow_newest_fallback_rows(ui)
@@ -3322,11 +3354,20 @@ impl Dashboard {
             // The pause stands though its gaps were refused: nothing goes
             // stale in it, and the next rates span it.
             self.rebaseline = true;
-            self.freshness.paused = true;
+            self.freshness.hold = Some(Hold::Paused);
             return Err(error);
         }
         *self = staged;
         Ok(())
+    }
+
+    /// The view was resumed at `now`: the figures stay the ones the pause
+    /// held, under `Resuming`, until a scan is recorded here, and go stale if
+    /// none is in three intervals.
+    pub(crate) fn resume(&mut self, now: Duration) {
+        if self.freshness.hold == Some(Hold::Paused) {
+            self.freshness.hold = Some(Hold::Resuming(self.offset(now)));
+        }
     }
 
     /// Brings the drill-down up to the history and the inspector's target,
@@ -3497,6 +3538,8 @@ impl Dashboard {
     /// The monotonic instant of the earliest `stale` deadline of any series
     /// the dashboard shows, or `None` while nothing can go stale.
     pub fn stale_due_at(&self, history: Option<&History>) -> Option<Duration> {
+        let earliest = self.epoch_mono
+            + Duration::from_millis(self.freshness.earliest_stale(self.interval_ms)?);
         let host = self
             .panels
             .iter()
@@ -3515,7 +3558,10 @@ impl Dashboard {
             .freshness
             .stale_deadline(self.interval_ms)
             .map(|deadline| self.epoch_mono + Duration::from_millis(deadline));
-        host.chain(drill).chain(figures).min()
+        host.chain(drill)
+            .chain(figures)
+            .min()
+            .map(|due| due.max(earliest))
     }
 
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
@@ -3552,6 +3598,15 @@ impl Dashboard {
         history: Option<&History>,
     ) -> Result<usize, SessionError> {
         let offset = self.offset(now);
+        // A series whose pause gap was refused still ends in its last sample:
+        // a pause holds it all the same.
+        if self
+            .freshness
+            .earliest_stale(self.interval_ms)
+            .is_none_or(|earliest| offset < earliest)
+        {
+            return Ok(0);
+        }
         let host_due = self
             .panels
             .iter()
@@ -5434,7 +5489,8 @@ impl Dashboard {
                 }),
             ));
             let selected = chrome.selected_devices[slot].as_ref();
-            let view = self.device_view(panel, system, selected);
+            let listing = chrome.listing.as_ref();
+            let view = self.device_view(panel, listing, system, selected);
             targets.push(text(page.name, &view.title));
             targets.push(text(extra.subtitle, &view.subtitle));
             // With no device selected the inspector is its title and one
@@ -5458,7 +5514,7 @@ impl Dashboard {
                 targets.push(text(extra.field(index).value, value));
             }
             // The sentences the rows replaced, where they were read by node.
-            let lines = self.device_lines(panel, system, selected);
+            let lines = self.device_lines(panel, listing, system, selected);
             for (node, line) in [
                 page.kind,
                 page.identity,
@@ -5506,11 +5562,15 @@ impl Dashboard {
             None if chrome.collector_error => "Collector error",
             None => "",
         };
-        let mut right = [chrome.sampling, trouble, &chrome.sampled]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let mut right = [
+            self.freshness.hold.map_or("", Hold::label),
+            trouble,
+            &chrome.sampled,
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
         if shows(Meter::Uptime) {
             let uptime = window::uptime_text(system);
             right.push_str(&format!(" · up {}", window::meter_value(&uptime)));
@@ -5578,10 +5638,13 @@ impl Dashboard {
     /// shows, or the row `selected` in the table where none does: its name;
     /// what it is and whether the host total counts it; and its label/value
     /// rows (identity, totals, what its rates were measured over). With no
-    /// device, a title and one caption.
+    /// device, a title and one caption. What the device is comes from
+    /// `listing`, the sample its table's rows are of, and its measurements
+    /// from `system`, the one the graphs hold.
     fn device_view(
         &self,
         panel: Panel,
+        listing: Option<&SystemSample>,
         system: Option<&SystemSample>,
         selected: Option<&DeviceRef>,
     ) -> DeviceView {
@@ -5617,7 +5680,7 @@ impl Dashboard {
                 .strip_prefix("Measured ")
                 .map_or(baseline.clone(), str::to_string),
         };
-        let read = system.and_then(|system| match device {
+        let read = |system: &SystemSample| match device {
             DeviceRef::Disk(key) => {
                 let listed = system
                     .disks
@@ -5682,8 +5745,23 @@ impl Dashboard {
                     ],
                 ))
             }
+        };
+        // The rows from the first total on are measurements.
+        let first_measured = match panel {
+            Panel::Network => 2,
+            _ => 3,
+        };
+        let figures = system.and_then(read).map(|(_, _, fields)| fields);
+        let listed = listing.and_then(read).map(|(name, subtitle, mut fields)| {
+            for (index, field) in fields.iter_mut().enumerate().skip(first_measured) {
+                *field = match &figures {
+                    Some(figures) => figures[index].clone(),
+                    None => window::capitalized(window::NOT_SAMPLED),
+                };
+            }
+            (name, subtitle, fields)
         });
-        match read {
+        match listed {
             // A renamed device is the same instance: its name is the one the
             // sample lists it under, as the table's row and the graph say.
             Some((name, subtitle, fields)) => DeviceView {
@@ -5715,6 +5793,7 @@ impl Dashboard {
     fn device_lines(
         &self,
         panel: Panel,
+        listing: Option<&SystemSample>,
         system: Option<&SystemSample>,
         selected: Option<&DeviceRef>,
     ) -> [String; 6] {
@@ -5741,7 +5820,7 @@ impl Dashboard {
                 ],
             };
         };
-        let cells = system.and_then(|system| match device {
+        let read = |system: &SystemSample| match device {
             DeviceRef::Disk(key) => system
                 .disks
                 .as_ref()
@@ -5758,8 +5837,8 @@ impl Dashboard {
                 .iter()
                 .find(|listed| &crate::network::interface_key(listed) == key)
                 .map(crate::netio::cells),
-        });
-        let Some(cells) = cells else {
+        };
+        let Some(cells) = listing.and_then(read) else {
             return [
                 device.name().to_string(),
                 "Not read by the latest sample: its figures are those last read.".to_string(),
@@ -5770,11 +5849,16 @@ impl Dashboard {
             ];
         };
         let cell = |index: usize| cells.get(index).map(cell_text).unwrap_or_default();
+        let figures = system.and_then(read);
+        let figure = |index: usize| match &figures {
+            Some(cells) => cells.get(index).map(cell_text).unwrap_or_default(),
+            None => window::NOT_SAMPLED.to_string(),
+        };
         let (totals, baseline, identity, words) = match panel {
             Panel::Network => ([7, 8], 9, 10, ["Received", "Sent", "In", "Out"]),
             _ => ([11, 12], 13, 14, ["Read", "Written", "Read", "Written"]),
         };
-        let withheld = system.is_some_and(|system| match panel {
+        let withheld = listing.is_some_and(|system| match panel {
             Panel::Network => crate::netio::withheld(&system.network),
             _ => crate::diskio::withheld(&system.disks),
         });
@@ -5789,17 +5873,17 @@ impl Dashboard {
             format!(
                 "{} total {} · {} total {}",
                 words[0],
-                cell(totals[0]),
+                figure(totals[0]),
                 words[1],
-                cell(totals[1])
+                figure(totals[1])
             ),
-            format!("Rate baseline: {}", cell(baseline)),
+            format!("Rate baseline: {}", figure(baseline)),
             match self.freshness.rate_gap() {
                 Some(reason) => {
                     let word = window::capitalized(reason.word());
                     format!("{} {word} · {} {word}", words[2], words[3])
                 }
-                None => format!("{} {} · {} {}", words[2], cell(3), words[3], cell(4)),
+                None => format!("{} {} · {} {}", words[2], figure(3), words[3], figure(4)),
             },
         ]
     }

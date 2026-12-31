@@ -665,7 +665,7 @@ impl MeterFigure {
     }
 }
 
-const NOT_SAMPLED: &str = "not sampled";
+pub(crate) const NOT_SAMPLED: &str = "not sampled";
 
 /// The CPU meter of `system` (`None`: nothing sampled yet).
 pub fn cpu_figure(system: Option<&SystemSample>) -> MeterFigure {
@@ -817,10 +817,7 @@ pub struct Chrome {
     pub find_count: String,
     /// The Processes page's status bar text: row count, selection, filters.
     pub processes_status: String,
-    /// What the status bar's right side starts with: `Paused`, `Resuming`, or
-    /// nothing while live.
-    pub sampling: &'static str,
-    /// The rest of it: the time of the sample whose figures the window
+    /// The status bar's right side, after the sampling state: the time of the sample whose figures the window
     /// states (UTC), the interval and the source.
     pub sampled: String,
     /// Whether the summary reports a collector error: before the dashboard
@@ -836,6 +833,10 @@ pub struct Chrome {
     /// Whether the section's own device line warns (an incomplete listing,
     /// a device of unknown stacking): the summary then points to About.
     pub device_status_warning: [bool; 2],
+    /// The disks and interfaces the two device tables list, each as its own
+    /// table's committed sample has them: what a device is, where the graphs'
+    /// sample says what it measured.
+    pub listing: Option<SystemSample>,
     /// The rows of the disk and the interface table, and whether a row of
     /// each is selected.
     pub device_rows: [usize; 2],

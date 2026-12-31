@@ -60,7 +60,7 @@ public final class LayoutRenderer {
     public let controlFactory: ControlFactory
 
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
-    private var surfacesShown = false
+    private(set) var surfacesShown = false
 
     /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
     /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
@@ -80,6 +80,18 @@ public final class LayoutRenderer {
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
     /// entry per Surface of the last tree; never sent (§7.6, §22.5).
     public private(set) var surfaceFrameMemory: [NodeId: NSRect] = [:]
+
+    /// What had the keyboard focus in each window before a remount or a stale session took it
+    /// away, by the window's owner (PX-073-G12, `FocusContinuity.swift`); never sent.
+    var focusMemory: [NodeId: RememberedFocus] = [:]
+
+    /// Where the focus was put while its own control waits for the session to be live, by the
+    /// window's owner; the value is `nil` where nothing took it.
+    var focusStandIns: [NodeId: NodeId?] = [:]
+
+    /// The toolbar search fields being opened to take the focus back, by the window's owner; each
+    /// ends when its field is open, or with its window.
+    var focusOpenings: [NodeId: NSKeyValueObservation] = [:]
 
     /// The frames the user gave this connection's Surface windows, kept across launches
     /// (PX-073-G15, `SurfaceFramePersistence.swift`); `nil` keeps nothing. Set by the connection
@@ -196,7 +208,7 @@ public final class LayoutRenderer {
         }
         // tearDown() closed the previous surfaces; a remount must not leave the UI invisible.
         if surfacesShown {
-            showWindows()
+            presentWindows()
         }
         reconcileKeyEquivalents()
         // A remount rebuilds every view, so the Tab order is recomputed from the new hierarchy.
@@ -215,6 +227,9 @@ public final class LayoutRenderer {
         if !store.rootIDs.isEmpty {
             controlFactory.pruneSplitProportionMemory(keeping: present)
             surfaceFrameMemory = surfaceFrameMemory.filter { present.contains($0.key) }
+            // The windows are up and the selections are back: the focus goes where it was.
+            if surfacesShown { returnFocus(rebuilt: true) }
+            pruneFocusMemory()
         }
         controlFactory.textEditingSession.syncPresentNodes(present)
         Task {
@@ -769,7 +784,7 @@ public final class LayoutRenderer {
     }
 
     /// Keyboard focus a structural commit may take out of its window (PX-073-G11).
-    private struct Focus {
+    struct Focus {
         let window: NSWindow
         let responder: NSResponder
         /// The view that holds the focus: the responder, or the control a field editor edits.
@@ -783,7 +798,7 @@ public final class LayoutRenderer {
 
     /// The first responders of this renderer's windows that are in the view of one of `handles`
     /// or under it.
-    private func focusedViews(in handles: [RenderHandle]) -> [Focus] {
+    func focusedViews(in handles: [RenderHandle]) -> [Focus] {
         guard !handles.isEmpty else { return [] }
         var affected: [ObjectIdentifier: RenderHandle]?
         var found: [Focus] = []
@@ -823,9 +838,7 @@ public final class LayoutRenderer {
             if entry.view.window === entry.window {
                 entry.window.makeFirstResponder(entry.view)
             } else if let handle = registry.handle(for: entry.nodeID), handle.view.window === entry.window {
-                // A collection or a text area is focused through its scroll view's document.
-                let target = (handle.view as? NSScrollView)?.documentView ?? handle.view
-                entry.window.makeFirstResponder(target)
+                entry.window.makeFirstResponder(Self.focusView(of: handle))
             } else {
                 continue
             }
@@ -955,6 +968,14 @@ public final class LayoutRenderer {
 
     public func showWindows() {
         surfacesShown = true
+        presentWindows()
+        // A renderer that took over another one's windows mounted before it showed its own.
+        returnFocus(rebuilt: true)
+        pruneFocusMemory()
+    }
+
+    /// Orders the windows in, and the sheets on them.
+    private func presentWindows() {
         let presentation = SurfacePresentation.forHostApplication()
         for handle in registry.surfaceHandles {
             guard let window = handle.window else { continue }
@@ -970,6 +991,12 @@ public final class LayoutRenderer {
     /// Sets or, with `nil` or an empty string, clears the client-owned status line on every Surface
     /// window, now and for every window mounted later (PX-022-G01).
     public func setSessionWindowStatus(_ status: String?) {
+        // Before the controls that a stale session holds back lose the focus (PX-073-G12).
+        if surfacesShown, sessionWindowStatus == nil, status?.isEmpty == false {
+            rememberFocus()
+            // Where nothing had the focus there is nothing to give back.
+            focusMemory = focusMemory.filter { $0.value.nodeID != nil }
+        }
         sessionWindowStatus = status?.isEmpty == false ? status : nil
         controlFactory.allowsUserSelectionChange = sessionWindowStatus == nil
         controlFactory.allowsEventSendingControls = sessionWindowStatus == nil
@@ -980,6 +1007,7 @@ public final class LayoutRenderer {
             guard let window = handle.window else { continue }
             applySessionWindowStatus(to: window)
         }
+        if surfacesShown { returnFocus() }
         RendererDiagnostics.log(
             "sessionWindowStatus=\(sessionWindowStatus ?? "<none>") surfaces=\(registry.surfaceHandles.count)"
         )
@@ -1403,6 +1431,9 @@ public final class LayoutRenderer {
     }
 
     private func tearDown() {
+        rememberFocus()
+        focusStandIns = [:]
+        focusOpenings = [:]
         let handles = registry.removeAll()
         // Sheets end before the windows they are attached to close.
         dismissDialogs(of: handles)
@@ -1552,8 +1583,11 @@ public final class LayoutRenderer {
                 frames[handle.nodeID] = window.frame
             }
         }
+        // A focus that waits for its control is the one to take over, not its stand-in.
+        let focus = currentFocus.filter { owner, focus in focusStandIns[owner].map { $0 != focus.nodeID } ?? true }
         return LocalWindowPresentation(
             surfaceFrames: frames,
+            focus: focusMemory.merging(focus) { _, current in current },
             splitProportions: controlFactory.splitProportionMemory
         )
     }
@@ -1563,6 +1597,7 @@ public final class LayoutRenderer {
     /// on; pruned like the renderer's own memory by the next non-empty tree.
     public func adoptLocalWindowPresentation(_ presentation: LocalWindowPresentation) {
         surfaceFrameMemory.merge(presentation.surfaceFrames) { _, adopted in adopted }
+        focusMemory.merge(presentation.focus) { _, adopted in adopted }
         controlFactory.splitProportionMemory.merge(presentation.splitProportions) { _, adopted in adopted }
     }
 }
@@ -1571,11 +1606,17 @@ public final class LayoutRenderer {
 public struct LocalWindowPresentation: Equatable, Sendable {
     /// Surface node → window frame.
     public var surfaceFrames: [NodeId: NSRect]
+    /// Surface or Dialog node → what had the keyboard focus in its window (PX-073-G12).
+    public var focus: [NodeId: RememberedFocus]
     /// Split node → pane node → fraction of the panes' length.
     public var splitProportions: [NodeId: [NodeId: Double]]
 
-    public init(surfaceFrames: [NodeId: NSRect] = [:], splitProportions: [NodeId: [NodeId: Double]] = [:]) {
+    public init(
+        surfaceFrames: [NodeId: NSRect] = [:], focus: [NodeId: RememberedFocus] = [:],
+        splitProportions: [NodeId: [NodeId: Double]] = [:]
+    ) {
         self.surfaceFrames = surfaceFrames
+        self.focus = focus
         self.splitProportions = splitProportions
     }
 }

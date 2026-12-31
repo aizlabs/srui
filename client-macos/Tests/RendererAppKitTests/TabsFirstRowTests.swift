@@ -309,8 +309,8 @@ struct TabsFirstRowTests {
             let hit = try #require(try harness.hit(point))
             #expect(hit === tabs.strip || hit.isDescendant(of: tabs.strip), "segment \(segment): the click lands on \(hit)")
         }
-        // The strip is the frontmost view of the Tabs.
-        #expect(tabs.subviews.last === tabs.strip)
+        // Although the strip comes before the pages, for Tab to visit it first (PX-073-G12).
+        #expect(tabs.subviews.first === tabs.strip)
         // Each control of the Row takes a click on itself.
         for id in [Self.find, Self.previous, Self.filters] {
             let control = try harness.view(id)
@@ -345,9 +345,9 @@ struct TabsFirstRowTests {
         let strip = harness.tabsView.strip
         let find = try harness.view(Self.find)
         let after = try harness.view(Self.afterField)
-        // From the strip forward: the Row's field before the field under it, and no way round.
+        // From the Tabs forward: the strip, then the Row's field, then the field under it.
         var order: [String] = []
-        var current: NSView? = strip
+        var current: NSView? = harness.tabsView
         var seen = Set<ObjectIdentifier>()
         while let view = current, seen.insert(ObjectIdentifier(view)).inserted {
             if view === strip { order.append("strip") }
@@ -355,7 +355,7 @@ struct TabsFirstRowTests {
             if view === after { order.append("after") }
             current = view.nextKeyView
         }
-        #expect(order == ["strip", "find", "after"], "key-view order from the strip: \(order)")
+        #expect(order == ["strip", "find", "after"], "key-view order from the Tabs: \(order)")
     }
 
     // MARK: - Page switches

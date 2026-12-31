@@ -1540,7 +1540,7 @@ extension ProcessExplorerShellTests {
     func dashboardPanelsAreConfiguredFromTheKeyboardAndTheAccessibilityAPI() async throws {
         try await Self.withAutomationExplorer(
             arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
                 "--refresh-interval-ms", "250",
             ]
         ) { client in
@@ -1614,12 +1614,15 @@ extension ProcessExplorerShellTests {
             // The key-view loop from the Graphs button around the window, of the views shown.
             @MainActor func nodeID(of view: NSView) -> UInt64? {
                 if view === tabs.strip { return Self.windowPagesID.value }
+                // The Tabs' own view is no stop: only its strip says where the Tabs comes.
+                if view === tabs { return nil }
                 return registry.allHandles.first {
                     $0.view === view || ($0.view as? NSScrollView)?.documentView === view
                 }?.nodeID.value
             }
             @MainActor func keyViews() throws -> [NSView] {
-                window.recalculateKeyViewLoop()
+                // As the user has it: AppKit keeps the loop, nothing is recalculated here.
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
                 let start = try #require(registry.view(for: Self.windowGraphsToggleID))
                 var views: [NSView] = [start]
                 var visited: Set<ObjectIdentifier> = [ObjectIdentifier(start)]
@@ -1646,6 +1649,25 @@ extension ProcessExplorerShellTests {
                 }
                 #expect(positions == positions.sorted(), "\(page): key-view order \(positions) in \(loop)")
             }
+            /// What Tab stops at (PX-073-G12): with keyboard navigation for all controls on, every
+            /// shown control that takes the focus; without it, text fields and collections only.
+            /// (The system setting cannot be turned on for a test: the answers are the views'.)
+            @MainActor func stops(allControls: Bool) throws -> [UInt64] {
+                let views = try keyViews().filter {
+                    $0.canBecomeKeyView || (allControls && $0 is NSControl && $0.acceptsFirstResponder)
+                }
+                #expect(!views.contains { $0 is NSScroller }, "a scroll bar is a tab stop")
+                return try views.map { try #require(nodeID(of: $0), "a stop that is no node's: \($0)") }
+            }
+            /// Exactly these stops, in order, from the Graphs button to the end of the content.
+            @MainActor func expectStops(_ expected: [UInt64], _ page: String) throws {
+                let all = try stops(allControls: true)
+                #expect(all == expected, "\(page): \(all)")
+                let texts = try stops(allControls: false)
+                #expect(texts == expected.filter { [43, 5, 60, 143, 148].contains($0) }, "\(page), text fields and lists only: \(texts)")
+                print("PX-073-G12 tab stops, \(page): all controls \(all); text fields and lists \(texts)")
+            }
+            let beforePages = [Self.windowGraphsToggleID.value] + Self.panelInfoIDs.map(\.value) + [Self.windowPagesID.value]
             // The Processes page (window-chrome.md §7). The filter field is a toolbar item now.
             try expectOrder([
                 [Self.windowGraphsToggleID.value],  // the Graphs disclosure button
@@ -1656,6 +1678,29 @@ extension ProcessExplorerShellTests {
                 [60],  // the inspector's command line
                 [79, 328],  // Tag, Terminate…
             ], in: try keyViewLoop("Processes"), "Processes")
+            // The strip, then what it shows (PX-073-G12). Previous and Next are not enabled while
+            // the Find field is empty, and a control that is not enabled is no stop.
+            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328], "Processes")
+            // The filter bar shown: its fields and buttons between its toggle and the table.
+            let filterToggle = try #require(registry.view(for: Self.windowFilterBarToggleID) as? NSButton)
+            Self.clickToggle(filterToggle)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar shown") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == false
+            }
+            let bar = try stops(allControls: true)
+            let toggleAt = try #require(bar.firstIndex(of: Self.windowFilterBarToggleID.value)), tableAt = try #require(bar.firstIndex(of: 5))
+            #expect(tableAt - toggleAt > 3, "the bar's fields and its buttons: \(bar)")
+            for id in bar[(toggleAt + 1)..<tableAt] {
+                let view = try #require(registry.view(for: NodeId(id)))
+                #expect(view.isDescendant(of: try #require(registry.view(for: Self.windowFilterBarID))), "#\(id) is the filter bar's")
+            }
+            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328])
+            print("PX-073-G12 tab stops, Processes with the filter bar: \(bar)")
+            Self.clickToggle(filterToggle)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar hidden") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == true
+            }
+            sent = client.tap.events.count
             // What Tab stops at with macOS Keyboard navigation on is each view of that loop that can
             // become a key view (`nextValidKeyView`): no scroll bar, no text and no graph.
             let stops = try keyViews().filter(\.canBecomeKeyView)
@@ -1687,6 +1732,15 @@ extension ProcessExplorerShellTests {
                         && client.applier.currentSnapshot.store.getNode(Self.windowPagesID)?.properties[.value] == .itemID(ItemId(page.page.value))
                 }
                 try expectOrder([[Self.windowPagesID.value], [page.table.value]], in: try keyViewLoop(page.name), page.name)
+                // A device's inspector holds values and a graph: nothing to stop at, selected or not.
+                let native = try #require((registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name) rows") { native.numberOfRows > 0 }
+                try expectStops(beforePages + [page.table.value], page.name)
+                native.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): the inspector's graph") {
+                    registry.view(for: page.graph)?.isHiddenOrHasHiddenAncestor == false
+                }
+                try expectStops(beforePages + [page.table.value], "\(page.name), a device selected")
             }
             try await Self.showPage(client, Self.windowProcessesPageID)
 

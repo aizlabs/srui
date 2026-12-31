@@ -118,10 +118,10 @@ public final class SemanticTabsView: NSView {
         strip.cell?.setAccessibilityRole(.tabGroup)
         strip.translatesAutoresizingMaskIntoConstraints = false
         pageContainer.translatesAutoresizingMaskIntoConstraints = false
-        // The strip is in front of the pages: where a page's first Row shares its line, a
-        // click on a segment must land on the strip.
-        addSubview(pageContainer)
+        // The strip before the pages: Tab visits the views of a window in this order, and the
+        // strip comes before what it chooses (PX-073-G12). A click on it is its own (`hitTest`).
         addSubview(strip)
+        addSubview(pageContainer)
         stripAtTop = strip.topAnchor.constraint(equalTo: topAnchor)
         pageUnderStrip = pageContainer.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: Self.stripSpacing)
         pageLevelWithStrip = pageContainer.topAnchor.constraint(equalTo: topAnchor)
@@ -134,6 +134,13 @@ public final class SemanticTabsView: NSView {
             pageContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
             pageContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+
+    /// The page area is in front of the strip: where a page's first Row shares the strip's line, a
+    /// click on a segment must still land on the strip.
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, let superview else { return super.hitTest(point) }
+        return strip.hitTest(convert(point, from: superview)) ?? super.hitTest(point)
     }
 
     // MARK: - The strip and a page's first Row on one line (PX-073-G15)

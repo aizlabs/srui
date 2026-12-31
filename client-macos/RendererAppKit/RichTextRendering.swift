@@ -27,7 +27,7 @@ import AppKit
 
 /// A RichText: a read-only text view in a scroll view as high as its text.
 @MainActor
-public final class RichTextScrollView: NSScrollView {
+public final class RichTextScrollView: UnfocusedScrollerScrollView {
     /// The most the view is high by itself; taller text scrolls.
     public static let maximumNaturalHeight: CGFloat = 52
     public let textView: NSTextView

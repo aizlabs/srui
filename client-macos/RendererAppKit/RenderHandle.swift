@@ -110,6 +110,9 @@ public final class RenderHandle {
     /// it): its Button or Toggle then has no native key equivalent. A `hidden` view is only
     /// transparent to AppKit, which would press it.
     var withholdsKeyEquivalent = false
+    /// Whether the control's help and tooltip give the stale session as the reason it is not
+    /// enabled (`ControlFactory.withStaleReason(_:of:)`).
+    var showsStaleReason = false
     /// The view's own compression resistance, kept while a `shrink` replaces it.
     var ownCompressionResistance: (horizontal: NSLayoutConstraint.Priority, vertical: NSLayoutConstraint.Priority)?
 

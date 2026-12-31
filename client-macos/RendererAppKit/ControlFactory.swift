@@ -328,7 +328,7 @@ public final class ControlFactory {
             result = (field, nil, nil, nil)
 
         case .textArea:
-            let scrollView = NSScrollView(frame: .zero)
+            let scrollView = UnfocusedScrollerScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.borderType = .bezelBorder
             let textView = NSTextView(frame: .zero)
@@ -472,15 +472,32 @@ public final class ControlFactory {
             || nodeType == .choiceGroup || nodeType == .select || nodeType == .tabs
     }
 
+    /// Why a control is not enabled while the session is stale, in the client's own words
+    /// (PX-073-G12): the server cannot say it. What the server says of the control, its own
+    /// reason for not enabling it included, is kept and comes first.
+    static let staleReason = "Unavailable while the session is not connected and live: this window shows stale data."
+
+    /// `help`, what assistive technology says of `handle`, and after it the client's reason while
+    /// a stale session holds the control back.
+    func withStaleReason(_ help: String?, of handle: RenderHandle) -> String? {
+        guard handle.showsStaleReason else { return help }
+        guard let help, !help.isEmpty else { return Self.staleReason }
+        return help + (help.last.map { ".!?…".contains($0) } == true ? " " : ". ") + Self.staleReason
+    }
+
     /// Shows `handle`'s server-published `enabled` state, or not enabled for an action control while
     /// `allowsEventSendingControls` is false (PX-022-G03). The semantic replica is not touched; an
     /// `NSControl`'s accessibility enabled state follows `isEnabled` (§22.8).
     func applyEnabledState(to handle: RenderHandle) {
         let enabled = handle.publishedEnabled
             && (allowsEventSendingControls || !holdsActionWhileStale(handle))
+        let heldBack = !allowsEventSendingControls && holdsActionWhileStale(handle)
+        let reasonChanged = handle.showsStaleReason != heldBack
+        handle.showsStaleReason = heldBack
         if let placement = handle.shellPlacement, placement.isMenu || placement.isMenuItem {
             // A Menu or a menu item has no view: its native item shows the state (PX-016-G02).
             handle.menuItem?.isEnabled = enabled
+            refreshMenuHelp(of: handle)
             refreshContextMenuAttachment(of: handle)
             return
         }
@@ -497,6 +514,8 @@ public final class ControlFactory {
         if let tabs = handle.view as? SemanticTabsView {
             tabs.isEnabled = enabled
         }
+        // The reason comes and goes with the state it explains.
+        if reasonChanged { refreshShortcutDiscoverability(of: handle) }
     }
 
     /// Property entries of `node` in the order they are applied to a handle.
@@ -603,7 +622,7 @@ public final class ControlFactory {
             let description = value?.asString
             handle.accessibilityMetadata.description = description
             handle.view.setAccessibilityHelp(description)
-            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) {
+            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) || handle.showsStaleReason {
                 refreshShortcutDiscoverability(of: handle)
             }
 
@@ -956,7 +975,7 @@ public final class ControlFactory {
         ?? NSImage(size: NSSize(width: 48, height: 48))
 
     private func makeTable(for node: Node, store: SemanticStore?) -> (NSView, NSWindow?, AnyObject?) {
-        let scrollView = NSScrollView(frame: .zero)
+        let scrollView = UnfocusedScrollerScrollView(frame: .zero)
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
 
@@ -1015,7 +1034,7 @@ public final class ControlFactory {
     /// header-less column. Local disclosure is reported as `.expansionChanged` (§7.6, §22.5), and
     /// the collapsed set survives remounts through `collectionDisclosureMemory`.
     private func makeOutline(for node: Node, store: SemanticStore?) -> (NSView, NSWindow?, AnyObject?) {
-        let scrollView = NSScrollView(frame: .zero)
+        let scrollView = UnfocusedScrollerScrollView(frame: .zero)
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
         let outlineView = SemanticOutlineView(frame: .zero)

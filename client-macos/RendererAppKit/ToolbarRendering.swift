@@ -249,6 +249,7 @@ final class ToolbarOverflowItem: NSObject, NSMenuItemValidation, NSMenuDelegate 
     func refresh() {
         guard let handle else { return }
         menuItem.title = handle.accessibilityMetadata.label ?? ""
+        menuItem.toolTip = handle.view.toolTip
         if let button = handle.view as? NSButton {
             menuItem.state = handle.nodeType == .toggle ? button.state : .off
             menuItem.isEnabled = button.isEnabled

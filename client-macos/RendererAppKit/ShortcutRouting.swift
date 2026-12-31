@@ -438,7 +438,7 @@ extension ControlFactory {
     /// exactly `accessible_description` and no tooltip is set, as before shortcuts existed.
     func refreshShortcutDiscoverability(of handle: RenderHandle) {
         let metadata = handle.accessibilityMetadata
-        let help: String?
+        var help: String?
         let name = metadata.label ?? metadata.description
         var toolTip: String?
         if let shortcut = metadata.shortcut {
@@ -456,6 +456,9 @@ extension ControlFactory {
             // Its description, such as the reason a command is not available, follows the name.
             toolTip = "\(named)\n\(description)"
         }
+        // While a stale session holds the control back both say so (PX-073-G12).
+        help = withStaleReason(help, of: handle)
+        if handle.showsStaleReason { toolTip = (toolTip.map { "\($0)\n" } ?? "") + Self.staleReason }
         handle.view.toolTip = toolTip
         handle.toolbarItem?.toolTip = toolTip
         handle.view.setAccessibilityHelp(help)

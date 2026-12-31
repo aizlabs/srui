@@ -37,7 +37,7 @@ import AppKit
 /// The native view of a standard `Scroll` node (§22.4): an `NSScrollView` that keeps its visible
 /// content across layout changes.
 @MainActor
-public final class SemanticScrollView: NSScrollView {
+public final class SemanticScrollView: UnfocusedScrollerScrollView {
     /// One leaf view that was visible when the anchor was captured.
     private struct Candidate {
         weak var view: NSView?

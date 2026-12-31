@@ -323,7 +323,7 @@ impl SavedViews {
             delete: self.writable()
                 && self.settings.active.is_some()
                 && self.settings.views.len() > 1,
-            restore: self.writable() && !self.settings.is_default(),
+            restore: self.writable() && self.settings != self.store.defaults(&self.settings.source),
             status: bounded(&status, MAX_VIEWS_STATUS_BYTES),
         }
     }
@@ -690,7 +690,7 @@ impl SavedViews {
         if self.publication_due() {
             return self.publish(session);
         }
-        let next = Settings::defaults(&self.settings.source);
+        let next = self.store.defaults(&self.settings.source);
         if self.commit(next, "Restored the default views".into()) {
             if let Some(saved) = self.settings.active_view().cloned() {
                 if let Err(error) = apply(view, session, &saved) {

@@ -1744,11 +1744,11 @@ fn the_inspector_is_a_head_and_label_value_rows() {
             .collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU", ""]);
+    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU ↓", ""]);
     e.click(TAG_TOGGLE);
     assert_eq!(e.text(window::inspector_field(5).value), "Tagged");
     assert_eq!(e.label(TAG_TOGGLE), "Untag");
-    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU", "Tag"]);
+    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU ↓", "Tag"]);
     e.click(TAG_TOGGLE);
     assert_eq!(e.label(TAG_TOGGLE), "Tag");
     assert_eq!(columns(&e)[4], "");
@@ -2372,32 +2372,28 @@ fn a_device_inspector_is_a_title_a_subtitle_rows_and_one_graph_key() {
     );
 }
 
-/// Items 6 and 12, without a settings file: nothing is sorted until a
-/// column is chosen, so no heading carries a direction and no Sort By item
-/// is checked; and there is no saved-view pop-up.
+/// Items 6 and 12, without a settings file: the window opens sorted by CPU
+/// (PX-073-G17), one heading and one Sort By item say so, and there is no
+/// saved-view pop-up.
 #[test]
-fn without_a_sort_no_heading_carries_a_direction_and_without_saved_views_no_pop_up() {
+fn one_heading_carries_the_direction_and_without_saved_views_there_is_no_pop_up() {
     use srui_process_explorer::chrome::{MV_SORT_CPU, MV_SORT_PID, TB_SAVED_VIEW};
     let mut e = Explorer::start();
-    assert_eq!(lock_view(&e.view).sort(), None);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU", ""]);
-    for item in [MV_SORT_PID, MV_SORT_CPU] {
-        assert_eq!(
-            e.property(item, PropertyRef::VALUE),
-            Some(Value::Bool(false))
-        );
-    }
-    assert_eq!(e.label(MV_SORT_CPU), "CPU");
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    let checked = |e: &Explorer, item: NodeId| e.property(item, PropertyRef::VALUE);
+    assert_eq!(checked(&e, MV_SORT_CPU), Some(Value::Bool(true)));
+    assert_eq!(checked(&e, MV_SORT_PID), Some(Value::Bool(false)));
+    assert_eq!(e.label(MV_SORT_PID), "PID");
     assert!(!e.shown(TB_SAVED_VIEW));
     // Chosen: the heading and the item say the same, in the same commit.
     let revision = e.session.current_revision();
     e.send(
-        MV_SORT_CPU,
+        MV_SORT_PID,
         VALUE_CHANGED,
         vec![(PropertyRef::VALUE, Value::Bool(true))],
     );
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
-    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
+    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    assert_eq!(e.label(MV_SORT_PID), "PID ↑");
     let commits = e.transactions_since(revision);
     let commit_of = |node: NodeId, wanted: PropertyRef| {
         commits.iter().position(|operations| {

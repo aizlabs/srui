@@ -2964,9 +2964,9 @@ extension ProcessExplorerShellTests {
             }
             report.append("saved views: the toolbar's pop-up shows \"\(savedView.titleOfSelectedItem ?? "")\", \(savedView.frame.width) pt wide, "
                 + "among \(toolbarItems.count) shown toolbar items at \(opened.width) pt")
-            // Item 6: the Default view sorts by PID, and the sorted column's heading says so.
+            // Item 6: the Default view sorts by CPU (PX-073-G17), and the sorted column's heading says so.
             @MainActor func headings() -> [String] { tableView.tableColumns.filter { !$0.isHidden && !$0.title.isEmpty }.map(\.title) }
-            #expect(headings().contains("PID ↑"), "the sorted column's heading carries its direction: \(headings())")
+            #expect(headings().contains("CPU ↓"), "the sorted column's heading carries its direction: \(headings())")
 
             // At the default size (items 4, 5 and 16).
             let openedSize = "default \(Int(opened.width))x\(Int(opened.height))"
@@ -2987,7 +2987,12 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… enabled for the selected process") {
                 processCommandsEnabled().allSatisfy { $0 }
             }
-            // Sorted by CPU, as the mock is, from View › Sort By: the heading carries the arrow.
+            // From View › Sort By: PID, then CPU again, as the window opened and the mock is. The
+            // heading carries the arrow; choosing the sort key again would reverse it.
+            try Self.chooseMenuItem(client, NodeId(377))
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the PID heading carries its direction") {
+                headings().contains("PID ↑") && !headings().contains { $0.hasPrefix("CPU") && $0.hasSuffix("↓") }
+            }
             try Self.chooseMenuItem(client, Self.chromeMenuSortCPUID)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU heading carries its direction") {
                 headings().contains { $0.hasPrefix("CPU") && $0.hasSuffix("↓") } && !headings().contains("PID ↑")
@@ -3241,17 +3246,17 @@ extension ProcessExplorerShellTests {
             }
 
             // The image of the window as it opens, at its default size with nothing selected. In
-            // a capture run that state is made here: sorted by PID again, as the Default view
+            // a capture run that state is made here: sorted by CPU again, as the Default view
             // sorts, and the selection cleared as a click on the empty part of the table clears it.
             if prefilled {
-                for _ in 0..<2 where !headings().contains("PID ↑") {
+                for _ in 0..<2 where !headings().contains("CPU ↓") {
                     let shown = headings()
-                    try Self.chooseMenuItem(client, NodeId(377))
-                    try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by PID") {
-                        headings() != shown && headings().contains { $0.hasPrefix("PID ") }
+                    try Self.chooseMenuItem(client, Self.chromeMenuSortCPUID)
+                    try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by CPU") {
+                        headings() != shown && headings().contains { $0.hasPrefix("CPU ") }
                     }
                 }
-                #expect(headings().contains("PID ↑"), "sorted by PID as the window opened: \(headings())")
+                #expect(headings().contains("CPU ↓"), "sorted by CPU as the window opened: \(headings())")
                 tableView.deselectAll(nil)
                 try await expectNothingSelected()
                 try await settle(opened)
@@ -3711,6 +3716,7 @@ extension ProcessExplorerShellTests {
         }
         #expect(others.isEmpty, "other nodes with a shortcut: \(others.map { "#\($0.id.value) \($0.shortcut ?? "")" })")
 
+        // The window opens sorted by CPU (PX-073-G17), so ⌘4 reverses that order.
         // ⌘R, ⌘4 and ⇧⌘T through the menu bar: the window's own shortcut routing takes none of
         // them, the main menu fires each, and each sends one event for its menu item's node.
         let presses: [(String, NSEvent.ModifierFlags, UInt16, NodeId, TypeRef)] = [

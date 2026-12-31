@@ -782,10 +782,16 @@ public final class ControlFactory {
             }
 
         case .shrink:
-            let priority: NSLayoutConstraint.Priority =
-                (numericValue(value) ?? 0) > 0 ? .defaultLow : .defaultHigh
-            handle.view.setContentCompressionResistancePriority(priority, for: .horizontal)
-            handle.view.setContentCompressionResistancePriority(priority, for: .vertical)
+            // The view's own resistance before any `shrink` (a wrapping Row's and a graph's are
+            // not AppKit's defaults), so that clearing `shrink` is what a mount without it gives.
+            let own = handle.ownCompressionResistance ?? (
+                handle.view.contentCompressionResistancePriority(for: .horizontal),
+                handle.view.contentCompressionResistancePriority(for: .vertical)
+            )
+            handle.ownCompressionResistance = value == nil ? nil : own
+            let priority = numericValue(value).map { $0 > 0 ? NSLayoutConstraint.Priority.defaultLow : .defaultHigh }
+            handle.view.setContentCompressionResistancePriority(priority ?? own.horizontal, for: .horizontal)
+            handle.view.setContentCompressionResistancePriority(priority ?? own.vertical, for: .vertical)
             if let weight = numericValue(value) {
                 WrappingRowView.shrinkWeights.setObject(NSNumber(value: weight), forKey: handle.view)
             } else {

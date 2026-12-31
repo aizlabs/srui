@@ -634,6 +634,16 @@ public final class WrappingRowView: NSView {
             spacing * CGFloat(max(0, line.filter(\.solid).count - 1))
         }
 
+        /// The least width a child is of use at on a line with others: a wrapping Text's useful
+        /// width, the least width of a child that shrinks, any other child's natural width.
+        func leastWidth(_ view: NSView, natural: CGFloat) -> CGFloat {
+            let minimum = Self.widthHints(of: view).minimum
+            if Self.wraps(view) {
+                return max(minimum, min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)))
+            }
+            return Self.shrinkFactor(of: view) > 0 ? minimum : natural
+        }
+
         // 1. Break lines on hypothetical sizes (natural or preferred width within the size hints).
         // A wrapping Text that does not fit stays on its line when a useful width is left there;
         // resolving the line then shrinks it to that width.
@@ -652,20 +662,20 @@ public final class WrappingRowView: NSView {
                 continue
             }
             let left = available - used - gap
-            if current.contains(where: \.solid), Self.wraps(view),
-               left >= max(Self.widthHints(of: view).minimum,
-                           min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare))) {
+            if current.contains(where: \.solid), Self.wraps(view), left >= leastWidth(view, natural: natural) {
                 current.append((view, natural, true))
                 used = available
                 continue
             }
             if current.contains(where: \.solid) {
                 // A caption stays with what it captions (PX-073-G15): a line does not end with
-                // a caption Text whose value starts the next one. (Empty children after the
-                // caption go with it.)
+                // a caption Text whose value starts the next one, when both fit on that one.
+                // (Empty children after the caption go with it.)
                 var carried: [Entry] = []
                 if current.filter(\.solid).count > 1, let last = current.lastIndex(where: \.solid),
-                   Self.captionViews.contains(current[last].view) {
+                   Self.captionViews.contains(current[last].view),
+                   leastWidth(current[last].view, natural: current[last].base) + spacing
+                       + leastWidth(view, natural: natural) <= available + 0.5 {
                     carried = Array(current[last...])
                     current.removeSubrange(last...)
                 }

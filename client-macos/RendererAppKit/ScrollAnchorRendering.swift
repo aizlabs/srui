@@ -173,7 +173,9 @@ public final class SemanticScrollView: NSScrollView {
         // lc-debt: every child of each entered container is tested on every capture (each
         // commit and resize); upgrade path: bisect a stack's arranged children by position.
         func collect(in container: NSView, viewport: NSRect) {
-            for subview in container.subviews where !subview.isHidden {
+            // A card's background is as large as its card and keeps its top while the content in
+            // front of it moves: it says nothing of what the user reads.
+            for subview in container.subviews where !subview.isHidden && !(subview is CardBackgroundView) {
                 let visible = subview.frame.intersection(viewport)
                 guard visible.width > 0.5, visible.height > 0.5 else { continue }
                 if Self.isContainer(subview) {

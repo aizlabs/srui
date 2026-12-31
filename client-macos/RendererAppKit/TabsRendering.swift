@@ -152,12 +152,14 @@ public final class SemanticTabsView: NSView {
     public var firstRowSharesStripLine: Bool { sharedRow != nil && pageLevelWithStrip.isActive }
 
     /// The shown page's first shown child, when the page is a Column and that child is a Row
-    /// whose own `horizontal_alignment` is `trailing`.
+    /// whose own `horizontal_alignment` is `trailing`. A Row that shows no child has no line to
+    /// put beside the strip, so nothing after it would stay clear of the strip.
     func trailingFirstRow() -> (row: WrappingRowView, column: NSStackView)? {
         guard let shown = shownPageID, let page = pageView(for: shown),
               let column = page.subviews.first as? NSStackView, column.orientation == .vertical, !column.isHidden,
               let row = column.arrangedSubviews.first(where: { !$0.isHidden }) as? WrappingRowView,
-              row.ownLineAlignment == .trailing else { return nil }
+              row.ownLineAlignment == .trailing,
+              row.arrangedSubviews.contains(where: { !$0.isHidden }) else { return nil }
         return (row, column)
     }
 

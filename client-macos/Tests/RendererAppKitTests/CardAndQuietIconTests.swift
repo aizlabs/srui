@@ -260,4 +260,27 @@ struct CardAndQuietIconTests {
         try harness.commit([.clearProperty(id: toggle, property: .role)])
         #expect(button.isBordered && button.bezelStyle == .rounded)
     }
+
+    /// Leaving the quiet role for one that is not an action's gives the bezel back untinted,
+    /// on or off, as a mount with that role has it.
+    @Test(arguments: [true, false])
+    func aQuietIconToggleThatTakesAnImportanceIsNotTinted(on: Bool) throws {
+        let toggle = NodeId(10)
+        let harness = try Harness(Self.tree([
+            Self.node(NodeId(6), .row, Self.column),
+            Self.node(toggle, .toggle, NodeId(6), [(.label, .string("Filter")), Self.icon(.filter), Self.quiet, (.value, .bool(on))]),
+        ]))
+        defer { harness.window.close() }
+        let button = try #require(try harness.view(toggle) as? NSButton)
+        try #require(!button.isBordered && button.contentTintColor != nil)
+        try harness.commit([.setProperty(id: toggle, property: .role, value: .enumToken(.importanceEmphasized))])
+        let renderer = LayoutRenderer()
+        try renderer.mount(store: harness.store)
+        let fresh = try #require(renderer.registry.view(for: toggle) as? NSButton)
+        defer { fresh.window?.close() }
+        #expect(button.isBordered == fresh.isBordered && button.contentTintColor == fresh.contentTintColor)
+        #expect(button.contentTintColor == nil)
+        try harness.commit([.setProperty(id: toggle, property: .value, value: .bool(!on))])
+        #expect(button.contentTintColor == nil)
+    }
 }

@@ -459,4 +459,34 @@ struct RowBaselineAndLineHeightTests {
         }
         #expect(split, "without the role a label can end a line")
     }
+
+    /// A caption is carried to its value's line only when both fit there: a value that takes the
+    /// line alone is not squeezed, and the row is not made wider, for the caption's sake.
+    @Test
+    func aCaptionIsNotCarriedToALineThatCannotHoldItAndItsValue() throws {
+        let (lead, caption, value) = (NodeId(30), NodeId(31), NodeId(32))
+        func width(_ least: Double, _ most: Double? = nil) -> [(PropertyRef, Value)] {
+            [(.minimumSize, .size(Size(width: least, height: 0)))]
+                + (most.map { [(.maximumSize, .size(Size(width: $0, height: 10_000)))] } ?? [])
+        }
+        func lines(value valueWidth: Double) throws -> [[NodeId]] {
+            let harness = try Harness([
+                .createNode(id: Self.surface, nodeType: .surface, properties: [(.paddingRole, .enumToken(.paddingRoleNone))]),
+                Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
+                Self.node(Self.row, .row, Self.column),
+                Self.node(lead, .button, Self.row, [(.label, .string("Go"))] + width(80, 80)),
+                Self.node(caption, .text, Self.row, [(.text, .string("Size")), (.role, .enumToken(.textRoleCaption))] + width(80)),
+                Self.node(value, .button, Self.row, [(.label, .string("Value"))] + width(valueWidth, valueWidth)),
+            ])
+            defer { harness.window.close() }
+            harness.layout(width: 240)
+            let row = try #require(try harness.view(Self.row) as? WrappingRowView)
+            #expect(abs(row.bounds.width - 240) < 0.5, "the row keeps its width: \(row.bounds.width)")
+            #expect(LayoutFitTests.brokenRequiredConstraints(under: row).isEmpty)
+            #expect(try harness.rect(value).maxX <= harness.rect(Self.row).maxX + 0.5, "the value is inside the row")
+            return row.lines.map { $0.compactMap { view in [lead, caption, value].first { harness.renderer.registry.view(for: $0) === view } } }
+        }
+        #expect(try lines(value: 200) == [[lead, caption], [value]], "80 and 200 do not fit in 240")
+        #expect(try lines(value: 120) == [[lead], [caption, value]], "80 and 120 do")
+    }
 }

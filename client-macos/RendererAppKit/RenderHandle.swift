@@ -106,6 +106,8 @@ public final class RenderHandle {
     public internal(set) var dialogKey: ShortcutNamedKey?
     /// Whether a Button's `role` is the primary action, whose key equivalent is Return.
     var isPrimaryAction = false
+    /// The view's own compression resistance, kept while a `shrink` replaces it.
+    var ownCompressionResistance: (horizontal: NSLayoutConstraint.Priority, vertical: NSLayoutConstraint.Priority)?
 
     /// Where the node stands in its window's shell, when it is not ordinary content
     /// (PX-016-G02): a Menu, a menu item, the Toolbar or a toolbar item. `nil` for content.

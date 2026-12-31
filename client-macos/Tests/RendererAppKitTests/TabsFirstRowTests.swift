@@ -561,4 +561,24 @@ struct TabsFirstRowTests {
         gap = try edges(leading)
         #expect(abs(gap.trailing) < 1, "`fill` says nothing about a line's content: the Column's trailing: \(gap)")
     }
+
+    /// A first Row that shows no child has no line beside the strip: the page starts under the
+    /// strip, so what follows the Row is clear of it.
+    @Test
+    func aFirstRowWithNothingToShowDoesNotShareTheStripsLine() throws {
+        let harness = try Harness()
+        defer { harness.window.close() }
+        let children = [Self.find, Self.previous, Self.filters]
+        func expectClear(_ what: String) throws {
+            try Self.expectUnder(harness, page: Self.processes, what)
+            let strip = harness.rect(harness.tabsView.strip), body = try harness.rect(Self.processesBody)
+            #expect(body.maxY <= strip.minY + 0.5, "\(what): \(body) under \(strip)")
+        }
+        try harness.commit(children.map { .setProperty(id: $0, property: .visibility, value: .enumToken(.visibilityCollapsed)) })
+        try expectClear("every child collapsed")
+        try harness.commit([.clearProperty(id: Self.filters, property: .visibility)])
+        try Self.expectShared(harness, page: Self.processes, row: Self.findRow, last: Self.filters, body: Self.processesBody, "one child shown again")
+        try harness.commit(children.map { .deleteNode(id: $0) })
+        try expectClear("no child left")
+    }
 }

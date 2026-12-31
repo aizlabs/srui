@@ -1166,10 +1166,11 @@ public final class LayoutRenderer {
         // A new text, title, visibility or size hint can change where an enclosing wrapping
         // Row breaks its lines, which does not lay that Row out by itself (PX-070-G04).
         WrappingRowView.contentDidChange(in: handle.view)
-        // `grow` and `visibility` decide whether this child, and every container above it, takes
-        // the available width (`WrappingRowView.takesAvailableWidth`, recursive): reconcile each
-        // ancestor's fill constraints, as a remount would build them.
-        if property == .grow || property == .visibility {
+        // `grow`, `visibility` and the width bounds decide whether this child, and every container
+        // above it, takes the available width (`WrappingRowView.takesAvailableWidth`, recursive;
+        // a child whose bounds fix its width does not): reconcile each ancestor's fill
+        // constraints, as a remount would build them.
+        if property == .grow || property == .visibility || property == .minimumSize || property == .maximumSize {
             reconcileAncestorFillConstraints(of: handle)
         }
         // `.paddingRole` rewrites the stack's `edgeInsets`, and the fill constraints hold that

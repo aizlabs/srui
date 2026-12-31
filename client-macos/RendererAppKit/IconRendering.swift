@@ -178,9 +178,11 @@ extension ControlFactory {
                 button.bezelStyle = handle.shellPlacement == .toolbarItem
                     ? .toolbar : Self.contentBezel(for: handle.roleToken)
             }
-            // The quiet role tints nothing; any other role set its own tint in `applyRole`.
-            if handle.roleToken.flatMap(StandardActionRole.init(enumToken:)) == .quiet
-                || button.contentTintColor === SemanticPalette.secondaryText {
+            // An action role other than quiet set its own tint in `applyRole`. Quiet, no role and
+            // a role that is not an action's (an Importance) tint nothing, whatever the
+            // borderless icon was tinted with, on or off.
+            let action = handle.roleToken.flatMap(StandardActionRole.init(enumToken:))
+            if action == nil || action == .quiet {
                 button.contentTintColor = nil
             }
         }

@@ -362,4 +362,58 @@ struct PlainGraphRenderingTests {
         full.moveCrosshair(by: -1)
         #expect(plain.crosshairDescription == full.crosshairDescription && plain.crosshairDescription != nil)
     }
+
+    // MARK: - Narrow graphs
+
+    /// The headline row of a narrow graph stays inside it: a long label is cut with an ellipsis
+    /// or left out, a value never.
+    @Test
+    func aNarrowGraphCutsItsLabelsAndNeverItsValues() throws {
+        let harness = try Self.harness(Self.network)
+        let mounted = try #require(harness.graph())
+        let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: 720, height: 200))
+        graph.update(snapshot: mounted.snapshot)
+        graph.presentation = .plain
+        func width(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: attributes).width)
+        }
+        var cut = false, omitted = false
+        for graphWidth in stride(from: CGFloat(240), through: 20, by: -5) {
+            graph.setFrameSize(NSSize(width: graphWidth, height: 200))
+            try Self.draw(graph)
+            let legend = try #require(graph.lastPlainLegend)
+            for entry in legend.entries {
+                let end = entry.valueX + width(entry.value, MetricsGraphView.plainValueAttributes)
+                #expect(end <= entry.rect.maxX + 0.01 && entry.rect.maxX <= graphWidth + 0.01, "\(graphWidth): \(entry)")
+                if !entry.shownLabel.isEmpty {
+                    let labelEnd = entry.rect.minX + MetricsGraphView.plainLegendKeyWidth + 4 + width(entry.shownLabel, MetricsGraphView.plainLabelAttributes)
+                    #expect(labelEnd < entry.valueX, "\(graphWidth): the label ends before the value: \(entry)")
+                }
+                if entry.shownLabel != entry.label { cut = cut || entry.shownLabel.hasSuffix("\u{2026}"); omitted = omitted || entry.shownLabel.isEmpty }
+            }
+        }
+        #expect(cut && omitted, "the widths tried cut a label and leave one out")
+        #expect(graph.lastPlainLegend?.entries.isEmpty == true, "no room for a value: no entry")
+    }
+
+    /// The words at the two ends of the time axis never overlap: a plot too narrow for both shows
+    /// the right one.
+    @Test
+    func aPlotTooNarrowForBothTimesShowsTheNewestOnly() throws {
+        let harness = try Self.harness(Self.cpu)
+        _ = try harness.commit([.modelInsert(id: ModelId(101), index: 5, items: [
+            ModelItem(itemID: ItemId(5000), value: .unsignedInt(GapReason.stale.rawValue)),
+        ])])
+        let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        graph.update(snapshot: try #require(harness.graph()).snapshot)
+        graph.presentation = .plain
+        func labels(_ width: CGFloat) throws -> MetricsTimeAxisLabels? {
+            graph.setFrameSize(NSSize(width: width, height: 200))
+            try Self.draw(graph)
+            return graph.lastTimeAxisLabels
+        }
+        #expect(try labels(300) == MetricsTimeAxisLabels(left: "15 min ago", right: "08:00:05 UTC"))
+        #expect(try labels(90) == MetricsTimeAxisLabels(left: "", right: "08:00:05 UTC"))
+        #expect(try labels(30) == nil)
+    }
 }

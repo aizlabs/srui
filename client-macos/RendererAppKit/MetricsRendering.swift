@@ -150,7 +150,12 @@ public enum MetricsGraphPresentation: Equatable, Sendable {
 public struct MetricsPlainLegendEntry: Equatable, Sendable {
     public let seriesIndex: Int
     public let label: String
+    /// The label as drawn: cut with `…`, or empty, where the graph is too narrow for all of it
+    /// beside the value.
+    public let shownLabel: String
     public let value: String
+    /// Where the value is drawn; it ends inside `rect`.
+    public let valueX: CGFloat
     public let style: MetricsSeriesStyle
     /// The line the entry is on (0 is the first).
     public let row: Int
@@ -158,7 +163,8 @@ public struct MetricsPlainLegendEntry: Equatable, Sendable {
 }
 
 /// The headline row of a plain graph with several series: one line when the entries fit, two
-/// when they do not. Empty for one series and when the graph is too short to hold it.
+/// when they do not. Empty for one series and when the graph is too short to hold it. A value
+/// is never cut: a series whose value alone is wider than the graph has no entry.
 public struct MetricsPlainLegendLayout: Equatable, Sendable {
     public var entries: [MetricsPlainLegendEntry] = []
     public var rows = 0
@@ -269,6 +275,8 @@ public final class MetricsGraphView: NSView {
     static let plainLegendKeyWidth: CGFloat = 10
     static let plainLegendSpacing: CGFloat = 16
     static let plainTimeAxisHeight: CGFloat = 14
+    /// The least room between the words at the two ends of the time axis.
+    static let timeAxisLeastGap: CGFloat = 8
     static let timeAxisAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
         .foregroundColor: SemanticPalette.secondaryText,
@@ -317,7 +325,8 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
     public private(set) var lastTraceStyles: [MetricsSeriesStyle] = []
-    /// What the last draw put at the ends of the time axis, or `nil` when it drew none.
+    /// What the last draw put at the ends of the time axis (an empty left end where only the
+    /// right one had room), or `nil` when it drew none.
     public private(set) var lastTimeAxisLabels: MetricsTimeAxisLabels?
     /// The headline row, the guide lines and the area fills of the last plain draw.
     public private(set) var lastPlainLegend: MetricsPlainLegendLayout?
@@ -594,8 +603,21 @@ public final class MetricsGraphView: NSView {
         var x: CGFloat = 0
         for (index, series) in snapshot.series.enumerated() {
             let value = MetricsTimeAxis.newestText(series)
-            let itemWidth = Self.plainLegendKeyWidth + 4 + width(series.label, Self.plainLabelAttributes)
-                + 5 + width(value, Self.plainValueAttributes)
+            let keyWidth = Self.plainLegendKeyWidth + 4
+            let valueWidth = width(value, Self.plainValueAttributes)
+            guard keyWidth + valueWidth <= bounds.width else { continue }
+            // The label gives way to its value: cut to what is left of a line of its own.
+            var shown = series.label
+            let room = bounds.width - keyWidth - valueWidth - 5
+            if width(shown, Self.plainLabelAttributes) > room {
+                var characters = Array(shown)
+                while !characters.isEmpty, width(String(characters) + "\u{2026}", Self.plainLabelAttributes) > room {
+                    characters.removeLast()
+                }
+                shown = characters.isEmpty ? "" : String(characters) + "\u{2026}"
+            }
+            let labelWidth = shown.isEmpty ? 0 : width(shown, Self.plainLabelAttributes) + 5
+            let itemWidth = keyWidth + labelWidth + valueWidth
             if x > 0, x + itemWidth > bounds.width {
                 row += 1
                 x = 0
@@ -606,17 +628,20 @@ public final class MetricsGraphView: NSView {
             entries.append(MetricsPlainLegendEntry(
                 seriesIndex: index,
                 label: series.label,
+                shownLabel: shown,
                 value: value,
+                valueX: x + keyWidth + labelWidth,
                 style: MetricsSeriesStyle.forSeries(at: index),
                 row: row,
                 rect: NSRect(
                     x: x, y: bounds.maxY - CGFloat(row + 1) * Self.plainLegendRowHeight,
-                    width: Swift.min(itemWidth, Swift.max(0, bounds.width - x)), height: Self.plainLegendRowHeight
+                    width: itemWidth, height: Self.plainLegendRowHeight
                 )
             ))
             x += itemWidth + Self.plainLegendSpacing
         }
-        let rows = (entries.map(\.row).max() ?? -1) + 1
+        guard let last = entries.last else { return MetricsPlainLegendLayout() }
+        let rows = last.row + 1
         let height = CGFloat(rows) * Self.plainLegendRowHeight + 2
         // The plot comes first: a graph too short for both keeps its lines.
         guard bounds.height - height >= Self.plainPlotHeight else { return MetricsPlainLegendLayout() }
@@ -855,12 +880,12 @@ public final class MetricsGraphView: NSView {
         for entry in legend.entries {
             let key = NSRect(x: entry.rect.minX, y: entry.rect.minY, width: Self.plainLegendKeyWidth, height: entry.rect.height)
             entry.style.drawSwatch(in: key)
-            let label = entry.label as NSString
-            let labelWidth = ceil(label.size(withAttributes: Self.plainLabelAttributes).width)
             // The two fonts share a baseline: the smaller label sits lower in its line.
-            label.draw(at: NSPoint(x: key.maxX + 4, y: entry.rect.minY + 3), withAttributes: Self.plainLabelAttributes)
+            (entry.shownLabel as NSString).draw(
+                at: NSPoint(x: key.maxX + 4, y: entry.rect.minY + 3), withAttributes: Self.plainLabelAttributes
+            )
             (entry.value as NSString).draw(
-                at: NSPoint(x: key.maxX + 4 + labelWidth + 5, y: entry.rect.minY + 1),
+                at: NSPoint(x: entry.valueX, y: entry.rect.minY + 1),
                 withAttributes: Self.plainValueAttributes
             )
         }
@@ -870,14 +895,17 @@ public final class MetricsGraphView: NSView {
     }
 
     /// The two ends of the time axis under the plot: the window's length, and `now` or a UTC
-    /// time (`MetricsTimeAxis`).
+    /// time (`MetricsTimeAxis`). Where the plot is too narrow for both, only the right end is
+    /// drawn, which says how current the graph is; where it is too narrow for that, neither.
     private func drawTimeAxis(snapshot: MetricsGraphSnapshot, in rect: NSRect, baseline: CGFloat) {
         let labels = MetricsTimeAxis.labels(for: snapshot)
-        lastTimeAxisLabels = labels
-        let right = labels.right as NSString
-        let size = right.size(withAttributes: Self.timeAxisAttributes)
-        right.draw(at: NSPoint(x: rect.maxX - size.width, y: baseline), withAttributes: Self.timeAxisAttributes)
-        (labels.left as NSString).draw(at: NSPoint(x: rect.minX, y: baseline), withAttributes: Self.timeAxisAttributes)
+        let (left, right) = (labels.left as NSString, labels.right as NSString)
+        let rightWidth = right.size(withAttributes: Self.timeAxisAttributes).width
+        guard rightWidth <= rect.width else { return }
+        right.draw(at: NSPoint(x: rect.maxX - rightWidth, y: baseline), withAttributes: Self.timeAxisAttributes)
+        let bothFit = left.size(withAttributes: Self.timeAxisAttributes).width + Self.timeAxisLeastGap + rightWidth <= rect.width
+        if bothFit { left.draw(at: NSPoint(x: rect.minX, y: baseline), withAttributes: Self.timeAxisAttributes) }
+        lastTimeAxisLabels = MetricsTimeAxisLabels(left: bothFit ? labels.left : "", right: labels.right)
     }
 
     private func drawLegend() {

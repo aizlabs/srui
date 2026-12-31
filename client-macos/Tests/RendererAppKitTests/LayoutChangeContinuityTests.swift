@@ -1326,6 +1326,102 @@ struct LayoutChangeContinuityTests {
     }
 }
 
+// MARK: - Review of #169: cards, width bounds and `shrink`
+
+extension LayoutChangeContinuityTests {
+    /// Halfway down a tall card, content that comes in above what the user reads, in the same
+    /// card, does not move it: the card's background is no anchor.
+    @Test
+    func contentAddedAboveInsideATallCardKeepsTheReadingPosition() async throws {
+        let (scrollID, card) = (NodeId(40), NodeId(41))
+        func line(_ index: Int) -> NodeId { NodeId(100 + UInt64(index)) }
+        let h = try Harness([
+            Self.node(Self.surface, .surface, nil),
+            Self.node(scrollID, .scroll, Self.surface),
+            Self.node(card, .column, scrollID, [Self.fill, (.label, .string("Log")), (.role, .enumToken(.importanceEmphasized))]),
+        ] + (0..<60).map { Self.text(line($0), card, "Line \($0)", [Self.minimum(0, 40)]) }, size: NSSize(width: 500, height: 400))
+        defer { h.tearDown() }
+        await Task.yield()
+        let scroll = try h.scroll(scrollID)
+        #expect(try h.view(card).subviews.contains { $0 is CardBackgroundView })
+        let read = try h.view(line(30))
+        Self.userScroll(scroll, placing: read, at: 20)
+        h.layout()
+        try h.commit([.setProperty(id: line(3), property: .minimumSize, value: .size(Size(width: 0, height: 240)))])
+        h.layout()
+        #expect(abs(Self.offset(of: read, in: scroll) - 20) < 1, "a line above grew: \(Self.offset(of: read, in: scroll))")
+        try h.commit([.createNode(id: NodeId(200), nodeType: .text, parentID: card, childIndex: 0, properties: [
+            (.text, .string("New")), Self.minimum(0, 90),
+        ])])
+        h.layout()
+        #expect(abs(Self.offset(of: read, in: scroll) - 20) < 1, "a line was inserted: \(Self.offset(of: read, in: scroll))")
+    }
+
+    /// A Scroll whose width bounds fix its width takes no spare width; when either bound
+    /// changes in place it does, or stops, as a fresh mount of the same tree lays it out.
+    @Test
+    func aChangedWidthBoundIsLaidOutAsAFreshMountIs() async throws {
+        let (column, inner) = (NodeId(40), NodeId(41))
+        func bound(_ width: Double) -> Value { .size(Size(width: width, height: 0)) }
+        let h = try Harness([
+            Self.node(Self.surface, .surface, nil),
+            Self.node(column, .column, Self.surface),
+            Self.node(inner, .scroll, column, [(.minimumSize, bound(220)), (.maximumSize, .size(Size(width: 220, height: 10_000)))]),
+            Self.text(NodeId(42), inner, "content"),
+            Self.text(NodeId(43), column, "A line that makes the Column wider than the Scroll it holds, by a good deal"),
+        ], size: NSSize(width: 700, height: 400))
+        defer { h.tearDown() }
+        await Task.yield()
+        #expect(abs(try h.view(inner).frame.width - 220) < 0.5)
+        for (operations, what) in [
+            ([.clearProperty(id: inner, property: .maximumSize)], "no maximum"),
+            ([.setProperty(id: inner, property: .maximumSize, value: .size(Size(width: 220, height: 10_000)))], "fixed again"),
+            ([.clearProperty(id: inner, property: .minimumSize)], "no minimum"),
+        ] as [([Op], String)] {
+            try h.commit(operations)
+            h.layout()
+            let fresh = LayoutRenderer()
+            try fresh.mount(store: h.store)
+            let window = try #require(fresh.registry.handle(for: Self.surface)?.window)
+            defer { window.close() }
+            window.setContentSize(NSSize(width: 700, height: 400))
+            window.contentView?.layoutSubtreeIfNeeded()
+            let expected = try #require(fresh.registry.view(for: inner)).frame.width
+            let width = try h.view(inner).frame.width
+            #expect(abs(width - expected) < 0.5, "\(what): \(width), a fresh mount \(expected)")
+            if what == "no maximum" { #expect(expected > 300, "it takes the Column's width") }
+        }
+    }
+
+    /// Clearing `shrink` gives every view the compression resistance it is mounted with: a
+    /// wrapping Row's lines and a graph are below the priority that holds a window's size.
+    @Test
+    func aClearedShrinkIsAMountWithoutOne() throws {
+        let harness = try PlainGraphRenderingTests.harness(PlainGraphRenderingTests.cpu)
+        let row = NodeId(901), button = NodeId(902), graph = PlainGraphRenderingTests.graphID
+        _ = try harness.commit([
+            .createNode(id: row, nodeType: .row, parentID: PlainGraphRenderingTests.group),
+            .createNode(id: button, nodeType: .button, parentID: row, properties: [(.label, .string("Go"))]),
+        ])
+        func priorities(_ id: NodeId) throws -> [Float] {
+            let view = try #require(harness.renderer.registry.view(for: id))
+            return [.horizontal, .vertical].map { view.contentCompressionResistancePriority(for: $0).rawValue }
+        }
+        for id in [row, graph, button] {
+            let mounted = try priorities(id)
+            for weights in [[1.0], [0.0], [1.0, 0.0, 2.0]] {
+                for weight in weights {
+                    _ = try harness.commit([.setProperty(id: id, property: .shrink, value: .float64(weight))])
+                    #expect(try priorities(id) == (weight > 0 ? [250, 250] : [750, 750]))
+                }
+                _ = try harness.commit([.clearProperty(id: id, property: .shrink)])
+                #expect(try priorities(id) == mounted, "#\(id.value)")
+            }
+        }
+        #expect(try priorities(row) == [300, 490])
+    }
+}
+
 /// A small seeded generator, so the random commits are the same on every run.
 private struct SplitMix64: RandomNumberGenerator {
     var state: UInt64

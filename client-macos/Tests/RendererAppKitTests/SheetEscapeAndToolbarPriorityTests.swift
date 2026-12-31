@@ -243,8 +243,13 @@ struct SheetEscapeAndToolbarPriorityTests {
         }
         // A Button given its first key while it is not shown has it once it is shown.
         for (button, key) in [(Self.cancel, "escape"), (Self.close, "return")] {
+            /// Whether AppKit would press it: by its native key equivalent, or, for Return, as
+            /// the sheet's default button. (AppKit takes Return off a default button while its
+            /// window is not key, so either one says so.)
             func answers() throws -> Bool {
-                try key == "escape" ? native(button).keyEquivalent == "\u{1b}" : harness.sheet.defaultButtonCell === native(button).cell
+                let native = try native(button)
+                return native.keyEquivalent == (key == "escape" ? "\u{1b}" : "\r")
+                    || key == "return" && harness.sheet.defaultButtonCell === native.cell
             }
             try harness.commit([
                 .clearProperty(id: button, property: .shortcut),
@@ -254,6 +259,7 @@ struct SheetEscapeAndToolbarPriorityTests {
             try harness.commit([.setProperty(id: button, property: .shortcut, value: .string(key))])
             #expect(harness.handle(button).dialogKey != nil)
             #expect(try !answers(), "\(key): given while not shown")
+            #expect(try native(button).keyEquivalent.isEmpty, "\(key): given while not shown")
             try harness.commit([.clearProperty(id: button, property: .visibility)])
             #expect(try answers(), "\(key): shown")
         }

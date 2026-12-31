@@ -496,7 +496,7 @@ struct RowBaselineAndLineHeightTests {
     func aCaptionIsNotCarriedToAValueThatDoesNotShrink() throws {
         let (lead, caption, value) = (NodeId(30), NodeId(31), NodeId(32))
         func wide(_ width: Double) -> (PropertyRef, Value) { (.minimumSize, .size(Size(width: width, height: 0))) }
-        func lines(shrink: Double?) throws -> [Int] {
+        func lines(shrink: Double?, width: CGFloat = 300) throws -> [Int] {
             let harness = try Harness([
                 .createNode(id: Self.surface, nodeType: .surface, properties: [(.paddingRole, .enumToken(.paddingRoleNone))]),
                 Self.node(Self.column, .column, Self.surface, [LayoutFitTests.fill]),
@@ -507,12 +507,15 @@ struct RowBaselineAndLineHeightTests {
                     + (shrink.map { [(.shrink, .float64($0))] } ?? [])),
             ])
             defer { harness.window.close() }
-            harness.layout(width: 300)
+            harness.layout(width: width)
             let row = try #require(try harness.view(Self.row) as? WrappingRowView)
             #expect(try harness.rect(value).maxX <= harness.rect(Self.row).maxX + 0.5, "the value is inside the row")
             return row.lines.map(\.count)
         }
         #expect(try lines(shrink: 0) == [2, 1], "80 and 260 do not fit in 300")
         #expect(try lines(shrink: nil) == [1, 2], "a value that wraps narrower goes with its caption")
+        // Nor is it kept on a line that has only a useful width left for it.
+        #expect(try lines(shrink: 0, width: 400) == [1, 2], "it goes to the next line, where its caption fits too")
+        #expect(try lines(shrink: nil, width: 400) == [3], "a value that wraps narrower stays")
     }
 }

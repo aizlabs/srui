@@ -634,14 +634,17 @@ public final class WrappingRowView: NSView {
             spacing * CGFloat(max(0, line.filter(\.solid).count - 1))
         }
 
-        /// The least width a child is of use at on a line with others: a wrapping Text's useful
-        /// width, the least width of a child that shrinks, any other child's natural width.
+        /// The least width a wrapping Text is of use at on a line with others.
+        func usefulWidth(_ view: NSView, natural: CGFloat) -> CGFloat {
+            max(Self.widthHints(of: view).minimum,
+                min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)))
+        }
+        /// The least width a child can be given beside its caption: its natural width when it
+        /// does not shrink (`shrink` 0, or a control without one), a Text that does its useful
+        /// width, any other child its least width.
         func leastWidth(_ view: NSView, natural: CGFloat) -> CGFloat {
-            let minimum = Self.widthHints(of: view).minimum
-            if Self.wraps(view) {
-                return max(minimum, min(natural, max(Self.minimumWrapWidth, available * Self.minimumWrapShare)))
-            }
-            return Self.shrinkFactor(of: view) > 0 ? minimum : natural
+            guard Self.shrinkFactor(of: view) > 0 else { return natural }
+            return Self.wraps(view) ? usefulWidth(view, natural: natural) : Self.widthHints(of: view).minimum
         }
 
         // 1. Break lines on hypothetical sizes (natural or preferred width within the size hints).
@@ -662,7 +665,7 @@ public final class WrappingRowView: NSView {
                 continue
             }
             let left = available - used - gap
-            if current.contains(where: \.solid), Self.wraps(view), left >= leastWidth(view, natural: natural) {
+            if current.contains(where: \.solid), Self.wraps(view), left >= usefulWidth(view, natural: natural) {
                 current.append((view, natural, true))
                 used = available
                 continue

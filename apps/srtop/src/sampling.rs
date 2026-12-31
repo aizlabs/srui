@@ -260,6 +260,12 @@ impl Sampling {
         request
     }
 
+    /// Whether a sample was asked for that the loop has not taken yet: what
+    /// Refresh now leaves, and all it does.
+    pub fn sample_requested(&self) -> bool {
+        self.sample_now
+    }
+
     /// Whether a sample taken under `epoch` may be published now.
     pub(crate) fn accepts(&mut self, epoch: u64) -> bool {
         let accepted = self.frozen.is_none() && epoch == self.epoch;

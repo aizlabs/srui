@@ -363,7 +363,11 @@ fn meter_groups() -> [(NodeId, Vec<NodeId>); 7] {
         ),
         (
             window::METER_GROUP_SWAP,
-            vec![window::METER_SWAP_LABEL, window::METER_SWAP],
+            vec![
+                window::METER_SWAP_LABEL,
+                window::METER_SWAP,
+                window::METER_SWAP_BAR,
+            ],
         ),
         (
             window::METER_GROUP_LOAD,
@@ -846,9 +850,9 @@ fn the_dashboard_adds_exactly_its_node_count() {
     // the Memory card's headline row and caption, the two device pages'
     // summary rows, their inspectors' subtitles and label/value rows (20
     // and 17), the About sheets' titles and button rows (12) and the
-    // Terminate sheet's deadline line.
-    assert_eq!(window::VISUAL_NODE_COUNT, 97);
-    assert_eq!(NODE_COUNT, 387);
+    // Terminate sheet's deadline line. And the Swap meter's bar.
+    assert_eq!(window::VISUAL_NODE_COUNT, 98);
+    assert_eq!(NODE_COUNT, 388);
     // Every node of the window's ranges exists: none is reserved and unused.
     for id in (window::FIRST_NODE.get()..=window::LAST_NODE.get())
         .chain(window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get())

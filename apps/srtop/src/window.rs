@@ -28,6 +28,7 @@ use crate::dashboard::Panel;
 use crate::meters::Meter;
 use crate::metric::{format_cpu_tenths, format_hundredths, format_iec_bytes, format_uptime};
 use crate::source::{FigureGap, SwapFigures, SystemCpu, SystemSample};
+use srui_sdk::metrics::{GapReason, Reading};
 use srui_sdk::NodeId;
 
 /// The meter line: a `Row` named Host summary.
@@ -206,9 +207,12 @@ const NODES_PER_ABOUT_EXTRA: u64 = 3;
 /// The Terminate sheet's secondary line while a prepared request waits: how
 /// long Confirm stays open and what it sends.
 pub const TERMINATE_DEADLINE: NodeId = NodeId::new(575);
+/// The Swap meter's bar, shown while the meter layout shows Swap as a bar
+/// and the host has swap configured.
+pub const METER_SWAP_BAR: NodeId = NodeId::new(576);
 /// The first and last node of the visual pass's range, and how many.
 pub const FIRST_VISUAL_NODE: NodeId = METER_CPU_LABEL;
-pub const LAST_VISUAL_NODE: NodeId = TERMINATE_DEADLINE;
+pub const LAST_VISUAL_NODE: NodeId = METER_SWAP_BAR;
 pub const VISUAL_NODE_COUNT: usize =
     (LAST_VISUAL_NODE.get() - FIRST_VISUAL_NODE.get() + 1) as usize;
 const _: () = assert!(
@@ -219,6 +223,7 @@ const _: () = assert!(
             + 3 * (DISK_FIELD_LABELS.len() + NETWORK_FIELD_LABELS.len()) as u64
             == ABOUT_EXTRA_BASE
         && ABOUT_EXTRA_BASE + 4 * NODES_PER_ABOUT_EXTRA == TERMINATE_DEADLINE.get()
+        && TERMINATE_DEADLINE.get() + 1 == METER_SWAP_BAR.get()
 );
 
 /// What the second round adds to a device page: the first `Row` that holds
@@ -613,6 +618,16 @@ pub fn capitalized(text: &str) -> String {
     }
 }
 
+/// `text` in at most `limit` characters, cut with a mark.
+pub fn cut_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(limit.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
 /// The share a compact meter's bar fills and the words of its phrase.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterFigure {
@@ -624,6 +639,30 @@ pub struct MeterFigure {
     /// The value alone, with its denominator, for a card: `26.1% of 4
     /// logical CPUs`.
     pub figure: String,
+}
+
+impl MeterFigure {
+    /// This figure of the meter `name` as `reading`, its graph's, has it: the
+    /// figure while that is a sample, and otherwise the word for the gap with
+    /// no bar, whatever word the sample gave. A swap that is not configured is
+    /// `none`.
+    pub fn read_as(self, name: &str, reading: Reading) -> Self {
+        let reason = match reading {
+            Reading::Sample(_) | Reading::Gap(GapReason::NoneConfigured) => return self,
+            Reading::Gap(reason) => reason,
+        };
+        let word = reason.word();
+        Self {
+            text: format!("{name} {word}"),
+            fraction: None,
+            // Swap's figure names itself: it is stated beside memory's.
+            figure: if self.figure.starts_with("swap ") {
+                format!("swap {word}")
+            } else {
+                capitalized(word)
+            },
+        }
+    }
 }
 
 const NOT_SAMPLED: &str = "not sampled";
@@ -757,7 +796,7 @@ pub const fn meter_nodes(meter: Meter) -> &'static [NodeId] {
     match meter {
         Meter::Cpu => &[METER_CPU_TEXT, METER_CPU_BAR],
         Meter::Memory => &[METER_MEMORY_TEXT, METER_MEMORY_BAR],
-        Meter::Swap => &[METER_SWAP],
+        Meter::Swap => &[METER_SWAP, METER_SWAP_BAR],
         Meter::Load => &[METER_LOAD],
         Meter::Uptime => &[METER_UPTIME],
         Meter::Processes => &[METER_PROCESSES],
@@ -778,10 +817,15 @@ pub struct Chrome {
     pub find_count: String,
     /// The Processes page's status bar text: row count, selection, filters.
     pub processes_status: String,
-    /// The status bar's right side: sample time (UTC), interval, source.
+    /// What the status bar's right side starts with: `Paused`, `Resuming`, or
+    /// nothing while live.
+    pub sampling: &'static str,
+    /// The rest of it: the time of the sample whose figures the window
+    /// states (UTC), the interval and the source.
     pub sampled: String,
-    /// Whether the right side reports a collector error or a pause.
-    pub sampled_warning: bool,
+    /// Whether the summary reports a collector error: before the dashboard
+    /// has taken a scan, only it knows of one.
+    pub collector_error: bool,
     /// The caption under the history graphs and the History group's help.
     pub history_caption: String,
     pub history_help: String,
@@ -824,6 +868,8 @@ pub struct Chrome {
     /// The filter bar's status line: what the search says, or nothing while
     /// nothing is searched.
     pub filter_bar_status: String,
+    /// The selected process's instance: which history its values follow.
+    pub inspected: Option<crate::source::ProcessKey>,
     /// The selected process for the inspector's head and rows; `None` with
     /// no process selected.
     pub inspector: Option<ProcessSummary>,

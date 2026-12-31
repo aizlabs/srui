@@ -50,9 +50,14 @@ cleanup() {
   if [ -n "$dir" ]; then
     # A clean stop removes the socket itself; one that died abnormally leaves it behind.
     [ -S "$dir/srtop.sock" ] && rm -f "$dir/srtop.sock"
-    # The run's own saved views: the settings file, its backup and what an interrupted save left.
-    rm -f "$dir/settings" "$dir/settings.bak" "$dir"/settings.tmp.* "$dir"/settings.bak.tmp.*
-    rmdir "$dir" 2>/dev/null
+    # The run's own saved views, where it had them: the settings file, its backup and what an
+    # interrupted save of that srtop left (it names its temporary files by its process ID).
+    if [ -n "$saved_views" ]; then
+      rm -f "$dir/settings" "$dir/settings.bak"
+      [ -n "$server" ] && rm -f "$dir/settings.tmp.$server" "$dir/settings.bak.tmp.$server"
+    fi
+    # Anything else in it is not this run's to delete.
+    rmdir "$dir" 2>/dev/null || echo "run.sh: kept $dir: it holds files this run did not create" >&2
   fi
   exit "$status"
 }

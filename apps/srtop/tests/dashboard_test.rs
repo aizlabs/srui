@@ -1420,8 +1420,24 @@ fn the_drill_down_summary_follows_the_stale_gaps_the_timer_writes() {
         )),
         "{summary}"
     );
-    // In the same commit as the gaps.
-    assert_eq!(h.session.current_revision(), revision + 1);
+    // In the same commit as the gaps, and in one more the window's own texts
+    // and bars, which go stale with their graphs (PX-073-G15).
+    let commits = h.session.collect_replayed_transactions(revision).unwrap();
+    assert_eq!(commits.len(), 2);
+    let operations = |index: usize| -> Vec<Operation> {
+        commits[index]
+            .operations
+            .iter()
+            .map(|op| Operation::try_from(op.clone()).unwrap())
+            .collect()
+    };
+    let summarizes =
+        |op: &Operation| matches!(op, Operation::SetProperty { id, .. } if *id == DRILL_GRAPH);
+    assert!(operations(0).iter().any(summarizes));
+    assert!(operations(1).iter().all(|op| matches!(
+        op,
+        Operation::SetProperty { id, .. } if is_dashboard_node(*id) && !summarizes(op)
+    )));
     assert_eq!(h.view.dashboard_stale_due(), None, "not due again");
     assert_eq!(h.view.mark_dashboard_stale(&h.session).unwrap(), 0);
     h.refresh_at(6 * SECOND);
@@ -2739,7 +2755,9 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
                     || node.is_some_and(is_drill_node)
             } else {
                 model.is_some_and(|id| {
-                    is_dashboard_model(ModelId::new(id)) && !drill_models.contains(&id)
+                    (is_dashboard_model(ModelId::new(id)) && !drill_models.contains(&id))
+                        // The Customize Layout sheet's list is the window's too.
+                        || id == srui_process_explorer::chrome::CUSTOMIZE_MODEL.get()
                 }) || node.is_some_and(|id| is_dashboard_node(id) && !is_drill_node(id))
             }
         })
@@ -3046,6 +3064,59 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
     }
     // The selected process's history, from the first scan on.
     assert_eq!(h.view.inspector().selected(), Some(h.item(300)));
+    // A client that attaches now is told the three selected rows, in the
+    // tables themselves and not only by what the inspectors say.
+    let hello = srui_protocol::ClientHello {
+        core_version: "0.5.0".to_string(),
+        profiles: vec!["org.srui.standard-widgets/1".to_string()],
+        client_instance_id: vec![9, 9, 9],
+        ..Default::default()
+    };
+    let snapshot = h
+        .session
+        .bootstrap_fresh_client(&hello)
+        .unwrap()
+        .snapshot
+        .expect("a catch-up snapshot");
+    let created: Vec<Operation> = snapshot
+        .operations
+        .into_iter()
+        .map(|op| Operation::try_from(op).unwrap())
+        .collect();
+    let device = |model: ModelId, name: &str| {
+        h.session.with_store(|store| {
+            store
+                .get_model(model)
+                .unwrap()
+                .items
+                .values()
+                .find(|item| {
+                    matches!(&item.value, Value::List(cells) if cells[0] == Value::from(name))
+                })
+                .map(|item| item.item_id)
+                .unwrap()
+        })
+    };
+    for (table, item) in [
+        (srui_process_explorer::TABLE, h.item(300)),
+        (DISK_TABLE, device(DISK_MODEL, "sda")),
+        (NETWORK_TABLE, device(NETWORK_MODEL, "eth0")),
+    ] {
+        let selected = created.iter().any(|op| match op {
+            Operation::CreateNode { id, properties, .. } if *id == table => {
+                properties.iter().any(|(property, value)| {
+                    *property == PropertyRef::VALUE && *value == Value::ItemId(item)
+                })
+            }
+            Operation::SetProperty {
+                id,
+                property,
+                value,
+            } => *id == table && *property == PropertyRef::VALUE && *value == Value::ItemId(item),
+            _ => false,
+        });
+        assert!(selected, "{table:?} selects {item:?} in the snapshot");
+    }
     let drill = h.drill();
     assert_eq!(drill.len(), 2);
     for (label, items) in &drill {
@@ -3079,6 +3150,23 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
             assert!(span(items) >= u64::from(scans - 2) * SECOND, "{label}");
         }
     }
+
+    // A user's own selection takes the pre-fill's place: a client that
+    // attaches later is not told the old row.
+    let promoted = |h: &Harness| {
+        h.session.with_store(|store| {
+            store
+                .get_node(srui_process_explorer::TABLE)
+                .unwrap()
+                .promoted_selection()
+        })
+    };
+    h.view
+        .select_item(&h.session, b"a-user", Some(h.item(300)))
+        .unwrap();
+    assert_eq!(promoted(&h), Some(h.item(300)), "the same row");
+    h.view.clear_selection(&h.session).unwrap();
+    assert_eq!(promoted(&h), None);
 }
 
 /// `--prefill-history` is refused with any source but the fake host

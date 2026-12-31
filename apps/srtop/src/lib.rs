@@ -848,9 +848,8 @@ pub fn install_dashboard(
                 .dashboard()
                 .is_some_and(dashboard::Dashboard::filter_bar_shown)
         });
-        if let Err(error) = view.set_window(session, WindowChange::FilterBar(shown)) {
-            eprintln!("srtop: filter bar not published: {error}");
-        }
+        let change = WindowChange::FilterBar(shown);
+        toggle_window(&mut view, session, change, FILTER_BAR_TOGGLE);
     });
     // The shown page is local presentation state the client reports
     // (§22.5): the server records a page of this `Tabs` (the SDK refuses
@@ -936,7 +935,10 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     // A command: the shell control's dispatch function.
     let command = |dispatch: Dispatch| {
         let view = std::sync::Arc::clone(view);
-        move |session: &Session, event: &srui_protocol::Event| dispatch(&view, session, event)
+        move |session: &Session, event: &srui_protocol::Event| {
+            dispatch(&view, session, event);
+            refresh::lock_view(&view).retry_window(session);
+        }
     };
     // A check item or a choice control: the same, then its value as the
     // server holds it.
@@ -944,7 +946,9 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
         let view = std::sync::Arc::clone(view);
         move |session: &Session, event: &srui_protocol::Event| {
             dispatch(&view, session, event);
-            refresh::lock_view(&view).sync_chrome(session, Some(item));
+            let mut view = refresh::lock_view(&view);
+            view.retry_window(session);
+            view.sync_chrome(session, Some(item));
         }
     };
 
@@ -1332,25 +1336,24 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     session.on(
         TB_GRAPHS,
         VALUE_CHANGED,
-        stated(TB_GRAPHS, |view, session, event| {
-            let shown = reported_bool(event);
+        command(|view, session, event| {
             let mut view = refresh::lock_view(view);
-            let shown = shown.unwrap_or_else(|| !view.window_shown().0);
-            if let Err(error) = view.set_window(session, WindowChange::Graphs(shown)) {
-                eprintln!("srtop: window not published: {error}");
-            }
+            let shown = reported_bool(event).unwrap_or_else(|| !view.window_shown().0);
+            toggle_window(&mut view, session, WindowChange::Graphs(shown), TB_GRAPHS);
         }),
     );
     session.on(
         TB_INSPECTOR,
         VALUE_CHANGED,
-        stated(TB_INSPECTOR, |view, session, event| {
-            let shown = reported_bool(event);
+        command(|view, session, event| {
             let mut view = refresh::lock_view(view);
-            let shown = shown.unwrap_or_else(|| !view.window_shown().1);
-            if let Err(error) = view.set_window(session, WindowChange::Inspector(shown)) {
-                eprintln!("srtop: window not published: {error}");
-            }
+            let shown = reported_bool(event).unwrap_or_else(|| !view.window_shown().1);
+            toggle_window(
+                &mut view,
+                session,
+                WindowChange::Inspector(shown),
+                TB_INSPECTOR,
+            );
         }),
     );
     session.on(
@@ -1592,6 +1595,23 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
         ACTIVATE,
         command(|view, session, _| change_window(view, session, WindowChange::Sheet(None))),
     );
+}
+
+/// Applies `change`, which the user made by flipping `toggle`. The commit
+/// that applies it says the toggle's value too; a change that did not commit,
+/// or changed nothing, has the value the server holds sent back (§6.3).
+fn toggle_window(
+    view: &mut refresh::ProcessView,
+    session: &Session,
+    change: dashboard::WindowChange,
+    toggle: NodeId,
+) {
+    match view.set_window(session, change) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => eprintln!("srtop: window not published: {error}"),
+    }
+    view.restate_toggle(session, toggle);
 }
 
 /// The boolean a `VALUE_CHANGED` report carries, if it carries one.
@@ -1983,6 +2003,13 @@ pub fn install_actions(
     view: &refresh::SharedView,
     gate: &actions::SharedActions,
 ) -> Result<(), SessionError> {
+    let window = dashboard::is_installed(session);
+    if window {
+        // First: in the sheet Prepare waits for a selection, so the gate has
+        // to know where it is before the view tells it what is selected.
+        actions::lock_actions(gate)
+            .place_in_sheet(chrome::SHEET_TEXT_WIDTH, chrome::TERMINATE_BUTTONS);
+    }
     // The view tells the gate when its rows stop or start being the latest
     // scan (paused, resuming, current), so the controls follow it.
     refresh::ProcessView::attach_actions(view, session, gate);
@@ -1996,9 +2023,7 @@ pub fn install_actions(
         // button. Each keeps its node, handler and enabled rule. The shell's
         // Cancel is not shown: the sheet's own Cancel discards a prepared
         // request through the same function and closes the sheet.
-        let window = dashboard::is_installed(session);
         let parent = if window {
-            gate.place_in_sheet(chrome::SHEET_TEXT_WIDTH, chrome::TERMINATE_BUTTONS);
             chrome::TERMINATE_BODY
         } else {
             COLUMN
@@ -2126,8 +2151,6 @@ pub fn install_saved_views(
             if let Err(error) = applied {
                 eprintln!("srtop: saved view not applied: {error}");
             }
-            // The window's pop-up and menu follow the views (PX-073-G14);
-            // nothing without the window.
             view.sync_chrome(session, None);
         }
     };
@@ -2159,21 +2182,19 @@ pub fn install_saved_views(
         }
         view.sync_chrome(session, None);
     });
-    // Rename and Delete are handed the saved views alone. The window's
-    // pop-up and menu then follow from the store (PX-073-G14).
+    // Rename and Delete are handed the saved views alone, which publish
+    // the window's pop-up and menu with their own controls (PX-073-G14).
     let renamed = std::sync::Arc::clone(saved);
     session.on(SAVED_VIEW_RENAME, ACTIVATE, move |session, _| {
         if let Err(error) = saved_views::lock_saved_views(&renamed).rename(session) {
             eprintln!("srtop: saved view not renamed: {error}");
         }
-        sync_saved_view_commands(session);
     });
     let deleted = std::sync::Arc::clone(saved);
     session.on(SAVED_VIEW_DELETE, ACTIVATE, move |session, _| {
         if let Err(error) = saved_views::lock_saved_views(&deleted).delete(session) {
             eprintln!("srtop: saved view not deleted: {error}");
         }
-        sync_saved_view_commands(session);
     });
     let (restored, reset) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
     session.on(SAVED_VIEWS_RESTORE, ACTIVATE, move |session, _| {
@@ -2213,7 +2234,10 @@ fn install_saved_view_commands(
         if let Err(error) = views.apply_slot(session, &mut view, index) {
             eprintln!("srtop: saved view not applied: {error}");
         }
-        view.sync_chrome(session, Some(item));
+        if let Err(error) = views.restate(session, item) {
+            eprintln!("srtop: window commands not published: {error}");
+        }
+        view.sync_chrome(session, None);
     };
     let slot = |index: usize, item: NodeId| {
         let (saved, view) = (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
@@ -2236,7 +2260,11 @@ fn install_saved_view_commands(
         move |session, event| match selected_item(event).and_then(saved_slot) {
             Some(index) => apply(&chosen_saved, &chosen_view, session, index, TB_SAVED_VIEW),
             None => {
-                refresh::lock_view(&chosen_view).sync_chrome(session, Some(TB_SAVED_VIEW));
+                let restated =
+                    saved_views::lock_saved_views(&chosen_saved).restate(session, TB_SAVED_VIEW);
+                if let Err(error) = restated {
+                    eprintln!("srtop: window commands not published: {error}");
+                }
             }
         },
     );
@@ -2269,15 +2297,17 @@ fn install_saved_view_commands(
         };
         // A name that was taken is cleared from the field; a refused one
         // stays, with the reason on the status line, and so does the sheet.
-        let typed = !views.name_input().is_empty();
+        // It also stays when the settings were saved and not published: Save
+        // then only publishes them, and closes it.
+        let taken = views.publication_due() || !views.name_input().is_empty();
         let published = match name_use {
             NameUse::Save => views.create(session, &view),
             NameUse::Rename => views.rename(session),
         };
-        if let Err(error) = published {
+        if let Err(error) = &published {
             eprintln!("srtop: saved view not published: {error}");
         }
-        if typed && views.name_input().is_empty() {
+        if published.is_ok() && taken && views.name_input().is_empty() {
             if let Err(error) = view.set_window(session, WindowChange::Sheet(None)) {
                 eprintln!("srtop: window not published: {error}");
             }
@@ -2299,7 +2329,6 @@ fn install_saved_view_commands(
         if let Err(error) = saved_views::lock_saved_views(&deleted_saved).delete(session) {
             eprintln!("srtop: saved view not deleted: {error}");
         }
-        sync_saved_view_commands(session);
     });
     let (restored_saved, restored_view) =
         (std::sync::Arc::clone(saved), std::sync::Arc::clone(view));
@@ -2311,16 +2340,9 @@ fn install_saved_view_commands(
         }
         view.sync_chrome(session, None);
     });
-    // The pop-up and the menu list the views from the first publication.
+    // The pop-up and the menu list the views since their controls were
+    // published; the view-name sheet's Save follows them.
     refresh::lock_view(view).sync_chrome(session, None);
-}
-
-/// Brings the window's saved view pop-up and menu to the saved views'
-/// controls, from the store alone.
-fn sync_saved_view_commands(session: &Session) {
-    if let Err(error) = chrome::sync_saved_views(session) {
-        eprintln!("srtop: window commands not published: {error}");
-    }
 }
 
 /// One click on `field`'s sort button.

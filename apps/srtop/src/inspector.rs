@@ -892,6 +892,7 @@ impl Inspector {
         &self,
         rows: &[Row],
         unfiltered: &[Row],
+        unconfirmed: &HashSet<ItemId>,
         names: &AccountNames,
         last_seen: &LastSeen,
     ) -> Option<crate::window::ProcessSummary> {
@@ -973,7 +974,9 @@ impl Inspector {
                 cpu,
                 cell_text(row, ProcessField::Resident),
             ],
-            noted: !live,
+            // A row the latest scan did not confirm is listed with an earlier
+            // scan's figures: the status line says so.
+            noted: !live || unconfirmed.contains(&item),
         })
     }
 

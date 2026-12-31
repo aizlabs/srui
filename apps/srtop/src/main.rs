@@ -306,6 +306,8 @@ where
             interval,
             (PREFILL_PID, PREFILL_DISK, PREFILL_INTERFACE),
         )?;
+        // From here on time passes as it does.
+        clock.run();
     }
     let session = Arc::clone(session);
     let shutdown = shutdown.child_token();

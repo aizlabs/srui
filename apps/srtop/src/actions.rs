@@ -544,6 +544,11 @@ pub trait ActionTargets {
     fn resuming(&self) -> bool;
     /// The process instance the server resolved as selected.
     fn selected(&self) -> Option<ProcessKey>;
+    /// Whether that instance has a row published now: a filtered process, or
+    /// the record of one that left, has none, and no command names it.
+    fn selection_published(&self) -> bool {
+        self.selected().is_some()
+    }
     /// What the latest scan says about `key`.
     fn state_of(&self, key: &ProcessKey) -> TargetState;
     /// How many samples the view has applied (PX-031): strictly increasing,
@@ -1178,8 +1183,8 @@ pub struct ActionGate {
     /// said ([`target_of`], PX-031-G01): Prepare and Confirm are published
     /// disabled while this is `Some`.
     target: Option<Refusal>,
-    /// Whether this gate is in a sheet and no process is selected, as last
-    /// recorded ([`Self::hold_for`]): Prepare is then published disabled.
+    /// Whether this gate is in a sheet and no published row is selected, as
+    /// last recorded ([`Self::hold_for`]): Prepare is then published disabled.
     unselected: bool,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
@@ -1426,10 +1431,10 @@ impl ActionGate {
         self.target = target_of(targets);
         // In the dashboard's window (a gate placed in a sheet) Prepare, and
         // with it every Terminate… item, is published disabled while no
-        // process is selected (PX-073-G15, second round). Prepare refuses
+        // published row is selected (PX-073-G15, second round). Prepare refuses
         // such a request itself ([`Refusal::NothingSelected`]), here as in
         // the shell, where the button stays enabled as it always was.
-        self.unselected = self.confirm_parent.is_some() && targets.selected().is_none();
+        self.unselected = self.confirm_parent.is_some() && !targets.selection_published();
     }
 
     /// Why the controls are on hold, as last recorded.
@@ -1668,6 +1673,7 @@ impl ActionGate {
         }
         let key = targets
             .selected()
+            .filter(|_| self.confirm_parent.is_none() || targets.selection_published())
             .ok_or_else(|| refused(Refusal::NothingSelected))?;
         let target = self.admit(targets, &key, account).map_err(refused)?;
         if self.next_slot >= self.panel_slots {
@@ -1798,7 +1804,7 @@ impl ActionGate {
         }
         // Navigation withdraws an intent (PX-030): confirming acts only on
         // the process the selection still names.
-        if !intent.still_selected(targets) {
+        if !self.still_named(intent, targets) {
             return Err(Refusal::Navigated);
         }
         if let Some(hold) = gate_of(targets) {
@@ -1835,6 +1841,14 @@ impl ActionGate {
         }
     }
 
+    /// Whether the selection still names `intent`'s process: in the window,
+    /// as a row published now, which is what Prepare needed too. A process a
+    /// filter has since hidden is no longer the one the user looks at.
+    fn still_named(&self, intent: &ActionIntent, targets: &dyn ActionTargets) -> bool {
+        intent.still_selected(targets)
+            && (self.confirm_parent.is_none() || targets.selection_published())
+    }
+
     /// Why `intent` can no longer be confirmed, if it cannot.
     fn withdrawal(&self, intent: &ActionIntent, targets: &dyn ActionTargets) -> Option<Refusal> {
         if let Err(reason) = self.writable() {
@@ -1843,7 +1857,7 @@ impl ActionGate {
         if self.clock.now().0 >= intent.expires_at {
             return Some(Refusal::Expired);
         }
-        if !intent.still_selected(targets) {
+        if !self.still_named(intent, targets) {
             return Some(Refusal::Navigated);
         }
         // History is no hold (PX-091): an intent prepared on the live rows
@@ -2532,6 +2546,8 @@ mod tests {
         scans: u64,
         exited: Vec<ProcessKey>,
         departed: Vec<ProcessKey>,
+        /// Whether a filter hides the selected row.
+        hidden: bool,
     }
 
     impl Fake {
@@ -2567,6 +2583,9 @@ mod tests {
         }
         fn selected(&self) -> Option<ProcessKey> {
             self.selected.clone()
+        }
+        fn selection_published(&self) -> bool {
+            self.selected.is_some() && !self.hidden
         }
         fn state_of(&self, key: &ProcessKey) -> TargetState {
             self.states
@@ -2614,6 +2633,33 @@ mod tests {
             .expect("prepared");
         gate.pending.as_mut().unwrap().confirmable_from = Some(10);
         id
+    }
+
+    /// In the window's sheet a request is for a published row: Confirm is
+    /// refused for one that is hidden by then, even before the view had the
+    /// gate withdraw it, and Prepare is too. The shell asks for a selection
+    /// alone, as it always did.
+    #[test]
+    fn a_hidden_row_confirms_nothing_in_the_window() {
+        for sheet in [true, false] {
+            let recording = Arc::new(Recording::default());
+            let clock = Arc::new(ManualClock::default());
+            let mut gate = gate(&recording, &clock);
+            if sheet {
+                gate.place_in_sheet(400.0, NodeId::new(1));
+            }
+            let (mut fake, _) = mine(300);
+            let id = prepared(&mut gate, &fake);
+            fake.hidden = true;
+            let refused = matches!(
+                gate.confirm(&fake, CLIENT, 10),
+                ActionOutcome::Refused { intent: Some(refused), reason: Refusal::Navigated }
+                    if refused == id
+            );
+            assert_eq!(refused, sheet);
+            let prepared = gate.prepare(&fake, CLIENT, ActionOperation::Terminate);
+            assert_eq!(prepared.is_err(), sheet);
+        }
     }
 
     #[test]

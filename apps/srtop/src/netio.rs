@@ -782,19 +782,24 @@ pub fn interface_gap_text(gap: &InterfaceGap) -> String {
     }
 }
 
-/// The interface count. `unavailable` says the host total is not stated, in
-/// which case the hardware interfaces are said to be unsummed, never added.
+/// Whether `network` was read and its host total is not stated.
+pub fn withheld(network: &NetFigure) -> bool {
+    matches!(network, Ok(activity) if matches!(total(activity), Total::Unavailable(_)))
+}
+
 /// The Network page's summary line in the dashboard's window
 /// ([`crate::devtable::window_summary`]).
 pub fn window_summary(activity: &NetActivity) -> String {
     crate::devtable::window_summary(
         ["interface", "interfaces"],
         activity.interfaces.len(),
-        activity
-            .interfaces
-            .iter()
-            .filter(|interface| counted(&interface.topology) == Counted::Yes)
-            .count(),
+        (!matches!(total(activity), Total::Unavailable(_))).then(|| {
+            activity
+                .interfaces
+                .iter()
+                .filter(|interface| counted(&interface.topology) == Counted::Yes)
+                .count()
+        }),
         activity
             .interfaces
             .iter()
@@ -805,6 +810,8 @@ pub fn window_summary(activity: &NetActivity) -> String {
     )
 }
 
+/// The interface count. `unavailable` says the host total is not stated, in
+/// which case the hardware interfaces are said to be unsummed, never added.
 fn interfaces_line(activity: &NetActivity, unlisted: usize, unavailable: bool) -> Line {
     let read = activity.interfaces.len();
     let (mut added, mut unknown, mut unclear) = (0, 0, 0);
@@ -1088,6 +1095,28 @@ mod tests {
             truncated: false,
             sysfs: SysfsCheck::Matches,
         }
+    }
+
+    /// The window's summary claims a sum only where there is one: beside an
+    /// interface whose kind could not be read, nothing is summed.
+    #[test]
+    fn the_window_summary_counts_nothing_while_the_total_is_withheld() {
+        let ens5 = interface("ens5", hardware(), 2, measured(1));
+        assert_eq!(
+            window_summary(&activity(vec![ens5.clone()])),
+            "1 interface · 1 counted in the host total · rates over 1.0 s"
+        );
+        let mut denied = interface("ens6", hardware(), 3, measured(1));
+        denied.topology = Err(InterfaceGap::Unread {
+            attribute: "entry",
+            reason: MissingReason::Denied,
+        });
+        let withheld = activity(vec![ens5, denied]);
+        assert!(matches!(total(&withheld), Total::Unavailable(_)));
+        assert_eq!(
+            window_summary(&withheld),
+            "2 interfaces · host total unavailable · rates over 1.0 s"
+        );
     }
 
     /// Runs `rates_since` over one read, threading the baselines through.

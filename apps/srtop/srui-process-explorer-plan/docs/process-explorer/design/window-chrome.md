@@ -75,7 +75,7 @@ Top to bottom. Heights are the mocks' values at the default size and are targets
 | Region | Height | Contents | Standard nodes |
 | --- | --- | --- | --- |
 | Toolbar | system (52) | section 5.1; the title is the application's, the subtitle is PX-022-G01's and PX-095's client-owned text | `Toolbar` with `Button`, `Toggle`, `ChoiceGroup`, `Select`, `TextInput` (search role) |
-| Meter line | 34 | Graphs disclosure button, then one compact meter per shown meter: label, value, and a small bar for CPU and memory | `Row` of `Button`, `Text`, `Progress` |
+| Meter line | 34 | Graphs disclosure button, then one compact meter per shown meter: label, value, and a small bar for CPU, memory and configured swap | `Row` of `Button`, `Text`, `Progress` |
 | Graph band | 208 | up to four cards (CPU, Memory, Disk, Network): name, current figures, graph, time-axis ends, info button. Collapsed as one unit | `Row` (labelled group) of labelled groups; `Text`, the PX-073 graph node, `Button` |
 | Tab strip | 40 | Processes, Disks, Network. At its right end on Processes: the match count, the Find field, Previous and Next, and the filter-bar toggle. On Disks and Network: one status line for the table | `Tabs`; `Row` of `Text`, `TextInput`, `Button`, `Toggle` |
 | Filter bar | 40, hidden by default | Go to PID with its Go button; User; PIDs; Done | `Row` of `TextInput`, `Button` |
@@ -157,7 +157,7 @@ On a process row: Tag or Untag, Tag with Descendants, Terminate…. It is the sa
 
 ### 5.4 Dialogs
 
-All are window sheets (`Dialog`), dismissed by Escape and by their Cancel or Done button.
+All are window sheets (`Dialog`), dismissed by Escape and by their Cancel or Done button (Customize Layout's Done holds `escape`: its changes apply at once).
 
 | Dialog | Contents |
 | --- | --- |

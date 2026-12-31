@@ -44,7 +44,7 @@
   },
   {
    "feature_id": "SRUI-PX073G15-003",
-   "feature": "Each card names its figures: CPU as a headline figure with a caption (26.1%, of 4 logical CPUs); Memory, Disk and Network through their graph's key, whose series are labelled Used and Swap, Read and Written, In and Out, so each figure stands beside its series' colour and no card needs a legend.",
+   "feature": "Each card names its figures: CPU and Memory as a headline figure with a caption (26.1%, of 4 logical CPUs; 2.9 GiB, of 7.4 GiB · swap none); Disk and Network, and Swap while it is configured, through their graph's key, whose series are labelled Read and Written, In and Out, Swap, so each figure stands beside its series' colour and no card needs a legend.",
    "scope": "apps/srtop/src/dashboard.rs Aggregate::label, Dashboard::create, window_targets; apps/srtop/tests/dashboard_test.rs; apps/srtop/tests/window_layout_test.rs",
    "source_refs": [
     "D1",
@@ -59,7 +59,7 @@
   },
   {
    "feature_id": "SRUI-PX073G15-004",
-   "feature": "The process inspector is a head and rows: the process's name as a heading, 'PID n · state' as a caption (the state as a word; a state that was not read is the word that says why), and Owner, Parent, Started, CPU ('N% of one CPU'), Resident and Tags as caption label and body value rows from the same row and details the shell's sentences state. One status line replaces the head when nothing is selected, the process exited or its row is not shown. Each history graph's caption row ends with its current value. Tag reads Untag while the selected process is tagged.",
+   "feature": "The process inspector is a head and rows: the process's name as a heading, 'PID n · state' as a caption (the state as a word; a state that was not read is the word that says why), and Owner, Parent, Started, CPU ('N% of one CPU'), Resident and Tags as caption label and body value rows from the same row and details the shell's sentences state. With nothing selected the inspector is a title and one caption; one status line replaces the head when the process exited or its row is not shown. Each history graph's caption row ends with its current value. Tag reads Untag while the selected process is tagged.",
    "scope": "apps/srtop/src/inspector.rs Inspector::summary, ProcessState::word; apps/srtop/src/window.rs ProcessSummary; apps/srtop/src/dashboard.rs window_targets; apps/srtop/tests/window_layout_test.rs the_inspector_is_a_head_and_label_value_rows",
    "source_refs": [
     "D1",
@@ -74,7 +74,7 @@
   },
   {
    "feature_id": "SRUI-PX073G15-005",
-   "feature": "The process list's headings in the window are each column's short name with the sort arrow in the sorted column's title (CPU, not 'CPU (100% = 1 CPU)'), and the tag column's heading is empty until a process is tagged; columns, their units and sensitivities are set in one batch. A device table states a figure the kernel does not report as a dash and 'In host total' as Added or Not added; the table's help says what a dash is and the inspector states the reason.",
+   "feature": "The process list's headings in the window are each column's short name with the sort arrow in the sorted column's title (CPU, not 'CPU (100% = 1 CPU)'), and the tag column's heading is empty until a process is tagged; columns, their units and sensitivities are set in one batch. A device table states a figure the kernel does not report as a dash and 'In host total' as Yes, No or 'No, part of' its disk; the table's help says what a dash is and the inspector states the reason.",
    "scope": "apps/srtop/src/chrome.rs targets, operations; apps/srtop/src/devtable.rs window_cell, without_inspector_columns; apps/srtop/tests/window_layout_test.rs; apps/srtop/src/devtable.rs tests",
    "source_refs": [
     "D1",

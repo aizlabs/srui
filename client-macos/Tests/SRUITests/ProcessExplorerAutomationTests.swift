@@ -3891,7 +3891,7 @@ extension ProcessExplorerShellTests {
             return [451, 453, 454].allSatisfy { tree.node(NodeId($0))?.state.enabled == true }
                 && tree.node(NodeId(451))?.value == .bool(true)
         }
-        try expectDialogKeys("Customize Layout", sheet, [(NodeId(458), "return")])
+        try expectDialogKeys("Customize Layout", sheet, [(NodeId(458), "escape")])
         try expectWidth("Customize Layout", sheet)
         try capture(sheet, "sheet-customize-layout")
         try await dismiss("Customize Layout", NodeId(447), by: NodeId(458))

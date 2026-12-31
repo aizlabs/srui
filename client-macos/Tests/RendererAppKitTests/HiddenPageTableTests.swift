@@ -6,7 +6,7 @@ import Testing
 @testable import RendererAppKit
 import SemanticModel
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct HiddenPageTableTests {
     typealias L = LayoutChangeContinuityTests

@@ -266,6 +266,7 @@ public final class WrappingRowView: NSView {
     /// Asks the next layout pass to measure the children again and re-break the lines.
     public func setNeedsArrange() {
         needsArrange = true
+        needsUpdateConstraints = true
         needsLayout = true
         invalidateIntrinsicContentSize()
     }
@@ -300,6 +301,13 @@ public final class WrappingRowView: NSView {
         // The first pass, before any width is known: one line, so the row has a height.
         if lineGuides.isEmpty, !arrangedSubviews.isEmpty {
             arrange(for: bounds.width > 0 ? bounds.width : intrinsicContentSize.width)
+        } else if needsArrange, bounds.width > 0 {
+            // Content that changed breaks into lines before the window is solved, not in the
+            // layout pass after it: the lines hold the row at 999, so a line that has just become
+            // unnecessary would still count and AppKit would enlarge a window that is as small as
+            // its content allows (PX-073-G15), and keep it so. The width is the last pass's;
+            // `layout()` breaks the lines again when it changes.
+            arrange(for: bounds.width)
         }
         super.updateConstraints()
     }

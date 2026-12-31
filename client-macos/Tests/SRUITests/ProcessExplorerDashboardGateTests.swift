@@ -501,7 +501,7 @@ struct GateClock: Sendable {
 /// The nodes of the window's visual pass: `window::FIRST_VISUAL_NODE` to
 /// `window::LAST_VISUAL_NODE` (`apps/srtop/src/window.rs`). `DashboardTrafficNodesTests` compares
 /// it with that file, so nodes added there cannot be left out of the traffic measured here.
-private let visualNodes: ClosedRange<UInt64> = 479...575
+private let visualNodes: ClosedRange<UInt64> = 479...576
 
 @Suite
 struct DashboardTrafficNodesTests {
@@ -526,7 +526,7 @@ struct DashboardTrafficNodesTests {
         #expect(try Self.node("FIRST_VISUAL_NODE", in: source) == visualNodes.lowerBound)
         #expect(try Self.node("LAST_VISUAL_NODE", in: source) == visualNodes.upperBound)
         // The device inspectors' rows, whose values change with every sample.
-        #expect([527, 547, 575].allSatisfy(GateTap.isDashboardNode) && !GateTap.isDashboardNode(visualNodes.upperBound + 1))
+        #expect([527, 547, 575, 576].allSatisfy(GateTap.isDashboardNode) && !GateTap.isDashboardNode(visualNodes.upperBound + 1))
     }
 }
 

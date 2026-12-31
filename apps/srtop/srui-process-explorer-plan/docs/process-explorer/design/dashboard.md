@@ -212,6 +212,15 @@ The bound is therefore 8 KiB/s (8,192 B/s), the user's decision of 2026-11-28 ("
 
 **Steady-state traffic as built by PX-073-G16.** The dashboard's own transactions per sample are now two: the sample's (series appends and evictions, fallback rows, graph summaries) and one of the window's texts (the meter line, the cards' figures, the status bar and the selected device's lines), each counted against the 8 KiB/s bound because both touch the dashboard's nodes. Measured as before after 935 samples at 1 s (`steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded_layouts`): **2,160 B/s** in the default window (four cards and the process history; it was 847 B/s when two panels started compact) and **2,955 B/s** with one disk and one interface selected as well, the widest the window reaches (2,951 B/s reached through the event path), against the unchanged 8,192 B/s. The traffic srtop sent before the dashboard (the PX-070 summary's lines and the sections' lines and device tables, which the window no longer shows but still publishes for the About dialogs and the shell) is reported beside it as before: all transactions together measured 5,281 B/s and 6,118 B/s in the same two runs.
 
+**The process table by CPU (PX-073-G17).** The window opens sorted by CPU, descending, where it opened by PID. Measured at 1 s over 60 steady samples, the table's model operations alone (`the_order_costs_a_few_bytes_for_each_row_that_moves`):
+
+| Host | By PID | By CPU |
+| --- | --- | --- |
+| fake host, 36 processes | 173 B/s, 1.0 operations | 173 B/s, 1.0 operations; no row moves |
+| 400 processes, 20 dealt a new share every second | 1,071 B/s, 1.0 operations | 1,182 B/s, 6.5 operations; 14.5 rows move |
+
+A moved row adds 7.7 B: it is deleted and inserted under its own item ID, with the new share it would have been sent anyway. Rows of equal share are in PID order, so an idle row never moves. The largest transaction was 1,632 B and 25 operations. These bytes are the process table's; the dashboard's own 8 KiB/s bound does not count them and is unchanged.
+
 ## 8. Authority and safety
 
 - Collection, interpretation, aggregation rules, freshness and history retention are server-side; the client renders strings, bar fractions and series it is given (the `summary.rs` rule). No process-name, PID or device-specific client code path.

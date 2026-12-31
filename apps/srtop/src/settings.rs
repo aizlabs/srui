@@ -228,13 +228,16 @@ impl SavedView {
     /// ascending, no filter, every visible user, the table, and the default
     /// thread controls.
     pub fn default_view() -> Self {
+        Self::built_in(SortOrder::BY_PID)
+    }
+
+    /// The built-in view of an srtop that opens in the order `opening`
+    /// (PX-073-G17): [`Self::default_view`] in that order.
+    pub fn built_in(opening: SortOrder) -> Self {
         Self {
             name: ViewName(DEFAULT_VIEW_NAME.to_string()),
             columns: ColumnLayout::default(),
-            sort: Some(SortOrder {
-                field: ProcessField::Pid,
-                direction: SortDirection::Ascending,
-            }),
+            sort: Some(opening),
             filter: String::new(),
             owner: SavedOwner::AllVisible,
             tree: false,
@@ -262,15 +265,17 @@ pub struct Settings {
 impl Settings {
     /// The default settings: one [`SavedView::default_view`], active.
     pub fn defaults(source: &str) -> Self {
-        Self {
-            source: source.to_string(),
-            views: vec![SavedView::default_view()],
-            active: Some(0),
-        }
+        Self::built_in(source, SortOrder::BY_PID)
     }
 
-    pub fn is_default(&self) -> bool {
-        *self == Self::defaults(&self.source)
+    /// The default settings of an srtop that opens in the order `opening`
+    /// (PX-073-G17): one [`SavedView::built_in`], active.
+    pub fn built_in(source: &str, opening: SortOrder) -> Self {
+        Self {
+            source: source.to_string(),
+            views: vec![SavedView::built_in(opening)],
+            active: Some(0),
+        }
     }
 
     pub fn active_view(&self) -> Option<&SavedView> {

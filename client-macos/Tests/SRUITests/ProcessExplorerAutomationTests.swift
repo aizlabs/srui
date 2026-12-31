@@ -1540,7 +1540,7 @@ extension ProcessExplorerShellTests {
     func dashboardPanelsAreConfiguredFromTheKeyboardAndTheAccessibilityAPI() async throws {
         try await Self.withAutomationExplorer(
             arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
                 "--refresh-interval-ms", "250",
             ]
         ) { client in
@@ -1614,12 +1614,15 @@ extension ProcessExplorerShellTests {
             // The key-view loop from the Graphs button around the window, of the views shown.
             @MainActor func nodeID(of view: NSView) -> UInt64? {
                 if view === tabs.strip { return Self.windowPagesID.value }
+                // The Tabs' own view is no stop: only its strip says where the Tabs comes.
+                if view === tabs { return nil }
                 return registry.allHandles.first {
                     $0.view === view || ($0.view as? NSScrollView)?.documentView === view
                 }?.nodeID.value
             }
             @MainActor func keyViews() throws -> [NSView] {
-                window.recalculateKeyViewLoop()
+                // As the user has it: AppKit keeps the loop, nothing is recalculated here.
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
                 let start = try #require(registry.view(for: Self.windowGraphsToggleID))
                 var views: [NSView] = [start]
                 var visited: Set<ObjectIdentifier> = [ObjectIdentifier(start)]
@@ -1646,6 +1649,27 @@ extension ProcessExplorerShellTests {
                 }
                 #expect(positions == positions.sorted(), "\(page): key-view order \(positions) in \(loop)")
             }
+            /// What Tab stops at (PX-073-G12): with `allControls` what it stops at while keyboard
+            /// navigation for all controls is on, every shown control that takes the focus;
+            /// without, what it stops at on this Mac, whose setting a test cannot change.
+            @MainActor func stops(allControls: Bool) throws -> [UInt64] {
+                let views = try keyViews().filter {
+                    $0.canBecomeKeyView || (allControls && $0 is NSControl && $0.acceptsFirstResponder)
+                }
+                #expect(!views.contains { $0 is NSScroller }, "a scroll bar is a tab stop")
+                return try views.map { try #require(nodeID(of: $0), "a stop that is no node's: \($0)") }
+            }
+            /// Exactly these stops, in order, from the Graphs button to the end of the content.
+            @MainActor func expectStops(_ expected: [UInt64], _ page: String) throws {
+                let all = try stops(allControls: true)
+                #expect(all == expected, "\(page): \(all)")
+                let here = try stops(allControls: false)
+                let full = NSApp.isFullKeyboardAccessEnabled
+                #expect(here == (full ? expected : expected.filter { [43, 5, 60, 143, 148].contains($0) }),
+                        "\(page), \(full ? "all controls" : "text fields and lists only"): \(here)")
+                print("PX-073-G12 tab stops, \(page): all controls \(all); on this Mac (\(full ? "all controls" : "text fields and lists")) \(here)")
+            }
+            let beforePages = [Self.windowGraphsToggleID.value] + Self.panelInfoIDs.map(\.value) + [Self.windowPagesID.value]
             // The Processes page (window-chrome.md §7). The filter field is a toolbar item now.
             try expectOrder([
                 [Self.windowGraphsToggleID.value],  // the Graphs disclosure button
@@ -1656,6 +1680,29 @@ extension ProcessExplorerShellTests {
                 [60],  // the inspector's command line
                 [79, 328],  // Tag, Terminate…
             ], in: try keyViewLoop("Processes"), "Processes")
+            // The strip, then what it shows (PX-073-G12). Previous and Next are not enabled while
+            // the Find field is empty, and a control that is not enabled is no stop.
+            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328], "Processes")
+            // The filter bar shown: its fields and buttons between its toggle and the table.
+            let filterToggle = try #require(registry.view(for: Self.windowFilterBarToggleID) as? NSButton)
+            Self.clickToggle(filterToggle)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar shown") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == false
+            }
+            let bar = try stops(allControls: true)
+            let toggleAt = try #require(bar.firstIndex(of: Self.windowFilterBarToggleID.value)), tableAt = try #require(bar.firstIndex(of: 5))
+            #expect(tableAt - toggleAt > 3, "the bar's fields and its buttons: \(bar)")
+            for id in bar[(toggleAt + 1)..<tableAt] {
+                let view = try #require(registry.view(for: NodeId(id)))
+                #expect(view.isDescendant(of: try #require(registry.view(for: Self.windowFilterBarID))), "#\(id) is the filter bar's")
+            }
+            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328])
+            print("PX-073-G12 tab stops, Processes with the filter bar: \(bar)")
+            Self.clickToggle(filterToggle)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar hidden") {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == true
+            }
+            sent = client.tap.events.count
             // What Tab stops at with macOS Keyboard navigation on is each view of that loop that can
             // become a key view (`nextValidKeyView`): no scroll bar, no text and no graph.
             let stops = try keyViews().filter(\.canBecomeKeyView)
@@ -1687,6 +1734,15 @@ extension ProcessExplorerShellTests {
                         && client.applier.currentSnapshot.store.getNode(Self.windowPagesID)?.properties[.value] == .itemID(ItemId(page.page.value))
                 }
                 try expectOrder([[Self.windowPagesID.value], [page.table.value]], in: try keyViewLoop(page.name), page.name)
+                // A device's inspector holds values and a graph: nothing to stop at, selected or not.
+                let native = try #require((registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name) rows") { native.numberOfRows > 0 }
+                try expectStops(beforePages + [page.table.value], page.name)
+                native.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): the inspector's graph") {
+                    registry.view(for: page.graph)?.isHiddenOrHasHiddenAncestor == false
+                }
+                try expectStops(beforePages + [page.table.value], "\(page.name), a device selected")
             }
             try await Self.showPage(client, Self.windowProcessesPageID)
 
@@ -2056,6 +2112,8 @@ extension ProcessExplorerShellTests {
     /// (`window::card_name`: the panel's, in one word), which are also the titles of the View menu's
     /// Graphs items and the rows of the Customize Layout sheet's Graphs list.
     fileprivate static let panelGroupNames = ["CPU", "Memory", "Disk", "Network"]
+    /// The View menu's Graphs items that show and hide them, in card order.
+    fileprivate static let cardItemIDs = [NodeId(399), NodeId(400), NodeId(401), NodeId(402)]
     /// The labelled groups of the approved regions (window-chrome.md §§4, 7).
     fileprivate static let windowGroupNames = [
         "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "History",
@@ -2077,7 +2135,7 @@ extension ProcessExplorerShellTests {
     @MainActor
     func dashboardPanelsAreNativeAccessibilityGroups() async throws {
         try await Self.withAutomationExplorer(
-            arguments: ["--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250"]
         ) { client in
             try await client.waitUntilReady(
                 NodeId(5), Self.windowPagesID, Self.windowProcessSplitID, Self.chromeMenuGraphsRestoreID, Self.customizeDoneID,
@@ -2152,6 +2210,46 @@ extension ProcessExplorerShellTests {
                     && registry.view(for: Self.panelColumnIDs[1])?.isHiddenOrHasHiddenAncestor == false
             }
             try audit(hidden: [], when: "restored")
+
+            // PX-073-G10 (checklist run 2, item 11): every set of shown cards there is, one item of
+            // the View menu's Graphs changed at a time (a Gray code), down to one card and to
+            // none. No group is named like its only child group in any of them, and each shown card
+            // is the group it was.
+            var hiddenCards: Set<Int> = []
+            for step in 1...16 {
+                let card = step == 16 ? 3 : step.trailingZeroBitCount
+                let hide = hiddenCards.insert(card).inserted
+                if !hide { hiddenCards.remove(card) }
+                _ = try await control(Self.cardItemIDs[card]).setValue(.bool(!hide))
+                let column = Self.panelColumnIDs[card]
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "\(Self.panelGroupNames[card]) \(hide ? "hidden" : "shown")") {
+                    registry.view(for: column)?.isHiddenOrHasHiddenAncestor == hide
+                        && inspector.snapshot().node(Self.cardItemIDs[card])?.value == .bool(!hide)
+                }
+                let shown = (0..<4).filter { !hiddenCards.contains($0) }.map { Self.panelGroupNames[$0] }
+                try audit(hidden: Set(hiddenCards.map { Self.panelColumnIDs[$0] }), when: "cards shown: \(shown)")
+            }
+            #expect(hiddenCards.isEmpty, "every set was visited, and the default one again")
+            // The three pages and their inspectors, with and without a selection.
+            for (name, page, table) in Self.windowFirstRows.map({ ($0.name, $0.page, $0.table) }) {
+                try await Self.showPage(client, page)
+                let native = try #require((registry.view(for: table) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) rows") { native.numberOfRows > 0 }
+                let emptyTitle = Self.devicePages.first { $0.table == table }?.nameLine ?? Self.windowInspectorTitleID
+                #expect((registry.view(for: emptyTitle) as? NSTextField)?.stringValue.hasPrefix("No ") == true, "\(name): nothing selected")
+                try Self.expectWindowGroups(client, when: "\(name), nothing selected")
+                native.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                // The acknowledgement is on the wire before the window follows it: the inspector's
+                // own title and rows are what says that the window shows the selection.
+                let device = Self.devicePages.first { $0.table == table }
+                let titleID = device?.nameLine ?? Self.windowInspectorTitleID
+                let detailID = device?.fields ?? NodeId(60)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): the inspector of what is selected") {
+                    let title = (registry.view(for: titleID) as? NSTextField)?.stringValue ?? ""
+                    return !title.isEmpty && !title.hasPrefix("No ") && registry.view(for: detailID)?.isHiddenOrHasHiddenAncestor == false
+                }
+                try Self.expectWindowGroups(client, when: "\(name), a row selected")
+            }
 
             let settled = try await client.waitForSettlement(of: client.tap.events.count)
             #expect(settled.allSatisfy { $0.ack.status == .processed }, "every press was processed")
@@ -2964,9 +3062,9 @@ extension ProcessExplorerShellTests {
             }
             report.append("saved views: the toolbar's pop-up shows \"\(savedView.titleOfSelectedItem ?? "")\", \(savedView.frame.width) pt wide, "
                 + "among \(toolbarItems.count) shown toolbar items at \(opened.width) pt")
-            // Item 6: the Default view sorts by PID, and the sorted column's heading says so.
+            // Item 6: the Default view sorts by CPU (PX-073-G17), and the sorted column's heading says so.
             @MainActor func headings() -> [String] { tableView.tableColumns.filter { !$0.isHidden && !$0.title.isEmpty }.map(\.title) }
-            #expect(headings().contains("PID ↑"), "the sorted column's heading carries its direction: \(headings())")
+            #expect(headings().contains("CPU ↓"), "the sorted column's heading carries its direction: \(headings())")
 
             // At the default size (items 4, 5 and 16).
             let openedSize = "default \(Int(opened.width))x\(Int(opened.height))"
@@ -2987,7 +3085,12 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… enabled for the selected process") {
                 processCommandsEnabled().allSatisfy { $0 }
             }
-            // Sorted by CPU, as the mock is, from View › Sort By: the heading carries the arrow.
+            // From View › Sort By: PID, then CPU again, as the window opened and the mock is. The
+            // heading carries the arrow; choosing the sort key again would reverse it.
+            try Self.chooseMenuItem(client, NodeId(377))
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the PID heading carries its direction") {
+                headings().contains("PID ↑") && !headings().contains { $0.hasPrefix("CPU") && $0.hasSuffix("↓") }
+            }
             try Self.chooseMenuItem(client, Self.chromeMenuSortCPUID)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU heading carries its direction") {
                 headings().contains { $0.hasPrefix("CPU") && $0.hasSuffix("↓") } && !headings().contains("PID ↑")
@@ -3241,17 +3344,17 @@ extension ProcessExplorerShellTests {
             }
 
             // The image of the window as it opens, at its default size with nothing selected. In
-            // a capture run that state is made here: sorted by PID again, as the Default view
+            // a capture run that state is made here: sorted by CPU again, as the Default view
             // sorts, and the selection cleared as a click on the empty part of the table clears it.
             if prefilled {
-                for _ in 0..<2 where !headings().contains("PID ↑") {
+                for _ in 0..<2 where !headings().contains("CPU ↓") {
                     let shown = headings()
-                    try Self.chooseMenuItem(client, NodeId(377))
-                    try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by PID") {
-                        headings() != shown && headings().contains { $0.hasPrefix("PID ") }
+                    try Self.chooseMenuItem(client, Self.chromeMenuSortCPUID)
+                    try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by CPU") {
+                        headings() != shown && headings().contains { $0.hasPrefix("CPU ") }
                     }
                 }
-                #expect(headings().contains("PID ↑"), "sorted by PID as the window opened: \(headings())")
+                #expect(headings().contains("CPU ↓"), "sorted by CPU as the window opened: \(headings())")
                 tableView.deselectAll(nil)
                 try await expectNothingSelected()
                 try await settle(opened)
@@ -3711,6 +3814,8 @@ extension ProcessExplorerShellTests {
         }
         #expect(others.isEmpty, "other nodes with a shortcut: \(others.map { "#\($0.id.value) \($0.shortcut ?? "")" })")
 
+        // The window opens sorted by CPU (PX-073-G17), so ⌘4 reverses that order.
+        #expect(try menuItem(NodeId(380)).title == "CPU ↓")
         // ⌘R, ⌘4 and ⇧⌘T through the menu bar: the window's own shortcut routing takes none of
         // them, the main menu fires each, and each sends one event for its menu item's node.
         let presses: [(String, NSEvent.ModifierFlags, UInt16, NodeId, TypeRef)] = [
@@ -3727,7 +3832,7 @@ extension ProcessExplorerShellTests {
             #expect(client.tap.events.last?.wire.eventType == AutomationWireTap.wireType(type), "#\(node.value)")
         }
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by CPU, the Sort By item checked") {
-            (try? menuItem(NodeId(380)))?.state == .on && (try? menuItem(NodeId(380)))?.title.hasPrefix("CPU ") == true
+            (try? menuItem(NodeId(380)))?.state == .on && (try? menuItem(NodeId(380)))?.title == "CPU ↑"
                 && (try? menuItem(NodeId(377)))?.state == .off
         }
         note("menus: \(Self.chromeShortcuts.count) key equivalents \(Self.chromeShortcuts.map(\.display)); "

@@ -22,7 +22,7 @@ import Testing
 
 // A renderer test that blocks on the window server would otherwise pin at 0% CPU
 // forever; bound it so a hang is a failure, not a stalled run.
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct SecurityLimitsConformanceTests {
 

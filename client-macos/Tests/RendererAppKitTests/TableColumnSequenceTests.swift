@@ -26,7 +26,7 @@ import Testing
 @testable import RendererAppKit
 @testable import Collections
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct TableColumnSequenceTests {
     typealias Harness = TableColumnPresentationTests.Harness

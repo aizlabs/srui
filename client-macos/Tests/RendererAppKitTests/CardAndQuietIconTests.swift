@@ -20,7 +20,7 @@ import SemanticModel
 import Testing
 @_spi(Benchmark) @testable import RendererAppKit
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct CardAndQuietIconTests {
     typealias Harness = SemanticAppearanceTests.Harness

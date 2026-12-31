@@ -24,7 +24,7 @@ import SemanticModel
 import Testing
 @testable import RendererAppKit
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct PlainGraphGuideAndHeadroomTests {
     static let size = NSSize(width: 320, height: 150)

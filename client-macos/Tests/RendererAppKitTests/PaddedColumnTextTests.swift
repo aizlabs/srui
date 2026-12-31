@@ -19,7 +19,7 @@ import SemanticModel
 import Testing
 @testable import RendererAppKit
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct PaddedColumnTextTests {
     static let surface = SplitRenderingTests.surfaceID

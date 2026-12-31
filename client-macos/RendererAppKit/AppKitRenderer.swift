@@ -97,6 +97,11 @@ public final class AppKitRenderer {
         layoutRenderer.showWindows()
     }
 
+    /// Brings this session's windows to the front, for a user who asked for them.
+    public func bringWindowsToFront() {
+        layoutRenderer.bringWindowsToFront()
+    }
+
     /// The client-owned status line shown on every Surface window of this session, or `nil`
     /// (PX-022-G01; see `LayoutRenderer.sessionWindowStatus`).
     public var sessionWindowStatus: String? {

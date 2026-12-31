@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G12",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "Generic renderer: keyboard focus across a stale session, a resume and a replacement, the order Tab visits a window in, and the reason a stale session gives for a control it holds back; no protocol, registry, server or per-application change, nothing sent and nothing persisted",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md",
+      "WC": "docs/process-explorer/design/window-chrome.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G12-001",
+      "feature": "Keyboard focus is kept across a remount (a resume's or a replacement's snapshot): per window, a Surface's or a presented Dialog's sheet, the node that had the focus has it again, a text editor with its selection. When its control is gone, or not shown or not enabled any more, the window's main collection has it: the first shown List, Table or Tree with a selection, else the first shown one; without one nothing has it, and a text field the user was not in never gets it. Another renderer of the same saved connection takes the focus over",
+      "scope": "PX-073-G12/client-macos RendererAppKit/FocusContinuity.swift; LayoutRenderer.swift mount, tearDown, showWindows, localWindowPresentation; Tests/RendererAppKitTests/FocusContinuityTests.swift; Tests/SRUITests/ProcessExplorerShellTests.swift theExplorerWindowAndItsAlertsStayInPlaceAcrossResumeAndReplacement",
+      "source_refs": [
+        "D1",
+        "WC"
+      ],
+      "owner": "PX-073-G12",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G12.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G12-002",
+      "feature": "A control that loses the focus because a stale session does not enable it (a button, a toolbar's search field) has it again when the session is live, with its selection, unless the user moved the focus meanwhile; the main collection has it in between",
+      "scope": "PX-073-G12/client-macos RendererAppKit/FocusContinuity.swift returnFocus, openSearch; LayoutRenderer.swift setSessionWindowStatus; Tests/RendererAppKitTests/FocusContinuityTests.swift aControlTheStaleSessionHoldsBackGetsTheFocusBackWhenItIsLive",
+      "source_refs": [
+        "D1",
+        "WC"
+      ],
+      "owner": "PX-073-G12",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G12.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G12-003",
+      "feature": "Tab visits a window's controls in reading order: a Tabs' strip before its page, and no scroller of a collection, a Scroll or a text area. In the Process Explorer window: the Graphs button, the info buttons, the tab strip, the Find row, the filter bar while shown, the table, the inspector's command line, Tag and Terminate…; likewise on the Disks and Network pages",
+      "scope": "PX-073-G12/client-macos RendererAppKit/TabsRendering.swift; FocusContinuity.swift UnfocusedScrollerScrollView; Tests/RendererAppKitTests/TabsFirstRowTests.swift, FocusContinuityTests.swift; Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardPanelsAreConfiguredFromTheKeyboardAndTheAccessibilityAPI",
+      "source_refs": [
+        "D1",
+        "WC"
+      ],
+      "owner": "PX-073-G12",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G12.md"
+      ]
+    },
+    {
+      "feature_id": "SRUI-PX073G12-004",
+      "feature": "While the session is stale every control it holds back, in the toolbar and its overflow menu, in the menus and in the content, says so last in its help and its tooltip, in the client's generic words; the server's description, its own reason included, is kept and comes first",
+      "scope": "PX-073-G12/client-macos RendererAppKit/ControlFactory.swift staleReason, withStaleReason, applyEnabledState; ShortcutRouting.swift, MenuRendering.swift, ToolbarRendering.swift; Tests/RendererAppKitTests/StaleWindowControlsTests.swift staleControlsSayWhyTheyAreNotEnabled",
+      "source_refs": [
+        "D1",
+        "WC"
+      ],
+      "owner": "PX-073-G12",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G12.md"
+      ]
+    }
+  ]
+}

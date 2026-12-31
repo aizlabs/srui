@@ -3912,6 +3912,20 @@ struct ProcessExplorerShellTests {
         #expect((placedDivider - startDivider) * move > 0 && abs(placedDivider - startDivider) >= 20,
                 "the divider moved: \(startDivider) -> \(placedDivider) (asked \(move))")
         record("placed")
+        // PX-073-G12: keyboard focus, in the process table with a process selected, or in the
+        // toolbar's filter field with part of its text selected.
+        func processTable() throws -> NSTableView {
+            try #require((recorder.renderer?.registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+        }
+        func filterField() throws -> NSTextField { try #require(recorder.renderer?.registry.view(for: NodeId(26)) as? NSTextField) }
+        func focusName() -> String {
+            guard let responder = window()?.firstResponder as? NSView else { return "nothing" }
+            let view = ((responder as? NSText)?.delegate as? NSView) ?? responder
+            let node = recorder.renderer?.registry.allHandles.first { $0.view === view || ($0.view as? NSScrollView)?.documentView === view }
+            return node.map { "#\($0.nodeID.value)" } ?? "\(type(of: responder))"
+        }
+        try processTable().selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        #expect(first.makeFirstResponder(try processTable()))
         func expectPlaced(_ step: String) throws {
             let current = try #require(window(), "\(step): a window")
             #expect(current.frame == placedFrame, "\(step): frame \(current.frame) != \(placedFrame)")
@@ -3926,6 +3940,16 @@ struct ProcessExplorerShellTests {
         }
         let detached = try #require(recorder.applier).lastAppliedRevision.value
         #expect(first.subtitle == "disconnected — showing data from revision \(detached) (stale)")
+        #expect(focusName() == "#5", "the cut takes the focus from nothing: \(focusName())")
+        // Terminate… and Tag, Pause and Refresh, in the toolbar, the menus and the inspector.
+        let registry = try #require(recorder.renderer).registry
+        for id: NodeId in [332, 333, 337, 338, 343, 344, 432, 436, 79, 328] {
+            let handle = try #require(registry.handle(for: id), "#\(id.value)")
+            let (help, tip) = handle.menuItem.map { ($0.accessibilityHelp(), $0.toolTip) }
+                ?? (handle.view.accessibilityHelp(), handle.toolbarItem?.toolTip ?? handle.view.toolTip)
+            #expect(help?.contains("Unavailable ") == true, "#\(id.value) says why it is not enabled: \(help ?? "nothing")")
+            #expect(tip?.contains("Unavailable ") == true, "#\(id.value), its tooltip: \(tip ?? "nothing")")
+        }
         #expect(manager.alert == nil, "no modal alert brings the Connections window front: \(manager.alert?.message ?? "")")
         #expect(manager.lostConnectionReasons[connection] != nil, "the Connections row says why")
         #expect(presenter.presentations.isEmpty)
@@ -3941,6 +3965,16 @@ struct ProcessExplorerShellTests {
         #expect(manager.entries.first?.sessionID == session)
         #expect(window() !== first, "the snapshot rebuilt the window")
         try expectPlaced("after the resume")
+        // Item 14: it used to be in the first text field, its text selected.
+        #expect(focusName() == "#5", "after the resume the focus is in \(focusName())")
+        // From here in the filter field, which a stale session does not enable.
+        #expect(try #require(window()).makeFirstResponder(try filterField()))
+        let editor = try #require(try filterField().currentEditor() as? NSTextView)
+        editor.insertText("work", replacementRange: NSRange(location: 0, length: 0))
+        editor.selectedRange = NSRange(location: 1, length: 2)
+        try await waitFor("the filter committed") {
+            recorder.applier?.currentSnapshot.store.getNode(NodeId(26))?.getProperty(.value)?.asString == "work"
+        }
         #expect(manager.alert == nil)
         record("resumed")
 
@@ -3967,6 +4001,10 @@ struct ProcessExplorerShellTests {
         let replacement = try #require(manager.entries.first?.sessionID)
         #expect(replacement != session)
         try expectPlaced("after the replacement")
+        // Item 15: in the field that had it. (AppKit opens the search field of a new toolbar.)
+        try await waitFor("the focus in the filter field, in \(focusName())") { focusName() == "#26" }
+        #expect((window()?.firstResponder as? NSText)?.string == (try filterField().stringValue))
+        print("PX-073-G12 native evidence: focus #5 through the resume, #26 through the replacement; its text \"\(try filterField().stringValue)\"")
         let sheet = presenter.presentations[0]
         #expect(sheet.window === window() && sheet.window.isVisible, "on the replacement's window")
         #expect(sheet.alert.title == "Session Replaced")

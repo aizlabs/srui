@@ -93,6 +93,7 @@ use srui_process_explorer::{
     sampling::parse_interval,
     saved_views::SavedViews,
     settings_file::{self, SettingsStore},
+    sort::SortOrder,
     source::{
         FakeProcessSource, FollowSource, ProcessSource, RepeatedNamesSource, ScriptedFakeSource,
         SyntheticProcessSource, ThreadsSource, TreeSource,
@@ -257,10 +258,14 @@ where
     // before any action control exists (PX-069). Their file is scoped to this
     // source's identity.
     if let Some(path) = settings {
-        let saved = Arc::new(Mutex::new(SavedViews::open(
-            SettingsStore::new(path),
-            &snapshot.source.0,
-        )));
+        // The built-in view opens as the window does (PX-073-G17).
+        let store = SettingsStore::new(path);
+        let store = if dashboard {
+            store.opening(SortOrder::BUSIEST_FIRST)
+        } else {
+            store
+        };
+        let saved = Arc::new(Mutex::new(SavedViews::open(store, &snapshot.source.0)));
         install_saved_views(session, &view, &saved)?;
     }
     // The action controls act on the inspector's resolved selection (PX-028),

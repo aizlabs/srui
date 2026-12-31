@@ -60,7 +60,7 @@ public final class LayoutRenderer {
     public let controlFactory: ControlFactory
 
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
-    private var surfacesShown = false
+    private(set) var surfacesShown = false
 
     /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
     /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
@@ -80,6 +80,34 @@ public final class LayoutRenderer {
     /// Pruned to the mounted Surfaces by every mount of a non-empty tree, so it holds at most one
     /// entry per Surface of the last tree; never sent (§7.6, §22.5).
     public private(set) var surfaceFrameMemory: [NodeId: NSRect] = [:]
+
+    /// For each Surface window a remount closed, whether it was the key window (or had the key
+    /// sheet), until its successor is presented (PX-073-G12).
+    private var closedSurfaces: [NodeId: Bool] = [:]
+
+    /// The key window AppKit was left with when a remount closed the one that was key.
+    private weak var keyWindowAfterClosing: NSWindow?
+
+    /// The application's key window, and how a window is presented, as key or not. Replaceable: a
+    /// test host has no key window and shows none.
+    var keyWindow: @MainActor () -> NSWindow? = { SurfacePresentation.keyWindow }
+    var presentWindow: @MainActor (NSWindow, Bool) -> Void = {
+        SurfacePresentation.forHostApplication().present($0, asKey: $1)
+    }
+
+    /// What had the keyboard focus in each window before a remount or a stale session took it
+    /// away, by the window's owner (PX-073-G12, `FocusContinuity.swift`); never sent.
+    var focusMemory: [NodeId: RememberedFocus] = [:]
+
+    /// The windows whose focus waits for its own control (for the session to be live, or for a
+    /// search field to open), by owner: each watches for the user moving the focus meanwhile.
+    var focusWaits: [NodeId: NSKeyValueObservation] = [:]
+    /// Whether the renderer is moving the focus itself.
+    var isMovingFocus = false
+
+    /// The toolbar search fields being opened to take the focus back, by the window's owner; each
+    /// ends when its field is open, or with its window.
+    var focusOpenings: [NodeId: NSKeyValueObservation] = [:]
 
     /// The frames the user gave this connection's Surface windows, kept across launches
     /// (PX-073-G15, `SurfaceFramePersistence.swift`); `nil` keeps nothing. Set by the connection
@@ -196,7 +224,7 @@ public final class LayoutRenderer {
         }
         // tearDown() closed the previous surfaces; a remount must not leave the UI invisible.
         if surfacesShown {
-            showWindows()
+            presentWindows()
         }
         reconcileKeyEquivalents()
         // A remount rebuilds every view, so the Tab order is recomputed from the new hierarchy.
@@ -215,6 +243,10 @@ public final class LayoutRenderer {
         if !store.rootIDs.isEmpty {
             controlFactory.pruneSplitProportionMemory(keeping: present)
             surfaceFrameMemory = surfaceFrameMemory.filter { present.contains($0.key) }
+            // The windows are up and the selections are back: the focus goes where it was.
+            if surfacesShown { returnFocus(rebuilt: true) }
+            pruneFocusMemory()
+            closedSurfaces = closedSurfaces.filter { present.contains($0.key) }
         }
         controlFactory.textEditingSession.syncPresentNodes(present)
         Task {
@@ -234,6 +266,9 @@ public final class LayoutRenderer {
         shortcutRouter.store = newStore
         dialogsNeedReconcile = false
         dialogsNeedFit = []
+        // A commit that takes a view out of the window moves the focus; the user did not.
+        isMovingFocus = true
+        defer { isMovingFocus = false }
         // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
         captureScrollAnchors()
         let structural = classifications.contains(where: \.isStructureAffecting)
@@ -566,10 +601,9 @@ public final class LayoutRenderer {
 
         // Only a window this commit created is brought on screen; the others stay as they are.
         if surfacesShown {
-            let presentation = SurfacePresentation.forHostApplication()
             for nodeID in mounted {
                 if let window = registry.handle(for: nodeID)?.window {
-                    presentation.present(window)
+                    presentWindow(window, !takesKeyFromAnotherSession())
                 }
             }
         }
@@ -769,7 +803,7 @@ public final class LayoutRenderer {
     }
 
     /// Keyboard focus a structural commit may take out of its window (PX-073-G11).
-    private struct Focus {
+    struct Focus {
         let window: NSWindow
         let responder: NSResponder
         /// The view that holds the focus: the responder, or the control a field editor edits.
@@ -783,7 +817,7 @@ public final class LayoutRenderer {
 
     /// The first responders of this renderer's windows that are in the view of one of `handles`
     /// or under it.
-    private func focusedViews(in handles: [RenderHandle]) -> [Focus] {
+    func focusedViews(in handles: [RenderHandle]) -> [Focus] {
         guard !handles.isEmpty else { return [] }
         var affected: [ObjectIdentifier: RenderHandle]?
         var found: [Focus] = []
@@ -823,9 +857,7 @@ public final class LayoutRenderer {
             if entry.view.window === entry.window {
                 entry.window.makeFirstResponder(entry.view)
             } else if let handle = registry.handle(for: entry.nodeID), handle.view.window === entry.window {
-                // A collection or a text area is focused through its scroll view's document.
-                let target = (handle.view as? NSScrollView)?.documentView ?? handle.view
-                entry.window.makeFirstResponder(target)
+                entry.window.makeFirstResponder(Self.focusView(of: handle))
             } else {
                 continue
             }
@@ -955,21 +987,76 @@ public final class LayoutRenderer {
 
     public func showWindows() {
         surfacesShown = true
-        let presentation = SurfacePresentation.forHostApplication()
+        presentWindows()
+        // A renderer that took over another one's windows mounted before it showed its own.
+        returnFocus(rebuilt: true)
+        pruneFocusMemory()
+    }
+
+    /// Brings the windows in front of every other window of the application, for a user who asked
+    /// for this session: the one in front of the others is key.
+    public func bringWindowsToFront() {
+        showWindows()
+        let windows = registry.surfaceHandles.compactMap(\.window)
+        let front = NSApplication.shared.orderedWindows.first { window in windows.contains { $0 === window } } ?? windows.first
+        for window in windows where window !== front { window.orderFront(nil) }
+        if let front { presentWindow(front, true) }
+    }
+
+    private func takesKeyFromAnotherSession() -> Bool {
+        SurfacePresentation.takesKeyFromAnotherSession(
+            own: registry.surfaceHandles.compactMap(\.window), keyWindow: keyWindow()
+        )
+    }
+
+    /// Orders the windows in that are not, and the sheets on them (PX-073-G12). At most one becomes
+    /// key. A rebuilt window does only when the one it replaces was, and the user has not gone to
+    /// another window since; one that opens for the first time, unless that would take the keyboard
+    /// from another session's window. Every other window comes in behind the key one.
+    private func presentWindows() {
+        var givesKey = true
+        let replacesKeyWindow = registry.surfaceHandles.contains { closedSurfaces[$0.nodeID] == true }
         for handle in registry.surfaceHandles {
             guard let window = handle.window else { continue }
-            presentation.present(window)
+            var asKey = false
+            if !window.isVisible, givesKey {
+                switch closedSurfaces[handle.nodeID] {
+                case true?:
+                    if let left = keyWindowAfterClosing {
+                        let current = keyWindow()
+                        asKey = current == nil || current === left
+                    } else {
+                        asKey = !takesKeyFromAnotherSession()
+                    }
+                case false?: asKey = false
+                case nil: asKey = !replacesKeyWindow && !takesKeyFromAnotherSession()
+                }
+            }
+            closedSurfaces[handle.nodeID] = nil
+            givesKey = givesKey && !asKey
+            presentWindow(window, asKey)
         }
+        if closedSurfaces.isEmpty { keyWindowAfterClosing = nil }
         // A sheet needs its window on screen: Dialogs mounted before now are presented here.
         reconcileDialogs(in: shortcutRouter.store)
         RendererDiagnostics.log(
-            "showWindows presentation=\(presentation) surfaces=\(registry.surfaceHandles.count)"
+            "showWindows surfaces=\(registry.surfaceHandles.count)"
         )
     }
 
     /// Sets or, with `nil` or an empty string, clears the client-owned status line on every Surface
     /// window, now and for every window mounted later (PX-022-G01).
     public func setSessionWindowStatus(_ status: String?) {
+        // Before the controls that a stale session holds back lose the focus (PX-073-G12).
+        if surfacesShown, sessionWindowStatus == nil, status?.isEmpty == false {
+            rememberFocus()
+            // Where nothing had the focus there is nothing to give back. (A window that is closed
+            // now, between two trees, is not one of these: it will be rebuilt.)
+            for (owner, focus) in currentFocus where focus.nodeID == nil { focusMemory[owner] = nil }
+        }
+        // A control held back while it has the focus loses it to AppKit's choice.
+        isMovingFocus = true
+        defer { isMovingFocus = false }
         sessionWindowStatus = status?.isEmpty == false ? status : nil
         controlFactory.allowsUserSelectionChange = sessionWindowStatus == nil
         controlFactory.allowsEventSendingControls = sessionWindowStatus == nil
@@ -980,6 +1067,7 @@ public final class LayoutRenderer {
             guard let window = handle.window else { continue }
             applySessionWindowStatus(to: window)
         }
+        if surfacesShown { returnFocus() }
         RendererDiagnostics.log(
             "sessionWindowStatus=\(sessionWindowStatus ?? "<none>") surfaces=\(registry.surfaceHandles.count)"
         )
@@ -1403,6 +1491,17 @@ public final class LayoutRenderer {
     }
 
     private func tearDown() {
+        rememberFocus()
+        focusWaits = [:]
+        focusOpenings = [:]
+        let key = keyWindow()
+        var closedKeyWindow = false
+        for handle in registry.surfaceHandles {
+            let wasKey = key != nil && (key === handle.window || key?.sheetParent === handle.window)
+            closedSurfaces[handle.nodeID] = wasKey
+            closedKeyWindow = closedKeyWindow || wasKey
+        }
+        defer { if closedKeyWindow { keyWindowAfterClosing = keyWindow() } }
         let handles = registry.removeAll()
         // Sheets end before the windows they are attached to close.
         dismissDialogs(of: handles)
@@ -1552,8 +1651,18 @@ public final class LayoutRenderer {
                 frames[handle.nodeID] = window.frame
             }
         }
+        // A focus that waits for its control is the one to take over, not what stands in for it.
+        let focus = currentFocus.filter { focusWaits[$0.key] == nil }
+        let key = keyWindow()
+        var surfaces = closedSurfaces
+        for handle in registry.surfaceHandles {
+            surfaces[handle.nodeID] = key != nil && (key === handle.window || key?.sheetParent === handle.window)
+        }
         return LocalWindowPresentation(
             surfaceFrames: frames,
+            focus: focusMemory.merging(focus) { _, current in current },
+            wasKey: surfaces,
+            keyWindowAfterClosing: keyWindowAfterClosing.map(WeakWindow.init),
             splitProportions: controlFactory.splitProportionMemory
         )
     }
@@ -1563,19 +1672,44 @@ public final class LayoutRenderer {
     /// on; pruned like the renderer's own memory by the next non-empty tree.
     public func adoptLocalWindowPresentation(_ presentation: LocalWindowPresentation) {
         surfaceFrameMemory.merge(presentation.surfaceFrames) { _, adopted in adopted }
+        focusMemory.merge(presentation.focus) { _, adopted in adopted }
+        closedSurfaces.merge(presentation.wasKey) { _, adopted in adopted }
+        if let left = presentation.keyWindowAfterClosing?.window { keyWindowAfterClosing = left }
         controlFactory.splitProportionMemory.merge(presentation.splitProportions) { _, adopted in adopted }
     }
+}
+
+/// A window of this application that is not kept alive.
+@MainActor
+public final class WeakWindow: Equatable {
+    public private(set) weak var window: NSWindow?
+    public init(_ window: NSWindow) { self.window = window }
+    public nonisolated static func == (lhs: WeakWindow, rhs: WeakWindow) -> Bool { lhs === rhs }
 }
 
 /// Local, never-sent window geometry of one session's renderer (PX-073-G07; §7.6, §22.5).
 public struct LocalWindowPresentation: Equatable, Sendable {
     /// Surface node → window frame.
     public var surfaceFrames: [NodeId: NSRect]
+    /// Surface or Dialog node → what had the keyboard focus in its window (PX-073-G12).
+    public var focus: [NodeId: RememberedFocus]
+    /// Surface node → whether its window was the key one (PX-073-G12).
+    public var wasKey: [NodeId: Bool]
+    /// The window AppKit made key when the session's own key window closed: the user did not go
+    /// there, so it does not keep the keyboard from the window that comes back (PX-073-G12).
+    public var keyWindowAfterClosing: WeakWindow?
     /// Split node → pane node → fraction of the panes' length.
     public var splitProportions: [NodeId: [NodeId: Double]]
 
-    public init(surfaceFrames: [NodeId: NSRect] = [:], splitProportions: [NodeId: [NodeId: Double]] = [:]) {
+    public init(
+        surfaceFrames: [NodeId: NSRect] = [:], focus: [NodeId: RememberedFocus] = [:],
+        wasKey: [NodeId: Bool] = [:], keyWindowAfterClosing: WeakWindow? = nil,
+        splitProportions: [NodeId: [NodeId: Double]] = [:]
+    ) {
         self.surfaceFrames = surfaceFrames
+        self.focus = focus
+        self.wasKey = wasKey
+        self.keyWindowAfterClosing = keyWindowAfterClosing
         self.splitProportions = splitProportions
     }
 }

@@ -376,10 +376,8 @@ extension ControlFactory {
             item.title = label ?? ""
             handle.menu?.title = label ?? ""
         case .accessibleDescription:
-            let description = value?.asString
-            handle.accessibilityMetadata.description = description
-            item.toolTip = description
-            item.setAccessibilityHelp(description)
+            handle.accessibilityMetadata.description = value?.asString
+            refreshMenuHelp(of: handle)
         case .enabled:
             handle.publishedEnabled = value?.asBool ?? true
             applyEnabledState(to: handle)
@@ -400,6 +398,15 @@ extension ControlFactory {
             break
         }
         return true
+    }
+
+    /// A menu item's help and tooltip: its node's description, with the reason when a stale
+    /// session keeps it from acting (PX-073-G12).
+    func refreshMenuHelp(of handle: RenderHandle) {
+        guard let item = handle.menuItem, !item.isSeparatorItem else { return }
+        let help = withStaleReason(handle.accessibilityMetadata.description, of: handle)
+        item.toolTip = help
+        item.setAccessibilityHelp(help)
     }
 
     /// A menu item's `shortcut` is its key equivalent (PX-016-G02). `binding` is `nil` when the

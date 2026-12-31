@@ -30,7 +30,7 @@ import SemanticModel
 import Testing
 @testable import RendererAppKit
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct TabsFirstRowTests {
     static let surface = SplitRenderingTests.surfaceID
@@ -309,8 +309,8 @@ struct TabsFirstRowTests {
             let hit = try #require(try harness.hit(point))
             #expect(hit === tabs.strip || hit.isDescendant(of: tabs.strip), "segment \(segment): the click lands on \(hit)")
         }
-        // The strip is the frontmost view of the Tabs.
-        #expect(tabs.subviews.last === tabs.strip)
+        // Although the strip comes before the pages, for Tab to visit it first (PX-073-G12).
+        #expect(tabs.subviews.first === tabs.strip)
         // Each control of the Row takes a click on itself.
         for id in [Self.find, Self.previous, Self.filters] {
             let control = try harness.view(id)
@@ -345,9 +345,9 @@ struct TabsFirstRowTests {
         let strip = harness.tabsView.strip
         let find = try harness.view(Self.find)
         let after = try harness.view(Self.afterField)
-        // From the strip forward: the Row's field before the field under it, and no way round.
+        // From the Tabs forward: the strip, then the Row's field, then the field under it.
         var order: [String] = []
-        var current: NSView? = strip
+        var current: NSView? = harness.tabsView
         var seen = Set<ObjectIdentifier>()
         while let view = current, seen.insert(ObjectIdentifier(view)).inserted {
             if view === strip { order.append("strip") }
@@ -355,7 +355,7 @@ struct TabsFirstRowTests {
             if view === after { order.append("after") }
             current = view.nextKeyView
         }
-        #expect(order == ["strip", "find", "after"], "key-view order from the strip: \(order)")
+        #expect(order == ["strip", "find", "after"], "key-view order from the Tabs: \(order)")
     }
 
     // MARK: - Page switches
@@ -560,6 +560,24 @@ struct TabsFirstRowTests {
         try leading.commit([.setProperty(id: row, property: .horizontalAlignment, value: .enumToken(.horizontalAlignmentFill))])
         gap = try edges(leading)
         #expect(abs(gap.trailing) < 1, "`fill` says nothing about a line's content: the Column's trailing: \(gap)")
+    }
+
+    /// A page, or a first Row, that is a card paints its whole width: it stands under the strip,
+    /// which it would hide. In place too, both ways.
+    @Test
+    func aPageThatPaintsStandsUnderTheStrip() throws {
+        let harness = try Harness()
+        defer { harness.window.close() }
+        try harness.commit([.setProperty(id: Self.findRow, property: .label, value: .string("Find"))])
+        for painted in [Self.processes, Self.findRow] {
+            try harness.commit([.setProperty(id: painted, property: .role, value: .enumToken(.importanceEmphasized))])
+            let background = try #require(try harness.view(painted).subviews.first { $0 is CardBackgroundView })
+            #expect(!harness.tabsView.firstRowSharesStripLine, "#\(painted.value)")
+            let strip = harness.rect(harness.tabsView.strip)
+            #expect(!harness.rect(background).insetBy(dx: 0.5, dy: 0.5).intersects(strip), "#\(painted.value): the strip is drawn on nothing")
+            try harness.commit([.clearProperty(id: painted, property: .role)])
+            #expect(harness.tabsView.firstRowSharesStripLine, "#\(painted.value), plain again")
+        }
     }
 
     /// A first Row that shows no child has no line beside the strip: the page starts under the

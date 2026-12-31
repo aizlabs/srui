@@ -1,0 +1,61 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G17",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "the order srtop's dashboard window opens in (D1 §§6.2, 8, 22); no protocol, registry or node change, no new sort key, no change to the shell without --dashboard",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "WC": "docs/process-explorer/design/window-chrome.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G17-001",
+   "feature": "With --dashboard the first publication lists the processes by CPU share, descending, with the heading CPU ↓ and View › Sort By saying so, with and without a settings file. Equal shares, and every row until a scan has measured a share, are in PID order; the first shares give the CPU order under the same item IDs, the selection kept; a pause keeps the order",
+   "scope": "apps/srtop/src/refresh.rs ProcessView::install_dashboard; apps/srtop/src/sort.rs SortOrder::BUSIEST_FIRST; apps/srtop/src/main.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G17",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G17.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G17-002",
+   "feature": "The window's built-in Default view, for an absent or unusable settings file and for Restore Default Views, lists by CPU, descending. A stored view is never changed, a Default an earlier srtop stored with PID ascending among them, which the file cannot tell from one the user saved under that name",
+   "scope": "apps/srtop/src/settings.rs SavedView::built_in, Settings::built_in; apps/srtop/src/settings_file.rs SettingsStore::opening, SettingsStore::defaults; apps/srtop/src/saved_views.rs",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G17",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G17.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G17-003",
+   "feature": "The order's cost is measured and bounded by a test: on a host of 400 processes with 20 whose shares change every second the process table's traffic is less than one and a half times that of the PID order, a moved row adds less than 32 bytes, and every transaction stays within the store's and the frame's limits",
+   "scope": "apps/srtop/tests/opening_order_test.rs the_order_costs_a_few_bytes_for_each_row_that_moves",
+   "source_refs": [
+    "D1",
+    "WC",
+    "DB"
+   ],
+   "owner": "PX-073-G17",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G17.md"
+   ]
+  }
+ ]
+}

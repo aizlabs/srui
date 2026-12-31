@@ -118,10 +118,12 @@ public final class SemanticTabsView: NSView {
         strip.cell?.setAccessibilityRole(.tabGroup)
         strip.translatesAutoresizingMaskIntoConstraints = false
         pageContainer.translatesAutoresizingMaskIntoConstraints = false
-        // The strip is in front of the pages: where a page's first Row shares its line, a
-        // click on a segment must land on the strip.
-        addSubview(pageContainer)
+        // The strip before the pages: Tab visits the views of a window in this order, and AppKit
+        // recalculates it by itself, so the strip has to come before what it chooses here
+        // (PX-073-G12). The pages are then drawn over the strip: a page that paints does not share
+        // its line (`trailingFirstRow`), and a click on the strip is its own (`hitTest`).
         addSubview(strip)
+        addSubview(pageContainer)
         stripAtTop = strip.topAnchor.constraint(equalTo: topAnchor)
         pageUnderStrip = pageContainer.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: Self.stripSpacing)
         pageLevelWithStrip = pageContainer.topAnchor.constraint(equalTo: topAnchor)
@@ -134,6 +136,13 @@ public final class SemanticTabsView: NSView {
             pageContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
             pageContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+
+    /// The page area is in front of the strip: where a page's first Row shares the strip's line, a
+    /// click on a segment must still land on the strip.
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, let superview else { return super.hitTest(point) }
+        return strip.hitTest(convert(point, from: superview)) ?? super.hitTest(point)
     }
 
     // MARK: - The strip and a page's first Row on one line (PX-073-G15)
@@ -153,13 +162,15 @@ public final class SemanticTabsView: NSView {
 
     /// The shown page's first shown child, when the page is a Column and that child is a Row
     /// whose own `horizontal_alignment` is `trailing`. A Row that shows no child has no line to
-    /// put beside the strip, so nothing after it would stay clear of the strip.
+    /// put beside the strip, so nothing after it would stay clear of the strip; and a page or a
+    /// Row that is a card paints its whole width, over the strip.
     func trailingFirstRow() -> (row: WrappingRowView, column: NSStackView)? {
         guard let shown = shownPageID, let page = pageView(for: shown),
               let column = page.subviews.first as? NSStackView, column.orientation == .vertical, !column.isHidden,
               let row = column.arrangedSubviews.first(where: { !$0.isHidden }) as? WrappingRowView,
               row.ownLineAlignment == .trailing,
-              row.arrangedSubviews.contains(where: { !$0.isHidden }) else { return nil }
+              row.arrangedSubviews.contains(where: { !$0.isHidden }),
+              !(column.subviews + row.subviews).contains(where: { $0 is CardBackgroundView }) else { return nil }
         return (row, column)
     }
 

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "ticket": "PX-073-G10",
+  "upstream": {
+    "project": "SRUI",
+    "version": "0.6",
+    "scope": "srtop's window, tests only: the group names PX-073-G16 gave it are pinned over every layout of the graph cards and every page",
+    "references": {
+      "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+      "DB": "docs/process-explorer/design/dashboard.md",
+      "WC": "docs/process-explorer/design/window-chrome.md"
+    }
+  },
+  "entries": [
+    {
+      "feature_id": "SRUI-PX073G10-001",
+      "feature": "No accessibility group of the Process Explorer window is named like its only child or the only group inside it, in each of the 384 layouts of the four graph cards (24 orders, 16 sets shown), on the Processes, Disks and Network pages and in their inspectors, with and without a selection; each shown card stays one group under its panel's name",
+      "scope": "PX-073-G10/apps/srtop tests/window_layout_test.rs no_group_is_named_like_its_only_child_in_any_card_layout, no_group_is_named_like_its_only_child_on_any_page; client-macos Tests/SRUITests/ProcessExplorerAutomationTests.swift dashboardPanelsAreNativeAccessibilityGroups",
+      "source_refs": [
+        "D1",
+        "WC"
+      ],
+      "owner": "PX-073-G10",
+      "status": "in_progress",
+      "evidence": [
+        "docs/process-explorer/completions/PX-073-G10.md"
+      ]
+    }
+  ]
+}

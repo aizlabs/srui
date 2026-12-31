@@ -101,6 +101,8 @@ public final class RenderHandle {
     /// not enabled and restores this value when live again (PX-022-G03,
     /// `ControlFactory.applyEnabledState(to:)`).
     public internal(set) var publishedEnabled = true
+    /// The `readOnly` state the server last published for this node (absent means editable).
+    var publishedReadOnly = false
     /// The dialog key (`return` or `escape`) of a Button's `shortcut`, when it holds one
     /// (PX-016-G03): bound as the button's native key equivalent, not through `shortcutBinding`.
     public internal(set) var dialogKey: ShortcutNamedKey?
@@ -110,6 +112,9 @@ public final class RenderHandle {
     /// it): its Button or Toggle then has no native key equivalent. A `hidden` view is only
     /// transparent to AppKit, which would press it.
     var withholdsKeyEquivalent = false
+    /// Whether the control's help and tooltip give the stale session as the reason it is not
+    /// enabled (`ControlFactory.withStaleReason(_:of:)`).
+    var showsStaleReason = false
     /// The view's own compression resistance, kept while a `shrink` replaces it.
     var ownCompressionResistance: (horizontal: NSLayoutConstraint.Priority, vertical: NSLayoutConstraint.Priority)?
 

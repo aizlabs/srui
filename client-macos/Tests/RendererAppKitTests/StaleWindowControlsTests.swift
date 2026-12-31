@@ -250,4 +250,67 @@ struct StaleWindowControlsTests {
         }
         #expect(edits == ["sshd"])
     }
+
+    /// PX-073-G12: a control the stale session holds back says so in its help and its tooltip, after
+    /// what the server says of it, the server's own reason for not enabling it included.
+    @Test("a stale window says why each control is not enabled, in the toolbar, a menu and the content")
+    func staleControlsSayWhyTheyAreNotEnabled() throws {
+        let reason = ControlFactory.staleReason
+        #expect(reason.hasPrefix("Unavailable ") && !reason.lowercased().contains("process"))
+        func described(_ text: String) -> (PropertyRef, Value) { (.accessibleDescription, .string(text)) }
+        let operations: [SemanticModel.Operation] = [
+            .createNode(id: 1, nodeType: .surface),
+            .createNode(id: 10, nodeType: .toolbar, parentID: 1),
+            .createNode(id: 11, nodeType: .button, parentID: 10, properties: [(.label, .string("Pause")), described("Stops the updates.")]),
+            .createNode(id: 12, nodeType: .textInput, parentID: 10, properties: [(.label, .string("Filter")), (.role, .enumToken(.inputRoleSearch))]),
+            .createNode(id: 13, nodeType: .button, parentID: 10, properties: [
+                (.label, .string("Terminate")), described("Unavailable: nothing is selected."), (.enabled, .bool(false)),
+            ]),
+            .createNode(id: 20, nodeType: .menu, parentID: 1, properties: [(.label, .string("View"))]),
+            .createNode(id: 21, nodeType: .button, parentID: 20, properties: [(.label, .string("Refresh")), described("Reads a sample now")]),
+            .createNode(id: 22, nodeType: .button, parentID: 20, properties: [
+                (.label, .string("Tag")), described("Unavailable: nothing is selected."), (.enabled, .bool(false)),
+            ]),
+            .createNode(id: 30, nodeType: .button, parentID: 1, properties: [(.label, .string("Terminate")), described("Asks the process to end.")]),
+            .createNode(id: 31, nodeType: .toggle, parentID: 1, properties: [(.label, .string("Plain")), (.shortcut, .string("primary+k"))]),
+            .createNode(id: 32, nodeType: .button, parentID: 1, properties: [(.label, .string("Bare"))]),
+        ]
+        var store = SemanticStore()
+        for operation in operations { try operation.apply(to: &store) }
+        let renderer = LayoutRenderer(menuBar: ServerMenuBar())
+        try renderer.mount(store: store)
+        defer { for handle in renderer.registry.surfaceHandles { handle.window?.close() } }
+        func handle(_ id: NodeId) -> RenderHandle { renderer.registry.handle(for: id)! }
+        /// Help and tooltip, of the native item where the node has one.
+        func words(_ id: NodeId) -> [String?] {
+            if let item = handle(id).menuItem { return [item.accessibilityHelp(), item.toolTip] }
+            return [handle(id).view.accessibilityHelp(), handle(id).toolbarItem?.toolTip ?? handle(id).view.toolTip]
+        }
+        let live = Dictionary(uniqueKeysWithValues: [11, 12, 13, 21, 22, 30, 31, 32].map { (NodeId($0), words(NodeId($0))) })
+        func expectStale(_ what: String) {
+            #expect(words(11) == ["Stops the updates. " + reason, "Pause\nStops the updates.\n" + reason], "\(what): \(words(11))")
+            #expect(words(12).allSatisfy { $0?.hasSuffix(reason) == true }, "\(what): \(words(12))")
+            #expect(words(21) == Array(repeating: "Reads a sample now. " + reason, count: 2), "\(what): \(words(21))")
+            #expect(words(30) == ["Asks the process to end. " + reason, reason], "\(what): \(words(30))")
+            #expect(words(31).allSatisfy { $0?.hasSuffix(reason) == true && $0?.contains("K") == true }, "\(what): \(words(31))")
+            #expect(words(32) == [reason, reason], "\(what): \(words(32))")
+            #expect(words(13) == ["Unavailable: nothing is selected. " + reason, "Terminate\nUnavailable: nothing is selected.\n" + reason], "\(what): \(words(13))")
+            #expect(words(22) == Array(repeating: "Unavailable: nothing is selected. " + reason, count: 2), "\(what): \(words(22))")
+            let overflow = handle(11).toolbarItem?.menuFormRepresentation
+            #expect(overflow?.isEnabled == false && overflow?.toolTip == words(11)[1], "\(what): the overflow entry")
+        }
+        renderer.setSessionWindowStatus("disconnected (stale)")
+        expectStale("cut")
+        try renderer.mount(store: store)
+        expectStale("mounted while stale")
+        // Words the server changes meanwhile are kept, with the reason after them.
+        var next = store
+        let change: [SemanticModel.Operation] = [.setProperty(id: 32, property: .accessibleDescription, value: .string("New words."))]
+        try next.apply(change)
+        _ = try renderer.apply(transaction: Transaction(baseRevision: store.revision, operations: change), newStore: next)
+        #expect(words(32)[0] == "New words. " + reason)
+        renderer.setSessionWindowStatus(nil)
+        for (id, words_) in live where id != 32 { #expect(words(id) == words_, "live again: #\(id.value) \(words(id))") }
+        #expect(words(32) == ["New words.", nil])
+    }
 }

@@ -137,6 +137,11 @@ pub fn sensitivities() -> Vec<ColumnSensitivity> {
     crate::catalogue::declared_sensitivities(&DEVICE_COLUMNS)
 }
 
+/// The `column_units` of the dashboard window's table (PX-073-G15).
+pub fn window_units() -> Vec<srui_sdk::ColumnUnit> {
+    crate::catalogue::window_units(&DEVICE_COLUMNS)
+}
+
 /// What one row stands for: a device instance. The same name under another
 /// `major:minor` or disk sequence number is another row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -158,6 +163,7 @@ impl RowKey for DeviceKey {
         table_description: TABLE_DESCRIPTION,
         headings,
         sensitivities,
+        window_units,
     };
 
     fn name(&self) -> &str {

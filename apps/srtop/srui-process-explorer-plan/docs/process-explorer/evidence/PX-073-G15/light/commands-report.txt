@@ -11,9 +11,11 @@ inspector shown by the View menu's command: toolbar toggle on, menu item "Hide I
 sheet Customize Layout: content 440.0 x 363.0 pt; sheet window 440.0 x 363.0 pt
 sheet Terminate: content 460.0 x 159.0 pt; sheet window 460.0 x 159.0 pt
 Terminate, prepared: Confirm "Confirm Dry Run" enabled true, key equivalent ""; Prepare Dry Run hidden true
-sheet Terminate, prepared: content 460.0 x 227.0 pt; sheet window 460.0 x 227.0 pt
+sheet Terminate, prepared: content 460.0 x 173.0 pt; sheet window 460.0 x 173.0 pt
+Terminate, prepared: the sheet shows ["Dry run: terminate rdash-busy (PID 4410)?", "Confirm within 30 s. Nothing is sent to the process.", "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?"]
 sheet view name: content 440.0 x 165.0 pt; sheet window 440.0 x 165.0 pt
 sheet Update Interval: content 440.0 x 165.0 pt; sheet window 440.0 x 165.0 pt
-sheet About the CPU figures: content 460.0 x 158.0 pt; sheet window 460.0 x 158.0 pt
+sheet About the CPU figures: content 460.0 x 193.0 pt; sheet window 460.0 x 193.0 pt
+sheet About the CPU figures: title "About the CPU figures" at x 18..209; Done at x 384..440 of 460
 stale: 74 menu items and 10 toolbar items not enabled, a click and ⌘R sent nothing; live again 54 menu items enabled as published
 asked for 760 x 560: window 760.0 x 560.0 pt; the toolbar shows 6 of its 11 items: ["Pause", "Refresh", "Live or History", "Graphs", "Inspector", "Filter processes"]

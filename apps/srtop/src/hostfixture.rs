@@ -87,6 +87,74 @@ fn devices() -> Vec<(&'static str, u32, DiskKind)> {
     ]
 }
 
+/// The option that pre-fills the fixture's recorded history before the
+/// socket is served (PX-073-G15, second round), so a window opened for a
+/// look or a capture shows traces and not a sliver at each graph's right
+/// edge. Only with `--fake-host --dashboard`: no real source is ever
+/// scanned ahead of time.
+pub const PREFILL_OPTION: &str = "--prefill-history";
+/// The longest history `--prefill-history` fills: the graphs' window.
+pub const MAX_PREFILL_SECONDS: u32 = 900;
+/// The most scans a pre-fill takes: a series keeps at most this many
+/// samples (the metrics profile's bound), so more would only be evicted.
+pub const MAX_PREFILL_SCANS: u32 = 900;
+/// What a pre-fill selects on the server so their own histories are
+/// recorded too: the fixture's busy process, its one counted disk and its
+/// one hardware interface. They stay selected when the socket is served.
+pub const PREFILL_PID: u32 = 4410;
+pub const PREFILL_DISK: &str = "nvme0n1";
+pub const PREFILL_INTERFACE: &str = "ens5";
+
+/// The seconds `text` names for [`PREFILL_OPTION`]: whole seconds from 1 to
+/// [`MAX_PREFILL_SECONDS`], never clamped.
+pub fn parse_prefill_seconds(text: &str) -> Option<u32> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|seconds| (1..=MAX_PREFILL_SECONDS).contains(seconds))
+}
+
+/// How many scans, one sampling `interval` apart, fill `seconds` of
+/// history: at least one, at most [`MAX_PREFILL_SCANS`].
+pub fn prefill_scans(seconds: u32, interval: std::time::Duration) -> u32 {
+    let interval_ms = interval.as_millis().max(1);
+    let scans = u128::from(seconds) * 1000 / interval_ms;
+    u32::try_from(scans)
+        .unwrap_or(MAX_PREFILL_SCANS)
+        .clamp(1, MAX_PREFILL_SCANS)
+}
+
+/// The view's clock for a pre-filled fixture: the system's monotonic clock
+/// plus what the pre-fill stepped it ahead by. Each pre-fill scan steps it
+/// one sampling interval, so the scans are an interval apart on every
+/// graph's timeline without waiting for them; afterwards it runs at the
+/// system clock's rate, ahead by the history filled. It never goes back.
+#[derive(Debug, Default)]
+pub struct AheadClock {
+    base: crate::procfs::SystemMonotonicClock,
+    ahead: std::sync::Mutex<std::time::Duration>,
+}
+
+impl AheadClock {
+    /// Steps the clock `step` further ahead.
+    pub fn advance(&self, step: std::time::Duration) {
+        let mut ahead = self
+            .ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ahead = ahead.saturating_add(step);
+    }
+}
+
+impl crate::procfs::MonotonicClock for AheadClock {
+    fn now(&self) -> std::time::Duration {
+        let ahead = *self
+            .ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.base.now().saturating_add(ahead)
+    }
+}
+
 /// A deterministic host whose figures follow the scan number.
 #[derive(Debug, Default)]
 pub struct HostFixtureSource {
@@ -342,5 +410,40 @@ mod tests {
             snapshot.system.network.as_ref().unwrap().interfaces.len(),
             3
         );
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+    use crate::procfs::MonotonicClock;
+    use std::time::Duration;
+
+    #[test]
+    fn a_prefill_window_is_whole_seconds_within_the_graphs_window() {
+        assert_eq!(parse_prefill_seconds("1"), Some(1));
+        assert_eq!(parse_prefill_seconds("900"), Some(900));
+        for refused in ["0", "901", "-1", "1.5", "", "all"] {
+            assert_eq!(parse_prefill_seconds(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_prefill_takes_one_scan_per_interval_within_a_series_bound() {
+        let ms = Duration::from_millis;
+        assert_eq!(prefill_scans(600, ms(1_000)), 600);
+        assert_eq!(prefill_scans(300, ms(500)), 600);
+        assert_eq!(prefill_scans(900, ms(500)), MAX_PREFILL_SCANS);
+        assert_eq!(prefill_scans(1, ms(60_000)), 1);
+    }
+
+    #[test]
+    fn the_stepped_clock_only_goes_forward_by_what_it_was_stepped() {
+        let clock = AheadClock::default();
+        let before = clock.now();
+        clock.advance(Duration::from_secs(900));
+        let after = clock.now();
+        assert!(after >= before + Duration::from_secs(900));
+        assert!(after < before + Duration::from_secs(960));
     }
 }

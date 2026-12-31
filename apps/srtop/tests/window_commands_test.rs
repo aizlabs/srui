@@ -91,6 +91,33 @@ impl Explorer {
     }
 
     fn start_as(window: bool) -> Self {
+        Self::start_with(window, ActionMode::DryRun)
+    }
+
+    /// The window with the action gate in `mode`. No executor of these
+    /// tests sends anything: the live mode's wording is what is read.
+    fn start_with(window: bool, mode: ActionMode) -> Self {
+        Self::start_gate(
+            window,
+            ActionGate::new(
+                mode,
+                Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
+            ),
+        )
+    }
+
+    /// The window with `gate` as its action gate, after two more scans:
+    /// every rate is measured and every graph holds samples.
+    fn start_gate(window: bool, gate: ActionGate) -> Self {
+        let mut explorer = Self::build(window, Some(gate));
+        explorer.refresh_at(1_000);
+        explorer.refresh_at(2_000);
+        explorer
+    }
+
+    /// srtop as it is when its socket is first served: before any scan but
+    /// the one it starts with.
+    fn build(window: bool, gate: Option<ActionGate>) -> Self {
         let session = Arc::new(Session::mint());
         let mut source = HostFixtureSource::default();
         let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
@@ -131,13 +158,15 @@ impl Explorer {
             "fake-host-v1",
         )));
         install_saved_views(&session, &view, &saved).unwrap();
-        let gate = ActionGate::new(
-            ActionMode::DryRun,
-            Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
-        );
+        let gate = gate.unwrap_or_else(|| {
+            ActionGate::new(
+                ActionMode::DryRun,
+                Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
+            )
+        });
         install_actions(&session, &view, &Arc::new(Mutex::new(gate))).unwrap();
         install_history_view(&session, &view).unwrap();
-        let mut explorer = Self {
+        Self {
             session,
             view,
             source,
@@ -145,11 +174,7 @@ impl Explorer {
             seq: 0,
             before,
             _settings: settings,
-        };
-        // Two more scans: every rate is measured and every graph holds samples.
-        explorer.refresh_at(1_000);
-        explorer.refresh_at(2_000);
-        explorer
+        }
     }
 
     fn refresh_at(&mut self, ms: u64) {
@@ -1653,7 +1678,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     );
     // With the saved views' 15 nodes, the action controls' 5 and the
     // Live/History view's 16, none of which the dashboard creates.
-    assert_eq!(NODE_COUNT, 326);
+    assert_eq!(NODE_COUNT, 387);
     assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 + 16);
 }
 
@@ -1661,6 +1686,9 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
 #[test]
 fn the_content_holds_nine_buttons_and_eleven_with_the_filter_bar() {
     let mut e = Explorer::start();
+    // With a process selected: with none the inspector shows no button
+    // (`nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_process`).
+    e.select_process(4410);
     let content_buttons = |e: &Explorer| -> Vec<NodeId> {
         let sheets: Vec<NodeId> = Sheet::ALL.iter().map(|sheet| sheet.node()).collect();
         e.nodes()
@@ -2150,8 +2178,10 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     assert!(e.text(ACTIONS_STATUS).contains("nothing is ever sent"));
     assert!(!e.shown(ACTIONS_STATUS));
     e.click(ACTION_PREPARE);
+    // The status keeps its published text; the sheet does not show it
+    // while the request waits (`a_prepared_request_is_a_title_one_question_and_one_deadline`).
     assert!(e.text(ACTIONS_STATUS).starts_with("Prepared #1"));
-    assert!(e.shown(ACTIONS_STATUS));
+    assert!(!e.shown(ACTIONS_STATUS));
     // The confirmation is in the sheet, under the two status lines.
     let body = e.children(TERMINATE_BODY);
     assert_eq!(body[..2], [ACTIONS_STATUS, ACTIONS_OBSERVED]);
@@ -2672,4 +2702,681 @@ fn zz_dump() {
         }
     }
     visit(&e, SURFACE, 0);
+}
+
+// PX-073-G15, second round.
+
+impl Explorer {
+    /// An event a client sent having observed `revision`: what it sends
+    /// before it has applied a later commit.
+    fn send_observed(
+        &mut self,
+        node: NodeId,
+        event: TypeRef,
+        arguments: Vec<(PropertyRef, Value)>,
+        revision: u64,
+    ) -> EventOutcome {
+        self.seq += 1;
+        let wire = DomainEvent::new(
+            None,
+            self.seq,
+            format!("px073g15-event-{}", self.seq),
+            revision,
+            node,
+            event,
+            arguments,
+        )
+        .with_client_instance_id(CLIENT.to_vec())
+        .to_wire();
+        self.session.process_event(&wire).expect("admitted")
+    }
+
+    /// The children of `node` a client lays out.
+    fn shown_children(&self, node: NodeId) -> Vec<NodeId> {
+        self.children(node)
+            .into_iter()
+            .filter(|child| self.shown(*child))
+            .collect()
+    }
+
+    /// The process table's headings.
+    fn headings(&self, collection: NodeId) -> Vec<String> {
+        match self.property(collection, PropertyRef::COLUMNS) {
+            Some(Value::List(columns)) => columns
+                .into_iter()
+                .map(|column| column.as_string().unwrap_or_default().to_string())
+                .collect(),
+            other => panic!("{collection:?} has no headings: {other:?}"),
+        }
+    }
+
+    /// The rows of `model`, each as its cells' texts, in table order.
+    fn rows_of(&self, model: ModelId) -> Vec<Vec<String>> {
+        self.session.with_store(|store| {
+            let model = store.get_model(model).unwrap();
+            (0..model.item_count())
+                .map(
+                    |index| match &model.get_item_by_index(index).unwrap().value {
+                        Value::List(cells) => cells
+                            .iter()
+                            .map(|cell| match cell {
+                                Value::String(text) => text.clone(),
+                                Value::UnsignedInt(number) => number.to_string(),
+                                other => format!("{other:?}"),
+                            })
+                            .collect(),
+                        other => panic!("a row: {other:?}"),
+                    },
+                )
+                .collect()
+        })
+    }
+}
+
+/// Item 9: with nothing selected an inspector is a title and one caption,
+/// and every control that acts on the selected process is disabled: the
+/// shell's own, which the toolbar, the menus and the context menus mirror.
+#[test]
+fn nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_process() {
+    use srui_process_explorer::dashboard::NO_SELECTION_COLLAPSED;
+    use srui_process_explorer::disks::{DISK_MODEL, DISK_TABLE};
+    use srui_process_explorer::network::{NETWORK_MODEL, NETWORK_TABLE};
+    let mut e = Explorer::start();
+    let acts = [
+        TB_TAG,
+        MP_TAG,
+        CT_TAG,
+        CR_TAG,
+        MP_TAG_DESCENDANTS,
+        CT_TAG_DESCENDANTS,
+        CR_TAG_DESCENDANTS,
+        TB_TERMINATE,
+        MP_TERMINATE,
+        CT_TERMINATE,
+        CR_TERMINATE,
+        window::INSPECTOR_TERMINATE,
+    ];
+    let unselected = |e: &Explorer| {
+        assert_eq!(e.text(window::INSPECTOR_TITLE), "No process selected");
+        assert_eq!(
+            e.text(window::INSPECTOR_SUBTITLE),
+            "Select a row to see its details."
+        );
+        // Only the title and the caption are laid out: no rows, no command
+        // line box, no History, no buttons, no status line.
+        assert_eq!(
+            e.shown_children(INSPECTOR),
+            [window::INSPECTOR_TITLE, window::INSPECTOR_SUBTITLE]
+        );
+        for node in NO_SELECTION_COLLAPSED {
+            assert_eq!(
+                e.property(node, PropertyRef::VISIBILITY),
+                collapsed(),
+                "{node:?}"
+            );
+        }
+        for item in acts {
+            assert!(!e.enabled(item), "{item:?} ({})", e.label(item));
+        }
+        // The mirror is a mirror: the shell's own controls say it.
+        for control in [TAG_TOGGLE, TAG_DESCENDANTS, ACTION_PREPARE] {
+            assert!(!e.enabled(control), "{control:?}");
+        }
+        // What does not act on the selected process is as it was.
+        for item in [TB_PAUSE, TB_REFRESH, MV_CUSTOMIZE, MP_FILTER_BAR] {
+            assert!(e.enabled(item), "{item:?}");
+        }
+    };
+    unselected(&e);
+    // The lines the window does not show keep their published texts.
+    assert_eq!(
+        e.text(ACTIONS_STATUS),
+        srui_process_explorer::actions::DRY_RUN_STATUS
+    );
+    assert!(!e.text(INSPECTOR_STATUS).is_empty());
+
+    e.select_process(4410);
+    for item in acts {
+        assert!(e.enabled(item), "{item:?} ({})", e.label(item));
+    }
+    for node in NO_SELECTION_COLLAPSED {
+        assert!(e.shown(node), "{node:?}");
+    }
+    assert_eq!(e.text(window::INSPECTOR_TITLE), "rdash-busy");
+    assert!(e.shown(TAG_TOGGLE) && e.shown(window::INSPECTOR_TERMINATE));
+
+    // The selection cleared: as at the start.
+    lock_view(&e.view)
+        .select_item(&e.session, CLIENT, None)
+        .unwrap();
+    unselected(&e);
+
+    // The two device inspectors likewise.
+    for (panel, noun, table, model, name) in [
+        (Panel::Disk, "disk", DISK_TABLE, DISK_MODEL, "nvme0n1"),
+        (
+            Panel::Network,
+            "interface",
+            NETWORK_TABLE,
+            NETWORK_MODEL,
+            "ens5",
+        ),
+    ] {
+        let page = window::device_page(panel).unwrap();
+        let extra = window::device_inspector(panel).unwrap();
+        assert_eq!(e.text(page.name), format!("No {noun} selected"));
+        assert_eq!(e.text(extra.subtitle), "Select a row to see its details.");
+        assert_eq!(e.shown_children(page.column), [page.name, extra.subtitle]);
+        let item = e.row(model, 0, &Value::String(name.into()));
+        e.select(table, item);
+        assert_eq!(e.text(page.name), name);
+        assert_eq!(
+            e.shown_children(page.column),
+            [page.name, extra.subtitle, extra.fields, page.activity]
+        );
+    }
+
+    // The shell alone keeps the rule it always had: its buttons stay
+    // enabled with nothing selected, and their handlers refuse.
+    let shell = Explorer::shell();
+    for control in [TAG_TOGGLE, TAG_DESCENDANTS, ACTION_PREPARE] {
+        assert!(shell.enabled(control), "{control:?}");
+    }
+}
+
+/// Item 12: with saved views on and no view saved yet the toolbar's pop-up
+/// is shown with the built-in Default view chosen, and `run.sh dashboard`
+/// starts srtop with saved views on, in the run's own directory.
+#[test]
+fn the_saved_view_select_shows_default_and_run_sh_turns_saved_views_on() {
+    let e = Explorer::start();
+    assert!(e.shown(TB_SAVED_VIEW) && e.enabled(TB_SAVED_VIEW));
+    assert_eq!(e.kind(TB_SAVED_VIEW), TypeRef::SELECT);
+    assert_eq!(
+        e.property(TB_SAVED_VIEW, PropertyRef::ITEMS),
+        Some(srui_semantic_tree::choices_value(&[srui_sdk::Choice::new(
+            saved_item(0),
+            "Default"
+        )]))
+    );
+    assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(0).get()));
+    assert_eq!(titles(&e, MV_SAVED)[0], "Default");
+    assert!(e.checked(MV_SAVED_1));
+
+    // The launcher: the dashboard mode alone asks for saved views, srtop is
+    // then given a settings file in the run's private directory, and
+    // `cleanup` removes it with that directory.
+    let script = include_str!("../run.sh");
+    let dashboard = script
+        .split("\n  dashboard)\n")
+        .nth(1)
+        .and_then(|arm| arm.split(";;").next())
+        .expect("run.sh has a dashboard mode");
+    assert!(dashboard.contains("saved_views=1"), "{dashboard}");
+    assert!(dashboard.contains("--fake-host --dashboard"));
+    assert_eq!(script.matches("saved_views=1").count(), 1);
+    assert!(script
+        .contains("[ -n \"$saved_views\" ] && set -- \"$@\" --settings-path \"$dir/settings\""));
+    assert!(script.contains(
+        "rm -f \"$dir/settings\" \"$dir/settings.bak\" \"$dir\"/settings.tmp.* \"$dir\"/settings.bak.tmp.*"
+    ));
+    assert!(!script.contains("--no-settings"));
+}
+
+/// Item 13: the Uptime and the Processes meter are the status bar's, and
+/// View › Meters and Customize Layout show and hide them there.
+#[test]
+fn the_uptime_and_processes_meters_show_and_hide_their_figures_in_the_status_bar() {
+    use srui_process_explorer::meters::Meter;
+    let mut e = Explorer::start();
+    let right = |e: &Explorer| e.text(window::STATUS_RIGHT);
+    let left = |e: &Explorer| e.text(window::STATUS_LEFT);
+    assert!(right(&e).ends_with(" · up 1 h 53 min"), "{}", right(&e));
+    assert_eq!(left(&e), "36 processes · none selected");
+
+    // Uptime: through its menu item, then through Customize Layout.
+    assert!(e.checked(MV_METER_UPTIME));
+    e.flip(MV_METER_UPTIME);
+    assert!(!e.checked(MV_METER_UPTIME));
+    assert!(!right(&e).contains(" · up "), "{}", right(&e));
+    assert!(right(&e).ends_with("fake-host-v1"), "{}", right(&e));
+    e.arrange(Item::Meter(Meter::Uptime), Arrange::Shown, None);
+    assert!(e.checked(MV_METER_UPTIME));
+    assert!(right(&e).ends_with(" · up 1 h 53 min"), "{}", right(&e));
+    e.arrange(Item::Meter(Meter::Uptime), Arrange::Shown, None);
+    assert!(!right(&e).contains(" · up "), "{}", right(&e));
+
+    // Processes: the count leads the left side only while it is shown.
+    assert!(e.checked(MV_METER_PROCESSES));
+    e.flip(MV_METER_PROCESSES);
+    assert!(!e.checked(MV_METER_PROCESSES));
+    assert_eq!(left(&e), "None selected");
+    // Uptime and Processes are both hidden now: the two rows of the list
+    // look alike, and the row selected is still the one acted on.
+    e.click(MV_CUSTOMIZE);
+    e.select(CUSTOMIZE_TABLE, Item::Meter(Meter::Uptime).item());
+    e.select(CUSTOMIZE_TABLE, Item::Meter(Meter::Processes).item());
+    assert_eq!(
+        lock_view(&e.view).dashboard().unwrap().customizing().1,
+        Some(Item::Meter(Meter::Processes)),
+        "a selection that changes nothing shown is kept all the same"
+    );
+    e.click(CUSTOMIZE_DONE);
+    e.arrange(Item::Meter(Meter::Processes), Arrange::Shown, None);
+    assert_eq!(left(&e), "36 processes · none selected");
+    assert!(
+        !e.checked(MV_METER_UPTIME),
+        "Uptime was not the row acted on"
+    );
+    e.arrange(Item::Meter(Meter::Processes), Arrange::Shown, None);
+    assert_eq!(left(&e), "None selected");
+    e.select_process(4410);
+    assert_eq!(left(&e), "1 selected");
+    // Hidden, and a filter narrows the list: the count says why rows are
+    // missing, and stays.
+    e.click(OWNER_MINE);
+    let narrowed = left(&e);
+    assert!(
+        narrowed.contains(" of 36 processes · ") && narrowed.ends_with("user: only mine"),
+        "{narrowed}"
+    );
+    assert!(narrowed.starts_with(|first: char| first.is_ascii_digit()));
+    // The meters never return to the meter line.
+    for line in [window::METER_UPTIME, window::METER_PROCESSES] {
+        assert!(!e.shown(line));
+        assert_eq!(e.text(line), "");
+    }
+}
+
+/// Item 14: an About sheet says what it is in its first line, and its Done
+/// button is at the right of its last row, as in every other sheet.
+#[test]
+fn each_about_sheet_has_a_title_and_its_done_button_at_the_right() {
+    let mut e = Explorer::start();
+    let mut titles = Vec::new();
+    for panel in Panel::ALL {
+        let (about, extra) = (window::about(panel), window::about_extra(panel));
+        let children = e.children(about.dialog);
+        assert_eq!(children.first(), Some(&extra.title));
+        assert_eq!(children.last(), Some(&extra.buttons));
+        assert_eq!(e.kind(extra.title), TypeRef::TEXT);
+        assert_eq!(
+            e.property(extra.title, PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(srui_sdk::TextRole::Heading)))
+        );
+        // The title is the dialog's own name.
+        assert_eq!(e.text(extra.title), e.label(about.dialog));
+        assert_eq!(e.text(extra.title), window::about_label(panel));
+        titles.push(e.text(extra.title));
+        // The button row: a spacer that takes the row's width, then Done.
+        assert_eq!(e.kind(extra.buttons), TypeRef::ROW);
+        assert_eq!(e.children(extra.buttons), [extra.spacer, about.done]);
+        assert_eq!(e.kind(extra.spacer), TypeRef::SPACER);
+        assert_eq!(
+            e.property(extra.spacer, PropertyRef::GROW),
+            Some(Value::Float64(1.0))
+        );
+        assert_eq!(e.label(about.done), "Done");
+        assert_eq!(
+            e.property(about.done, PropertyRef::SHORTCUT),
+            Some(Value::from(srui_sdk::Dialog::DEFAULT_SHORTCUT))
+        );
+        // The same shape as the Terminate sheet's button row.
+        assert_eq!(e.kind(e.children(TERMINATE_BUTTONS)[0]), TypeRef::SPACER);
+        // It still opens from its card and closes on Done.
+        e.click(window::card(panel).info);
+        assert!(e.presented(Sheet::About(panel)));
+        e.click(about.done);
+        assert!(!e.presented(Sheet::About(panel)));
+    }
+    assert_eq!(
+        titles,
+        [
+            "About the CPU figures",
+            "About the Memory figures",
+            "About the Disk figures",
+            "About the Network figures",
+        ]
+    );
+}
+
+/// Item 15: while a prepared request waits the Terminate sheet shows its
+/// title, one question that names the process and one secondary line, and
+/// nothing else: no request number, and nothing said twice.
+#[test]
+fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
+    use srui_process_explorer::actions::DEFAULT_INTENT_LIFETIME;
+    let seconds = DEFAULT_INTENT_LIFETIME.as_secs();
+    for (mode, lifetime, title, question, deadline, confirm) in [
+        (
+            ActionMode::DryRun,
+            None,
+            "Dry run: terminate rdash-busy (PID 4410)?",
+            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
+            format!("Confirm within {seconds} s. Nothing is sent to the process."),
+            "Confirm Dry Run",
+        ),
+        (
+            ActionMode::Terminate,
+            None,
+            "Terminate rdash-busy (PID 4410)?",
+            "Send SIGTERM to rdash-busy (PID 4410), owned by UID 1001?",
+            format!(
+                "Confirm within {seconds} s. Confirm sends SIGTERM, which the process may \
+                 handle or ignore."
+            ),
+            "Terminate",
+        ),
+        // The time is the gate's own, never a literal.
+        (
+            ActionMode::DryRun,
+            Some(Duration::from_secs(45)),
+            "Dry run: terminate rdash-busy (PID 4410)?",
+            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
+            "Confirm within 45 s. Nothing is sent to the process.".to_string(),
+            "Confirm Dry Run",
+        ),
+    ] {
+        let mut gate = ActionGate::new(
+            mode,
+            Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
+        );
+        if let Some(lifetime) = lifetime {
+            gate = gate.with_lifetime(lifetime);
+        }
+        let mut e = Explorer::start_gate(true, gate);
+        // The lines of the sheet a client lays out, top to bottom.
+        let lines = |e: &Explorer| -> Vec<String> {
+            e.nodes()
+                .into_iter()
+                .filter(|node| {
+                    e.under(*node, TERMINATE) && e.kind(*node) == TypeRef::TEXT && e.shown(*node)
+                })
+                .map(|node| e.text(node))
+                .collect()
+        };
+        e.select_process(4410);
+        e.click(TB_TERMINATE);
+        assert!(e.presented(Sheet::Terminate));
+        // Before Prepare: the title and the opening line.
+        let opening = lines(&e);
+        assert_eq!(opening.len(), 2, "{opening:?}");
+        assert_eq!(opening[0], title);
+        assert_eq!(opening[1], e.text(window::TERMINATE_NOTE));
+        assert_eq!(
+            e.children(TERMINATE),
+            [
+                TERMINATE_TARGET,
+                window::TERMINATE_NOTE,
+                TERMINATE_BODY,
+                window::TERMINATE_DEADLINE,
+                TERMINATE_BUTTONS,
+            ]
+        );
+
+        e.click(ACTION_PREPARE);
+        let waiting = lines(&e);
+        assert_eq!(waiting, [title, question, deadline.as_str()], "{mode:?}");
+        for line in &waiting {
+            assert!(!line.contains('#') && !line.contains("Prepared"), "{line}");
+        }
+        assert_eq!(
+            e.property(window::TERMINATE_DEADLINE, PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(srui_sdk::TextRole::Caption)))
+        );
+        // The opening line and the status line are not shown; the status
+        // keeps its published text, which names the request.
+        assert!(!e.shown(window::TERMINATE_NOTE) && !e.shown(ACTIONS_STATUS));
+        assert!(e
+            .text(ACTIONS_STATUS)
+            .starts_with("Prepared #1: terminate PID 4410"));
+        // Confirm is in the button row with no shortcut; Prepare gave its
+        // place while the request waits.
+        let buttons = e.shown_children(TERMINATE_BUTTONS);
+        assert_eq!(buttons.len(), 3, "{buttons:?}");
+        assert_eq!(buttons[..2], [TERMINATE_SPACER, TERMINATE_CANCEL]);
+        assert_eq!(e.label(buttons[2]), confirm);
+        assert_eq!(e.property(buttons[2], PropertyRef::SHORTCUT), None);
+        assert!(!e.shown(ACTION_PREPARE));
+
+        // Cancelled: the opening line is back, the deadline is gone, and
+        // the status line shows what happened to the request.
+        e.click(TERMINATE_CANCEL);
+        e.click(TB_TERMINATE);
+        let after = lines(&e);
+        assert_eq!(after.len(), 3, "{after:?}");
+        assert_eq!(after[1], e.text(window::TERMINATE_NOTE));
+        assert!(after[2].starts_with("Cancelled #1"), "{after:?}");
+        assert!(!e.shown(window::TERMINATE_DEADLINE));
+        assert!(e.shown(ACTION_PREPARE));
+    }
+    // A refusal still shows the status line: a request for a process this
+    // account does not own.
+    let mut e = Explorer::start();
+    e.select_process(1);
+    e.click(TB_TERMINATE);
+    if e.enabled(ACTION_PREPARE) {
+        e.click(ACTION_PREPARE);
+    }
+    assert!(e.shown(ACTIONS_STATUS), "{}", e.text(ACTIONS_STATUS));
+    assert!(!e.shown(window::TERMINATE_DEADLINE));
+}
+
+/// Item 6: the sort key's heading carries the direction, from the first
+/// publication: with saved views the built-in Default view sorts by PID
+/// ascending and is applied before the socket is served.
+#[test]
+fn the_sorted_columns_heading_carries_the_direction_from_the_first_publication() {
+    // Before any sample after the start.
+    let mut e = Explorer::build(true, None);
+    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    assert_eq!(e.label(MV_SORT_PID), "PID ↑");
+    assert!(e.checked(MV_SORT_PID) && !e.checked(MV_SORT_CPU));
+    e.refresh_at(1_000);
+    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    // Another column: its catalogued direction, and the arrow leaves PID.
+    let sort_by_cpu = |e: &mut Explorer| {
+        e.send(
+            MV_SORT_CPU,
+            VALUE_CHANGED,
+            vec![(PropertyRef::VALUE, Value::Bool(true))],
+        );
+    };
+    sort_by_cpu(&mut e);
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
+    assert!(e.checked(MV_SORT_CPU) && !e.checked(MV_SORT_PID));
+    assert_eq!(e.label(SORT_CPU), "Sort by CPU ↓");
+    // The same column again: the direction reversed.
+    sort_by_cpu(&mut e);
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↑", ""]);
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↑");
+    // A sample does not take it off, and the tree's headings say the same.
+    e.refresh_at(2_000);
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↑", ""]);
+    assert_eq!(e.headings(TREE)[..4], ["PID", "Name", "Resident", "CPU ↑"]);
+    // The per-column lists keep one entry per heading.
+    for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+        assert!(matches!(
+            e.property(TABLE, property),
+            Some(Value::List(entries)) if entries.len() == 5
+        ));
+    }
+}
+
+/// Item 17: the History page's table states each fact alone in its cell,
+/// and its help says what the long cells said. The shell's table is as it
+/// was.
+#[test]
+fn the_history_pages_cells_are_the_fact_alone_and_the_help_says_the_rest() {
+    use srui_process_explorer::history_view::{
+        COLUMNS, HISTORY_MODEL, HISTORY_TABLE, WINDOW_COLUMNS,
+    };
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.refresh_at(3_000);
+    e.refresh_at(4_000);
+    // The toolbar's History segment shows the page.
+    e.choose(TB_MODE, MODE_HISTORY);
+    assert_eq!(
+        e.property(window::PAGES, PropertyRef::VALUE),
+        Some(Value::ItemId(ItemId::new(window::PAGE_HISTORY.get())))
+    );
+    assert!(e.shown(HISTORY_TABLE) && e.under(HISTORY_TABLE, window::PAGE_HISTORY));
+    assert_eq!(e.headings(HISTORY_TABLE), WINDOW_COLUMNS);
+    let rows = e.rows_of(HISTORY_MODEL);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.len(), WINDOW_COLUMNS.len());
+    assert_eq!(row[..2], ["4410", "rdash-busy"]);
+    // CPU and Memory are figures: a number and its unit, nothing around it.
+    assert!(
+        row[2].ends_with('%') && row[2].trim_end_matches('%').parse::<f64>().is_ok(),
+        "{}",
+        row[2]
+    );
+    assert!(
+        row[3].ends_with(" MiB") && row[3].trim_end_matches(" MiB").parse::<f64>().is_ok(),
+        "{}",
+        row[3]
+    );
+    // The run state is its word; when it was read is the next column's.
+    assert_eq!(row[4], "running");
+    assert!(row[5].ends_with(" UTC") && row[5].len() <= 16, "{}", row[5]);
+    assert!(row[6].ends_with(" UTC") && row[6].len() <= 16, "{}", row[6]);
+    assert_eq!(row[7].len(), 8, "the instance tag: {}", row[7]);
+    assert!(row[8].ends_with(" UTC"), "{}", row[8]);
+    // Nothing is missing at this time: nothing to note.
+    assert_eq!(row[9], "");
+    // No cell but Note is a sentence.
+    for (cell, heading) in row.iter().zip(WINDOW_COLUMNS).take(9) {
+        assert!(cell.chars().count() <= 24, "{heading}: {cell}");
+        for words in [
+            "of one CPU",
+            "recording ",
+            "resident",
+            "read at",
+            "instance ",
+        ] {
+            assert!(!cell.contains(words), "{heading}: {cell}");
+        }
+    }
+    // What the long cells explained is the table's help.
+    let help = e.help(HISTORY_TABLE);
+    for words in [
+        "share of one CPU",
+        "resident memory",
+        "State read says when",
+        "Every row is of recording ",
+        "A dash is",
+    ] {
+        assert!(help.contains(words), "{words}: {help}");
+    }
+
+    // The shell alone: PX-091's columns and sentences, unchanged.
+    let mut shell = Explorer::shell();
+    shell.select_process(4410);
+    shell.refresh_at(3_000);
+    shell.click(HISTORY_SHOW);
+    assert_eq!(shell.headings(HISTORY_TABLE), COLUMNS);
+    let rows = shell.rows_of(HISTORY_MODEL);
+    let process = rows
+        .iter()
+        .find(|row| row[0].contains("rdash-busy"))
+        .expect("the selected process is recorded");
+    assert!(process[3].ends_with(" of one CPU"), "{}", process[3]);
+    assert!(process[5].starts_with("recording "), "{}", process[5]);
+}
+
+/// Item 18: a page select and the filter-bar toggle sent back to back, the
+/// second before the client applied the commit that answers the first, in
+/// both orders: both are taken, and the bar ends shown with its three
+/// controls agreeing.
+#[test]
+fn a_page_select_and_the_filter_bar_toggle_back_to_back_both_take_effect() {
+    for toggle_first in [false, true] {
+        let mut e = Explorer::start();
+        e.show_page(Page::Disks);
+        assert!(!e.checked(window::FILTER_BAR_TOGGLE));
+        let observed = e.session.current_revision();
+        let page = (
+            window::PAGES,
+            TypeRef::EVENT_SELECTION_CHANGED,
+            vec![(
+                PropertyRef::VALUE,
+                Value::ItemId(ItemId::new(window::PAGE_PROCESSES.get())),
+            )],
+        );
+        let toggle = (
+            window::FILTER_BAR_TOGGLE,
+            VALUE_CHANGED,
+            vec![(PropertyRef::VALUE, Value::Bool(true))],
+        );
+        let events = if toggle_first {
+            [toggle, page]
+        } else {
+            [page, toggle]
+        };
+        let mut answers = Vec::new();
+        for (node, event, arguments) in events {
+            let before = e.session.current_revision();
+            let outcome = e.send_observed(node, event, arguments, observed);
+            assert!(
+                matches!(outcome, EventOutcome::Processed { .. }),
+                "toggle first {toggle_first}: {node:?} observed at {observed}: {outcome:?}"
+            );
+            answers.push((node, e.transactions_since(before)));
+        }
+        // The commit that answers the page select says nothing of the
+        // toggle or of the bar: it cannot put either back.
+        let (_, page_commits) = answers
+            .iter()
+            .find(|(node, _)| *node == window::PAGES)
+            .unwrap();
+        for operation in page_commits.iter().flatten() {
+            assert!(
+                !matches!(
+                    operation,
+                    Operation::SetProperty { id, .. }
+                        if [window::FILTER_BAR_TOGGLE, window::FILTER_BAR, MP_FILTER_BAR]
+                            .contains(id)
+                ),
+                "toggle first {toggle_first}: {operation:?}"
+            );
+        }
+        assert_eq!(
+            e.property(window::PAGES, PropertyRef::VALUE),
+            Some(Value::ItemId(ItemId::new(window::PAGE_PROCESSES.get())))
+        );
+        // The three controls agree: the bar, its toggle and the menu item.
+        assert_eq!(
+            e.property(window::FILTER_BAR, PropertyRef::VISIBILITY),
+            visible(),
+            "toggle first {toggle_first}"
+        );
+        assert!(e.checked(window::FILTER_BAR_TOGGLE));
+        assert_eq!(e.label(MP_FILTER_BAR), "Hide Filter Bar");
+        assert!(lock_view(&e.view)
+            .dashboard()
+            .is_some_and(|dashboard| dashboard.filter_bar_shown()));
+        // A repeated report of the same state changes nothing and is not
+        // an error.
+        let revision = e.session.current_revision();
+        let outcome = e.send_observed(
+            window::FILTER_BAR_TOGGLE,
+            VALUE_CHANGED,
+            vec![(PropertyRef::VALUE, Value::Bool(true))],
+            observed,
+        );
+        assert!(
+            matches!(outcome, EventOutcome::Processed { .. }),
+            "{outcome:?}"
+        );
+        assert!(e.checked(window::FILTER_BAR_TOGGLE));
+        assert_eq!(
+            e.property(window::FILTER_BAR, PropertyRef::VISIBILITY),
+            visible()
+        );
+        let _ = revision;
+    }
 }

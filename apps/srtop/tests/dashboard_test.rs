@@ -458,6 +458,22 @@ impl SeriesReader<'_> {
                         Some(Value::String(label)) => label,
                         other => panic!("a series label: {other:?}"),
                     };
+                    // A device's series is labelled by its direction alone
+                    // (`Read`; PX-073-G15), so it is named here by the
+                    // direction its key ends with and its subject, the
+                    // device: `read sda`. That tells the devices apart.
+                    let label = match (
+                        text(srui_sdk::metrics::props::SERIES_KEY),
+                        text(srui_sdk::metrics::props::SUBJECT_LABEL),
+                    ) {
+                        (Some(Value::String(key)), Some(Value::String(subject)))
+                            if key.starts_with("disk:") || key.starts_with("net:") =>
+                        {
+                            let direction = key.rsplit('/').next().unwrap_or_default();
+                            format!("{direction} {subject}")
+                        }
+                        _ => label,
+                    };
                     let slot = match text(srui_sdk::metrics::props::SAMPLES_MODEL) {
                         Some(Value::UnsignedInt(slot)) => slot,
                         other => panic!("a slot: {other:?}"),
@@ -530,6 +546,27 @@ impl Harness {
                         other => panic!("a row: {other:?}"),
                     },
                 )
+                .collect()
+        })
+    }
+
+    /// The labels of `graph`'s series as published, in legend order.
+    fn labels(&self, graph: NodeId) -> Vec<String> {
+        let first = first_model(graph);
+        self.session.with_store(|store| {
+            let set = store.get_model(ModelId::new(first)).unwrap();
+            (0..set.item_count())
+                .map(|index| {
+                    set.get_item_by_index(index)
+                        .unwrap()
+                        .properties
+                        .iter()
+                        .find(|(property, _)| {
+                            property.local_id == srui_sdk::metrics::props::SERIES_LABEL
+                        })
+                        .and_then(|(_, value)| value.as_string().map(str::to_string))
+                        .expect("a series label")
+                })
                 .collect()
         })
     }
@@ -697,9 +734,11 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
         );
     });
     let dashboard = h.view.dashboard().unwrap();
+    // Memory starts with its one series: Swap joins it with the first
+    // sample that says swap is configured (PX-073-G15).
     for (panel, series) in [
         (Panel::Cpu, 1),
-        (Panel::Memory, 2),
+        (Panel::Memory, 1),
         (Panel::Disk, 2),
         (Panel::Network, 2),
     ] {
@@ -848,16 +887,16 @@ fn samples_carry_units_intervals_times_and_gaps_never_zero() {
         "{:?}",
         cpu[0].1
     );
+    // No swap is no Swap series (PX-073-G15), never 0 bytes of 0 and never
+    // a band of gaps across the graph; the graph's summary still says so.
     let memory = h.series(Panel::Memory.ids().graph);
-    assert_eq!(memory[1].0, "Swap");
-    assert_eq!(
-        memory[1].1,
-        vec![
-            (SECOND, gap(GapReason::NoneConfigured)),
-            (3 * SECOND, gap(GapReason::CollectorError)),
-            (4 * SECOND, gap(GapReason::NoneConfigured)),
-        ],
-        "no swap is none configured, never 0 bytes of 0; a repeat is one gap"
+    assert_eq!(memory.len(), 1, "{memory:?}");
+    assert_eq!(memory[0].0, "Used");
+    assert!(
+        h.description(Panel::Memory.ids().graph)
+            .contains("Swap unconfigured"),
+        "{}",
+        h.description(Panel::Memory.ids().graph)
     );
     // Every card records from the start (decision D3): the disks were read
     // at 1 s, then denied.
@@ -1125,6 +1164,7 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
     let failing = |n: u64| {
         let mut step = steady(n);
         step.system.swap = Ok(SwapFigures { total: 0, free: 0 });
+        step.system.network = Err(FigureGap::NotProvided.into());
         step.system.memory = Err(FigureGap::Unread(MissingReason::Denied));
         step
     };
@@ -1135,11 +1175,16 @@ fn a_persistent_state_is_never_stale_and_a_persistent_failure_is_stale_once() {
         h.view.mark_dashboard_stale(&h.session).unwrap();
     }
     let memory = h.series(Panel::Memory.ids().graph);
-    assert_eq!(
-        memory[1].1,
-        vec![(SECOND, gap(GapReason::NoneConfigured))],
-        "no swap is stated at every read: one item, never stale"
-    );
+    // No swap has no series at all (PX-073-G15); the state this source
+    // states at every read is the network's.
+    assert_eq!(memory.len(), 1, "{memory:?}");
+    for (label, items) in h.series(Panel::Network.ids().graph) {
+        assert_eq!(
+            items,
+            vec![(SECOND, gap(GapReason::NotProvided))],
+            "{label}: not provided is stated at every read: one item, never stale"
+        );
+    }
     assert_eq!(
         memory[0].1,
         vec![
@@ -1801,11 +1846,8 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
         vec![(2 * SECOND, sample(((2048 + 2 * 311) * 512) as f64))]
     );
     assert_eq!(
-        h.descriptor(
-            disk_graph,
-            "read sda",
-            srui_sdk::metrics::props::SUBJECT_KEY
-        ),
+        // The first device's series are labelled by their direction alone.
+        h.descriptor(disk_graph, "Read", srui_sdk::metrics::props::SUBJECT_KEY),
         Some(Value::String("disk:8:0:1".into()))
     );
     // Another panel's bound is its own; an interface known by name only
@@ -1891,6 +1933,14 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
             diskseq: Some(u64::from(index) + 1),
         })
     };
+    // The first device shown is labelled by its directions alone
+    // (PX-073-G15); every further one's labels carry its name.
+    assert_eq!(
+        t.view
+            .show_device_series(&t.session, named(2, "sdc"))
+            .unwrap(),
+        Ok(())
+    );
     assert_eq!(
         t.view
             .show_device_series(&t.session, named(0, "mmcblk0boot0"))
@@ -1903,13 +1953,10 @@ fn device_series_are_bounded_and_a_vanished_device_releases_them() {
             .unwrap(),
         Ok(())
     );
-    let labels: Vec<String> = t
-        .series(disk_graph)
-        .into_iter()
-        .map(|(label, _)| label)
-        .collect();
-    assert_eq!(labels[..2], ["read mmcblk0boot0", "write mmcblk0boot0"]);
-    for (label, word) in labels[2..4].iter().zip(["read", "write"]) {
+    let labels = t.labels(disk_graph);
+    assert_eq!(labels[..2], ["Read", "Written"]);
+    assert_eq!(labels[2..4], ["Read mmcblk0boot0", "Written mmcblk0boot0"]);
+    for (label, word) in labels[4..6].iter().zip(["Read", "Written"]) {
         let tag = label
             .strip_prefix(&format!("{word} mmcblk1boot0~"))
             .unwrap_or_else(|| panic!("a tagged label: {label}"));
@@ -1974,10 +2021,10 @@ fn a_rename_that_would_collide_in_the_fallback_table_is_told_apart() {
     let named_like = |n: u64| {
         let mut step = wide(n);
         if let Ok(network) = &mut step.system.network {
-            network.interfaces[0].counters.name = "vethaaaa1234".into();
+            network.interfaces[1].counters.name = "vethaaaa1234".into();
             if n >= 2 {
-                // eth1 is renamed: its labels would cut to `rx veth…1234`.
-                network.interfaces[1].counters.name = "vethbbbb1234".into();
+                // eth2 is renamed: its labels would cut to `In veth…1234`.
+                network.interfaces[2].counters.name = "vethbbbb1234".into();
             }
         }
         step
@@ -1994,7 +2041,9 @@ fn a_rename_that_would_collide_in_the_fallback_table_is_told_apart() {
             name: name.into(),
         })
     };
-    for (index, name) in [(0, "vethaaaa1234"), (1, "eth1")] {
+    // The first interface's series are `In` and `Out` (PX-073-G15); every
+    // further one's carry its name, which is where two can read alike.
+    for (index, name) in [(0, "eth0"), (1, "vethaaaa1234"), (2, "eth2")] {
         assert_eq!(
             h.view
                 .show_device_series(&h.session, eth(index, name))
@@ -2009,9 +2058,13 @@ fn a_rename_that_would_collide_in_the_fallback_table_is_told_apart() {
         "the renaming sample commits"
     );
     let series = h.series(network_graph);
-    let labels: Vec<&str> = series.iter().map(|(label, _)| label.as_str()).collect();
-    assert_eq!(labels[..2], ["rx vethaaaa1234", "tx vethaaaa1234"]);
-    for (label, word) in labels[2..4].iter().zip(["rx", "tx"]) {
+    let labels = h.labels(network_graph);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    assert_eq!(
+        labels[..4],
+        ["In", "Out", "In vethaaaa1234", "Out vethaaaa1234"]
+    );
+    for (label, word) in labels[4..6].iter().zip(["In", "Out"]) {
         assert!(
             label.starts_with(&format!("{word} vethbbbb1234~")),
             "{labels:?}"
@@ -2028,13 +2081,13 @@ fn a_rename_that_would_collide_in_the_fallback_table_is_told_apart() {
     );
     // Every graph went on: the CPU panel and both interfaces hold the
     // renaming sample, and the next sample commits too.
-    assert_eq!(series[2].1.last().map(|(at, _)| *at), Some(2 * SECOND));
+    assert_eq!(series[4].1.last().map(|(at, _)| *at), Some(2 * SECOND));
     let cpu = h.series(Panel::Cpu.ids().graph);
     assert_eq!(cpu[0].1.last().map(|(at, _)| *at), Some(2 * SECOND));
     h.refresh_at(3 * SECOND);
     let cpu = h.series(Panel::Cpu.ids().graph);
     assert_eq!(cpu[0].1.last().map(|(at, _)| *at), Some(3 * SECOND));
-    assert_eq!(h.series(network_graph)[2].0, labels[2], "stable");
+    assert_eq!(h.labels(network_graph)[4], labels[4], "stable");
 }
 
 /// Audit (Codex review of PR #139): a row for the same device instance
@@ -2834,4 +2887,235 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
     h.at(90 * SECOND);
     assert!(h.view.mark_dashboard_stale(&h.session).unwrap() > 0);
     check(&h, "after the stale gaps");
+}
+
+// PX-073-G15, second round.
+
+/// A measured host whose memory and swap totals are the ones given; half of
+/// each is used.
+fn with_totals(n: u64, memory: u64, swap: u64) -> Step {
+    let mut step = measured(n, 2);
+    step.system.memory = Ok(MemoryFigures {
+        total: memory,
+        available: memory / 2,
+    });
+    step.system.swap = Ok(SwapFigures {
+        total: swap,
+        free: swap / 2,
+    });
+    step
+}
+
+/// The Memory card's graph: a share axis over the host's totals, which the
+/// metrics profile admits for bytes used (metrics-profile.md §5.4), and a
+/// Swap series only while swap is configured. No node is created or deleted
+/// by any of it.
+#[test]
+fn the_memory_graph_is_scaled_to_the_hosts_totals_and_shows_swap_only_while_configured() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    const GIB: u64 = 1 << 30;
+    let mut h = Harness::new(
+        vec![
+            with_totals(0, 8 * GIB, 0),
+            with_totals(1, 8 * GIB, 0),
+            with_totals(2, 8 * GIB, 2 * GIB),
+            with_totals(3, 8 * GIB, 16 * GIB),
+            with_totals(4, 4 * GIB, 0),
+            // Swap could not be read: nothing is added for it.
+            {
+                let mut step = with_totals(5, 4 * GIB, 0);
+                step.system.swap = Err(FigureGap::Unusable);
+                step
+            },
+        ],
+        steady,
+        false,
+    );
+    let graph = Panel::Memory.ids().graph;
+    let namespace = h.view.dashboard().unwrap().namespace();
+    let labels = |h: &Harness| -> Vec<String> {
+        h.series(graph)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    };
+    let axis = |h: &Harness| {
+        h.session.with_store(|store| {
+            store
+                .get_node(graph)
+                .unwrap()
+                .get_property(namespace.prop(props::PRIMARY_AXIS))
+                .cloned()
+        })
+    };
+    let share = |top: u64| Some(AxisSpec::share(Unit::Bytes, top as f64).to_value(namespace));
+    let nodes = h.session.node_count();
+    // Installed, before a sample states the totals: one series on the axis
+    // the graph was created with.
+    assert_eq!(labels(&h), ["Used"]);
+    assert_eq!(
+        axis(&h),
+        Some(AxisSpec::zero_based(Unit::Bytes).to_value(namespace))
+    );
+
+    // No swap: one series, and the axis is 0 to the memory total.
+    h.refresh_at(SECOND);
+    assert_eq!(labels(&h), ["Used"]);
+    assert_eq!(axis(&h), share(8 * GIB));
+    assert_eq!(
+        h.series(graph)[0].1.last(),
+        Some(&(SECOND, sample((4 * GIB) as f64)))
+    );
+    let summary = h.description(graph);
+    assert!(
+        summary.contains("Used 4.0 GiB") && summary.contains("Swap unconfigured"),
+        "{summary}"
+    );
+
+    // Swap configured: its series joins, and the top holds both: the
+    // larger of the two totals.
+    h.refresh_at(2 * SECOND);
+    assert_eq!(labels(&h), ["Used", "Swap"]);
+    assert_eq!(axis(&h), share(8 * GIB));
+    assert_eq!(
+        h.series(graph)[1].1,
+        [(2 * SECOND, sample(GIB as f64))],
+        "its history starts with the sample that configured it"
+    );
+    h.refresh_at(3 * SECOND);
+    assert_eq!(labels(&h), ["Used", "Swap"]);
+    assert_eq!(axis(&h), share(16 * GIB));
+    assert!(h.description(graph).contains("Swap 8.0 GiB"));
+
+    // Swap gone and less memory: the series leaves with its history, and
+    // the top never shrinks under the samples the graph still holds.
+    h.refresh_at(4 * SECOND);
+    assert_eq!(labels(&h), ["Used"]);
+    assert_eq!(axis(&h), share(16 * GIB));
+    assert!(h.description(graph).contains("Swap unconfigured"));
+    // An unreadable swap adds no series and says why in the summary.
+    h.refresh_at(5 * SECOND);
+    assert_eq!(labels(&h), ["Used"]);
+    assert!(!h.description(graph).contains("Swap unconfigured"));
+    assert!(h.description(graph).contains("Swap "));
+    // Back, as the fixture's steady host has it.
+    h.refresh_at(6 * SECOND);
+    assert_eq!(labels(&h), ["Used", "Swap"]);
+    assert_eq!(h.series(graph)[1].1.len(), 1);
+
+    // Series are items of the graph's own model: no node came or went.
+    assert_eq!(h.session.node_count(), nodes);
+    assert_eq!(h.view.dashboard().unwrap().series_count(Panel::Memory), 2);
+    // The CPU graph's axis, which this follows, is untouched.
+    assert_eq!(
+        h.session.with_store(|store| store
+            .get_node(Panel::Cpu.ids().graph)
+            .unwrap()
+            .get_property(namespace.prop(props::PRIMARY_AXIS))
+            .cloned()),
+        Some(AxisSpec::share(Unit::Percent, 100.0).to_value(namespace))
+    );
+}
+
+/// `--prefill-history` (the fake host fixture's only): the scans it takes
+/// are one interval apart on the view's clock, and the process, the disk
+/// and the interface it selects record their own histories from the first.
+#[test]
+fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
+    let mut h = Harness::new(vec![measured(0, 2)], steady, true);
+    let clock = Arc::clone(&h.clock);
+    let scans = 60;
+    h.view
+        .prefill(
+            &h.session,
+            &mut h.source,
+            &|step| *clock.0.lock().unwrap() += step,
+            scans,
+            Duration::from_millis(SECOND),
+            (300, "sda", "eth0"),
+        )
+        .unwrap();
+    let span = |items: &[(u64, Reading)]| items.last().unwrap().0 - items.first().unwrap().0;
+    // Every card holds one item per scan, a second apart.
+    for panel in Panel::ALL {
+        for (label, items) in h.series(panel.ids().graph) {
+            assert_eq!(items.len(), scans as usize, "{panel:?} {label}");
+            assert_eq!(span(&items), u64::from(scans - 1) * SECOND, "{label}");
+            assert_eq!(items[0].0, SECOND, "{label}");
+        }
+    }
+    // The selected process's history, from the first scan on.
+    assert_eq!(h.view.inspector().selected(), Some(h.item(300)));
+    let drill = h.drill();
+    assert_eq!(drill.len(), 2);
+    for (label, items) in &drill {
+        assert!(
+            items.len() >= scans as usize - 1,
+            "{label}: {}",
+            items.len()
+        );
+        assert!(span(items) >= u64::from(scans - 2) * SECOND, "{label}");
+    }
+    // And the selected disk's and interface's own series.
+    for (panel, name) in [(Panel::Disk, "sda"), (Panel::Network, "eth0")] {
+        assert_eq!(
+            h.view
+                .dashboard()
+                .unwrap()
+                .devices(panel)
+                .iter()
+                .map(DeviceRef::name)
+                .collect::<Vec<_>>(),
+            [name]
+        );
+        let series = h.series(device_graph(panel).0);
+        assert_eq!(series.len(), 2, "{panel:?}");
+        for (label, items) in &series {
+            assert!(
+                items.len() >= scans as usize - 1,
+                "{label}: {}",
+                items.len()
+            );
+            assert!(span(items) >= u64::from(scans - 2) * SECOND, "{label}");
+        }
+    }
+}
+
+/// `--prefill-history` is refused with any source but the fake host
+/// fixture, and without the dashboard, before anything is opened.
+#[test]
+fn a_prefill_is_refused_with_any_real_source() {
+    use std::process::{Command, Stdio};
+    for arguments in [
+        vec!["--live-source", "--dashboard", "--prefill-history", "60"],
+        vec!["--fake-source", "--dashboard", "--prefill-history", "60"],
+        vec!["--fake-host", "--prefill-history", "60"],
+        vec!["--prefill-history", "60"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_srtop"))
+            .args(["--socket", "/nonexistent/px073g15/srtop.sock"])
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{arguments:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("--prefill-history needs --fake-host and --dashboard"),
+            "{arguments:?}: {said}"
+        );
+    }
+    // And a window it could never fill is refused too, never clamped.
+    let output = Command::new(env!("CARGO_BIN_EXE_srtop"))
+        .args(["--socket", "/nonexistent/px073g15/srtop.sock"])
+        .args(["--fake-host", "--dashboard", "--prefill-history", "901"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("whole seconds from 1 to 900"));
 }

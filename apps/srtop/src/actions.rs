@@ -271,6 +271,15 @@ pub const MAX_ACTION_LOG_BYTES: usize = 160;
 /// The observed-outcome line while no sent request was watched (PX-031).
 pub const OBSERVED_IDLE: &str = "Observed outcome: no sent request is being watched";
 
+/// Whether `status`, an actions status line, only restates a prepared
+/// request that waits for Confirm (`Prepared #1: …. Confirm within 30 s or
+/// Cancel; …`): what a sheet that shows the question and the deadline does
+/// not repeat. A prepared request on hold is not that: its line says why
+/// Confirm is unavailable.
+pub fn restates_prepared(status: &str) -> bool {
+    status.starts_with("Prepared #") && !status.contains(", on hold: ")
+}
+
 /// Whether this server may act on processes at all (PX-028, PX-030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionMode {
@@ -1169,6 +1178,9 @@ pub struct ActionGate {
     /// said ([`target_of`], PX-031-G01): Prepare and Confirm are published
     /// disabled while this is `Some`.
     target: Option<Refusal>,
+    /// Whether this gate is in a sheet and no process is selected, as last
+    /// recorded ([`Self::hold_for`]): Prepare is then published disabled.
+    unselected: bool,
     /// Where the controls live, once created.
     parent: Option<NodeId>,
     /// The width a confirmation's question wraps at, where the controls
@@ -1230,6 +1242,7 @@ impl ActionGate {
             report: Report::Idle,
             hold: None,
             target: None,
+            unselected: false,
             parent: None,
             question_width: None,
             confirm_parent: None,
@@ -1411,6 +1424,12 @@ impl ActionGate {
     pub fn hold_for(&mut self, targets: &dyn ActionTargets) {
         self.hold = gate_of(targets);
         self.target = target_of(targets);
+        // In the dashboard's window (a gate placed in a sheet) Prepare, and
+        // with it every Terminate… item, is published disabled while no
+        // process is selected (PX-073-G15, second round). Prepare refuses
+        // such a request itself ([`Refusal::NothingSelected`]), here as in
+        // the shell, where the button stays enabled as it always was.
+        self.unselected = self.confirm_parent.is_some() && targets.selected().is_none();
     }
 
     /// Why the controls are on hold, as last recorded.
@@ -1468,6 +1487,12 @@ impl ActionGate {
 
     pub fn mode(&self) -> ActionMode {
         self.mode
+    }
+
+    /// How long a prepared intent may be confirmed ([`Self::with_lifetime`];
+    /// [`DEFAULT_INTENT_LIFETIME`] unless set).
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime
     }
 
     /// How many confirmation panels this gate may show: one Confirm handler
@@ -1879,6 +1904,29 @@ impl ActionGate {
     /// The question the panel asks about `intent`: the exact process and
     /// its owner, and what Confirm does.
     fn question(&self, intent: &ActionIntent) -> String {
+        // In a sheet the question is one line that names the process and
+        // its owner; what Confirm sends and how long it stays open is the
+        // sheet's secondary line (PX-073-G15, second round).
+        if self.confirm_parent.is_some() {
+            let whom: Vec<String> = intent
+                .targets
+                .iter()
+                .map(|target| match target.who().split_once(" · ") {
+                    Some((pid, name)) => {
+                        format!("{name} ({pid}), owned by UID {}", target.owner)
+                    }
+                    None => format!("{}, owned by UID {}", target.who(), target.owner),
+                })
+                .collect();
+            let whom = whom.join("; ");
+            return match self.mode {
+                ActionMode::DryRun | ActionMode::ReadOnly => format!(
+                    "Record a dry-run request to {} {whom}?",
+                    intent.operation.verb()
+                ),
+                ActionMode::Terminate => format!("Send SIGTERM to {whom}?"),
+            };
+        }
         let owner = intent
             .targets
             .first()
@@ -2037,12 +2085,15 @@ impl ActionGate {
         // stays.
         let actionable =
             writable && self.hold.is_none() && unavailable.is_none() && target.is_none();
+        // Prepare alone also waits for a selection in the window; a shown
+        // Confirm has its own process and is withdrawn with the selection.
+        let preparable = actionable && !self.unselected;
         let observed = match &self.watch {
             Some(watch) => watch.describe(self.observation_window),
             None => OBSERVED_IDLE.to_string(),
         };
         ActionsView {
-            prepare_enabled: actionable,
+            prepare_enabled: preparable,
             prepare_description: self.prepare_description_for(target),
             cancel_enabled: writable && pending.is_some(),
             status: bounded(&status, MAX_ACTIONS_STATUS_BYTES),

@@ -200,6 +200,15 @@ pub const MAX_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// below 16 MiB needs at most five, so 64 is above every encoding of them. The
 /// allowance exists so this module never mistakes payload for frame.
 const TRANSACTION_ENVELOPE_BYTES: usize = 64;
+/// The client instance a pre-fill's selection is recorded under: no client's,
+/// so the first real selection takes it over.
+const PREFILL_CLIENT: &[u8] = b"srtop-prefill";
+/// The meter that shows or hides the status bar's leading process count in
+/// the dashboard's window.
+const PROCESS_COUNT_METER: crate::meters::Meter = crate::meters::Meter::Processes;
+/// The shell controls that act on the selected process and are published
+/// enabled only while one is selected, in the dashboard's window.
+pub const SELECTION_CONTROLS: [NodeId; 2] = [crate::TAG_TOGGLE, crate::TAG_DESCENDANTS];
 
 /// The most operation payload one transaction may carry and still encode into a
 /// frame every conforming decoder accepts (§26).
@@ -762,6 +771,9 @@ pub struct ProcessView {
     actions: Option<crate::actions::SharedActions>,
     /// The gate's mode, read when it is attached.
     action_mode: Option<crate::actions::ActionMode>,
+    /// How long the action gate keeps a prepared intent, once the action
+    /// controls are attached: what the Terminate sheet says of Confirm.
+    action_lifetime: Option<Duration>,
     /// How many samples this view has applied since the first (PX-031), so
     /// the gate can tell a scan sampled after a request from one that may
     /// have been taken before it.
@@ -1130,6 +1142,7 @@ impl ProcessView {
                 unconfirmed_since: HashMap::new(),
                 actions: None,
                 action_mode: None,
+                action_lifetime: None,
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1492,6 +1505,8 @@ impl ProcessView {
         // Read once: a gate's mode never changes (the Terminate sheet's
         // wording, PX-073-G15).
         view.action_mode = Some(crate::actions::lock_actions(gate).mode());
+        // Likewise its intent lifetime, which the sheet states.
+        view.action_lifetime = Some(crate::actions::lock_actions(gate).lifetime());
         view.sync_actions(session);
     }
 
@@ -4801,6 +4816,59 @@ impl ProcessView {
         ]
     }
 
+    /// Pre-fills the recorded history of a fixture (PX-073-G15, second
+    /// round; `--prefill-history`, only with `--fake-host --dashboard`):
+    /// takes `scans` scans of `source`, calling `advance` with `interval`
+    /// before each so they are one interval apart on this view's clock, and
+    /// after the first selects the process `pid`, the disk `disk` and the
+    /// interface `interface` through the paths a client's selection takes,
+    /// so the process history and the two device graphs record them from
+    /// then on. They stay selected. Nothing but the fixture is read, and
+    /// nothing is done that a client could not do by selecting three rows
+    /// and waiting.
+    pub fn prefill(
+        &mut self,
+        session: &Session,
+        source: &mut impl ProcessSource,
+        advance: &dyn Fn(Duration),
+        scans: u32,
+        interval: Duration,
+        (pid, disk, interface): (u32, &str, &str),
+    ) -> Result<(), SessionError> {
+        for scan in 0..scans {
+            advance(interval);
+            self.refresh(session, source)?;
+            if scan > 0 {
+                continue;
+            }
+            let process = self
+                .rows
+                .iter()
+                .find(|row| row.key.pid == crate::source::Observed::Known(pid))
+                .map(|row| row.item_id);
+            if process.is_some() {
+                self.select_item(session, PREFILL_CLIENT, process)?;
+            }
+            for (table, rows, name) in [
+                (crate::disks::DISK_TABLE, self.disks.rows(), disk),
+                (
+                    crate::network::NETWORK_TABLE,
+                    self.network.rows(),
+                    interface,
+                ),
+            ] {
+                let item = rows
+                    .into_iter()
+                    .find(|(listed, _)| listed == name)
+                    .map(|(_, item)| item);
+                if item.is_some() {
+                    self.select_device(session, table, item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Records the row a client reported selected in a device table
     /// (PX-073-G03): an item ID this view published in that table, or
     /// nothing (`None`: cleared, or an item it does not hold), and makes
@@ -5051,19 +5119,32 @@ impl ProcessView {
             None => "Processes not sampled".to_string(),
         };
         let (shown, total) = (self.rows.len(), self.unfiltered_rows.len());
-        let mut left = if shown == total {
-            format!(
+        // The process count leads the status bar while the Processes meter
+        // is shown: its place since the meter line holds four meters
+        // (PX-073-G15). With that meter hidden the count is left out,
+        // unless a filter narrows the list: `12 of 36 processes` says why
+        // rows are missing, and stays.
+        let counted = meters
+            .iter()
+            .any(|(meter, _): &(crate::meters::Meter, bool)| *meter == PROCESS_COUNT_METER);
+        let mut left = Vec::new();
+        if shown != total {
+            left.push(format!("{shown} of {total} processes"));
+        } else if counted {
+            left.push(format!(
                 "{shown} {}",
                 if shown == 1 { "process" } else { "processes" }
-            )
-        } else {
-            format!("{shown} of {total} processes")
-        };
-        left.push_str(if self.inspector.selected_row().is_some() {
-            " · 1 selected"
-        } else {
-            " · none selected"
-        });
+            ));
+        }
+        left.push(
+            if self.inspector.selected_row().is_some() {
+                "1 selected"
+            } else {
+                "none selected"
+            }
+            .to_string(),
+        );
+        let mut left = crate::window::capitalized(&left.join(" · "));
         // The filters in force are named here whether or not the filter bar
         // is shown, so a hidden bar never hides why rows are missing.
         if !self.committed_filter().is_empty() {
@@ -5135,6 +5216,40 @@ impl ProcessView {
             }
             None => "Process history is off".to_string(),
         };
+        // Each device page's summary: what the sample lists and counts and
+        // what its rates were measured over. The section's own device line,
+        // with every count and warning, is in the card's About sheet; the
+        // summary points there while that line warns.
+        let system = self.sample.as_ref().map(|sample| &sample.system);
+        let warns = |line: &crate::summary::Line| line.role == srui_sdk::TextRole::Warning;
+        let device_status_warning = [
+            warns(&self.disks.lines().devices),
+            warns(&self.network.lines().devices),
+        ];
+        let summarized = |summary: Option<String>, slot: usize, panel| match summary {
+            Some(summary) if device_status_warning[slot] => {
+                format!("{summary} · see {}", crate::window::about_label(panel))
+            }
+            Some(summary) => summary,
+            None if slot == 0 => self.disks.lines().devices.text.clone(),
+            None => self.network.lines().devices.text.clone(),
+        };
+        let device_status = [
+            summarized(
+                system
+                    .and_then(|system| system.disks.as_ref().ok())
+                    .map(crate::diskio::window_summary),
+                0,
+                crate::dashboard::Panel::Disk,
+            ),
+            summarized(
+                system
+                    .and_then(|system| system.network.as_ref().ok())
+                    .map(crate::netio::window_summary),
+                1,
+                crate::dashboard::Panel::Network,
+            ),
+        ];
         crate::window::Chrome {
             meters,
             processes,
@@ -5144,10 +5259,8 @@ impl ProcessView {
             sampled_warning: warning,
             history_caption,
             history_help: self.history_line(),
-            device_status: [
-                self.disks.lines().devices.text.clone(),
-                self.network.lines().devices.text.clone(),
-            ],
+            device_status,
+            device_status_warning,
             device_rows: [self.disks.rows().len(), self.network.rows().len()],
             device_selected: [
                 self.device_selection[0].is_some(),
@@ -5159,6 +5272,7 @@ impl ProcessView {
             explanations: self.explain_view.is_some(),
             terminate_target: self.terminate_title(),
             terminate_note: self.terminate_note(),
+            terminate_deadline: self.terminate_deadline(),
             inspector: self.inspector.summary(
                 &self.rows,
                 &self.unfiltered_rows,
@@ -5231,6 +5345,27 @@ impl ProcessView {
                 .to_string(),
             Some(ActionMode::ReadOnly) | None => {
                 "This instance is read-only: no request can be prepared.".to_string()
+            }
+        }
+    }
+
+    /// The Terminate sheet's secondary line while a prepared request waits
+    /// (PX-073-G15, second round): how long Confirm stays open, from the
+    /// gate's own intent lifetime, and what Confirm sends in this
+    /// instance's action mode.
+    fn terminate_deadline(&self) -> String {
+        use crate::actions::ActionMode;
+        let Some((mode, lifetime)) = self.action_mode.zip(self.action_lifetime) else {
+            return String::new();
+        };
+        let within = lifetime.as_secs();
+        match mode {
+            ActionMode::Terminate => format!(
+                "Confirm within {within} s. Confirm sends SIGTERM, which the process may handle \
+                 or ignore."
+            ),
+            ActionMode::DryRun | ActionMode::ReadOnly => {
+                format!("Confirm within {within} s. Nothing is sent to the process.")
             }
         }
     }
@@ -5422,12 +5557,55 @@ impl ProcessView {
         if self.dashboard.is_none() {
             return Ok(false);
         }
+        // First, so the toolbar's and the menus' items mirror it in the
+        // commit below.
+        let selection = self.sync_selection_controls(session)?;
         let chrome = self.window_chrome();
         let system = self.sample.as_ref().map(|sample| &sample.system);
         match &mut self.dashboard {
-            Some(dashboard) => dashboard.update_window(session, change, system, &chrome),
+            Some(dashboard) => dashboard
+                .update_window(session, change, system, &chrome)
+                .map(|committed| committed || selection),
             None => Ok(false),
         }
+    }
+
+    /// In the dashboard's window the shell's Tag and Tag-with-descendants
+    /// buttons are published enabled only while a process is selected
+    /// (PX-073-G15, second round): with none, the inspector shows no button
+    /// and the toolbar's, the menus' and the context menus' items, which
+    /// mirror these two, are disabled. The handlers refuse a request with
+    /// nothing selected whatever the buttons say, here as in the shell,
+    /// where they stay enabled as they always were. Commits nothing when
+    /// they already say it; returns whether it committed.
+    fn sync_selection_controls(&self, session: &Session) -> Result<bool, SessionError> {
+        let selected = self.inspector.selected_row().is_some();
+        let stale: Vec<NodeId> = session.with_store(|store| {
+            SELECTION_CONTROLS
+                .into_iter()
+                .filter(|node| {
+                    store.get_node(*node).is_some_and(|node| {
+                        let enabled =
+                            node.get_property(PropertyRef::ENABLED) != Some(&Value::Bool(false));
+                        enabled != selected
+                    })
+                })
+                .collect()
+        });
+        if stale.is_empty() {
+            return Ok(false);
+        }
+        session.transaction(|ui| {
+            for node in &stale {
+                ui.apply_op(&Operation::set_property(
+                    *node,
+                    PropertyRef::ENABLED,
+                    selected,
+                ))?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// Brings the window's texts to what this view holds now, after any

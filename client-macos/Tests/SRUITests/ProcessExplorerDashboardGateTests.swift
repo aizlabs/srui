@@ -938,6 +938,17 @@ enum GateSeries {
     static func read(_ session: GateSession, _ graph: UInt64) -> [String: [GatePoint]] {
         session.config.profile == .metrics ? native(session, graph) : fallbackRows(session, graph, day: utcDay())
     }
+
+    /// The series of a device page's inspector graph, each named by its label and the device:
+    /// `Read nvme0n1`, `Written nvme0n1`, `In ens5`, `Out ens5`. Since PX-073-G15 a device's
+    /// series are labelled by direction alone, like the card's aggregates (`Read`, `Written`),
+    /// and the graph names its device once, at the head of its summary (`nvme0n1: Read …`): the
+    /// series are `device`'s exactly while the summary begins with its name, and are none of
+    /// its otherwise.
+    static func read(_ session: GateSession, _ graph: UInt64, device: String) -> [String: [GatePoint]] {
+        guard (session.node(graph)?.valueDescription ?? "").hasPrefix("\(device): ") else { return [:] }
+        return Dictionary(uniqueKeysWithValues: read(session, graph).map { ("\($0.key) \(device)", $0.value) })
+    }
 }
 
 // MARK: - The suite
@@ -971,6 +982,8 @@ struct ProcessExplorerDashboardGateTests {
     static let splitID: UInt64 = 274, historyCaption: UInt64 = 281, statusLeft: UInt64 = 312, statusRight: UInt64 = 314
     static let diskInspector: UInt64 = 286, diskActivity: UInt64 = 292
     static let networkInspector: UInt64 = 300, networkActivity: UInt64 = 306
+    /// PX-073-G15: each device inspector's Column of label and value rows (`window::device_inspector`).
+    static let diskFields: UInt64 = 527, networkFields: UInt64 = 547
     /// D1 section 31.4 / dashboard.md E1(d).
     static let localBudgetMs = 50.0, localDriftMs = 20.0
 
@@ -1605,23 +1618,27 @@ struct ProcessExplorerDashboardGateTests {
                 try await session.showPage(page)
                 try await session.select(table: table, item: row.itemID)
                 try await session.waitFor("the series of \(device)", timeout: 20) {
-                    GateSeries.read(session, graph).contains { $0.key.hasSuffix(" \(device)") }
+                    !GateSeries.read(session, graph, device: device).isEmpty
                 }
             }
             try await session.waitFor("\(device) series samples", timeout: 20) {
-                GateSeries.read(session, graph).contains { $0.key.hasSuffix(" \(device)") && $0.value.count >= 2 }
+                GateSeries.read(session, graph, device: device).contains { $0.value.count >= 2 }
             }
-            for (label, points) in GateSeries.read(session, graph) where label.hasSuffix(" \(device)") {
+            for (label, points) in GateSeries.read(session, graph, device: device).sorted(by: { $0.key < $1.key }) {
                 firstItems.append("\(label) first item \(points.first?.text ?? "none")")
             }
         }
-        // The card's aggregate series and the page inspector's device series, by label (the labels
-        // of the two graphs never coincide: `Read` and `read nvme0n1`).
+        // The card's aggregate series and the page inspector's device series, by label. The two
+        // graphs label their series alike since PX-073-G15 (`Read`, `Written`), so a device's are
+        // named with it (`Read nvme0n1`: `GateSeries.read(_:_:device:)`) and never coincide with
+        // the card's.
         func diskSeries() -> [String: [GatePoint]] {
-            GateSeries.read(session, GateSeries.diskGraph).merging(GateSeries.read(session, GateSeries.diskDeviceGraph)) { card, _ in card }
+            GateSeries.read(session, GateSeries.diskGraph)
+                .merging(GateSeries.read(session, GateSeries.diskDeviceGraph, device: disk)) { card, _ in card }
         }
         func networkSeries() -> [String: [GatePoint]] {
-            GateSeries.read(session, GateSeries.networkGraph).merging(GateSeries.read(session, GateSeries.networkDeviceGraph)) { card, _ in card }
+            GateSeries.read(session, GateSeries.networkGraph)
+                .merging(GateSeries.read(session, GateSeries.networkDeviceGraph, device: interface)) { card, _ in card }
         }
         ledger.measure("E3_first_items", firstItems.joined(separator: "; "))
         // A series shown after collection started begins with the collector's current rate, so a
@@ -1629,13 +1646,17 @@ struct ProcessExplorerDashboardGateTests {
         // harness's reads). The very first sample of a fresh srtop is checked in E4 (replacement).
         let firstReference = try await box.samples("/home/srui/rdash/log/e3-first.jsonl")
         var falseZeros: [String] = [], unsettled: [String] = []
-        for (graph, panel) in [(GateSeries.diskGraph, "disk"), (GateSeries.diskDeviceGraph, "disk"),
-                               (GateSeries.networkGraph, "network"), (GateSeries.networkDeviceGraph, "network")] {
-            for (label, points) in GateSeries.read(session, graph) {
+        for (series, panel) in [(GateSeries.read(session, GateSeries.diskGraph), "disk"),
+                                (GateSeries.read(session, GateSeries.diskDeviceGraph, device: disk), "disk"),
+                                (GateSeries.read(session, GateSeries.networkGraph), "network"),
+                                (GateSeries.read(session, GateSeries.networkDeviceGraph, device: interface), "network")] {
+            for (label, points) in series {
                 guard let first = points.first, first.value == 0 else { continue }
+                // `Read`, `Written`, `In`, `Out` are the card's aggregates; with a device's name
+                // after the direction (`Read nvme0n1`) the series is that device's.
                 let words = label.split(separator: " ").map(String.init)
-                let device = words.count > 1 && words[0] != "Disk" ? words.last : nil
-                let index = (label.hasPrefix("read ") || label == "Read" || label.hasPrefix("rx ") || label == "In") ? 0 : 1
+                let device = words.count > 1 ? words.last : nil
+                let index = (words.first == "Read" || words.first == "In") ? 0 : 1
                 let counter: (GateSample) -> Double? = { sample in
                     let table = panel == "disk" ? sample.disk : sample.net
                     let scale = panel == "disk" ? 512.0 : 1.0
@@ -1733,13 +1754,13 @@ struct ProcessExplorerDashboardGateTests {
             ratesPass = ratesPass && deviation <= 0.10
         }
         if let diskEnd {
-            compare(diskAccumulator.points("write \(disk)"), from: diskStart, to: diskEnd, what: "write \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
+            compare(diskAccumulator.points("Written \(disk)"), from: diskStart, to: diskEnd, what: "Written \(disk)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
             compare(diskAccumulator.points("Written"), from: diskStart, to: diskEnd, what: "Written (aggregate)") { s in s.disk[disk].map { Double($0[1]) * 512 } }
         }
         if config.peer != nil {
             if let netEnd {
-                compare(netAccumulator.points("rx \(interface)"), from: netStart, to: netEnd, what: "rx \(interface)") { s in s.net[interface].map { Double($0[0]) } }
-                compare(netAccumulator.points("tx \(interface)"), from: netStart, to: netEnd, what: "tx \(interface)") { s in s.net[interface].map { Double($0[1]) } }
+                compare(netAccumulator.points("In \(interface)"), from: netStart, to: netEnd, what: "In \(interface)") { s in s.net[interface].map { Double($0[0]) } }
+                compare(netAccumulator.points("Out \(interface)"), from: netStart, to: netEnd, what: "Out \(interface)") { s in s.net[interface].map { Double($0[1]) } }
                 compare(netAccumulator.points("In"), from: netStart, to: netEnd, what: "In (aggregate)") { s in s.net[interface].map { Double($0[0]) } }
             }
         } else {
@@ -1755,8 +1776,10 @@ struct ProcessExplorerDashboardGateTests {
         // (b) each figure states unit, scope, interval and sample time; (d) names no process.
         let summaries = [GateSeries.diskGraph, GateSeries.networkGraph].map { session.node($0)?.valueDescription ?? "" }
         // The sections' lines (now read in the cards' About dialogs) and, since PX-073-G16, the
-        // lines of the Disks and Network inspectors for the selected device.
-        let deviceLines = [139, 144, diskInspector, diskActivity, networkInspector, networkActivity].flatMap { section in
+        // lines of the Disks and Network inspectors for the selected device: its name and
+        // subtitle, the Activity heading, and (PX-073-G15) each row's label and value.
+        let fieldRows = [diskFields, networkFields].flatMap { session.node($0)?.childIDs.map(\.value) ?? [] }
+        let deviceLines = ([139, 144, diskInspector, diskActivity, networkInspector, networkActivity] + fieldRows).flatMap { section in
             (session.node(section)?.childIDs ?? []).compactMap { session.node($0.value)?.text }
         }
         let stated = summaries.allSatisfy { $0.contains("/s") && $0.contains("every ") && $0.contains(" UTC") }

@@ -4246,7 +4246,8 @@ struct ProcessExplorerShellTests {
     /// configuration for it. Missing prerequisites fail; nothing is skipped.
     @MainActor
     static func launch(
-        binary: String = "apps/srtop/target/debug/srtop", arguments: [String], serverLog: URL? = nil
+        binary: String = "apps/srtop/target/debug/srtop", arguments: [String], serverLog: URL? = nil,
+        socketTimeout: Duration = .seconds(5)
     ) async throws -> Harness {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -4302,7 +4303,9 @@ struct ProcessExplorerShellTests {
                 server.standardError = FileHandle.nullDevice
             }
             try server.run()
-            try await AsyncTestSupport.eventually(timeout: .seconds(5), description: "srtop private socket") {
+            // srtop publishes its socket at once, or, with `--prefill-history`, once its history
+            // is filled, which takes it some seconds: the caller says how long that may be.
+            try await AsyncTestSupport.eventually(timeout: socketTimeout, description: "srtop private socket") {
                 FileManager.default.fileExists(atPath: socket)
             }
             let sshd = try SSHTestSupport.launchSSHD(configPath: config.path, hostKeyPath: hostKey, port: port)

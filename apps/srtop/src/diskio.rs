@@ -683,6 +683,27 @@ pub fn topology_gap_text(gap: TopologyGap) -> String {
     }
 }
 
+/// The Disks page's summary line in the dashboard's window
+/// ([`crate::devtable::window_summary`]).
+pub fn window_summary(activity: &DiskActivity) -> String {
+    crate::devtable::window_summary(
+        ["device", "devices"],
+        activity.devices.len(),
+        activity
+            .devices
+            .iter()
+            .filter(|device| counted(&device.topology) == Counted::Yes)
+            .count(),
+        activity
+            .devices
+            .iter()
+            .filter_map(|device| match device.rate {
+                DiskRate::Measured(interval) => Some(interval.elapsed),
+                DiskRate::WarmingUp(_) => None,
+            }),
+    )
+}
+
 fn devices_line(activity: &DiskActivity, unlisted: usize) -> Line {
     let read = activity.devices.len();
     let added = activity

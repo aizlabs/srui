@@ -1870,8 +1870,14 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
             observed != crate::actions::OBSERVED_IDLE,
         ));
     }
-    // And the status line only once it says more than the sheet's own
-    // line does: a refusal, a prepared request, an outcome.
+    // A prepared request waits for Confirm exactly while the shell's Cancel
+    // is enabled. The sheet then shows its title, the request's one
+    // question and one secondary line, and nothing that restates them
+    // (PX-073-G15, second round).
+    let waiting = shell.enabled(crate::ACTION_CANCEL);
+    // The status line shows only once it says more than the sheet's own
+    // lines do: a refusal, a request on hold, an outcome. Its text is
+    // published whatever the sheet shows.
     if let Some(status) = shell.string(crate::ACTIONS_STATUS, PropertyRef::TEXT) {
         let idle = [
             crate::actions::DRY_RUN_STATUS,
@@ -1879,15 +1885,17 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
             crate::actions::READ_ONLY_STATUS,
         ]
         .contains(&status.as_str());
-        targets.push(shown(crate::ACTIONS_STATUS, !idle));
+        let restated = waiting && crate::actions::restates_prepared(&status);
+        targets.push(shown(crate::ACTIONS_STATUS, !idle && !restated));
     }
     // In the Terminate sheet, Prepare gives its place to a prepared
     // request's Confirm button: the button row holds Cancel and one action.
+    // The opening body line gives its place to the question, and the
+    // deadline line is shown under it.
     if shell.exists(crate::ACTION_PREPARE) {
-        targets.push(shown(
-            crate::ACTION_PREPARE,
-            !shell.enabled(crate::ACTION_CANCEL),
-        ));
+        targets.push(shown(crate::ACTION_PREPARE, !waiting));
+        targets.push(shown(window::TERMINATE_NOTE, !waiting));
+        targets.push(shown(window::TERMINATE_DEADLINE, waiting));
     }
 
     // The view-name sheet's Save is the shell's Save as new view or Rename

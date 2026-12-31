@@ -67,9 +67,13 @@ pub const PAGE_HISTORY: NodeId = NodeId::new(264);
 /// with a tab only where srtop was started with them.
 pub const PAGE_ALERTS: NodeId = NodeId::new(265);
 pub const PAGE_EXPLANATIONS: NodeId = NodeId::new(266);
-/// The row under the tab strip on Processes: the match count, the Find
-/// field, Previous, Next and the filter-bar toggle.
+/// The first row of the Processes page: the match count, the Find field,
+/// Previous, Next and the filter-bar toggle. It is aligned to its trailing
+/// edge and is its page's first child, which is how a client knows to draw
+/// it at the right of the tab strip's line (PX-073-G15, second round).
 pub const FIND_ROW: NodeId = NodeId::new(267);
+/// The spacer that led the Find row before it was aligned by its own
+/// `horizontal_alignment`: kept, never shown, in [`PARKED`].
 pub const FIND_SPACER: NodeId = NodeId::new(268);
 pub const FIND_COUNT: NodeId = NodeId::new(269);
 pub const FILTER_BAR_TOGGLE: NodeId = NodeId::new(270);
@@ -126,9 +130,11 @@ const _: () = assert!(
 );
 
 /// The nodes of the visual pass (PX-073-G15), after [`crate::chrome`]'s: a
-/// label beside each compact meter's value, the CPU card's headline row, the process inspector's title, subtitle and label/value
-/// rows, the current value beside each history graph's caption, and the
-/// Terminate sheet's one body line.
+/// label beside each compact meter's value, the CPU card's headline row,
+/// the process inspector's title, subtitle and label/value rows, the
+/// current value beside each history graph's caption, and the Terminate
+/// sheet's one body line; then the second round's ([`METER_GROUP_GRAPHS`]
+/// on).
 pub const METER_CPU_LABEL: NodeId = NodeId::new(479);
 pub const METER_MEMORY_LABEL: NodeId = NodeId::new(480);
 pub const METER_SWAP_LABEL: NodeId = NodeId::new(481);
@@ -160,15 +166,144 @@ pub const HISTORY_RESIDENT_SPACER: NodeId = NodeId::new(512);
 pub const HISTORY_RESIDENT_VALUE: NodeId = NodeId::new(513);
 /// The Terminate sheet's one body line.
 pub const TERMINATE_NOTE: NodeId = NodeId::new(514);
+/// The visual pass's second round. Each compact meter is a `Row` of its
+/// label, its value and its bar, a tight step apart, in a meter line whose
+/// own step is relaxed: the gap between two meters is clearly larger than
+/// the gap inside one. The Graphs disclosure and its word are one such
+/// group, and so is each of the two rates the line states while the graphs
+/// are hidden.
+pub const METER_GROUP_GRAPHS: NodeId = NodeId::new(515);
+pub const METER_GROUP_CPU: NodeId = NodeId::new(516);
+pub const METER_GROUP_MEMORY: NodeId = NodeId::new(517);
+pub const METER_GROUP_SWAP: NodeId = NodeId::new(518);
+pub const METER_GROUP_LOAD: NodeId = NodeId::new(519);
+pub const METER_GROUP_DISK: NodeId = NodeId::new(520);
+pub const METER_GROUP_NETWORK: NodeId = NodeId::new(521);
+/// The Memory card's headline, like the CPU card's: the memory used, large,
+/// and a caption saying of what and what swap is (`2.9 GiB` `of 7.4 GiB ·
+/// swap none`).
+pub const CARD_MEMORY_HEADLINE: NodeId = NodeId::new(522);
+pub const CARD_MEMORY_CAPTION: NodeId = NodeId::new(523);
+/// The first `Row` of the Disks and of the Network page, aligned to its
+/// trailing edge: it holds the page's one summary line, which a client
+/// draws at the right of the tab strip's line.
+pub const DISKS_SUMMARY_ROW: NodeId = NodeId::new(524);
+pub const NETWORK_SUMMARY_ROW: NodeId = NodeId::new(525);
+const DEVICE_INSPECTOR_BASE: u64 = 526;
+/// The label/value rows of the Disks and of the Network inspector.
+pub const DISK_FIELD_LABELS: [&str; 6] = [
+    "Device",
+    "Sequence",
+    "WWID",
+    "Read total",
+    "Written total",
+    "Measured",
+];
+pub const NETWORK_FIELD_LABELS: [&str; 5] =
+    ["Index", "Link", "Received total", "Sent total", "Measured"];
+const ABOUT_EXTRA_BASE: u64 = 563;
+const NODES_PER_ABOUT_EXTRA: u64 = 3;
+/// The Terminate sheet's secondary line while a prepared request waits: how
+/// long Confirm stays open and what it sends.
+pub const TERMINATE_DEADLINE: NodeId = NodeId::new(575);
 /// The first and last node of the visual pass's range, and how many.
 pub const FIRST_VISUAL_NODE: NodeId = METER_CPU_LABEL;
-pub const LAST_VISUAL_NODE: NodeId = TERMINATE_NOTE;
+pub const LAST_VISUAL_NODE: NodeId = TERMINATE_DEADLINE;
 pub const VISUAL_NODE_COUNT: usize =
     (LAST_VISUAL_NODE.get() - FIRST_VISUAL_NODE.get() + 1) as usize;
 const _: () = assert!(
     FIRST_VISUAL_NODE.get() == crate::chrome::LAST_NODE.get() + 1
         && INSPECTOR_FIELD_BASE + 3 * INSPECTOR_FIELD_LABELS.len() as u64 == HISTORY_CPU_ROW.get()
+        && DEVICE_INSPECTOR_BASE
+            + 4
+            + 3 * (DISK_FIELD_LABELS.len() + NETWORK_FIELD_LABELS.len()) as u64
+            == ABOUT_EXTRA_BASE
+        && ABOUT_EXTRA_BASE + 4 * NODES_PER_ABOUT_EXTRA == TERMINATE_DEADLINE.get()
 );
+
+/// What the second round adds to a device page: the first `Row` that holds
+/// its summary line, and its inspector's subtitle and label/value rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceInspectorIds {
+    pub summary_row: NodeId,
+    /// `Disk · counted in the host total`.
+    pub subtitle: NodeId,
+    /// The `Column` of the label/value rows.
+    pub fields: NodeId,
+    first_row: u64,
+    /// The rows' labels.
+    pub labels: &'static [&'static str],
+}
+
+impl DeviceInspectorIds {
+    /// The `index`th label/value row.
+    pub const fn field(&self, index: usize) -> FieldIds {
+        let base = self.first_row + 3 * index as u64;
+        FieldIds {
+            row: NodeId::new(base),
+            label: NodeId::new(base + 1),
+            value: NodeId::new(base + 2),
+        }
+    }
+}
+
+/// The second round's nodes of the Disks page for [`Panel::Disk`], of the
+/// Network page for [`Panel::Network`].
+pub const fn device_inspector(panel: Panel) -> Option<DeviceInspectorIds> {
+    let disk_rows = 3 * DISK_FIELD_LABELS.len() as u64;
+    match panel {
+        Panel::Disk => Some(DeviceInspectorIds {
+            summary_row: DISKS_SUMMARY_ROW,
+            subtitle: NodeId::new(DEVICE_INSPECTOR_BASE),
+            fields: NodeId::new(DEVICE_INSPECTOR_BASE + 1),
+            first_row: DEVICE_INSPECTOR_BASE + 2,
+            labels: &DISK_FIELD_LABELS,
+        }),
+        Panel::Network => Some(DeviceInspectorIds {
+            summary_row: NETWORK_SUMMARY_ROW,
+            subtitle: NodeId::new(DEVICE_INSPECTOR_BASE + 2 + disk_rows),
+            fields: NodeId::new(DEVICE_INSPECTOR_BASE + 3 + disk_rows),
+            first_row: DEVICE_INSPECTOR_BASE + 4 + disk_rows,
+            labels: &NETWORK_FIELD_LABELS,
+        }),
+        Panel::Cpu | Panel::Memory => None,
+    }
+}
+
+/// What the second round adds to an About dialog: its title, and the `Row`
+/// that holds its Done button at the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AboutExtraIds {
+    pub title: NodeId,
+    pub buttons: NodeId,
+    pub spacer: NodeId,
+}
+
+pub const fn about_extra(panel: Panel) -> AboutExtraIds {
+    let base = ABOUT_EXTRA_BASE + panel.index() as u64 * NODES_PER_ABOUT_EXTRA;
+    AboutExtraIds {
+        title: NodeId::new(base),
+        buttons: NodeId::new(base + 1),
+        spacer: NodeId::new(base + 2),
+    }
+}
+
+/// The `Row` that groups a compact meter's label, value and bar on the
+/// meter line, for the meters the line shows.
+pub const fn meter_group(meter: Meter) -> Option<NodeId> {
+    match meter {
+        Meter::Cpu => Some(METER_GROUP_CPU),
+        Meter::Memory => Some(METER_GROUP_MEMORY),
+        Meter::Swap => Some(METER_GROUP_SWAP),
+        Meter::Load => Some(METER_GROUP_LOAD),
+        Meter::Uptime | Meter::Processes => None,
+    }
+}
+
+/// What an inspector says while no row of its table is selected: a title
+/// and one caption, and nothing else.
+pub const NO_PROCESS_TITLE: &str = "No process selected";
+pub const NO_SELECTION_CAPTION: &str = "Select a row to see its details.";
 
 /// One label/value row of the process inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,6 +717,17 @@ pub fn swap_figure(system: Option<&SystemSample>) -> MeterFigure {
     }
 }
 
+/// The Memory card's headline: the memory used, and the caption beside it
+/// saying of what and what swap is (`2.9 GiB`, `of 7.4 GiB · swap none`). A
+/// memory figure that could not be stated is its word, with swap alone in
+/// the caption.
+pub fn memory_headline(memory: &MeterFigure, swap: &MeterFigure) -> (String, String) {
+    match memory.figure.split_once(" of ") {
+        Some((used, total)) => (used.to_string(), format!("of {total} · {}", swap.figure)),
+        None => (memory.figure.clone(), swap.figure.clone()),
+    }
+}
+
 /// The load meter's phrase.
 pub fn load_text(system: Option<&SystemSample>) -> String {
     match system.map(|system| &system.load) {
@@ -639,9 +785,13 @@ pub struct Chrome {
     /// The caption under the history graphs and the History group's help.
     pub history_caption: String,
     pub history_help: String,
-    /// The Disks and the Network page's status line: how many devices were
-    /// read and how many the host total adds.
+    /// The Disks and the Network page's summary line: how many devices are
+    /// listed, how many the host total counts and what the rates were
+    /// measured over.
     pub device_status: [String; 2],
+    /// Whether the section's own device line warns (an incomplete listing,
+    /// a device of unknown stacking): the summary then points to About.
+    pub device_status_warning: [bool; 2],
     /// The rows of the disk and the interface table, and whether a row of
     /// each is selected.
     pub device_rows: [usize; 2],
@@ -660,6 +810,9 @@ pub struct Chrome {
     pub terminate_target: String,
     /// The Terminate sheet's one body line: what Prepare does.
     pub terminate_note: String,
+    /// The Terminate sheet's secondary line while a prepared request waits:
+    /// how long Confirm stays open and what it sends.
+    pub terminate_deadline: String,
     /// The rows of the Customize Layout sheet's lists, every section's in
     /// its layout's order: the item's name, whether it is shown, and a
     /// meter's style.

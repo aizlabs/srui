@@ -244,6 +244,22 @@ const WINDOW_WIDTH: f64 = 1280.0;
 const WINDOW_HEIGHT: f64 = 800.0;
 /// The width of the inspector's label column, in points: a layout hint.
 const FIELD_LABEL_WIDTH: f64 = 64.0;
+/// The same of the Disks and Network inspectors, whose labels are two words
+/// (`Written total`, `Received total`): in the process inspector's column
+/// they broke onto two lines (PX-073-G15, second round).
+const DEVICE_FIELD_LABEL_WIDTH: f64 = 88.0;
+/// The step between the window's regions (meter line, graph band, pages,
+/// status bar): a role, never points (PX-073-G15, second round).
+const REGION_SPACING: SpacingRole = SpacingRole::Normal;
+/// The step between two meters of the meter line, and the step between a
+/// meter's label, value and bar: the first is clearly the larger.
+const METER_SPACING: SpacingRole = SpacingRole::Relaxed;
+const METER_INNER_SPACING: SpacingRole = SpacingRole::Tight;
+/// How a page's first row is aligned for a client to draw it on the tab
+/// strip's line: at its trailing edge.
+const STRIP_ROW_ALIGNMENT: srui_sdk::HorizontalAlignment = srui_sdk::HorizontalAlignment::Trailing;
+/// The role of an About sheet's first line, its title.
+const ABOUT_TITLE_ROLE: TextRole = TextRole::Heading;
 /// The least width an inspector keeps, in points: a layout hint (§10) the
 /// `Split` holds its pane to. The divider is the client's.
 const INSPECTOR_MIN_WIDTH: f64 = 240.0;
@@ -608,10 +624,25 @@ impl DeviceRef {
         }
     }
 
+    /// The two directions as a series key ends with them.
     fn direction_words(&self) -> [&'static str; 2] {
         match self {
             Self::Disk(_) => ["read", "write"],
             Self::Interface(_) => ["rx", "tx"],
+        }
+    }
+
+    /// The two directions as a series is labelled: the words of the Disk
+    /// and the Network card, so the inspector graph's own key names each
+    /// series beside its figure (PX-073-G15, second round). The device is
+    /// the inspector's title and the series' subject.
+    fn label_words(&self) -> [&'static str; 2] {
+        match self {
+            Self::Disk(_) => [Aggregate::DiskRead.label(), Aggregate::DiskWrite.label()],
+            Self::Interface(_) => [
+                Aggregate::NetReceive.label(),
+                Aggregate::NetTransmit.label(),
+            ],
         }
     }
 
@@ -853,6 +884,13 @@ struct PanelState {
     device_graph: Option<SeriesGraph>,
     /// The device graph's summary (`value_description`) as published.
     device_summary: String,
+    /// The Memory graph's axis top, in bytes, once a sample stated the
+    /// host's totals ([`shape_memory_graph`]); `None` while the axis is the
+    /// one the graph was created with.
+    axis_top: Option<f64>,
+    /// What the newest sample said of swap, for the Memory panel's summary
+    /// while swap has no series.
+    swap: Option<Reading>,
 }
 
 impl PanelState {
@@ -1208,6 +1246,10 @@ impl Dashboard {
         // A table takes four fifths of its page's `Split`, its inspector one.
         let table_share = (PropertyRef::GROW, Value::Float64(TABLE_SHARE));
         let fill = (PropertyRef::HORIZONTAL_ALIGNMENT, enum_value(Fill));
+        let trailing = (
+            PropertyRef::HORIZONTAL_ALIGNMENT,
+            enum_value(STRIP_ROW_ALIGNMENT),
+        );
         let hidden = (PropertyRef::VISIBILITY, collapsed(false));
         let text = |id: NodeId, parent: NodeId, role: TextRole| {
             node(
@@ -1222,10 +1264,11 @@ impl Dashboard {
         };
         let move_to = |node: NodeId, parent: NodeId| Operation::move_node(node, Some(parent), None);
         // The regions fill the window inside one margin, the scale's relaxed
-        // step, and a tight step apart: a normal step between four regions
-        // costs the height a 560-point window needs for ten table rows
-        // under the graphs (PX-073-G15). The window opens at a size that
-        // shows them: a hint for a client's first frame (§10).
+        // step, and a normal step apart: the Find row is on the tab
+        // strip's line (below), which gives back the height a 560-point
+        // window needs for ten table rows under the graphs (PX-073-G15,
+        // second round). The window opens at a size that shows them: a hint
+        // for a client's first frame (§10).
         let mut operations = vec![
             Column::op_set_preferred_size_for(
                 crate::SURFACE,
@@ -1236,7 +1279,7 @@ impl Dashboard {
             Operation::set_property(
                 crate::COLUMN,
                 PropertyRef::SPACING_ROLE,
-                enum_value(SpacingRole::Tight),
+                enum_value(REGION_SPACING),
             ),
             Operation::set_property(
                 crate::COLUMN,
@@ -1257,7 +1300,9 @@ impl Dashboard {
         let quiet = (PropertyRef::ROLE, enum_value(srui_sdk::ActionRole::Quiet));
         let importance = |role: srui_sdk::Importance| (PropertyRef::ROLE, enum_value(role));
 
-        // 1. The meter line.
+        // 1. The meter line. Its children are groups a relaxed step apart;
+        // inside a group a label, its value and its bar are a tight step
+        // apart, so two meters never read as one (PX-073-G15, second round).
         operations.push(node(
             window::METER_LINE,
             TypeRef::ROW,
@@ -1265,13 +1310,22 @@ impl Dashboard {
             vec![
                 label("Host summary"),
                 help(window::METER_LINE_DESCRIPTION),
-                spacing(SpacingRole::Normal),
+                spacing(METER_SPACING),
             ],
         ));
+        let group = |id: NodeId| {
+            node(
+                id,
+                TypeRef::ROW,
+                window::METER_LINE,
+                vec![spacing(METER_INNER_SPACING)],
+            )
+        };
+        operations.push(group(window::METER_GROUP_GRAPHS));
         operations.push(node(
             window::GRAPHS_TOGGLE,
             TypeRef::BUTTON,
-            window::METER_LINE,
+            window::METER_GROUP_GRAPHS,
             vec![
                 label(graphs_toggle_label(true)),
                 help(window::GRAPHS_DESCRIPTION),
@@ -1283,7 +1337,7 @@ impl Dashboard {
         operations.push(node(
             window::GRAPHS_LABEL,
             TypeRef::TEXT,
-            window::METER_LINE,
+            window::METER_GROUP_GRAPHS,
             vec![
                 (PropertyRef::TEXT, Value::from("Graphs")),
                 (PropertyRef::ROLE, enum_value(TextRole::Body)),
@@ -1302,21 +1356,35 @@ impl Dashboard {
                 ],
             )
         };
-        for (name, line, bar, described) in [
+        for (parent, name, line, bar, described) in [
             (
+                window::METER_GROUP_CPU,
                 window::METER_CPU_LABEL,
                 window::METER_CPU_TEXT,
                 Some(window::METER_CPU_BAR),
                 "CPU busy share",
             ),
             (
+                window::METER_GROUP_MEMORY,
                 window::METER_MEMORY_LABEL,
                 window::METER_MEMORY_TEXT,
                 Some(window::METER_MEMORY_BAR),
                 "Memory used share",
             ),
-            (window::METER_SWAP_LABEL, window::METER_SWAP, None, ""),
-            (window::METER_LOAD_LABEL, window::METER_LOAD, None, ""),
+            (
+                window::METER_GROUP_SWAP,
+                window::METER_SWAP_LABEL,
+                window::METER_SWAP,
+                None,
+                "",
+            ),
+            (
+                window::METER_GROUP_LOAD,
+                window::METER_LOAD_LABEL,
+                window::METER_LOAD,
+                None,
+                "",
+            ),
         ] {
             let words = match name {
                 window::METER_CPU_LABEL => "CPU",
@@ -1324,13 +1392,14 @@ impl Dashboard {
                 window::METER_SWAP_LABEL => "Swap",
                 _ => "Load",
             };
-            operations.push(caption(name, window::METER_LINE, words));
-            operations.push(text(line, window::METER_LINE, TextRole::Body));
+            operations.push(group(parent));
+            operations.push(caption(name, parent, words));
+            operations.push(text(line, parent, TextRole::Body));
             let Some(bar) = bar else { continue };
             operations.push(node(
                 bar,
                 TypeRef::PROGRESS,
-                window::METER_LINE,
+                parent,
                 vec![label(described), hidden.clone()],
             ));
             // A small bar beside its figure: a layout hint (§10).
@@ -1358,17 +1427,26 @@ impl Dashboard {
                 ],
             ));
         }
-        // The disk and network rates, while the graphs are collapsed.
-        for (name, line, words) in [
-            (window::METER_DISK_LABEL, window::METER_DISK, "Disk"),
+        // The disk and network rates, while the graphs are collapsed: each
+        // a group like a meter's, whose two texts are empty while the
+        // graphs are shown.
+        for (parent, name, line, words) in [
             (
+                window::METER_GROUP_DISK,
+                window::METER_DISK_LABEL,
+                window::METER_DISK,
+                "Disk",
+            ),
+            (
+                window::METER_GROUP_NETWORK,
                 window::METER_NETWORK_LABEL,
                 window::METER_NETWORK,
                 "Network",
             ),
         ] {
-            operations.push(caption(name, window::METER_LINE, words));
-            operations.push(text(line, window::METER_LINE, TextRole::Body));
+            operations.push(group(parent));
+            operations.push(caption(name, parent, words));
+            operations.push(text(line, parent, TextRole::Body));
         }
 
         // 2. The graph band: one labelled group of the shown panels' cards.
@@ -1450,31 +1528,27 @@ impl Dashboard {
                     quiet.clone(),
                 ],
             ));
-            // The headline. CPU has one series: its figure, large, with a
-            // small caption saying of what. Memory, Disk and Network have
-            // two, so their headline is the graph's own key (colour, name,
-            // value), which a Text cannot draw; their figures line keeps
-            // its node, empty and not shown.
+            // The headline. CPU and Memory state one figure, large, with a
+            // small caption saying of what (and, for Memory, what swap is).
+            // Disk and Network have two series, so their headline is the
+            // graph's own key (colour, name, value), which a Text cannot
+            // draw; their figures line keeps its node, empty and not shown.
             match panel {
-                Panel::Cpu => {
+                Panel::Cpu | Panel::Memory => {
+                    let (headline, of) = match panel {
+                        Panel::Cpu => (window::CARD_CPU_HEADLINE, window::CARD_CPU_CAPTION),
+                        _ => (window::CARD_MEMORY_HEADLINE, window::CARD_MEMORY_CAPTION),
+                    };
                     operations.push(node(
-                        window::CARD_CPU_HEADLINE,
+                        headline,
                         TypeRef::ROW,
                         ids.column,
                         vec![spacing(SpacingRole::Tight)],
                     ));
-                    operations.push(text(
-                        card.figures,
-                        window::CARD_CPU_HEADLINE,
-                        TextRole::Heading,
-                    ));
-                    operations.push(caption(
-                        window::CARD_CPU_CAPTION,
-                        window::CARD_CPU_HEADLINE,
-                        "",
-                    ));
+                    operations.push(text(card.figures, headline, TextRole::Heading));
+                    operations.push(caption(of, headline, ""));
                 }
-                Panel::Memory | Panel::Disk | Panel::Network => {
+                Panel::Disk | Panel::Network => {
                     operations.push(node(
                         card.figures,
                         TypeRef::TEXT,
@@ -1519,17 +1593,14 @@ impl Dashboard {
                 fill.clone(),
             ],
         ));
+        // The page's first child, aligned to its trailing edge: a client
+        // draws such a row at the right of the tab strip's line (PX-073-G15,
+        // second round). It has no leading spacer: the alignment is its own.
         operations.push(node(
             window::FIND_ROW,
             TypeRef::ROW,
             window::PAGE_PROCESSES,
-            vec![spacing(SpacingRole::Normal)],
-        ));
-        operations.push(node(
-            window::FIND_SPACER,
-            TypeRef::SPACER,
-            window::FIND_ROW,
-            vec![grow.clone()],
+            vec![spacing(SpacingRole::Normal), trailing.clone()],
         ));
         operations.push(text(window::FIND_COUNT, window::FIND_ROW, TextRole::Status));
         for control in [
@@ -1708,43 +1779,51 @@ impl Dashboard {
                 hidden.clone(),
             ],
         ));
+        // One label/value row of an inspector: the label small, secondary
+        // and right-aligned in a column of one width, then the value.
+        let field_row = |field: window::FieldIds, parent: NodeId, words: &str, width: f64| {
+            vec![
+                node(
+                    field.row,
+                    TypeRef::ROW,
+                    parent,
+                    vec![
+                        spacing(SpacingRole::Normal),
+                        (
+                            PropertyRef::VERTICAL_ALIGNMENT,
+                            enum_value(srui_sdk::VerticalAlignment::Top),
+                        ),
+                    ],
+                ),
+                node(
+                    field.label,
+                    TypeRef::TEXT,
+                    field.row,
+                    vec![
+                        (PropertyRef::TEXT, Value::from(words)),
+                        (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                        (
+                            PropertyRef::HORIZONTAL_ALIGNMENT,
+                            enum_value(srui_sdk::HorizontalAlignment::Trailing),
+                        ),
+                    ],
+                ),
+                // One column of labels, right-aligned to their values.
+                Column::op_set_minimum_size_for(field.label, srui_sdk::Size::new(width, 0.0)),
+                Column::op_set_maximum_size_for(
+                    field.label,
+                    srui_sdk::Size::new(width, f64::from(u16::MAX)),
+                ),
+                text(field.value, field.row, TextRole::Body),
+            ]
+        };
         for (index, words) in window::INSPECTOR_FIELD_LABELS.into_iter().enumerate() {
-            let field = window::inspector_field(index);
-            operations.push(node(
-                field.row,
-                TypeRef::ROW,
+            operations.extend(field_row(
+                window::inspector_field(index),
                 window::INSPECTOR_FIELDS,
-                vec![
-                    spacing(SpacingRole::Normal),
-                    (
-                        PropertyRef::VERTICAL_ALIGNMENT,
-                        enum_value(srui_sdk::VerticalAlignment::Top),
-                    ),
-                ],
+                words,
+                FIELD_LABEL_WIDTH,
             ));
-            operations.push(node(
-                field.label,
-                TypeRef::TEXT,
-                field.row,
-                vec![
-                    (PropertyRef::TEXT, Value::from(words)),
-                    (PropertyRef::ROLE, enum_value(TextRole::Caption)),
-                    (
-                        PropertyRef::HORIZONTAL_ALIGNMENT,
-                        enum_value(srui_sdk::HorizontalAlignment::Trailing),
-                    ),
-                ],
-            ));
-            // One column of labels, right-aligned to their values.
-            operations.push(Column::op_set_minimum_size_for(
-                field.label,
-                srui_sdk::Size::new(FIELD_LABEL_WIDTH, 0.0),
-            ));
-            operations.push(Column::op_set_maximum_size_for(
-                field.label,
-                srui_sdk::Size::new(FIELD_LABEL_WIDTH, f64::from(u16::MAX)),
-            ));
-            operations.push(text(field.value, field.row, TextRole::Body));
         }
         operations.push(node(
             window::HISTORY_GROUP,
@@ -1810,10 +1889,12 @@ impl Dashboard {
             ],
         ));
 
-        // Disks and Network: one status line, and the table beside the
-        // inspector of the selected device.
+        // Disks and Network: one summary line in the page's first row, and
+        // the table beside the inspector of the selected device.
+        let mut parked_lines = Vec::new();
         for panel in [Panel::Disk, Panel::Network] {
             let page = window::device_page(panel).expect("a device panel");
+            let extra = window::device_inspector(panel).expect("a device panel");
             let (title, table, noun) = match panel {
                 Panel::Network => (
                     Page::Network.title(),
@@ -1828,7 +1909,15 @@ impl Dashboard {
                 window::PAGES,
                 vec![label(title), spacing(SpacingRole::Tight), fill.clone()],
             ));
-            operations.push(text(page.status, page.page, TextRole::Status));
+            // The page's first child, aligned to its trailing edge, as the
+            // Find row is: a client draws it on the tab strip's line.
+            operations.push(node(
+                extra.summary_row,
+                TypeRef::ROW,
+                page.page,
+                vec![spacing(SpacingRole::Normal), trailing.clone()],
+            ));
+            operations.push(text(page.status, extra.summary_row, TextRole::Status));
             operations.push(node(
                 page.split,
                 TypeRef::SPLIT,
@@ -1878,10 +1967,36 @@ impl Dashboard {
                     ),
                 ],
             ));
+            // The inspector, like the process inspector (PX-073-G15, second
+            // round): the device's name, what it is and whether the host
+            // total counts it, label/value rows, then Activity: a heading
+            // and the graph, whose own key names each series beside its
+            // figure. The sentences that said the same are not shown.
             operations.push(text(page.name, page.column, TextRole::Heading));
-            for line in [page.kind, page.identity, page.totals, page.baseline] {
-                operations.push(text(line, page.column, TextRole::Caption));
+            operations.push(caption(extra.subtitle, page.column, ""));
+            operations.push(node(
+                extra.fields,
+                TypeRef::COLUMN,
+                page.column,
+                vec![
+                    label("Details"),
+                    spacing(SpacingRole::Tight),
+                    fill.clone(),
+                    hidden.clone(),
+                ],
+            ));
+            for (index, words) in extra.labels.iter().enumerate() {
+                operations.extend(field_row(
+                    extra.field(index),
+                    extra.fields,
+                    words,
+                    DEVICE_FIELD_LABEL_WIDTH,
+                ));
             }
+            for line in [page.kind, page.identity, page.totals, page.baseline] {
+                parked_lines.push(text(line, window::PARKED, TextRole::Caption));
+            }
+            parked_lines.push(text(page.figures, window::PARKED, TextRole::Body));
             operations.push(node(
                 page.activity,
                 TypeRef::COLUMN,
@@ -1891,10 +2006,10 @@ impl Dashboard {
                     spacing(SpacingRole::Tight),
                     fill.clone(),
                     importance(srui_sdk::Importance::DeEmphasized),
+                    hidden.clone(),
                 ],
             ));
             operations.push(caption(page.heading, page.activity, "Activity"));
-            operations.push(text(page.figures, page.activity, TextRole::Body));
             // A device is selected in its table for its page's inspector,
             // and each table has a focus shortcut (PX-073-G03). The
             // selection is local presentation state the client reports
@@ -1956,6 +2071,16 @@ impl Dashboard {
         for parked in PARKED_NODES {
             operations.push(move_to(parked, window::PARKED));
         }
+        // The Find row's old leading spacer, and the device inspectors'
+        // sentences, which their rows state now: kept for what reads them
+        // by node (assistive technology, the release gate), never shown.
+        operations.push(node(
+            window::FIND_SPACER,
+            TypeRef::SPACER,
+            window::PARKED,
+            Vec::new(),
+        ));
+        operations.extend(parked_lines);
         // The inspector's three sentences: its rows state what they state.
         for sentence in [
             crate::INSPECTOR_PROCESS,
@@ -2005,6 +2130,7 @@ impl Dashboard {
         // visibility commit.
         for panel in Panel::ALL {
             let about = window::about(panel);
+            let extra = window::about_extra(panel);
             operations.push(node(
                 about.dialog,
                 TypeRef::DIALOG,
@@ -2017,6 +2143,17 @@ impl Dashboard {
                     (PropertyRef::VISIBILITY, enum_value(Visibility::Hidden)),
                 ],
             ));
+            // A sheet has no title bar: its first line says what it is.
+            operations.push(node(
+                extra.title,
+                TypeRef::TEXT,
+                about.dialog,
+                vec![
+                    (PropertyRef::TEXT, Value::String(window::about_label(panel))),
+                    (PropertyRef::ROLE, enum_value(ABOUT_TITLE_ROLE)),
+                ],
+            ));
+            operations.push(chrome::sheet_text_width(extra.title));
             operations.push(node(
                 about.text,
                 TypeRef::TEXT,
@@ -2045,10 +2182,23 @@ impl Dashboard {
             }
             operations.push(chrome::sheet_text_width(about.text));
             operations.push(chrome::sheet_width(about.dialog));
+            // Done at the right of the sheet's last row, as in every sheet.
+            operations.push(node(
+                extra.buttons,
+                TypeRef::ROW,
+                about.dialog,
+                vec![spacing(SpacingRole::Normal)],
+            ));
+            operations.push(node(
+                extra.spacer,
+                TypeRef::SPACER,
+                extra.buttons,
+                vec![grow.clone()],
+            ));
             operations.push(node(
                 about.done,
                 TypeRef::BUTTON,
-                about.dialog,
+                extra.buttons,
                 vec![
                     label("Done"),
                     (
@@ -2132,6 +2282,21 @@ impl Dashboard {
             ],
         ))?;
         ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_NOTE))?;
+        // Its secondary line while a prepared request waits, under the
+        // question and above the buttons: how long Confirm stays open and
+        // what it sends.
+        ui.apply_op(&Operation::create_node(
+            window::TERMINATE_DEADLINE,
+            TypeRef::TEXT,
+            Some(chrome::TERMINATE),
+            Some(3),
+            vec![
+                (PropertyRef::TEXT, Value::from("")),
+                (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                (PropertyRef::VISIBILITY, collapsed(false)),
+            ],
+        ))?;
+        ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_DEADLINE))?;
         // The Processes page is shown first.
         Tabs::new(window::PAGES).select_page(ui, window::PAGE_PROCESSES)?;
 
@@ -2158,6 +2323,8 @@ impl Dashboard {
                     summary: compact_summary(panel),
                     device_graph,
                     device_summary: device_idle_summary(panel),
+                    axis_top: None,
+                    swap: None,
                 });
                 self.expand(m, panel)?;
                 // Expanded from the start: the summary says its figures are
@@ -2276,9 +2443,14 @@ impl Dashboard {
     /// Adds the panel's aggregate series (empty: a history starts when the
     /// panel is expanded) and shows its body.
     fn expand(&mut self, m: &mut MetricsTxn<'_>, panel: Panel) -> Result<(), StoreError> {
+        // Swap joins the Memory graph with the first sample that says swap
+        // is configured ([`shape_memory_graph`]), never before.
         let specs: Vec<(Aggregate, SeriesSpec)> = panel
             .aggregates()
             .iter()
+            .filter(|aggregate| {
+                !(SWAP_SERIES_ONLY_WHEN_CONFIGURED && **aggregate == Aggregate::SwapUsed)
+            })
             .map(|aggregate| (*aggregate, self.aggregate_spec(*aggregate)))
             .collect();
         let state = &mut self.panels[panel.index()];
@@ -2550,15 +2722,20 @@ impl Dashboard {
             .ok_or_else(|| inconsistent("a device series without a stable identity"))?;
         let interval_ms = self.interval_ms;
         let state = &mut self.panels[panel.index()];
+        // The cells of the graph the device's series join: the page
+        // inspector's, which holds device series only.
+        let apart = state.device_graph.is_some();
         let mut taken: HashSet<String> = state
             .series
             .iter()
+            .filter(|tracked| !apart || matches!(tracked.source, Source::Device(..)))
             .map(|tracked| series_cell(&tracked.spec.label))
             .collect();
+        let labels = device.label_words();
         for (direction, word) in device.direction_words().into_iter().enumerate() {
             let spec = SeriesSpec {
                 key: format!("{subject_key}/{word}"),
-                label: free_label(word, name, &subject_key, &mut taken),
+                label: free_label(labels[direction], name, &subject_key, &mut taken),
                 axis: SeriesAxis::Primary,
                 kind: SampleKind::Interval,
                 interval_ms,
@@ -2820,9 +2997,16 @@ impl Dashboard {
         }
         let rebaseline = self.rebaseline;
         let (epoch, interval_ms) = (self.epoch_unix_ms, self.interval_ms);
+        let swap_spec = self.aggregate_spec(Aggregate::SwapUsed);
+        let namespace = self.profile.namespace();
         for state in &mut self.panels {
             if state.presentation == Presentation::Compact {
                 continue;
+            }
+            // The Memory card's graph is scaled to the host's memory, and
+            // shows swap only where swap is configured.
+            if let (Panel::Memory, Some(system)) = (state.panel, system) {
+                shape_memory_graph(m, state, system, &swap_spec, namespace)?;
             }
             // A device a complete listing no longer holds releases its
             // series; a failed or incomplete listing keeps them (a gap).
@@ -3670,6 +3854,89 @@ fn rate(count: u64, scale: u128, elapsed: Duration) -> Reading {
     }
 }
 
+/// Brings the Memory card's graph to what `system` says of the host
+/// (PX-073-G15, second round), ahead of this sample's reads:
+///
+/// * **Its series.** Swap has a series only while swap is configured: it is
+///   added by the first sample that states a swap total above zero and
+///   removed, with its history, by one that states none (a sample that
+///   could not read swap changes nothing). A host without swap shows one
+///   series, and its graph has no band of `none configured`.
+/// * **Its axis.** From the first sample that states the memory total the
+///   graph's value axis is the profile's `share` axis over 0 to that total
+///   (metrics-profile.md §5.4: "total memory for bytes used"), so 2.9 of
+///   7.4 GiB is drawn as two fifths, not against its own maximum. With
+///   swap configured the top is the larger of the two totals, which holds
+///   both series. The top only grows while srtop runs: every retained
+///   sample stays within it (T3), whatever a later total says.
+///
+/// Series are items of the graph's `SeriesSet` model; no node is created or
+/// deleted.
+fn shape_memory_graph(
+    m: &mut MetricsTxn<'_>,
+    state: &mut PanelState,
+    system: &SystemSample,
+    swap_spec: &SeriesSpec,
+    namespace: MetricsNamespace,
+) -> Result<(), StoreError> {
+    let swap_source = Source::Aggregate(Aggregate::SwapUsed);
+    let shown = state
+        .series
+        .iter()
+        .position(|tracked| tracked.source == swap_source);
+    let swap = swap_reading(&system.swap);
+    let configured = matches!(&system.swap, Ok(swap) if swap.total > 0);
+    match (shown, configured) {
+        (None, true) if SWAP_SERIES_ONLY_WHEN_CONFIGURED => {
+            let id = m.add_series(&state.graph, swap_spec.clone())?;
+            state
+                .series
+                .push(Tracked::new(id, swap_source, swap_spec.clone()));
+        }
+        (Some(index), false)
+            if SWAP_SERIES_ONLY_WHEN_CONFIGURED
+                && swap == Reading::Gap(GapReason::NoneConfigured) =>
+        {
+            let tracked = state.series.remove(index);
+            m.remove_series(&state.graph, tracked.id)?;
+        }
+        _ => {}
+    }
+    state.swap = Some(swap);
+    let totals = [
+        system.memory.as_ref().ok().map(|memory| memory.total),
+        system
+            .swap
+            .as_ref()
+            .ok()
+            .map(|swap| swap.total)
+            .filter(|_| configured),
+    ];
+    let top = totals.into_iter().flatten().max().map(|bytes| bytes as f64);
+    if let Some(top) = top.filter(|top| *top > 0.0 && *top <= MAX_ABS_VALUE) {
+        if state.axis_top.is_none_or(|held| top > held) {
+            m.apply(Operation::set_property(
+                state.graph.node(),
+                namespace.prop(props::PRIMARY_AXIS),
+                memory_axis(top).to_value(namespace),
+            ))?;
+            state.axis_top = Some(top);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the Memory card's graph holds a Swap series only while swap is
+/// configured (and from the first sample that says so), never from the
+/// start.
+const SWAP_SERIES_ONLY_WHEN_CONFIGURED: bool = true;
+
+/// The Memory graph's value axis once the host's totals are known: a share
+/// of `top` bytes.
+fn memory_axis(top: f64) -> AxisSpec {
+    AxisSpec::share(Unit::Bytes, top)
+}
+
 fn swap_reading(swap: &crate::source::Figure<SwapFigures>) -> Reading {
     match swap {
         Ok(swap) if swap.total == 0 => Reading::Gap(GapReason::NoneConfigured),
@@ -3885,6 +4152,13 @@ fn free_label(
     subject_key: &str,
     taken: &mut HashSet<String>,
 ) -> String {
+    // The direction alone names the series while no other series of the
+    // graph is called that: the window shows one device at a time, and its
+    // inspector's title names it. A second device's series carry its name.
+    if !taken.contains(&series_cell(direction)) {
+        taken.insert(series_cell(direction));
+        return direction.to_string();
+    }
     let plain = device_label(direction, name);
     let label = if taken.contains(&series_cell(&plain)) {
         // The 4,096 tags, from the device's own: distinct tags end distinct
@@ -3936,11 +4210,14 @@ fn device_labels(state: &PanelState, system: &SystemSample) -> Vec<Option<(Strin
             Source::Aggregate(_) => None,
         })
         .collect();
+    let apart = state.device_graph.is_some();
     let mut taken: HashSet<String> = state
         .series
         .iter()
         .zip(&names)
-        .filter(|(_, named)| named.is_none())
+        .filter(|(tracked, named)| {
+            named.is_none() && (!apart || matches!(tracked.source, Source::Device(..)))
+        })
         .map(|(tracked, _)| series_cell(&tracked.spec.label))
         .collect();
     state
@@ -3952,7 +4229,7 @@ fn device_labels(state: &PanelState, system: &SystemSample) -> Vec<Option<(Strin
             let Source::Device(device, direction) = &tracked.source else {
                 return None;
             };
-            let word = device.direction_words()[*direction];
+            let word = device.label_words()[*direction];
             Some((
                 free_label(word, &name, &key, &mut taken),
                 subject_label_of(&name, &key),
@@ -4011,6 +4288,19 @@ fn panel_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> St
             }
             None => figures.push(format!("{} not sampled yet", aggregate.label())),
         }
+    }
+    // Swap is stated whether or not it has a series: a host without swap
+    // has none (`shape_memory_graph`), and the summary still says so.
+    let swap = Source::Aggregate(Aggregate::SwapUsed);
+    if state.panel == Panel::Memory && state.series.iter().all(|tracked| tracked.source != swap) {
+        figures.push(match state.swap {
+            Some(reading) => format!(
+                "{} {}",
+                Aggregate::SwapUsed.label(),
+                reading_text(Unit::Bytes, reading)
+            ),
+            None => format!("{} not sampled yet", Aggregate::SwapUsed.label()),
+        });
     }
     let time = newest.map_or_else(String::new, |offset| {
         format!(
@@ -4192,18 +4482,27 @@ fn series_graph<'a>(
 fn device_summary(state: &PanelState, epoch_unix_ms: u64, interval_ms: u64) -> String {
     let mut figures = Vec::new();
     let mut newest = None;
+    let mut subject: Option<&str> = None;
     for tracked in &state.series {
         if !matches!(tracked.source, Source::Device(..)) {
             continue;
         }
         newest = newest.max(tracked.last_read);
+        // A series is labelled by its direction alone, so each device is
+        // named once, ahead of its figures.
+        let named = if subject == Some(tracked.spec.subject_label.as_str()) {
+            String::new()
+        } else {
+            subject = Some(tracked.spec.subject_label.as_str());
+            format!("{}: ", tracked.spec.subject_label)
+        };
         figures.push(match tracked.last {
             Some((_, reading)) => format!(
-                "{} {}",
+                "{named}{} {}",
                 tracked.spec.label,
                 reading_text(Unit::BytesPerSecond, reading)
             ),
-            None => format!("{} not sampled yet", tracked.spec.label),
+            None => format!("{named}{} not sampled yet", tracked.spec.label),
         });
     }
     if figures.is_empty() {
@@ -4243,6 +4542,44 @@ fn refresh_device_summary(
     Ok(())
 }
 
+/// What a device inspector shows ([`Dashboard::device_view`]).
+struct DeviceView {
+    title: String,
+    subtitle: String,
+    /// The values of the label/value rows; `None` collapses the rows.
+    fields: Option<Vec<String>>,
+    /// Whether a device is shown: without one Activity is collapsed too.
+    device: bool,
+}
+
+/// A device inspector's subtitle: what the device is and whether the host
+/// total counts it, with the reason where it does not (`Disk · counted in
+/// the host total`), from its table row's Kind and In host total cells.
+fn device_subtitle(kind: &str, counted: &str) -> String {
+    let counted = if counted == crate::devtable::ADDED {
+        "counted in the host total".to_string()
+    } else if let Some(why) = counted.strip_prefix(crate::devtable::NOT_ADDED) {
+        format!("not counted in the host total{why}")
+    } else {
+        let mut words = counted.chars();
+        match words.next() {
+            Some(first) => format!("host total: {}{}", first.to_lowercase(), words.as_str()),
+            None => "host total: unknown".to_string(),
+        }
+    };
+    format!("{} · {counted}", window::capitalized(kind))
+}
+
+/// What the process inspector collapses while no process is selected: its
+/// label/value rows, the command line box, History and the Tag and
+/// Terminate… buttons. Its title and caption remain.
+pub const NO_SELECTION_COLLAPSED: [NodeId; 4] = [
+    window::INSPECTOR_FIELDS,
+    crate::INSPECTOR_COMMAND,
+    window::HISTORY_GROUP,
+    window::INSPECTOR_ACTIONS,
+];
+
 /// `text` as a visible line of the window: at most
 /// [`window::MAX_VISIBLE_TEXT_CHARS`] characters, cut with a mark, never
 /// dropped (window-chrome.md §10 check 4).
@@ -4270,31 +4607,25 @@ fn cell_text(cell: &Value) -> String {
 /// shown meters in the meter layout's order, the hidden ones, and the disk
 /// and network rates.
 fn meter_line_order(chrome: &Chrome) -> Vec<NodeId> {
-    use crate::meters::Meter;
-    let nodes = |meter: Meter| {
-        window::meter_label(meter)
-            .into_iter()
-            .chain(window::meter_nodes(meter).iter().copied())
+    // A meter is its group, or, for the two the status bar states, its one
+    // text, which is never shown.
+    let node = |meter: crate::meters::Meter| {
+        window::meter_group(meter).unwrap_or_else(|| window::meter_nodes(meter)[0])
     };
     let shown: Vec<NodeId> = chrome
         .meters
         .iter()
-        .flat_map(|(meter, _)| nodes(*meter))
+        .map(|(meter, _)| node(*meter))
         .collect();
     let hidden = crate::meters::METERS
         .into_iter()
-        .flat_map(nodes)
+        .map(node)
         .filter(|node| !shown.contains(node));
-    [window::GRAPHS_TOGGLE, window::GRAPHS_LABEL]
+    [window::METER_GROUP_GRAPHS]
         .into_iter()
         .chain(shown.iter().copied())
         .chain(hidden)
-        .chain([
-            window::METER_DISK_LABEL,
-            window::METER_DISK,
-            window::METER_NETWORK_LABEL,
-            window::METER_NETWORK,
-        ])
+        .chain([window::METER_GROUP_DISK, window::METER_GROUP_NETWORK])
         .collect()
 }
 
@@ -4350,6 +4681,10 @@ fn customize_operations(
     }
     operations
 }
+
+/// Whether a window change that publishes nothing is kept as the window's
+/// state all the same ([`Dashboard::update_window`]).
+const KEEP_UNPUBLISHED_WINDOW_STATE: bool = true;
 
 /// A change to the window's own state ([`Dashboard::update_window`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4488,6 +4823,13 @@ impl Dashboard {
         let commands = session
             .with_store(|store| chrome::operations(store, &chrome::targets(store, &model), None));
         if operations.is_empty() && ordered && list.is_empty() && commands.is_empty() {
+            // Nothing a client holds changes, but the window's own state
+            // may have: the Customize Layout sheet's selected row, when the
+            // row chosen looks like the one chosen before (two hidden
+            // meters), is still the row its controls act on next.
+            if KEEP_UNPUBLISHED_WINDOW_STATE {
+                *self = staged;
+            }
             return Ok(false);
         }
         let selected = staged.customizing().1;
@@ -4609,11 +4951,10 @@ impl Dashboard {
             (Meter::Swap, window::METER_SWAP, swap.text.as_str()),
             (Meter::Load, window::METER_LOAD, load.as_str()),
         ] {
-            let placed = shows(meter);
-            if let Some(name) = window::meter_label(meter) {
-                targets.push((name, PropertyRef::VISIBILITY, collapsed(placed)));
+            // A meter the layout hides is its group collapsed: one node.
+            if let Some(group) = window::meter_group(meter) {
+                targets.push((group, PropertyRef::VISIBILITY, collapsed(shows(meter))));
             }
-            targets.push((value, PropertyRef::VISIBILITY, collapsed(placed)));
             targets.push(text(value, window::meter_value(phrase)));
         }
         for (meter, bar, figure) in [
@@ -4657,11 +4998,16 @@ impl Dashboard {
         };
         targets.push(text(window::card(Panel::Cpu).figures, &cpu_figure));
         targets.push(text(window::CARD_CPU_CAPTION, &cpu_of));
-        // The other cards' figures are their graph's key and its
+        // Memory likewise: the memory used, and in the caption of what and
+        // what swap is (`2.9 GiB` `of 7.4 GiB · swap none`).
+        let (memory_figure, memory_of) = window::memory_headline(&memory, &swap);
+        targets.push(text(window::card(Panel::Memory).figures, &memory_figure));
+        targets.push(text(window::CARD_MEMORY_CAPTION, &memory_of));
+        // The Disk and Network cards' figures are their graph's key and its
         // accessibility value. Their figures line stays empty: a client
         // holds a column to the width of every child, a collapsed one's
         // text included, and four cards have to fit one line.
-        for panel in [Panel::Memory, Panel::Disk, Panel::Network] {
+        for panel in [Panel::Disk, Panel::Network] {
             targets.push(text(window::card(panel).figures, ""));
         }
         // While the band is collapsed the meter line states the two rates.
@@ -4688,23 +5034,29 @@ impl Dashboard {
             targets.push(text(value, if shown { "" } else { words.as_str() }));
         }
 
-        // The process inspector's head and rows.
+        // The process inspector's head and rows. With no process selected
+        // it is a title and one caption and nothing else: the rows, the
+        // command line, History and the Tag and Terminate… buttons are
+        // collapsed (PX-073-G15, second round).
         let summary = chrome.inspector.as_ref();
-        for node in [
-            window::INSPECTOR_TITLE,
-            window::INSPECTOR_SUBTITLE,
-            window::INSPECTOR_FIELDS,
-        ] {
+        for node in [window::INSPECTOR_TITLE, window::INSPECTOR_SUBTITLE] {
+            targets.push((node, PropertyRef::VISIBILITY, collapsed(true)));
+        }
+        for node in NO_SELECTION_COLLAPSED {
             targets.push((node, PropertyRef::VISIBILITY, collapsed(summary.is_some())));
         }
-        // The inspector's status line says what the head cannot: nothing is
-        // selected, the process exited, its row is not shown.
+        // The inspector's status line says what the head cannot: the
+        // process exited, its row is not shown.
         targets.push((
             crate::INSPECTOR_STATUS,
             PropertyRef::VISIBILITY,
-            collapsed(summary.is_none_or(|summary| summary.noted)),
+            collapsed(summary.is_some_and(|summary| summary.noted)),
         ));
-        let blank = window::ProcessSummary::default();
+        let blank = window::ProcessSummary {
+            title: window::NO_PROCESS_TITLE.to_string(),
+            subtitle: window::NO_SELECTION_CAPTION.to_string(),
+            ..window::ProcessSummary::default()
+        };
         let summary = summary.unwrap_or(&blank);
         targets.push(text(window::INSPECTOR_TITLE, &summary.title));
         targets.push(text(window::INSPECTOR_SUBTITLE, &summary.subtitle));
@@ -4815,10 +5167,44 @@ impl Dashboard {
         // the device whose series the page's graph shows.
         for (slot, panel) in [Panel::Disk, Panel::Network].into_iter().enumerate() {
             let page = pages[slot];
+            let extra = window::device_inspector(panel).expect("a device panel");
             targets.push(text(page.status, &chrome.device_status[slot]));
-            let lines = self.device_lines(panel, system, chrome.selected_devices[slot].as_ref());
+            targets.push((
+                page.status,
+                PropertyRef::ROLE,
+                enum_value(if chrome.device_status_warning[slot] {
+                    TextRole::Warning
+                } else {
+                    TextRole::Status
+                }),
+            ));
+            let selected = chrome.selected_devices[slot].as_ref();
+            let view = self.device_view(panel, system, selected);
+            targets.push(text(page.name, &view.title));
+            targets.push(text(extra.subtitle, &view.subtitle));
+            // With no device selected the inspector is its title and one
+            // caption: the rows and Activity are collapsed.
+            targets.push((
+                extra.fields,
+                PropertyRef::VISIBILITY,
+                collapsed(view.fields.is_some()),
+            ));
+            targets.push((
+                page.activity,
+                PropertyRef::VISIBILITY,
+                collapsed(view.device),
+            ));
+            for index in 0..extra.labels.len() {
+                let value = view
+                    .fields
+                    .as_ref()
+                    .and_then(|fields| fields.get(index))
+                    .map_or("", String::as_str);
+                targets.push(text(extra.field(index).value, value));
+            }
+            // The sentences the rows replaced, where they were read by node.
+            let lines = self.device_lines(panel, system, selected);
             for (node, line) in [
-                page.name,
                 page.kind,
                 page.identity,
                 page.totals,
@@ -4826,7 +5212,7 @@ impl Dashboard {
                 page.figures,
             ]
             .into_iter()
-            .zip(&lines)
+            .zip(&lines[1..])
             {
                 targets.push(text(node, line));
             }
@@ -4908,6 +5294,7 @@ impl Dashboard {
         ));
         targets.push(text(chrome::TERMINATE_TARGET, &chrome.terminate_target));
         targets.push(text(window::TERMINATE_NOTE, &chrome.terminate_note));
+        targets.push(text(window::TERMINATE_DEADLINE, &chrome.terminate_deadline));
         targets.push((
             chrome::TERMINATE_CANCEL,
             PropertyRef::LABEL,
@@ -4920,11 +5307,125 @@ impl Dashboard {
         targets
     }
 
-    /// The Disks or Network inspector's lines for the device whose series
-    /// its graph shows: its name; its kind and whether the host total adds
-    /// it; its identity; its totals; its rate baseline; its current rates.
-    /// `Identity` and `Rate baseline` are the two columns the page's table no
-    /// longer carries (window-chrome.md §4).
+    /// The Disks or Network inspector for the device whose series its graph
+    /// shows, or the row `selected` in the table where none does: its name;
+    /// what it is and whether the host total counts it; and its label/value
+    /// rows (identity, totals, what its rates were measured over). With no
+    /// device, a title and one caption.
+    fn device_view(
+        &self,
+        panel: Panel,
+        system: Option<&SystemSample>,
+        selected: Option<&DeviceRef>,
+    ) -> DeviceView {
+        let noun = device_noun(panel);
+        let shown = self.panels[panel.index()].devices.first();
+        let Some(device) = shown.or(selected.filter(|device| device.panel() == panel)) else {
+            let (title, subtitle) = match self.pending_devices(panel).first() {
+                Some(key) => (
+                    format!("Waiting for {noun} {key}"),
+                    format!("The saved {noun} is shown once a sample lists it again."),
+                ),
+                None => (
+                    format!("No {noun} selected"),
+                    window::NO_SELECTION_CAPTION.to_string(),
+                ),
+            };
+            return DeviceView {
+                title,
+                subtitle,
+                fields: None,
+                device: false,
+            };
+        };
+        let or_word = |value: Option<String>| value.unwrap_or_else(|| "not reported".to_string());
+        let text =
+            |cells: &[Value], index: usize| cells.get(index).map(cell_text).unwrap_or_default();
+        let measured = |baseline: String| {
+            baseline
+                .strip_prefix("Measured ")
+                .map_or(baseline.clone(), str::to_string)
+        };
+        let read = system.and_then(|system| match device {
+            DeviceRef::Disk(key) => {
+                let listed = system
+                    .disks
+                    .as_ref()
+                    .ok()?
+                    .devices
+                    .iter()
+                    .find(|listed| &crate::disks::device_key(listed) == key)?;
+                let cells = crate::diskio::cells(listed);
+                let (sequence, wwid) = match &listed.topology {
+                    Ok(topology) => (
+                        or_word(topology.diskseq.map(|sequence| sequence.to_string())),
+                        or_word(topology.stable_id.clone()),
+                    ),
+                    Err(_) => ("not read".to_string(), "not read".to_string()),
+                };
+                Some((
+                    device_subtitle(&text(&cells, 1), &text(&cells, 2)),
+                    vec![
+                        format!("{}:{}", listed.counters.major, listed.counters.minor),
+                        sequence,
+                        wwid,
+                        text(&cells, 11),
+                        text(&cells, 12),
+                        measured(text(&cells, 13)),
+                    ],
+                ))
+            }
+            DeviceRef::Interface(key) => {
+                let listed = system
+                    .network
+                    .as_ref()
+                    .ok()?
+                    .interfaces
+                    .iter()
+                    .find(|listed| &crate::network::interface_key(listed) == key)?;
+                let cells = crate::netio::cells(listed);
+                let (index, link) = match &listed.topology {
+                    Ok(topology) if topology.iflink != topology.ifindex => (
+                        topology.ifindex.to_string(),
+                        format!("index {}", topology.iflink),
+                    ),
+                    Ok(topology) => (topology.ifindex.to_string(), "itself".to_string()),
+                    Err(_) => ("not read".to_string(), "not read".to_string()),
+                };
+                Some((
+                    device_subtitle(&text(&cells, 1), &text(&cells, 2)),
+                    vec![
+                        index,
+                        link,
+                        text(&cells, 7),
+                        text(&cells, 8),
+                        measured(text(&cells, 9)),
+                    ],
+                ))
+            }
+        });
+        match read {
+            Some((subtitle, fields)) => DeviceView {
+                title: device.name().to_string(),
+                subtitle,
+                fields: Some(fields),
+                device: true,
+            },
+            None => DeviceView {
+                title: device.name().to_string(),
+                subtitle: "Not read by the latest sample: its figures are those last read."
+                    .to_string(),
+                fields: None,
+                device: true,
+            },
+        }
+    }
+
+    /// The sentences the device inspectors showed before their rows
+    /// (PX-073-G16), which [`window::PARKED`] still holds for what reads
+    /// them by node: the device's name; its kind and whether the host total
+    /// adds it; its identity; its totals; its rate baseline; its current
+    /// rates.
     ///
     /// The device is the one whose series the graph shows; where none does
     /// (an interface known by name only has no series key, and a layout

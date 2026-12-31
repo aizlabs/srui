@@ -524,8 +524,14 @@ impl Explorer {
             };
             assert!(
                 match op {
+                    // A device inspector's texts, and the visibility of its
+                    // rows and Activity, which are collapsed without a
+                    // device (PX-073-G15).
                     Operation::SetProperty { id, property, .. } =>
-                        (is_window_node(*id) && *property == srui_sdk::TEXT) || chrome(id),
+                        (is_window_node(*id)
+                            && (*property == srui_sdk::TEXT
+                                || *property == PropertyRef::VISIBILITY))
+                            || chrome(id),
                     Operation::ModelDelete { id, .. }
                     | Operation::ModelInsert { id, .. }
                     | Operation::ModelUpdate { id, .. } =>
@@ -569,6 +575,22 @@ impl Explorer {
                     let Some(Value::String(label)) = local(srui_sdk::metrics::props::SERIES_LABEL)
                     else {
                         panic!("a series label");
+                    };
+                    // A device's series is labelled by its direction alone
+                    // (`Read`; PX-073-G15), so it is named here by the
+                    // direction its key ends with and its subject, the
+                    // device: `read sda`. That tells the devices apart.
+                    let label = match (
+                        local(srui_sdk::metrics::props::SERIES_KEY),
+                        local(srui_sdk::metrics::props::SUBJECT_LABEL),
+                    ) {
+                        (Some(Value::String(key)), Some(Value::String(subject)))
+                            if key.starts_with("disk:") || key.starts_with("net:") =>
+                        {
+                            let direction = key.rsplit('/').next().unwrap_or_default();
+                            format!("{direction} {subject}")
+                        }
+                        _ => label,
                     };
                     let Some(Value::UnsignedInt(slot)) =
                         local(srui_sdk::metrics::props::SAMPLES_MODEL)
@@ -740,6 +762,7 @@ fn assert_described(e: &Explorer) {
 /// Whether `id` is one of the window's own nodes ([`window`]).
 fn is_window_node(id: NodeId) -> bool {
     (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id.get())
+        || (window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get()).contains(&id.get())
 }
 
 fn is_dashboard_model(id: ModelId) -> bool {

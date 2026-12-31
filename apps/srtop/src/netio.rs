@@ -784,6 +784,27 @@ pub fn interface_gap_text(gap: &InterfaceGap) -> String {
 
 /// The interface count. `unavailable` says the host total is not stated, in
 /// which case the hardware interfaces are said to be unsummed, never added.
+/// The Network page's summary line in the dashboard's window
+/// ([`crate::devtable::window_summary`]).
+pub fn window_summary(activity: &NetActivity) -> String {
+    crate::devtable::window_summary(
+        ["interface", "interfaces"],
+        activity.interfaces.len(),
+        activity
+            .interfaces
+            .iter()
+            .filter(|interface| counted(&interface.topology) == Counted::Yes)
+            .count(),
+        activity
+            .interfaces
+            .iter()
+            .filter_map(|interface| match &interface.rate {
+                NetRate::Measured { interval, .. } => Some(interval.elapsed),
+                NetRate::WarmingUp(_) => None,
+            }),
+    )
+}
+
 fn interfaces_line(activity: &NetActivity, unlisted: usize, unavailable: bool) -> Line {
     let read = activity.interfaces.len();
     let (mut added, mut unknown, mut unclear) = (0, 0, 0);

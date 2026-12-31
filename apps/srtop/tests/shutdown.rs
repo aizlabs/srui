@@ -369,3 +369,76 @@ fn a_paused_or_retimed_instance_stops_and_releases_its_socket() {
 fn sigint_cleans_socket_and_allows_restart() {
     assert_restart_after("-INT");
 }
+
+/// PX-073-G15: `--prefill-history` (the fake host fixture's only) publishes
+/// the socket once the history is filled, so the first thing a client
+/// receives holds it; and the instance still stops on a normal signal and
+/// releases its socket.
+#[test]
+fn a_prefilled_fixture_publishes_its_socket_with_its_history_filled() {
+    use srui_process_explorer::dashboard::FIRST_MODEL;
+    use srui_semantic_tree::{ModelId, Operation};
+    let directory = SocketDirectory::new();
+    let socket = directory.0.join("s.sock");
+    let scans = 30;
+    let mut server = Server::start_with(
+        &socket,
+        &[
+            "--fake-host",
+            "--dashboard",
+            "--process-history",
+            "60",
+            "--no-settings",
+            "--refresh-interval-ms",
+            "1000",
+            "--prefill-history",
+            "30",
+        ],
+    );
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut client = Client {
+        stream,
+        buffer: Vec::new(),
+        seq: 0,
+    };
+    client.send(&SruiMessage {
+        msg: Some(Msg::ClientHello(ClientHello {
+            core_version: CORE_VERSION.to_string(),
+            profiles: vec![
+                "org.srui.standard-widgets/1".to_string(),
+                "io.github.aizlabs.srui.metrics/1".to_string(),
+            ],
+            client_instance_id: CLIENT_INSTANCE.to_vec(),
+            ..ClientHello::default()
+        })),
+    });
+    let snapshot = loop {
+        if let Some(Msg::Transaction(transaction)) = client.next().msg {
+            if transaction.base_revision == 0 {
+                break transaction;
+            }
+        }
+    };
+    // The CPU card's one series: the first sample model of the first graph.
+    let cpu_samples = ModelId::new(FIRST_MODEL + 1);
+    let held: usize = snapshot
+        .operations
+        .into_iter()
+        .map(|operation| Operation::try_from(operation).unwrap())
+        .map(|operation| match operation {
+            Operation::ModelInsert { id, items, .. } if id == cpu_samples => items.len(),
+            Operation::ModelResetRange { id, items, .. } if id == cpu_samples => items.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(
+        held, scans,
+        "the catch-up snapshot holds one CPU item per pre-filled scan"
+    );
+    drop(client);
+    server.stop("-TERM");
+    assert!(!socket.exists(), "shutdown left its socket behind");
+}

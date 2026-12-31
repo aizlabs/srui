@@ -30,9 +30,12 @@ build_client() {
   swift build --package-path "$ROOT/client-macos" --product RendererDemoApp
 }
 
-# What `fake` and `sequence` started, for `cleanup`.
+# What `fake`, `sequence` and `dashboard` started, for `cleanup`.
 server=""
 dir=""
+# Set by a mode that runs with saved views: srtop then keeps its settings file in the run's
+# private directory, which `cleanup` removes with it.
+saved_views=""
 
 # Stops the srtop this script started and removes its private directory, whatever ended the
 # script: the client quitting, Ctrl-C, srtop refusing its arguments or dying first. No step may
@@ -47,6 +50,8 @@ cleanup() {
   if [ -n "$dir" ]; then
     # A clean stop removes the socket itself; one that died abnormally leaves it behind.
     [ -S "$dir/srtop.sock" ] && rm -f "$dir/srtop.sock"
+    # The run's own saved views: the settings file, its backup and what an interrupted save left.
+    rm -f "$dir/settings" "$dir/settings.bak" "$dir"/settings.tmp.* "$dir"/settings.bak.tmp.*
     rmdir "$dir" 2>/dev/null
   fi
   exit "$status"
@@ -64,6 +69,8 @@ local_source() {
   # the socket path short of the 104-byte AF_UNIX limit wherever TMPDIR points.
   dir=$(mktemp -d /tmp/srtop-run.XXXXXX)
   local socket="$dir/srtop.sock"
+  # Saved views are on only where srtop is given a settings file: a fixture keeps none by default.
+  [ -n "$saved_views" ] && set -- "$@" --settings-path "$dir/settings"
   "$SRTOP" --socket "$socket" "$@" &
   server=$!
   for _ in $(seq 1 100); do
@@ -86,7 +93,9 @@ case "${1:-}" in
   dashboard)
     # PX-073-G16: the approved window (meter line, graph band, pages, status bar) with the process
     # history its inspector graphs show and the dry-run action controls. Nothing is sent to a
-    # process, and the fixture reads nothing from this Mac.
+    # process, and the fixture reads nothing from this Mac. Saved views are on (PX-073-G15), so
+    # the toolbar shows its saved-view pop-up; they are this run's own and are removed with it.
+    saved_views=1
     local_source --fake-host --dashboard --process-history 900 --actions dry-run \
       --refresh-interval-ms "${2:-1000}"
     ;;

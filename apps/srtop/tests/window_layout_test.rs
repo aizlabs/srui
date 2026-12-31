@@ -338,6 +338,48 @@ fn collapsed() -> Option<Value> {
     Some(Value::from(EnumToken::from(Visibility::Collapsed)))
 }
 
+/// The meter line's groups with what each holds, in the line's first order.
+fn meter_groups() -> [(NodeId, Vec<NodeId>); 7] {
+    [
+        (
+            window::METER_GROUP_GRAPHS,
+            vec![window::GRAPHS_TOGGLE, window::GRAPHS_LABEL],
+        ),
+        (
+            window::METER_GROUP_CPU,
+            vec![
+                window::METER_CPU_LABEL,
+                window::METER_CPU_TEXT,
+                window::METER_CPU_BAR,
+            ],
+        ),
+        (
+            window::METER_GROUP_MEMORY,
+            vec![
+                window::METER_MEMORY_LABEL,
+                window::METER_MEMORY_TEXT,
+                window::METER_MEMORY_BAR,
+            ],
+        ),
+        (
+            window::METER_GROUP_SWAP,
+            vec![window::METER_SWAP_LABEL, window::METER_SWAP],
+        ),
+        (
+            window::METER_GROUP_LOAD,
+            vec![window::METER_LOAD_LABEL, window::METER_LOAD],
+        ),
+        (
+            window::METER_GROUP_DISK,
+            vec![window::METER_DISK_LABEL, window::METER_DISK],
+        ),
+        (
+            window::METER_GROUP_NETWORK,
+            vec![window::METER_NETWORK_LABEL, window::METER_NETWORK],
+        ),
+    ]
+}
+
 fn visible() -> Option<Value> {
     Some(Value::from(EnumToken::from(Visibility::Visible)))
 }
@@ -429,26 +471,22 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(
         e.children(window::METER_LINE),
         [
-            window::GRAPHS_TOGGLE,
-            window::GRAPHS_LABEL,
-            window::METER_CPU_LABEL,
-            window::METER_CPU_TEXT,
-            window::METER_CPU_BAR,
-            window::METER_MEMORY_LABEL,
-            window::METER_MEMORY_TEXT,
-            window::METER_MEMORY_BAR,
-            window::METER_SWAP_LABEL,
-            window::METER_SWAP,
-            window::METER_LOAD_LABEL,
-            window::METER_LOAD,
+            window::METER_GROUP_GRAPHS,
+            window::METER_GROUP_CPU,
+            window::METER_GROUP_MEMORY,
+            window::METER_GROUP_SWAP,
+            window::METER_GROUP_LOAD,
             window::METER_UPTIME,
             window::METER_PROCESSES,
-            window::METER_DISK_LABEL,
-            window::METER_DISK,
-            window::METER_NETWORK_LABEL,
-            window::METER_NETWORK,
+            window::METER_GROUP_DISK,
+            window::METER_GROUP_NETWORK,
         ]
     );
+    // Each meter is one group of its label, its value and its bar.
+    for (group, members) in meter_groups() {
+        assert_eq!(e.kind(group), TypeRef::ROW, "{group:?}");
+        assert_eq!(e.children(group), members, "{group:?}");
+    }
     // The disclosure is a chevron without a bezel (PX-073-G15).
     assert_eq!(
         e.property(window::GRAPHS_TOGGLE, PropertyRef::ROLE),
@@ -538,6 +576,10 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
                 e.children(ids.column),
                 [card.header, window::CARD_CPU_HEADLINE, ids.body]
             ),
+            Panel::Memory => assert_eq!(
+                e.children(ids.column),
+                [card.header, window::CARD_MEMORY_HEADLINE, ids.body]
+            ),
             _ => {
                 assert_eq!(
                     e.children(ids.column),
@@ -579,7 +621,9 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         (Panel::Disk, ["Read ", "Written "]),
         (Panel::Network, ["In ", "Out "]),
     ] {
-        assert_eq!(e.text(window::card(panel).figures), "");
+        if panel != Panel::Memory {
+            assert_eq!(e.text(window::card(panel).figures), "");
+        }
         let summary = match e.property(panel.ids().graph, PropertyRef::VALUE_DESCRIPTION) {
             Some(Value::String(summary)) => summary,
             other => panic!("{other:?}"),
@@ -624,9 +668,9 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         Some(Value::ItemId(ItemId::new(window::PAGE_PROCESSES.get()))),
         "Processes is shown first"
     );
-    // Processes: the Find row (Tabs hosts no control beside its strip, so
-    // the row is directly under it), the filter bar, collapsed, and the
-    // table beside the inspector.
+    // Processes: the Find row (the page's first child, aligned to its
+    // trailing edge, which a client draws on the tab strip's line), the
+    // filter bar, collapsed, and the table beside the inspector.
     assert_eq!(
         e.children(window::PAGE_PROCESSES),
         [window::FIND_ROW, window::FILTER_BAR, window::PROCESS_SPLIT]
@@ -634,7 +678,6 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(
         e.children(window::FIND_ROW),
         [
-            window::FIND_SPACER,
             window::FIND_COUNT,
             SEARCH_INPUT,
             SEARCH_PREVIOUS,
@@ -735,32 +778,38 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             ACTION_PREPARE,
         ]
     );
-    // Disks and Network: one status line, and the table beside its inspector.
+    // Disks and Network: one summary line in the page's first row, and the
+    // table beside its inspector.
     for (panel, table) in [(Panel::Disk, DISK_TABLE), (Panel::Network, NETWORK_TABLE)] {
         let page = window::device_page(panel).unwrap();
-        assert_eq!(e.children(page.page), [page.status, page.split]);
+        let extra = window::device_inspector(panel).unwrap();
+        assert_eq!(e.children(page.page), [extra.summary_row, page.split]);
+        assert_eq!(e.children(extra.summary_row), [page.status]);
         assert_eq!(e.kind(page.status), TypeRef::TEXT);
         assert_eq!(e.kind(page.split), TypeRef::SPLIT);
         assert_eq!(e.children(page.split), [table, page.inspector]);
         assert_eq!(e.kind(page.inspector), TypeRef::SCROLL);
         assert_eq!(e.children(page.inspector), [page.column]);
+        // The inspector: a title, a subtitle, label/value rows and
+        // Activity, a heading over the graph. The sentences that said the
+        // same are kept, with their texts, where nothing is shown.
         assert_eq!(
             e.children(page.column),
-            [
-                page.name,
-                page.kind,
-                page.identity,
-                page.totals,
-                page.baseline,
-                page.activity,
-            ]
+            [page.name, extra.subtitle, extra.fields, page.activity]
         );
-        assert_eq!(
-            e.children(page.activity),
-            [page.heading, page.figures, page.graph]
-        );
+        assert_eq!(e.children(page.activity), [page.heading, page.graph]);
         assert_eq!(e.children(page.graph), [page.fallback]);
+        for sentence in [
+            page.kind,
+            page.identity,
+            page.totals,
+            page.baseline,
+            page.figures,
+        ] {
+            assert_eq!(e.parent(sentence), Some(window::PARKED), "{sentence:?}");
+        }
     }
+    assert_eq!(e.parent(window::FIND_SPACER), Some(window::PARKED));
     // The status bar: the shown page's rows on the left, the sample on the right.
     assert_eq!(
         e.children(window::STATUS_BAR),
@@ -793,10 +842,17 @@ fn the_dashboard_adds_exactly_its_node_count() {
     );
     assert_eq!(window::NODE_COUNT, 101);
     assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 148);
-    assert_eq!(window::VISUAL_NODE_COUNT, 36);
-    assert_eq!(NODE_COUNT, 326);
-    // Every node of the window's range exists: none is reserved and unused.
-    for id in window::FIRST_NODE.get()..=window::LAST_NODE.get() {
+    // 36 of the visual pass, and 61 of its second round: 7 meter groups,
+    // the Memory card's headline row and caption, the two device pages'
+    // summary rows, their inspectors' subtitles and label/value rows (20
+    // and 17), the About sheets' titles and button rows (12) and the
+    // Terminate sheet's deadline line.
+    assert_eq!(window::VISUAL_NODE_COUNT, 97);
+    assert_eq!(NODE_COUNT, 387);
+    // Every node of the window's ranges exists: none is reserved and unused.
+    for id in (window::FIRST_NODE.get()..=window::LAST_NODE.get())
+        .chain(window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get())
+    {
         assert!(nodes.contains(&NodeId::new(id)), "node {id} exists");
     }
     // The shell's nodes are all still there, moved and never deleted (§6.2).
@@ -1112,9 +1168,10 @@ fn no_visible_text_is_long_and_each_explanation_is_help_and_in_an_about_dialog()
         assert!(e.help(panel.ids().column).chars().count() > window::MAX_VISIBLE_TEXT_CHARS);
         assert_eq!(e.text(about.text), window::card_description(panel));
         assert_eq!(e.label(about.dialog), window::about_label(panel));
-        let mut content = vec![about.text];
+        let extra = window::about_extra(panel);
+        let mut content = vec![extra.title, about.text];
         content.extend(paragraphs);
-        content.push(about.done);
+        content.push(extra.buttons);
         assert_eq!(e.children(about.dialog), content);
         if let Some(paragraphs) = paragraphs {
             assert!(
@@ -1292,7 +1349,7 @@ fn every_time_names_utc() {
 
 #[test]
 fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
-    let e = Explorer::start();
+    let mut e = Explorer::start();
     let buttons: Vec<NodeId> = e
         .nodes()
         .into_iter()
@@ -1332,15 +1389,23 @@ fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
     expected.extend(history);
     expected.sort();
     assert_eq!(approved, expected);
-    // Nine are shown with the filter bar hidden, four cards shown and Live
-    // chosen.
-    let shown: Vec<NodeId> = approved
-        .iter()
-        .copied()
-        .filter(|node| e.shown(*node))
-        .collect();
-    assert_eq!(shown.len(), 9, "{shown:?}");
+    // Seven are shown with nothing selected, the filter bar hidden, four
+    // cards shown and Live chosen; a selected process adds the inspector's
+    // Tag and Terminate….
+    let shown_of = |e: &Explorer| -> Vec<NodeId> {
+        approved
+            .iter()
+            .copied()
+            .filter(|node| e.shown(*node))
+            .collect()
+    };
+    let shown = shown_of(&e);
+    assert_eq!(shown.len(), 7, "{shown:?}");
     assert!(history.iter().all(|node| !shown.contains(node)));
+    e.select_process(4410);
+    let shown = shown_of(&e);
+    assert_eq!(shown.len(), 9, "{shown:?}");
+    assert!(shown.contains(&TAG_TOGGLE) && shown.contains(&window::INSPECTOR_TERMINATE));
     // No other button is in the content: each is a toolbar item, a menu
     // item, a sheet's, or one of the shell's, which is never shown.
     for button in &buttons {
@@ -1438,37 +1503,75 @@ fn the_filter_bar_the_find_count_and_the_status_bar_follow_the_server() {
     // The meter line follows the meter layout: a hidden meter is collapsed,
     // a moved one moves.
     assert_eq!(
-        e.property(window::METER_CPU_TEXT, PropertyRef::VISIBILITY),
+        e.property(window::METER_GROUP_CPU, PropertyRef::VISIBILITY),
         visible()
     );
     assert_eq!(
         e.property(window::METER_CPU_BAR, PropertyRef::VISIBILITY),
         visible()
     );
+    assert!(e.shown(window::METER_CPU_TEXT) && e.shown(window::METER_CPU_LABEL));
+    // Hiding a meter collapses its group: one node, whatever it holds.
+    let revision = e.session.current_revision();
     e.click(METER_TOGGLE_CPU);
     assert_eq!(
-        e.property(window::METER_CPU_TEXT, PropertyRef::VISIBILITY),
+        e.property(window::METER_GROUP_CPU, PropertyRef::VISIBILITY),
         collapsed()
     );
+    for member in [
+        window::METER_CPU_LABEL,
+        window::METER_CPU_TEXT,
+        window::METER_CPU_BAR,
+    ] {
+        assert!(!e.shown(member), "{member:?}");
+    }
+    let collapsed_nodes: Vec<NodeId> = e
+        .transactions_since(revision)
+        .iter()
+        .flatten()
+        .filter_map(|operation| match operation {
+            Operation::SetProperty {
+                id,
+                property,
+                value,
+            } if *property == PropertyRef::VISIBILITY && Some(value.clone()) == collapsed() => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .filter(|node| e.under(*node, window::METER_LINE))
+        .collect();
+    // The group, and the bar, which is collapsed wherever it shows no
+    // figure; the label and the value are not touched.
     assert_eq!(
-        e.property(window::METER_CPU_BAR, PropertyRef::VISIBILITY),
-        collapsed()
+        collapsed_nodes,
+        [window::METER_GROUP_CPU, window::METER_CPU_BAR]
     );
+    // A moved meter moves as its group, behind the Graphs group.
     lock_view(&e.view)
         .click_meter(&e.session, MeterAction::Later(Meter::Memory))
         .unwrap();
     let line = e.children(window::METER_LINE);
     let at = |node: NodeId| line.iter().position(|child| *child == node).unwrap();
-    assert!(at(window::METER_SWAP) < at(window::METER_MEMORY_TEXT));
+    assert!(at(window::METER_GROUP_SWAP) < at(window::METER_GROUP_MEMORY));
+    assert!(at(window::METER_GROUP_MEMORY) < at(window::METER_GROUP_LOAD));
     assert_eq!(
-        at(window::METER_MEMORY_BAR),
-        at(window::METER_MEMORY_TEXT) + 1
+        e.children(window::METER_GROUP_MEMORY),
+        [
+            window::METER_MEMORY_LABEL,
+            window::METER_MEMORY_TEXT,
+            window::METER_MEMORY_BAR,
+        ]
     );
-    assert!(at(window::METER_MEMORY_BAR) < at(window::METER_LOAD));
     assert_eq!(
-        (at(window::GRAPHS_TOGGLE), at(window::GRAPHS_LABEL)),
-        (0, 1),
+        at(window::METER_GROUP_GRAPHS),
+        0,
         "the Graphs button leads the line"
+    );
+    // The two rates stay the line's last groups.
+    assert_eq!(
+        line[line.len() - 2..],
+        [window::METER_GROUP_DISK, window::METER_GROUP_NETWORK]
     );
 }
 
@@ -1558,15 +1661,9 @@ fn the_inspector_is_a_head_and_label_value_rows() {
         INSPECTOR_DETAILS, INSPECTOR_METRICS, INSPECTOR_PROCESS, INSPECTOR_STATUS,
     };
     let mut e = Explorer::start();
-    // Nothing selected: the status line says so, and there is no head.
-    for node in [
-        window::INSPECTOR_TITLE,
-        window::INSPECTOR_SUBTITLE,
-        window::INSPECTOR_FIELDS,
-    ] {
-        assert!(!e.shown(node), "{node:?}");
-    }
-    assert!(e.shown(INSPECTOR_STATUS));
+    // Nothing selected: the head says so, and there are no rows
+    // (`nothing_selected_is_a_title_and_one_caption`).
+    assert!(!e.shown(window::INSPECTOR_FIELDS) && !e.shown(INSPECTOR_STATUS));
     assert_eq!(e.label(TAG_TOGGLE), "Tag");
     assert_eq!(
         e.children(INSPECTOR)[..4],
@@ -1680,10 +1777,27 @@ fn the_window_states_its_look_in_roles_and_hints() {
         e.property(srui_process_explorer::SURFACE, PropertyRef::PADDING_ROLE),
         Some(Value::from(EnumToken::from(srui_sdk::PaddingRole::Relaxed)))
     );
+    // The regions are a normal step apart (8 points on a client's scale).
     assert_eq!(
         e.property(COLUMN, PropertyRef::SPACING_ROLE),
-        Some(Value::from(EnumToken::from(srui_sdk::SpacingRole::Tight)))
+        Some(Value::from(EnumToken::from(srui_sdk::SpacingRole::Normal)))
     );
+    // In the meter line the step between two meters is the relaxed one,
+    // and the step inside a meter the tight one: clearly smaller.
+    assert_eq!(
+        e.property(window::METER_LINE, PropertyRef::SPACING_ROLE),
+        Some(Value::from(EnumToken::from(srui_sdk::SpacingRole::Relaxed)))
+    );
+    for (group, _) in meter_groups() {
+        assert_eq!(
+            e.property(group, PropertyRef::SPACING_ROLE),
+            Some(Value::from(EnumToken::from(srui_sdk::SpacingRole::Tight))),
+            "{group:?}"
+        );
+        // A group is not a card and names nothing twice: no label, no role.
+        assert_eq!(e.property(group, PropertyRef::LABEL), None);
+        assert_eq!(e.property(group, PropertyRef::ROLE), None);
+    }
     assert_eq!(
         e.property(srui_process_explorer::SURFACE, PropertyRef::PREFERRED_SIZE),
         Some(Value::Size(srui_sdk::Size::new(1280.0, 800.0)))
@@ -1753,5 +1867,548 @@ fn the_window_states_its_look_in_roles_and_hints() {
     assert!(
         cells(DISK_MODEL).iter().any(|cell| cell == "—"),
         "the fixture has one"
+    );
+}
+
+// PX-073-G15, second round.
+
+impl Explorer {
+    /// The children of `node` a client lays out.
+    fn shown_children(&self, node: NodeId) -> Vec<NodeId> {
+        self.children(node)
+            .into_iter()
+            .filter(|child| self.shown(*child))
+            .collect()
+    }
+
+    /// A collection's headings.
+    fn headings(&self, collection: NodeId) -> Vec<String> {
+        match self.property(collection, PropertyRef::COLUMNS) {
+            Some(Value::List(columns)) => columns
+                .into_iter()
+                .map(|column| column.as_string().unwrap_or_default().to_string())
+                .collect(),
+            other => panic!("{collection:?} has no headings: {other:?}"),
+        }
+    }
+
+    /// The rows of `model`, each as its cells' texts, in table order.
+    fn rows_of(&self, model: ModelId) -> Vec<Vec<String>> {
+        self.session.with_store(|store| {
+            let model = store.get_model(model).unwrap();
+            (0..model.item_count())
+                .map(
+                    |index| match &model.get_item_by_index(index).unwrap().value {
+                        Value::List(cells) => cells
+                            .iter()
+                            .map(|cell| match cell {
+                                Value::String(text) => text.clone(),
+                                Value::UnsignedInt(number) => number.to_string(),
+                                other => format!("{other:?}"),
+                            })
+                            .collect(),
+                        other => panic!("a row: {other:?}"),
+                    },
+                )
+                .collect()
+        })
+    }
+
+    /// The labels of the series the graph in `slot` shows, in legend order
+    /// (the slots are `dashboard.rs`'s: the four cards', the two history
+    /// graphs', then the Disks and the Network inspector's).
+    fn series_labels(&self, slot: u64) -> Vec<String> {
+        self.session.with_store(|store| {
+            let set = store
+                .get_model(ModelId::new(FIRST_MODEL + slot * MODELS_PER_GRAPH))
+                .unwrap();
+            (0..set.item_count())
+                .map(|index| {
+                    set.get_item_by_index(index)
+                        .unwrap()
+                        .properties
+                        .iter()
+                        .find(|(property, _)| {
+                            property.local_id == srui_sdk::metrics::props::SERIES_LABEL
+                        })
+                        .and_then(|(_, value)| value.as_string().map(str::to_string))
+                        .expect("a series has a label")
+                })
+                .collect()
+        })
+    }
+
+    fn role(&self, node: NodeId) -> Option<Value> {
+        self.property(node, PropertyRef::ROLE)
+    }
+}
+
+fn text_role(role: srui_sdk::TextRole) -> Option<Value> {
+    Some(Value::from(EnumToken::from(role)))
+}
+
+/// A figure as a client can tell it without a unit token: a dash, or a
+/// number followed by nothing, by `%`, by `/s`, or by a space and one unit.
+fn is_figure(cell: &str) -> bool {
+    if cell == "—" {
+        return true;
+    }
+    let number = cell
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(cell.len());
+    let rest = &cell[number..];
+    number > 0
+        && (rest.is_empty()
+            || rest == "%"
+            || rest == "/s"
+            || (rest.len() > 1 && rest.starts_with(' ') && !rest[1..].contains(' ')))
+}
+
+/// Item 4: the Find row and the two device summaries are the first child
+/// of their page and aligned to its trailing edge, which is how a client
+/// knows to draw them on the tab strip's line.
+#[test]
+fn each_pages_first_row_is_aligned_trailing_for_the_tab_strips_line() {
+    let mut e = Explorer::start();
+    let disks = window::device_page(Panel::Disk).unwrap();
+    let network = window::device_page(Panel::Network).unwrap();
+    let trailing = Some(Value::from(EnumToken::from(
+        srui_sdk::HorizontalAlignment::Trailing,
+    )));
+    for (page, row, members) in [
+        (
+            window::PAGE_PROCESSES,
+            window::FIND_ROW,
+            vec![
+                window::FIND_COUNT,
+                SEARCH_INPUT,
+                SEARCH_PREVIOUS,
+                SEARCH_NEXT,
+                window::FILTER_BAR_TOGGLE,
+            ],
+        ),
+        (
+            window::PAGE_DISKS,
+            window::DISKS_SUMMARY_ROW,
+            vec![disks.status],
+        ),
+        (
+            window::PAGE_NETWORK,
+            window::NETWORK_SUMMARY_ROW,
+            vec![network.status],
+        ),
+    ] {
+        assert_eq!(e.shown_children(page).first(), Some(&row), "{page:?}");
+        assert_eq!(e.kind(row), TypeRef::ROW);
+        assert_eq!(
+            e.property(row, PropertyRef::HORIZONTAL_ALIGNMENT),
+            trailing,
+            "{row:?}"
+        );
+        assert_eq!(e.children(row), members, "{row:?}");
+        // No spacer leads it: the alignment is the row's own.
+        for member in &members {
+            assert_ne!(e.kind(*member), TypeRef::SPACER);
+        }
+    }
+    // The filter bar stays the Processes page's second child, shown or not.
+    assert_eq!(e.children(window::PAGE_PROCESSES)[1], window::FILTER_BAR);
+    e.send(
+        window::FILTER_BAR_TOGGLE,
+        VALUE_CHANGED,
+        vec![(PropertyRef::VALUE, Value::Bool(true))],
+    );
+    assert_eq!(
+        e.shown_children(window::PAGE_PROCESSES),
+        [window::FIND_ROW, window::FILTER_BAR, window::PROCESS_SPLIT]
+    );
+    // Each device page's one summary line (item 8).
+    assert_eq!(
+        e.text(disks.status),
+        "12 devices · 1 counted in the host total · rates over 1.0 s"
+    );
+    assert_eq!(
+        e.text(network.status),
+        "3 interfaces · 1 counted in the host total · rates over 1.0 s"
+    );
+    for status in [disks.status, network.status] {
+        assert_eq!(e.role(status), text_role(srui_sdk::TextRole::Status));
+    }
+}
+
+/// Item 2: the Memory card states one figure with a caption, like the CPU
+/// card, and its graph is scaled to the host's memory and shows no swap
+/// where none is configured.
+#[test]
+fn the_memory_card_is_one_headline_over_a_graph_scaled_to_the_hosts_memory() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    let e = Explorer::start();
+    let card = window::card(Panel::Memory);
+    assert_eq!(
+        e.children(window::CARD_MEMORY_HEADLINE),
+        [card.figures, window::CARD_MEMORY_CAPTION]
+    );
+    assert_eq!(e.kind(window::CARD_MEMORY_HEADLINE), TypeRef::ROW);
+    assert_eq!(e.text(card.figures), "2.9 GiB");
+    assert_eq!(e.role(card.figures), text_role(srui_sdk::TextRole::Heading));
+    assert_eq!(
+        e.text(window::CARD_MEMORY_CAPTION),
+        "of 7.4 GiB · swap none"
+    );
+    assert_eq!(
+        e.role(window::CARD_MEMORY_CAPTION),
+        text_role(srui_sdk::TextRole::Caption)
+    );
+    assert!(e.shown(card.figures) && e.shown(window::CARD_MEMORY_CAPTION));
+    // The same shape as the CPU card's headline.
+    assert_eq!(
+        e.role(window::card(Panel::Cpu).figures),
+        e.role(card.figures)
+    );
+    // One series: the fixture has no swap, so the graph has no Swap series
+    // (and so no band of `unconfigured`). The summary still says so.
+    assert_eq!(e.series_labels(Panel::Memory.index() as u64), ["Used"]);
+    let namespace = lock_view(&e.view).dashboard().unwrap().namespace();
+    let summary = match e.property(Panel::Memory.ids().graph, PropertyRef::VALUE_DESCRIPTION) {
+        Some(Value::String(summary)) => summary,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        summary.contains("Used 2.9 GiB") && summary.contains("Swap unconfigured"),
+        "{summary}"
+    );
+    // The value axis is a share of the host's total memory, as the CPU
+    // graph's is a share of 100%: 2.9 of 7.4 GiB is drawn as two fifths.
+    assert_eq!(
+        e.property(
+            Panel::Memory.ids().graph,
+            namespace.prop(props::PRIMARY_AXIS)
+        ),
+        Some(AxisSpec::share(Unit::Bytes, 7_969_177_600.0).to_value(namespace))
+    );
+    assert_eq!(
+        e.property(Panel::Cpu.ids().graph, namespace.prop(props::PRIMARY_AXIS)),
+        Some(AxisSpec::share(Unit::Percent, 100.0).to_value(namespace))
+    );
+}
+
+/// Items 7, 8 and 16: the window's device tables name their columns
+/// without `/s`, declare a unit for every column the closed set has a
+/// token for, and say every figure alone, so a client can right-align each
+/// figure column and never has to cut a figure with words around it.
+#[test]
+fn the_device_tables_declare_units_and_every_figure_cell_is_a_figure() {
+    use srui_sdk::ColumnUnit::{Bytes, BytesPerSecond, Count, None as NoUnit, Percent};
+    let e = Explorer::start();
+    let units = |units: &[srui_sdk::ColumnUnit]| {
+        Some(Value::List(
+            units.iter().copied().map(Value::from).collect(),
+        ))
+    };
+    assert_eq!(
+        e.headings(DISK_TABLE),
+        [
+            "Device",
+            "Kind",
+            "In host total",
+            "Read",
+            "Written",
+            "Reads",
+            "Writes",
+            "Busy",
+            "In flight",
+            "Discarded",
+            "Flushes",
+            "Read total",
+            "Written total",
+        ]
+    );
+    assert_eq!(
+        e.property(DISK_TABLE, PropertyRef::COLUMN_UNITS),
+        units(&[
+            NoUnit,
+            NoUnit,
+            NoUnit,
+            BytesPerSecond,
+            BytesPerSecond,
+            // An operation rate has no token in the closed set.
+            NoUnit,
+            NoUnit,
+            Percent,
+            Count,
+            BytesPerSecond,
+            NoUnit,
+            Bytes,
+            Bytes,
+        ])
+    );
+    assert_eq!(
+        e.headings(NETWORK_TABLE),
+        [
+            "Interface",
+            "Kind",
+            "In host total",
+            "Received",
+            "Sent",
+            "Packets in",
+            "Packets out",
+            "Received total",
+            "Sent total",
+        ]
+    );
+    assert_eq!(
+        e.property(NETWORK_TABLE, PropertyRef::COLUMN_UNITS),
+        units(&[
+            NoUnit,
+            NoUnit,
+            NoUnit,
+            BytesPerSecond,
+            BytesPerSecond,
+            // Nor has a packet rate.
+            NoUnit,
+            NoUnit,
+            Bytes,
+            Bytes,
+        ])
+    );
+    for (table, model) in [(DISK_TABLE, DISK_MODEL), (NETWORK_TABLE, NETWORK_MODEL)] {
+        let columns = e.headings(table).len();
+        // The three per-column lists have one length, and were set by one
+        // operation.
+        for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
+            assert!(
+                matches!(e.property(table, property), Some(Value::List(list)) if list.len() == columns),
+                "{table:?} {property:?}"
+            );
+        }
+        let together = e
+            .transactions_since(0)
+            .iter()
+            .flatten()
+            .filter(|operation| {
+                matches!(
+                    operation,
+                    Operation::BatchPropertySet { id, properties }
+                        if *id == table
+                            && [
+                                PropertyRef::COLUMNS,
+                                PropertyRef::COLUMN_UNITS,
+                                PropertyRef::COLUMN_SENSITIVITIES,
+                            ]
+                            .iter()
+                            .all(|wanted| properties.iter().any(|(property, _)| property == wanted))
+                )
+            })
+            .count();
+        assert_eq!(together, 1, "{table:?}");
+        // Every figure column's cells are figures; the three text columns
+        // are not.
+        let rows = e.rows_of(model);
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(row.len(), columns);
+            for (column, cell) in row.iter().enumerate().skip(3) {
+                assert!(
+                    is_figure(cell),
+                    "{table:?} {}: {cell:?}",
+                    e.headings(table)[column]
+                );
+            }
+            assert!(
+                ["Yes", "No"].contains(&row[2].as_str()) || row[2].starts_with("No, part of "),
+                "{row:?}"
+            );
+        }
+        assert!(rows.iter().flatten().all(|cell| !cell.contains("packets")));
+    }
+    // In host total: the disk, its partition, and a device that is neither.
+    let counted = |name: &str| {
+        e.rows_of(DISK_MODEL)
+            .into_iter()
+            .find(|row| row[0] == name)
+            .map(|row| row[2].clone())
+            .unwrap_or_else(|| panic!("{name} is listed"))
+    };
+    assert_eq!(counted("nvme0n1"), "Yes");
+    assert_eq!(counted("nvme0n1p1"), "No, part of nvme0n1");
+    assert_eq!(counted("loop0"), "No");
+    // A packet rate's cell is `/s`: its heading says packets.
+    let packets = &e.rows_of(NETWORK_MODEL)[0][5];
+    assert!(
+        packets.ends_with("/s") && !packets.contains(' '),
+        "{packets}"
+    );
+    // The process table (item 16): its units as PX-094 declared them, and
+    // figures in its figure columns.
+    assert_eq!(
+        e.property(TABLE, PropertyRef::COLUMN_UNITS),
+        units(&[NoUnit, NoUnit, Bytes, Percent, NoUnit])
+    );
+    for row in e.rows_of(MODEL) {
+        assert!(row[0].parse::<u32>().is_ok(), "{row:?}");
+        assert!(is_figure(&row[2]) && is_figure(&row[3]), "{row:?}");
+    }
+}
+
+/// Item 8: a selected device's inspector has the process inspector's
+/// structure, and its graph's own key names each series beside its figure.
+#[test]
+fn a_device_inspector_is_a_title_a_subtitle_rows_and_one_graph_key() {
+    let mut e = Explorer::start();
+    let rows = |e: &Explorer, panel: Panel| -> Vec<(String, String)> {
+        let extra = window::device_inspector(panel).unwrap();
+        (0..extra.labels.len())
+            .map(|index| {
+                let field = extra.field(index);
+                assert_eq!(e.children(field.row), [field.label, field.value]);
+                assert_eq!(e.role(field.label), text_role(srui_sdk::TextRole::Caption));
+                assert_eq!(e.parent(field.row), Some(extra.fields));
+                (e.text(field.label), e.text(field.value))
+            })
+            .collect()
+    };
+    let disk = window::device_page(Panel::Disk).unwrap();
+    let disk_extra = window::device_inspector(Panel::Disk).unwrap();
+    let nvme = e.row(DISK_MODEL, 0, &Value::String("nvme0n1".into()));
+    e.select(DISK_TABLE, nvme);
+    e.refresh_at(3_000);
+    assert_eq!(e.text(disk.name), "nvme0n1");
+    assert_eq!(e.role(disk.name), text_role(srui_sdk::TextRole::Heading));
+    assert_eq!(
+        e.text(disk_extra.subtitle),
+        "Disk · counted in the host total"
+    );
+    assert_eq!(
+        e.role(disk_extra.subtitle),
+        text_role(srui_sdk::TextRole::Caption)
+    );
+    let fields = rows(&e, Panel::Disk);
+    let labels: Vec<&str> = fields.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Device",
+            "Sequence",
+            "WWID",
+            "Read total",
+            "Written total",
+            "Measured"
+        ]
+    );
+    assert_eq!(fields[0].1, "259:0");
+    assert_eq!(fields[1].1, "1");
+    assert!(fields[2].1.starts_with("uuid."), "{}", fields[2].1);
+    assert!(fields[3].1.ends_with(" MiB"), "{}", fields[3].1);
+    assert!(fields[4].1.ends_with(" GiB"), "{}", fields[4].1);
+    assert_eq!(fields[5].1, "over 1.0 s");
+    // Activity: its heading and the graph, and no rates line between them:
+    // the graph's key states each series' figure once.
+    assert_eq!(e.shown_children(disk.activity), [disk.heading, disk.graph]);
+    assert_eq!(e.text(disk.heading), "Activity");
+    assert_eq!(e.series_labels(6), ["Read", "Written"]);
+    assert_eq!(
+        e.series_labels(Panel::Disk.index() as u64),
+        ["Read", "Written"],
+        "the card's own two series are untouched"
+    );
+    let summary = match e.property(disk.graph, PropertyRef::VALUE_DESCRIPTION) {
+        Some(Value::String(summary)) => summary,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        summary.starts_with("nvme0n1: Read ") && summary.contains(", Written "),
+        "{summary}"
+    );
+    // The sentences the rows replaced keep their texts where they are not
+    // shown.
+    for sentence in [
+        disk.kind,
+        disk.identity,
+        disk.totals,
+        disk.baseline,
+        disk.figures,
+    ] {
+        assert!(!e.shown(sentence) && !e.text(sentence).is_empty());
+    }
+    assert!(e.text(disk.figures).starts_with("Read "));
+    // A partition says whose it is and why it is not counted.
+    let partition = e.row(DISK_MODEL, 0, &Value::String("nvme0n1p1".into()));
+    e.select(DISK_TABLE, partition);
+    let subtitle = e.text(disk_extra.subtitle);
+    assert!(
+        subtitle.starts_with("Partition of nvme0n1 · not counted in the host total ("),
+        "{subtitle}"
+    );
+    assert_eq!(e.series_labels(6), ["Read", "Written"]);
+
+    // An interface: its own rows, and In and Out.
+    let network = window::device_page(Panel::Network).unwrap();
+    let network_extra = window::device_inspector(Panel::Network).unwrap();
+    let ens5 = e.row(NETWORK_MODEL, 0, &Value::String("ens5".into()));
+    e.select(NETWORK_TABLE, ens5);
+    e.refresh_at(4_000);
+    assert_eq!(e.text(network.name), "ens5");
+    let subtitle = e.text(network_extra.subtitle);
+    assert!(
+        subtitle.starts_with("Hardware") && subtitle.ends_with(" · counted in the host total"),
+        "{subtitle}"
+    );
+    let fields = rows(&e, Panel::Network);
+    let labels: Vec<&str> = fields.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Index", "Link", "Received total", "Sent total", "Measured"]
+    );
+    assert!(fields[0].1.parse::<u32>().is_ok(), "{}", fields[0].1);
+    assert_eq!(fields[4].1, "over 1.0 s");
+    assert_eq!(e.series_labels(7), ["In", "Out"]);
+    assert_eq!(
+        e.shown_children(network.activity),
+        [network.heading, network.graph]
+    );
+}
+
+/// Items 6 and 12, without a settings file: nothing is sorted until a
+/// column is chosen, so no heading carries a direction and no Sort By item
+/// is checked; and there is no saved-view pop-up.
+#[test]
+fn without_a_sort_no_heading_carries_a_direction_and_without_saved_views_no_pop_up() {
+    use srui_process_explorer::chrome::{MV_SORT_CPU, MV_SORT_PID, TB_SAVED_VIEW};
+    let mut e = Explorer::start();
+    assert_eq!(lock_view(&e.view).sort(), None);
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU", ""]);
+    for item in [MV_SORT_PID, MV_SORT_CPU] {
+        assert_eq!(
+            e.property(item, PropertyRef::VALUE),
+            Some(Value::Bool(false))
+        );
+    }
+    assert_eq!(e.label(MV_SORT_CPU), "CPU");
+    assert!(!e.shown(TB_SAVED_VIEW));
+    // Chosen: the heading and the item say the same, in the same commit.
+    let revision = e.session.current_revision();
+    e.send(
+        MV_SORT_CPU,
+        VALUE_CHANGED,
+        vec![(PropertyRef::VALUE, Value::Bool(true))],
+    );
+    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
+    let commits = e.transactions_since(revision);
+    let commit_of = |node: NodeId, wanted: PropertyRef| {
+        commits.iter().position(|operations| {
+            operations.iter().any(|operation| match operation {
+                Operation::SetProperty { id, property, .. } => *id == node && *property == wanted,
+                Operation::BatchPropertySet { id, properties } => {
+                    *id == node && properties.iter().any(|(property, _)| *property == wanted)
+                }
+                _ => false,
+            })
+        })
+    };
+    assert!(commit_of(TABLE, PropertyRef::COLUMNS).is_some());
+    assert_eq!(
+        commit_of(TABLE, PropertyRef::COLUMNS),
+        commit_of(MV_SORT_CPU, PropertyRef::LABEL)
     );
 }

@@ -740,20 +740,42 @@ extension ProcessExplorerShellTests {
             }
         }
         let recorded = try client.semanticRows(of: Self.historyTableID)
-        let row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
-        #expect(row.cells.count == 7)
-        #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
-        #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
-        #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
-        // PX-092-G01: the run state the scans read, with when; the fixture's PID 4102 runs.
-        #expect(
-            row.cells[6].hasPrefix("running (R): read at ")
-                && row.cells[6].hasSuffix(" UTC; every later scan up to this time read the same"),
-            "run state: \(row.cells)"
-        )
-        // With `--dashboard` the history keeps no host summary (PX-090 hand-off (b)).
-        if let host = recorded.first(where: { $0.cells.first == "Host summary" }) {
-            #expect(host.cells[6] == "not recorded: a host has no run state", "\(host.cells)")
+        let row: (itemID: ItemId, cells: [String])
+        if chrome {
+            // PX-073-G15 (second round, item 17): the window's History page states each fact
+            // alone, one to a column, and the table's help says the rest: PID, Process, CPU,
+            // Memory, Run state, Taken at, State read, Instance, Recorded from, Note
+            // (`history_view.rs`). A sentence in a cell was cut at every window width.
+            row = try #require(recorded.first { $0.cells.first == "4102" }, "\(recorded)")
+            #expect(row.cells.count == 10, "\(row.cells)")
+            #expect(row.cells[1] == "worker", "process: \(row.cells)")
+            #expect(row.cells[2].hasSuffix("%") || row.cells[2] == "—", "CPU: \(row.cells)")
+            // PX-092-G01: the run state the scans read; the fixture's PID 4102 runs.
+            #expect(row.cells[4] == "running", "run state: \(row.cells)")
+            #expect([5, 6, 8].allSatisfy { row.cells[$0].hasSuffix(" UTC") }, "taken at, state read, recorded from: \(row.cells)")
+            // No fact is a sentence: none is longer than a time (the Note says what is missing).
+            #expect(row.cells.prefix(9).allSatisfy { $0.count <= "00:00:00.000 UTC".count }, "\(row.cells)")
+            let headings = ((registry.view(for: Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)?
+                .tableColumns.filter { !$0.isHidden && !$0.title.isEmpty }.map(\.title) ?? []
+            #expect(headings == ["PID", "Process", "CPU", "Memory", "Run state", "Taken at", "State read", "Instance", "Recorded from", "Note"],
+                    "\(headings)")
+            // The window's history keeps no host row (PX-090 hand-off (b)).
+            #expect(!recorded.contains { $0.cells.dropFirst().first == "Host" }, "\(recorded)")
+        } else {
+            row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
+            #expect(row.cells.count == 7)
+            #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
+            #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
+            #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
+            // PX-092-G01: the run state the scans read, with when; the fixture's PID 4102 runs.
+            #expect(
+                row.cells[6].hasPrefix("running (R): read at ")
+                    && row.cells[6].hasSuffix(" UTC; every later scan up to this time read the same"),
+                "run state: \(row.cells)"
+            )
+            if let host = recorded.first(where: { $0.cells.first == "Host summary" }) {
+                #expect(host.cells[6] == "not recorded: a host has no run state", "\(host.cells)")
+            }
         }
         let historyTable = try #require(inspector.findAll(role: .table, label: "Recorded samples at the chosen time").first)
         #expect(historyTable.id == Self.historyTableID)
@@ -1023,10 +1045,13 @@ extension ProcessExplorerShellTests {
     fileprivate static let dashboardDiskGraphID = NodeId(172)
     fileprivate static let dashboardNetworkGraphID = NodeId(178)
     fileprivate static let dashboardDrillGraphID = NodeId(180)
-    /// The four cards' graphs, in default order, each with the aggregate series it always records.
-    fileprivate static let dashboardCardGraphs: [(id: NodeId, series: [String])] = [
-        (NodeId(160), ["CPU busy"]), (NodeId(166), ["Used", "Swap"]),
-        (NodeId(172), ["Read", "Written"]), (NodeId(178), ["In", "Out"]),
+    /// The four cards' graphs, in default order, each with the aggregate series it always records
+    /// and the ones it records only while the host has them. The Memory card has a Swap series
+    /// only while swap is configured (PX-073-G15: without swap the card is one headline over one
+    /// area scaled to the host's memory; the fixtures state no swap, a Linux box may).
+    fileprivate static let dashboardCardGraphs: [(id: NodeId, series: [String], whenConfigured: [String])] = [
+        (NodeId(160), ["CPU busy"], []), (NodeId(166), ["Used"], ["Swap"]),
+        (NodeId(172), ["Read", "Written"], []), (NodeId(178), ["In", "Out"], []),
     ]
     /// The History page (PX-091's view): a page of the window with a tab only while History is
     /// chosen (PX-073-G14; before it, node 264 was the temporary Commands page).
@@ -1043,30 +1068,75 @@ extension ProcessExplorerShellTests {
         let page: NodeId
         let split: NodeId
         let table: NodeId
-        /// The inspector's lines: name, kind, identity, totals, rate baseline, current rates.
-        let lines: [NodeId]
+        /// The inspector's title: the selected device's name, or that none is selected.
+        let nameLine: NodeId
+        /// The one line under the title (PX-073-G15): what the device is and whether it is
+        /// counted in the host total (`Disk · counted in the host total`).
+        let subtitle: NodeId
+        /// The Column of label and value rows, each a Row of a label and a value, and the labels.
+        let fields: NodeId
+        let fieldLabels: [String]
+        /// The Activity group: its heading and the graph.
+        let activity: NodeId
+        /// The lines the shell's inspector states the same facts in (kind, identity, totals, rate
+        /// baseline, current rates). They stay in the tree with their texts, parked and never
+        /// shown (PX-073-G15): the rows above are what a reader sees.
+        let parked: [NodeId]
+        /// The summary Text at the right of the tab strip's line, and the page's first Row that
+        /// holds it.
+        let summaryRow: NodeId
+        let summary: NodeId
         let graph: NodeId
         let card: NodeId
-        let words: [String]
+        /// The labels of the selected device's two series. The device is each series' subject:
+        /// the label no longer names it (PX-073-G15), so the card's and the inspector's are alike.
+        let seriesLabels: [String]
         let menuItem: NodeId
         let key: String
         let keyCode: UInt16
         let shortcut: String
 
-        var nameLine: NodeId { lines[0] }
-        var identityLine: NodeId { lines[2] }
+        var identityLine: NodeId { parked[1] }
     }
 
     fileprivate static let devicePages = [
         DevicePage(
             name: "Disks", page: NodeId(262), split: NodeId(284), table: NodeId(143),
-            lines: [287, 288, 289, 290, 291, 294].map { NodeId($0) }, graph: NodeId(295), card: NodeId(172),
-            words: ["read", "write"], menuItem: NodeId(410), key: "i", keyCode: 34, shortcut: "⌥⌘I"),
+            nameLine: NodeId(287), subtitle: NodeId(526), fields: NodeId(527),
+            fieldLabels: ["Device", "Sequence", "WWID", "Read total", "Written total", "Measured"], activity: NodeId(292),
+            parked: [288, 289, 290, 291, 294].map { NodeId($0) }, summaryRow: NodeId(524), summary: NodeId(283),
+            graph: NodeId(295), card: NodeId(172),
+            seriesLabels: ["Read", "Written"], menuItem: NodeId(410), key: "i", keyCode: 34, shortcut: "⌥⌘I"),
         DevicePage(
             name: "Network", page: NodeId(263), split: NodeId(298), table: NodeId(148),
-            lines: [301, 302, 303, 304, 305, 308].map { NodeId($0) }, graph: NodeId(309), card: NodeId(178),
-            words: ["rx", "tx"], menuItem: NodeId(411), key: "n", keyCode: 45, shortcut: "⌥⌘N"),
+            nameLine: NodeId(301), subtitle: NodeId(546), fields: NodeId(547),
+            fieldLabels: ["Index", "Link", "Received total", "Sent total", "Measured"], activity: NodeId(306),
+            parked: [302, 303, 304, 305, 308].map { NodeId($0) }, summaryRow: NodeId(525), summary: NodeId(297),
+            graph: NodeId(309), card: NodeId(178),
+            seriesLabels: ["In", "Out"], menuItem: NodeId(411), key: "n", keyCode: 45, shortcut: "⌥⌘N"),
     ]
+
+    /// The rows of `page`'s inspector as a reader sees them: each row's label and value Texts, in
+    /// order, read from the tree (`fields` is a Column of Rows of a label and a value).
+    @MainActor
+    fileprivate static func deviceFields(_ tree: SemanticTreeSnapshot, _ page: DevicePage) -> [(row: NodeId, label: NodeId, value: NodeId, name: String, text: String)] {
+        (tree.node(page.fields)?.childIDs ?? []).compactMap { row in
+            guard let cells = tree.node(row)?.childIDs, cells.count == 2 else { return nil }
+            return (row, cells[0], cells[1], tree.node(cells[0])?.text ?? "", tree.node(cells[1])?.text ?? "")
+        }
+    }
+
+    /// Whether `page`'s inspector shows `name`: its title names it, its subtitle says what it is,
+    /// and every row has its label and a value. (The shell's identity line is still stated, parked.)
+    @MainActor
+    fileprivate static func deviceInspectorShows(_ client: AutomationClient, _ tree: SemanticTreeSnapshot, _ page: DevicePage, _ name: String) -> Bool {
+        let registry = client.renderer.registry
+        let fields = deviceFields(tree, page)
+        return tree.node(page.nameLine)?.text == name && !(tree.node(page.subtitle)?.text ?? "").isEmpty
+            && fields.map(\.name) == page.fieldLabels && fields.allSatisfy { !$0.text.isEmpty }
+            && (tree.node(page.identityLine)?.text ?? "").hasPrefix("Identity: ")
+            && [page.subtitle, page.fields, page.activity].allSatisfy { registry.view(for: $0)?.isHidden == false }
+    }
 
     /// Shows `page` of the window's pages (PX-073-G16) as a click on its tab does: the strip's
     /// segment is selected and its action sent. It returns once the page is shown and the server
@@ -1101,8 +1171,7 @@ extension ProcessExplorerShellTests {
         let name = try #require(try client.semanticRows(of: page.table)[row].cells.first, "\(page.name): row \(row) names a device")
         native.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the \(page.name) inspector names \(name)") {
-            let tree = inspector.snapshot()
-            return tree.node(page.nameLine)?.text == name && (tree.node(page.identityLine)?.text ?? "").hasPrefix("Identity: ")
+            Self.deviceInspectorShows(client, inspector.snapshot(), page, name)
         }
         return name
     }
@@ -1204,10 +1273,17 @@ extension ProcessExplorerShellTests {
                 ]),
             ]
             for page in Self.devicePages {
-                let lines = zip(["name", "kind", "identity", "totals", "rate baseline", "rates"], page.lines)
+                // The inspector's shown lines (PX-073-G15): its title, its subtitle and each row's
+                // label and value. The shell's lines are parked and in no pane.
+                let fields = Self.deviceFields(inspector.snapshot(), page)
+                #expect(fields.map(\.name) == page.fieldLabels, "\(page.name): rows \(fields.map(\.name))")
                 pages.append((page.name.lowercased(), page.page, page.split, 2,
-                              [("\(page.name) table", page.table.value), ("\(page.name) activity graph", page.graph.value)]
-                                + lines.map { ("\(page.name) \($0.0)", $0.1.value) }))
+                              [("\(page.name) table", page.table.value), ("\(page.name) activity graph", page.graph.value),
+                               ("\(page.name) name", page.nameLine.value), ("\(page.name) subtitle", page.subtitle.value)]
+                                + fields.flatMap { [("\(page.name) \($0.name) label", $0.label.value), ("\(page.name) \($0.name) value", $0.value.value)] }))
+                for parked in page.parked {
+                    #expect(registry.view(for: parked)?.isHiddenOrHasHiddenAncestor != false, "\(page.name): the shell's line #\(parked.value) is not shown")
+                }
             }
             var report: [String] = []
             for (name, size) in [("compact", NSSize(width: 760, height: 560)), ("wide", NSSize(width: 1500, height: 1100)), ("full", NSSize(width: 1728, height: 1084))] {
@@ -1316,7 +1392,9 @@ extension ProcessExplorerShellTests {
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "every card's graph holds samples of its aggregate series") {
             Self.dashboardCardGraphs.allSatisfy { card in
                 let shown = series(card.id)
-                return shown.map(\.label).sorted() == card.series.sorted() && shown.contains { $0.samples > 0 }
+                let labels = Set(shown.map(\.label))
+                return labels.count == shown.count && labels.isSuperset(of: card.series)
+                    && labels.subtracting(card.series).isSubset(of: card.whenConfigured) && shown.contains { $0.samples > 0 }
             }
         }
         // At the split's default proportions, the process table, the inspector's History caption
@@ -1520,6 +1598,17 @@ extension ProcessExplorerShellTests {
                     + "menu item \"\(pauseItem.title)\"")
             }
             try await Self.showPage(client, Self.windowProcessesPageID)
+            // With nothing selected the inspector is a title and one caption (PX-073-G15): its
+            // command line, Tag and Terminate… are collapsed and in no key-view loop. A process is
+            // selected as a click selects it, so the loop is the one §7 describes.
+            let processTable = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            #expect([60, 79, 328].allSatisfy { registry.view(for: NodeId($0))?.isHiddenOrHasHiddenAncestor != false },
+                    "with nothing selected the command line, Tag and Terminate… are not shown")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "a process row") { processTable.numberOfRows > 0 }
+            processTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process's command line, Tag and Terminate…") {
+                [60, 79, 328].allSatisfy { registry.view(for: NodeId($0))?.isHiddenOrHasHiddenAncestor == false }
+            }
             var sent = client.tap.events.count
 
             // The key-view loop from the Graphs button around the window, of the views shown.
@@ -1782,12 +1871,14 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process inspected") {
                 (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
             }
-            // 1100 by 580: wide enough that each card's key stays on one line with three cards
+            // 1100 by 560: wide enough that each card's key stays on one line with three cards
             // or four, so hiding a card changes no card's height and the inspector's pane keeps
-            // its height; and short enough that the inspector still has to scroll by more than
-            // the 60 points below once the graphs are hidden and its pane has their height too
-            // (a document that fits its pane cannot stay scrolled).
-            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1100, height: 580))
+            // its height; and short enough that the inspector still has to scroll once the
+            // graphs are hidden and its pane has their height too (a document that fits its
+            // pane cannot stay scrolled). How far it can then stay scrolled is measured below:
+            // since PX-073-G15 the inspector is a title, six rows and a command line as high as
+            // its text, about a hundred points shorter than the lines it replaced.
+            Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1100, height: 560))
             let number = window.windowNumber
             let frame = window.frame
             let panes = split.panes
@@ -1826,8 +1917,43 @@ extension ProcessExplorerShellTests {
             // scrolled to its twelfth row, a row selected there, keyboard focus in the table.
             let caption = try #require(registry.view(for: Self.windowHistoryCaptionID))
             layout()
+            // How deep a scroll of the inspector survives one press of Graphs and the next: its
+            // pane has the band's height too while the graphs are hidden (and, for a moment,
+            // more: the meter line gets its second line, the rates, a layout pass later), and a
+            // document cannot stay scrolled past its end. Measured, not assumed: scrolled to its
+            // end, the graphs hidden and shown again, what is left of the offset is what the
+            // user's place may be, at most 60 points.
+            @MainActor func scrolled() -> CGFloat {
+                let clip = inspectorScroll.contentView
+                return clip.isFlipped ? clip.bounds.minY : (inspectorScroll.documentView?.frame.height ?? 0) - clip.bounds.maxY
+            }
+            // The selected process's inspector is rendered a moment after its commit (§12.2).
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the selected process's inspector, taller than its pane") {
+                layout()
+                return !caption.isHiddenOrHasHiddenAncestor
+                    && (inspectorScroll.documentView?.frame.height ?? 0) > inspectorScroll.contentView.bounds.height + 60
+            }
+            scroll(inspectorScroll, placing: caption, at: -100_000)
+            layout()
+            let reach = scrolled()
+            for label in ["Show graphs", "Hide graphs"] {
+                NativeActivation.click(try #require(registry.view(for: Self.windowGraphsToggleID) as? NSButton))
+                try await client.waitForLabel(Self.windowGraphsToggleID, label)
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the native band follows \(label)") {
+                    band.isHiddenOrHasHiddenAncestor == (label == "Show graphs")
+                }
+                layout()
+            }
+            let survives = scrolled()
+            scroll(inspectorScroll, placing: caption, at: 100_000)
+            layout()
+            #expect(scrolled() < 0.5, "the inspector is at its top again")
+            let depth = min(60, survives - 4)
+            print("PX-073-G11 native evidence: the inspector scrolls \(reach) pt to its end; \(survives) pt of that survive hiding and showing the graphs")
+            try #require(depth >= 24, "of \(reach) pt to the inspector's end, \(survives) pt survive hiding and showing the graphs")
+            #expect(window.frame == frame, "hiding and showing the graphs left the window's frame: \(window.frame)")
             let unscrolled = offset(of: caption, in: inspectorScroll)
-            scroll(inspectorScroll, placing: caption, at: unscrolled - 60)
+            scroll(inspectorScroll, placing: caption, at: unscrolled - depth)
             table.scroll(NSPoint(x: 0, y: table.rect(ofRow: 12).minY))
             tableScroll.reflectScrolledClipView(tableScroll.contentView)
             layout()
@@ -1838,6 +1964,7 @@ extension ProcessExplorerShellTests {
             #expect(firstRow >= 11, "the table was scrolled to row \(firstRow)")
             // Where the scroll landed (the document's end may clamp it): the user's place.
             let place = offset(of: caption, in: inspectorScroll)
+            #expect(unscrolled - place > depth - 1.5, "the inspector scrolled \(depth) pt: the caption is \(place) pt below its top, was \(unscrolled)")
             #expect(unscrolled - place > 20, "the inspector scrolled: the caption is \(place) pt below its top, was \(unscrolled)")
             var report: [String] = []
 
@@ -1860,7 +1987,8 @@ extension ProcessExplorerShellTests {
                 #expect(table.selectedRowIndexes == selection, "\(step): the selection")
                 #expect(window.firstResponder === table, "\(step): keyboard focus stays in the table")
                 let line = "\(step): window number \(current.windowNumber) frame \(current.frame); History caption \(placed) pt below the "
-                    + "inspector's top; first table row in view \(firstRowInView()); \(rowsInView()) rows in view"
+                    + "inspector's top (its document is \(inspectorScroll.documentView?.frame.height ?? 0) pt in a pane of "
+                    + "\(inspectorScroll.contentView.bounds.height) pt); first table row in view \(firstRowInView()); \(rowsInView()) rows in view"
                 report.append(line)
                 print("PX-073-G11 native evidence: \(line)")
             }
@@ -2276,15 +2404,19 @@ extension ProcessExplorerShellTests {
         @MainActor func series(_ graph: NodeId) -> [(label: String, samples: Int)] {
             ((registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []).map { ($0.label, $0.samples.count) }
         }
+        /// The device each series of `graph` is a series of (its subject), by label.
+        @MainActor func subjects(_ graph: NodeId) -> [String: String] {
+            Dictionary(((registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []).map { ($0.label, $0.subjectLabel) }) { first, _ in first }
+        }
         /// The page's graph shows exactly `name`'s two series, both with samples, and the
-        /// inspector names it and states its identity.
+        /// inspector names it, says what it is and states its rows. The series are labelled
+        /// by direction alone (`Read`, `Written`; `In`, `Out`) and `name` is their subject.
         @MainActor func shows(_ page: DevicePage, _ name: String) -> Bool {
             let shown = series(page.graph)
-            let tree = inspector.snapshot()
-            return shown.map(\.label).sorted() == page.words.map { "\($0) \(name)" }.sorted()
+            return shown.map(\.label) == page.seriesLabels
                 && shown.allSatisfy { $0.samples > 0 }
-                && tree.node(page.nameLine)?.text == name
-                && (tree.node(page.identityLine)?.text ?? "").hasPrefix("Identity: ")
+                && subjects(page.graph).values.allSatisfy { $0 == name }
+                && Self.deviceInspectorShows(client, inspector.snapshot(), page, name)
         }
         var evidence: [String] = []
         // Keyboard focus starts in the process table, where ⌘L (the table's own focus shortcut,
@@ -2327,9 +2459,13 @@ extension ProcessExplorerShellTests {
             }
             // The card keeps the host's aggregates: no device's series is added to it.
             let card = series(page.card).map(\.label)
-            #expect(card.count == 2 && !card.contains { $0.hasSuffix(" \(name)") }, "\(page.name): the card's series \(card)")
-            evidence.append("\(page.name): selected \(name) with the keyboard; inspector graph series \(series(page.graph).map(\.label)); "
-                + "identity \"\(inspector.snapshot().node(page.identityLine)?.text ?? "")\"; card series \(card)")
+            let cardSubjects = Set(subjects(page.card).values)
+            #expect(card.count == 2 && !cardSubjects.contains(name) && cardSubjects.count == 1,
+                    "\(page.name): the card's series \(card) of \(cardSubjects)")
+            let fields = Self.deviceFields(inspector.snapshot(), page).map { "\($0.name) \($0.text)" }
+            evidence.append("\(page.name): selected \(name) with the keyboard; inspector graph series \(series(page.graph).map(\.label)) of "
+                + "\(Set(subjects(page.graph).values).sorted()); subtitle \"\(inspector.snapshot().node(page.subtitle)?.text ?? "")\"; "
+                + "rows \(fields); card series \(card) of \(cardSubjects.sorted())")
             // Another row, as a click selects it: its series replace the first device's.
             guard let other = rows.firstIndex(where: { $0.cells.first != name }), let otherName = rows[other].cells.first else {
                 evidence.append("\(page.name): one device only, a replacement was not exercised")
@@ -2450,6 +2586,69 @@ extension ProcessExplorerShellTests {
     fileprivate static let windowProcessInspectorID = NodeId(276)
     fileprivate static let windowStatusBarID = NodeId(311)
     fileprivate static let windowDriveResidentGraphID = NodeId(329)
+    /// PX-073-G15, second round: the meter line's groups, each a Row of a label, its value and,
+    /// for CPU and Memory, a bar (`window::METER_GROUP_*`); the Graphs group holds the disclosure
+    /// button and the word Graphs.
+    fileprivate static let windowGraphsLabelID = NodeId(232)
+    fileprivate static let windowMeterGroups: [(name: String, group: NodeId, label: NodeId, value: NodeId)] = [
+        ("CPU", NodeId(516), NodeId(479), NodeId(233)), ("Memory", NodeId(517), NodeId(480), NodeId(235)),
+        ("Swap", NodeId(518), NodeId(481), NodeId(237)), ("Load", NodeId(519), NodeId(482), NodeId(238)),
+    ]
+    /// The first Row of each page that has a tab in Live: the Find row, and the two summary rows.
+    fileprivate static let windowFirstRows: [(name: String, page: NodeId, row: NodeId, table: NodeId)] = [
+        ("Processes", NodeId(261), NodeId(267), NodeId(5)), ("Disks", NodeId(262), NodeId(524), NodeId(143)),
+        ("Network", NodeId(263), NodeId(525), NodeId(148)),
+    ]
+    fileprivate static let windowInspectorTitleID = NodeId(487)
+    fileprivate static let windowInspectorCaptionID = NodeId(488)
+    fileprivate static let windowMemoryCaptionID = NodeId(523)
+    fileprivate static let chromeToolbarTagID = NodeId(337)
+    fileprivate static let chromeToolbarTerminateID = NodeId(338)
+    fileprivate static let chromeToolbarSavedViewID = NodeId(339)
+    fileprivate static let chromeMenuSortCPUID = NodeId(380)
+    fileprivate static let chromeMenuFilterBarID = NodeId(430)
+
+    /// A view's alignment rect in window coordinates (y grows upward).
+    @MainActor
+    fileprivate static func windowRect(_ view: NSView) throws -> NSRect {
+        try #require(view.superview, "the view is in a window").convert(view.alignmentRect(forFrame: view.frame), to: nil)
+    }
+
+    /// Where a Text's first baseline is, in window coordinates.
+    @MainActor
+    fileprivate static func firstBaseline(_ view: NSView) throws -> CGFloat {
+        try windowRect(view).maxY - view.firstBaselineOffsetFromTop
+    }
+
+    /// The headings and the cells of `table`'s rows in view whose text is wider than the column
+    /// gives it: what a reader sees cut, with an ellipsis (item 16). Every column is measured,
+    /// also one scrolled out of sight sideways: a table too narrow for its columns scrolls, and a
+    /// cell is drawn in full where its column is as wide as its text. With `figuresOnly`, only
+    /// the columns of figures (right-aligned: `TablePresentation`) are measured.
+    @MainActor
+    fileprivate static func cutCells(of table: NSTableView, figuresOnly: Bool = false) -> (checked: Int, cut: [String]) {
+        var checked = 0
+        var cut: [String] = []
+        let rows = table.rows(in: table.visibleRect)
+        for (index, column) in table.tableColumns.enumerated() where !column.isHidden && !column.title.isEmpty {
+            guard !figuresOnly || column.headerCell.alignment == .right else { continue }
+            checked += 1
+            let heading = column.headerCell.cellSize.width
+            if heading > column.width + 0.5 {
+                cut.append("heading \"\(column.title)\" needs \(heading) pt of \(column.width)")
+            }
+            for row in rows.location..<(rows.location + rows.length) {
+                guard let cell = table.view(atColumn: index, row: row, makeIfNecessary: true) else { continue }
+                guard let field = (cell as? NSTextField) ?? (cell as? NSTableCellView)?.textField, let text = field.cell else { continue }
+                checked += 1
+                let needed = text.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: field.bounds.height)).width
+                if needed > field.frame.width + 0.5 {
+                    cut.append("\(column.title) row \(row) \"\(field.stringValue)\" needs \(needed) pt of \(field.frame.width)")
+                }
+            }
+        }
+        return (checked, cut)
+    }
 
     /// PX-073-G16 native acceptance (window-chrome.md §4, §10 checks 7 and 9): in the unchanged
     /// generic client the window's regions are, from the top, the meter line, the graph band, the
@@ -2461,22 +2660,55 @@ extension ProcessExplorerShellTests {
     /// selection while another is shown; and no accessibility group is named like its only child
     /// group. With `PX073G16_CAPTURE_DIR` set it also writes images of this window alone
     /// (`captureWindowImage`).
-    @Test(.timeLimit(.minutes(4)))
+    ///
+    /// PX-073-G15, second round (the reviewer's items 2, 4, 5, 6, 9, 12, 16, 17 and 18), in the
+    /// same window:
+    ///
+    ///  - with nothing selected the inspector shows its title and one caption and nothing else, and
+    ///    the toolbar's Tag and Terminate… and the Process menu's items for them are not enabled;
+    ///  - a run with a settings file shows the Saved view pop-up in the toolbar, titled `Default`;
+    ///  - on each of Processes, Disks and Network the tab strip and the page's first Row are one
+    ///    line wherever both fit (at 1280, 1728 and 760 points wide here), the Row's content right
+    ///    of the strip; the regions are 8 points apart; in the meter line the Texts of every group
+    ///    share one baseline and a label is nearer its value than a group is to the next;
+    ///  - no cell of the three tables is cut at the default size or at 1728 wide, and no figure at
+    ///    760 wide (`cutCells`); the sorted column's heading carries its arrow, uncut;
+    ///  - the Memory card's graph is one series drawn from 0 to the host's total;
+    ///  - a click on the filter-bar toggle sent right after a click on the Processes tab opens the
+    ///    bar, with the toggle, Process › Show Filter Bar and the bar agreeing;
+    ///  - no cell of the History page's table is cut.
+    ///
+    /// For the images the server starts with fifteen minutes of history (`--prefill-history`), so
+    /// every graph shows a trace; that run has a process selected on the server, which is
+    /// selected and deselected here, as a click does, before the checks of nothing selected.
+    @Test(.timeLimit(.minutes(5)))
     @MainActor
     func windowRegionsMatchTheApprovedLayoutAtBothSizes() async throws {
+        // Saved views exist only with a settings store: a fresh one, removed with its directory.
+        let settings = try TestFixtureDirectory.make(prefix: "px073g16")
+        defer { TestFixtureDirectory.release(settings) }
+        let prefilled = ProcessInfo.processInfo.environment["PX073G16_CAPTURE_DIR"] != nil
+        // A prefilled srtop publishes its socket only once the history is filled (900 scans).
+        let sampling = prefilled ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"] : ["--refresh-interval-ms", "500"]
         try await Self.withAutomationExplorer(
             arguments: [
                 "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
-                "--no-settings", "--refresh-interval-ms", "500",
-            ]
+                "--settings-path", settings.appendingPathComponent("srtop/settings").path,
+            ] + sampling,
+            socketTimeout: prefilled ? .seconds(120) : .seconds(5)
         ) { client in
-            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.dashboardCPUGraphID)
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.dashboardCPUGraphID, Self.chromeToolbarID)
             let inspector = client.controller.makeSemanticInspector()
             client.inspector = inspector
             let registry = client.renderer.registry
             let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
             @MainActor func view(_ id: NodeId) throws -> NSView {
                 try #require(registry.view(for: id), "#\(id.value) is mounted")
+            }
+            /// A node's alignment rect in window coordinates.
+            @MainActor func rect(_ id: NodeId) throws -> NSRect {
+                try Self.windowRect(try view(id))
             }
             var report: [String] = []
             // The window as it opens, nothing selected: the Surface's `preferred_size` (1280 by
@@ -2485,25 +2717,11 @@ extension ProcessExplorerShellTests {
             let opened = window.frame.size, openedContent = window.contentView?.bounds.size ?? .zero
             #expect(openedContent.width <= 1280.5 && openedContent.height <= 800.5, "the window opens no larger than asked: \(openedContent)")
             report.append("opens at \(opened.width) x \(opened.height) pt (content \(openedContent.width) x \(openedContent.height) pt)")
-            if let note = try Self.captureWindowImage(window, name: "window-default-nothing-selected") {
-                print("PX-073-G15 image: \(note)")
-            }
-            // Select the busy worker: the inspector and both history graphs follow it.
-            // A native selection, as a click makes it: the highlight is the client's own.
             let table = try #require(inspector.findAll(role: .table, label: "Processes").first)
-            let processRows = try client.semanticRows(of: table.id)
-            let busy = try #require(processRows.firstIndex { $0.cells.contains("rdash-busy") })
             let tableView = try #require((try view(NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
-            tableView.selectRowIndexes(IndexSet(integer: busy), byExtendingSelection: false)
-            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "both history graphs hold samples") {
-                [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID].allSatisfy {
-                    (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
-                }
-            }
-            // A few more samples, so the graphs have a trace to show.
-            try await Task.sleep(for: .seconds(6))
             let tabs = try #require(try view(Self.windowPagesID) as? SemanticTabsView)
             @MainActor func show(_ page: NodeId) async throws {
+                guard tabs.shownPageID != page else { return }
                 let index = try #require(tabs.tabPageIDs.firstIndex(of: page))
                 tabs.strip.selectedSegment = index
                 _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
@@ -2546,10 +2764,228 @@ extension ProcessExplorerShellTests {
                 // Only rows that are wholly in view count.
                 return (rows.location..<rows.location + rows.length).filter { table.visibleRect.contains(table.rect(ofRow: $0)) }.count
             }
+            /// Item 5: each region is 8 points under the one above it.
+            @MainActor func expectRegionGaps(_ frames: [(String, NSRect)], _ when: String) {
+                for (above, below) in zip(frames, frames.dropFirst()) {
+                    let gap = above.1.minY - below.1.maxY
+                    #expect(abs(gap - SemanticSpacing.normal) < 0.5, "\(when): \(below.0) is \(gap) pt under \(above.0)")
+                }
+            }
+            /// Item 4, for the shown page: the tab strip, the first line of the page's first Row,
+            /// whether that line is on the strip's line, and whether both fit side by side there
+            /// (the strip, 8 points and the Row's single-line width within the pages' width).
+            @MainActor func firstLine(_ row: NodeId) throws -> (strip: NSRect, content: NSRect, shares: Bool, fits: Bool) {
+                window.contentView?.layoutSubtreeIfNeeded()
+                let strip = try Self.windowRect(tabs.strip)
+                let rowView = try #require(try view(row) as? WrappingRowView, "#\(row.value) is a wrapping Row")
+                let first = (rowView.lines.first ?? []).filter { !$0.isHidden && $0.frame.width > 0.5 }
+                let content = try first.reduce(NSRect.null) { $0.union(try Self.windowRect($1)) }
+                let fits = strip.width + SemanticSpacing.normal + rowView.singleLineNaturalWidth <= tabs.bounds.width + 0.5
+                let shares = !content.isNull && content.minY < strip.maxY - 1 && content.maxY > strip.minY + 1
+                return (strip, content, shares, fits)
+            }
+            /// Items 4 and 16 on each of Processes, Disks and Network at the window's present size:
+            /// the strip and the page's first Row are one line exactly when both fit, and no cell
+            /// of the page's table (at a narrow window, no figure) is cut.
+            @MainActor func checkPages(_ size: String, everyCell: Bool) async throws {
+                for page in Self.windowFirstRows {
+                    try await show(page.page)
+                    let native = try #require((try view(page.table) as? NSScrollView)?.documentView as? NSTableView)
+                    try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name) rows") { native.numberOfRows > 0 }
+                    let line = try firstLine(page.row)
+                    let cells = Self.cutCells(of: native, figuresOnly: !everyCell)
+                    let scroll = try #require(native.enclosingScrollView)
+                    let sideways = native.frame.width > scroll.contentView.bounds.width + 0.5
+                    let text = "\(size) \(page.name): tab strip x \(Int(line.strip.minX))..\(Int(line.strip.maxX)) y \(Int(line.strip.minY))..\(Int(line.strip.maxY)); "
+                        + "first Row's content x \(Int(line.content.minX))..\(Int(line.content.maxX)) y \(Int(line.content.minY))..\(Int(line.content.maxY)), "
+                        + (line.shares ? "on the strip's line" : "under the strip") + " (both fit side by side: \(line.fits)); "
+                        + "\(cells.checked) headings and \(everyCell ? "cells" : "figure cells") measured, cut: \(cells.cut.isEmpty ? "none" : cells.cut.joined(separator: "; ")); "
+                        + "table \(Int(native.frame.width)) pt in \(Int(scroll.contentView.bounds.width)) pt\(sideways ? ", scrolls sideways" : "")"
+                    report.append(text)
+                    print("PX-073-G15 page: \(text)")
+                    #expect(line.shares == line.fits, "the strip and the first Row are one line exactly when both fit: \(text)")
+                    if line.shares {
+                        #expect(line.content.minX >= line.strip.maxX + SemanticSpacing.normal - 0.5, "the Row's content is right of the strip: \(text)")
+                        #expect(abs(line.content.midY - line.strip.midY) <= line.strip.height / 2, "the Row's line is level with the strip: \(text)")
+                    } else {
+                        #expect(line.content.maxY <= line.strip.minY + 0.5, "the Row is under the strip: \(text)")
+                    }
+                    if window.frame.width >= 1279.5 {
+                        #expect(line.shares, "from 1280 points wide the strip and the Row are one line: \(text)")
+                    }
+                    #expect(cells.checked > 0 && cells.cut.isEmpty, "\(text)")
+                    #expect(sideways == scroll.hasHorizontalScroller, "a table scrolls sideways exactly while it is wider than its pane: \(text)")
+                }
+                try await show(Self.windowProcessesPageID)
+            }
+            /// Item 5: the meter line's label and value Texts share one first baseline, the word
+            /// Graphs is on it, and a label is nearer its value than a group is to the next.
+            @MainActor func expectMeterLine(_ size: String) throws {
+                let groups = Self.windowMeterGroups
+                let baselines = try groups.flatMap { [$0.label, $0.value] }.map { try Self.firstBaseline(try view($0)) }
+                let spread = (baselines.max() ?? 0) - (baselines.min() ?? 0)
+                let graphs = try Self.firstBaseline(try view(Self.windowGraphsLabelID)) - baselines[0]
+                let inner = try groups.map { try rect($0.value).minX - rect($0.label).maxX }
+                // A label is as wide as its word: a group that took its line's spare width gave it
+                // to its label, and the value then stood far from the word it belongs to.
+                let stretched = try groups.filter { group in
+                    let field = try #require(try view(group.label) as? NSTextField)
+                    let word = NSTextField(labelWithString: field.stringValue)
+                    word.font = field.font
+                    return try rect(group.label).width > word.intrinsicContentSize.width + 1
+                }.map(\.name)
+                #expect(stretched.isEmpty, "\(size): labels wider than their word: \(stretched)")
+                let between = try zip(groups, groups.dropFirst()).map { try rect($1.group).minX - rect($0.group).maxX }
+                let heights = try groups.map { try rect($0.group).height }
+                let text = "\(size) meter line: label and value baselines \(baselines) (within \(spread) pt of each other), the word Graphs \(graphs) pt off the first; "
+                    + "label to value \(inner) pt, group to group \(between) pt; groups \(heights) pt high"
+                report.append(text)
+                print("PX-073-G15 meter line: \(text)")
+                #expect(spread <= 0.5, "\(text)")
+                #expect(abs(graphs) <= 1, "\(text)")
+                #expect((inner.max() ?? 0) <= SemanticSpacing.normal && (inner.max() ?? 0) < (between.min() ?? 0) - 4, "\(text)")
+            }
+            /// The leaves the process inspector shows: everything in its pane but the containers.
+            let inspectorPane = try view(Self.windowProcessInspectorID)
+            @MainActor func inspectorLeaves() -> [UInt64] {
+                let containers: [TypeRef] = [.column, .row, .scroll, .grid, .spacer, .separator]
+                return registry.allHandles.filter { handle in
+                    handle.view !== inspectorPane && handle.view.isDescendant(of: inspectorPane)
+                        && !handle.view.isHiddenOrHasHiddenAncestor && !containers.contains(handle.nodeType)
+                }.map(\.nodeID.value).sorted()
+            }
+            /// Whether each control that acts on the selected process is enabled: the toolbar's Tag
+            /// and Terminate… (the node and its native control), then the Process menu's Tag or
+            /// Untag Selected, Tag Selected and Descendants and Terminate….
+            @MainActor func processCommandsEnabled() -> [Bool] {
+                let tree = inspector.snapshot()
+                let toolbar = [Self.chromeToolbarTagID, Self.chromeToolbarTerminateID].flatMap { id -> [Bool] in
+                    [tree.node(id)?.state.enabled ?? true, (registry.view(for: id) as? NSControl)?.isEnabled ?? true]
+                }
+                return toolbar + [432, 433, 436].map { registry.handle(for: NodeId($0))?.menuItem?.isEnabled ?? true }
+            }
+
+            /// For an image only: every shown Scroll back at its top, as a user scrolls it. A Scroll
+            /// keeps its largest visible leaf in view when a resize moves it (PX-073-G11), so the
+            /// inspector of a window made small shows its graph and not its title. How far each
+            /// Scroll was from its top goes into the report.
+            @MainActor func scrollsToTheirTops(_ when: String) {
+                for handle in registry.allHandles where handle.nodeType == .scroll && !handle.view.isHiddenOrHasHiddenAncestor {
+                    guard let scroll = handle.view as? NSScrollView, let document = scroll.documentView else { continue }
+                    let clip = scroll.contentView
+                    let visible = clip.convert(clip.bounds, to: document)
+                    let top = document.isFlipped ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
+                    guard top > 0.5 else { continue }
+                    report.append("\(when): Scroll #\(handle.nodeID.value) showed its content from \(top) pt below its top after the resize "
+                        + "(it keeps its largest leaf in view); scrolled back to its top for the image")
+                    var bounds = clip.bounds
+                    bounds.origin.y += clip.isFlipped ? -top : top
+                    clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+                    scroll.reflectScrolledClipView(clip)
+                }
+            }
+            /// Item 9: with nothing selected the inspector is a title and one caption, and nothing
+            /// that acts on a process is enabled.
+            @MainActor func expectNothingSelected() async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "nothing selected: the inspector is a title and one caption") {
+                    let tree = inspector.snapshot()
+                    return tree.node(Self.windowInspectorTitleID)?.text == "No process selected"
+                        && tree.node(Self.windowInspectorCaptionID)?.text == "Select a row to see its details."
+                        && inspectorLeaves() == [Self.windowInspectorTitleID.value, Self.windowInspectorCaptionID.value]
+                }
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… are not enabled with nothing selected") {
+                    processCommandsEnabled().allSatisfy { !$0 }
+                }
+                // The content's Buttons then: without the inspector's Tag and Terminate… (79, 328).
+                let unselectedButtons = try Self.contentButtons(client, in: window).sorted()
+                #expect(unselectedButtons == Self.chromeContentButtonIDs.filter { $0 != 79 && $0 != 328 }.sorted(), "content buttons with nothing selected: \(unselectedButtons)")
+                report.append("nothing selected: the inspector shows nodes \(inspectorLeaves()); Tag and Terminate… enabled (toolbar node, control; menu items): "
+                    + "\(processCommandsEnabled()); content buttons \(unselectedButtons)")
+            }
+            // The window opens with nothing selected. A capture run's server has the busy worker
+            // selected instead (its history is prefilled for it, and clearing the selection drops
+            // that history): there the selection is cleared, and this checked, at the end.
+            if !prefilled {
+                try await expectNothingSelected()
+            }
+
+            // Item 12: with a settings file the Saved view pop-up is in the toolbar, titled Default.
+            let savedView = try #require(try view(Self.chromeToolbarSavedViewID) as? SemanticSelectButton)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the Saved view pop-up shows Default") {
+                !savedView.isHiddenOrHasHiddenAncestor && savedView.titleOfSelectedItem == "Default"
+            }
+            let toolbarItems = (window.toolbar?.visibleItems ?? []).map(\.itemIdentifier)
+            if opened.width >= 1279.5 {
+                #expect(toolbarItems.contains(ToolbarController.itemIdentifier(for: Self.chromeToolbarSavedViewID)),
+                        "at \(opened.width) pt wide the toolbar shows the Saved view pop-up: \(toolbarItems.map(\.rawValue))")
+                #expect(savedView.window === window && savedView.frame.width >= 40, "the pop-up is drawn in the title bar: \(savedView.frame)")
+            }
+            report.append("saved views: the toolbar's pop-up shows \"\(savedView.titleOfSelectedItem ?? "")\", \(savedView.frame.width) pt wide, "
+                + "among \(toolbarItems.count) shown toolbar items at \(opened.width) pt")
+            // Item 6: the Default view sorts by PID, and the sorted column's heading says so.
+            @MainActor func headings() -> [String] { tableView.tableColumns.filter { !$0.isHidden && !$0.title.isEmpty }.map(\.title) }
+            #expect(headings().contains("PID ↑"), "the sorted column's heading carries its direction: \(headings())")
+
+            // At the default size (items 4, 5 and 16).
+            let openedSize = "default \(Int(opened.width))x\(Int(opened.height))"
+            try await checkPages(openedSize, everyCell: true)
+            expectRegionGaps(try regions(), openedSize)
+            try expectMeterLine(openedSize)
+
+            // Select the busy worker: the inspector and both history graphs follow it.
+            // A native selection, as a click makes it: the highlight is the client's own.
+            let processRows = try client.semanticRows(of: table.id)
+            let busy = try #require(processRows.firstIndex { $0.cells.contains("rdash-busy") })
+            tableView.selectRowIndexes(IndexSet(integer: busy), byExtendingSelection: false)
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: "both history graphs hold samples") {
+                [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID].allSatisfy {
+                    (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.contains { !$0.samples.isEmpty } == true
+                }
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… enabled for the selected process") {
+                processCommandsEnabled().allSatisfy { $0 }
+            }
+            // Sorted by CPU, as the mock is, from View › Sort By: the heading carries the arrow.
+            try Self.chooseMenuItem(client, Self.chromeMenuSortCPUID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the CPU heading carries its direction") {
+                headings().contains { $0.hasPrefix("CPU") && $0.hasSuffix("↓") } && !headings().contains("PID ↑")
+            }
+            report.append("sorted by CPU: headings \(headings())")
+
+            // Item 2: the Memory card's graph is one series on an axis with a declared top, the
+            // host's total, and is drawn from 0 to it: 2.9 of 7.4 GiB is not a full plot.
+            let memoryGraph = try #require(try view(Self.dashboardMemoryGraphID) as? MetricsGraphView)
+            @MainActor func memoryUsed() -> Double? {
+                memoryGraph.snapshot?.series.first?.samples.reversed().lazy.compactMap { sample -> Double? in
+                    if case .value(_, let value) = sample { return value }
+                    return nil
+                }.first
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the Memory card's graph on the host's total") {
+                memoryGraph.snapshot?.primaryAxis.intent == .share && memoryUsed() != nil
+            }
+            let memory = try #require(memoryGraph.snapshot)
+            let memoryTop = try #require(memory.primaryAxis.rangeMax)
+            let used = try #require(memoryUsed())
+            let memoryCaption = inspector.snapshot().node(Self.windowMemoryCaptionID)?.text ?? ""
+            let statedTotal = GateSeries.number(String(memoryCaption.dropFirst("of ".count).prefix { $0 != "·" }).trimmingCharacters(in: .whitespaces))
+            #expect(memory.series.map(\.label) == ["Used"] && memory.secondaryAxis == nil, "one series: \(memory.series.map(\.label))")
+            #expect(try #require(memoryGraph.drawnValueRange(for: .primary)) == 0...memoryTop, "drawn from 0 to the declared top \(memoryTop)")
+            #expect(memoryCaption.hasPrefix("of ") && abs((statedTotal ?? 0) - memoryTop) <= memoryTop * 0.02,
+                    "the top is the total the card states: \(memoryCaption), top \(memoryTop)")
+            #expect(used / memoryTop > 0.05 && used / memoryTop < 0.75, "\(used) of \(memoryTop) is not drawn full height")
+            report.append("Memory card: series \(memory.series.map(\.label)), axis \(memory.primaryAxis.intent.rawValue) with top \(memoryTop) "
+                + "(\"\(memoryCaption)\"), drawn range \(memoryGraph.drawnValueRange(for: .primary).map { "\($0)" } ?? "none"), "
+                + "newest value \(used) at \(Int(used / memoryTop * 100))% of the height")
+
             for (name, size) in [("1728x1084", NSSize(width: 1728, height: 1084)), ("760x560", NSSize(width: 760, height: 560))] {
                 try await settle(size)
+                // Items 4 and 16 on each page at this size, then Processes again.
+                try await checkPages(name, everyCell: size.width > 760)
+                try expectMeterLine(name)
                 let got = window.frame.size
                 let frames = try regions()
+                expectRegionGaps(frames, name)
                 let rows = try tableRows()
                 let cut = clipped()
                 let line = "\(name): window \(Int(got.width))x\(Int(got.height)); "
@@ -2585,6 +3021,7 @@ extension ProcessExplorerShellTests {
                     report.append(least)
                     print("PX-073-G16 window: \(least)")
                 }
+                if prefilled { scrollsToTheirTops(name) }
                 if let note = try Self.captureWindowImage(window, name: "window-\(name)-graphs-shown") {
                     print("PX-073-G16 image: \(note)")
                 }
@@ -2631,6 +3068,7 @@ extension ProcessExplorerShellTests {
                 #expect(rates[0].hasPrefix("Disk ") && rates[0].hasSuffix(" written")
                     && rates[1].hasPrefix("Network ") && rates[1].hasSuffix(" out"), "the meter line carries the rates: \(rates)")
                 report.append("\(name) graphs hidden: table rows in view \(collapsedRows) (were \(shownRows)); meter line \(rates)")
+                if prefilled { scrollsToTheirTops("\(name) graphs hidden") }
                 if let note = try Self.captureWindowImage(window, name: "window-\(name)-graphs-collapsed") {
                     print("PX-073-G16 image: \(note)")
                 }
@@ -2655,26 +3093,126 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "the filter bar is hidden") {
                 registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == true
             }
-            for (name, page, tableLabel, device) in [
-                ("disks", Self.windowDisksPageID, "Block devices", "nvme0n1"),
-                ("network", Self.windowNetworkPageID, "Network interfaces", "ens5"),
-            ] {
-                try await show(page)
-                let devices = try #require(inspector.findAll(role: .table, label: tableLabel).first)
-                let deviceRow = try #require(try client.semanticRows(of: devices.id).firstIndex { $0.cells.first == device })
-                let deviceTable = try #require((try view(devices.id) as? NSScrollView)?.documentView as? NSTableView)
+
+            // Item 18: a click on the filter-bar toggle sent right after a click on the Processes
+            // tab, with nothing awaited between the two, opens the bar; the bar, the toggle and
+            // Process › Show Filter Bar agree, also once the server has answered both clicks.
+            // First with Processes already shown, then coming from the Disks page.
+            let filterItem = try #require(registry.handle(for: Self.chromeMenuFilterBarID)?.menuItem, "Process › Show Filter Bar is a native menu item")
+            @MainActor func filterBarAgrees(shown: Bool) -> Bool {
+                registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == !shown
+                    && filterToggle.state == (shown ? .on : .off)
+                    && inspector.snapshot().node(Self.windowFilterBarToggleID)?.value == .bool(shown)
+                    && filterItem.title == (shown ? "Hide Filter Bar" : "Show Filter Bar")
+            }
+            try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "the bar, its toggle and the menu item agree that it is hidden") {
+                filterBarAgrees(shown: false)
+            }
+            let processesTab = try #require(tabs.tabPageIDs.firstIndex(of: Self.windowProcessesPageID))
+            for from in [Self.windowProcessesPageID, Self.windowDisksPageID] {
+                try await show(from)
+                let origin = from == Self.windowProcessesPageID ? "with Processes shown" : "coming from Disks"
+                let sent = client.tap.events.count
+                Self.clickSegment(tabs.strip, processesTab)
+                Self.clickToggle(filterToggle)
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar opened by a click right after the Processes tab's, \(origin)") {
+                    tabs.shownPageID == Self.windowProcessesPageID && filterBarAgrees(shown: true)
+                }
+                let answered = try await client.waitForSettlement(of: client.tap.events.count)
+                #expect(answered.allSatisfy { $0.ack.status == .processed }, "\(origin): every event was processed")
+                let clicks = client.tap.events.dropFirst(sent).map(\.wire.nodeID)
+                #expect(clicks.last == Self.windowFilterBarToggleID.value, "\(origin): the toggle's click was sent last: \(clicks)")
+                #expect(filterBarAgrees(shown: true) && tabs.shownPageID == Self.windowProcessesPageID,
+                        "\(origin): the bar is still shown once both clicks are answered")
+                report.append("filter bar by a click right after the Processes tab's, \(origin): events for nodes \(clicks), all processed; bar shown "
+                    + "\(registry.view(for: Self.windowFilterBarID)?.isHiddenOrHasHiddenAncestor == false), toggle \(filterToggle.state == .on ? "on" : "off"), "
+                    + "menu item \"\(filterItem.title)\"")
+                NativeActivation.click(try #require(try view(NodeId(273)) as? NSButton))
+                try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "the filter bar hidden again, \(origin)") {
+                    filterBarAgrees(shown: false)
+                }
+            }
+
+            for page in Self.devicePages {
+                let device = page.table == Self.diskTableID ? "nvme0n1" : "ens5"
+                try await show(page.page)
+                let deviceRow = try #require(try client.semanticRows(of: page.table).firstIndex { $0.cells.first == device })
+                let deviceTable = try #require((try view(page.table) as? NSScrollView)?.documentView as? NSTableView)
                 deviceTable.selectRowIndexes(IndexSet(integer: deviceRow), byExtendingSelection: false)
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the \(device) inspector") {
-                    let tree = inspector.snapshot()
-                    return tree.nodes.contains { $0.text == device } && tree.nodes.contains { ($0.text ?? "").hasPrefix("Identity: ") }
+                    Self.deviceInspectorShows(client, inspector.snapshot(), page, device)
                 }
+                // The page's summary, at the right of the tab strip's line.
+                let summary = inspector.snapshot().node(page.summary)?.text ?? ""
+                #expect(summary.contains(" counted in the host total · rates over "), "\(page.name): \(summary)")
                 try await settle(NSSize(width: 1728, height: 1084))
-                if let note = try Self.captureWindowImage(window, name: "window-1728x1084-\(name)") {
+                // No label of the inspector's rows is broken onto two lines (`Written total` was,
+                // in a label column as wide as the process inspector's).
+                for field in Self.deviceFields(inspector.snapshot(), page) {
+                    let label = try #require(try view(field.label) as? NSTextField, "\(page.name): the label \(field.name) is a native label")
+                    let oneLine = NSTextField(labelWithString: label.stringValue)
+                    oneLine.font = label.font
+                    #expect(label.frame.height <= oneLine.intrinsicContentSize.height + 0.5,
+                            "\(page.name): the label \"\(field.name)\" is one line: \(label.frame.height) pt high in \(label.frame.width) pt")
+                }
+                if let note = try Self.captureWindowImage(window, name: "window-1728x1084-\(page.name.lowercased())") {
                     print("PX-073-G16 image: \(note)")
                 }
             }
+            // The Disks page at 760 by 560: its table scrolls sideways there, and no figure is cut
+            // (`checkPages` above measured it at this size).
+            try await show(Self.windowDisksPageID)
+            try await settle(NSSize(width: 760, height: 560))
+            let disksAt760 = Self.cutCells(of: try #require((try view(Self.diskTableID) as? NSScrollView)?.documentView as? NSTableView), figuresOnly: true)
+            #expect(disksAt760.checked > 0 && disksAt760.cut.isEmpty, "Disks at 760 wide with a device selected: \(disksAt760.cut)")
+            if prefilled { scrollsToTheirTops("760x560 Disks") }
+            if let note = try Self.captureWindowImage(window, name: "window-760x560-disks") {
+                print("PX-073-G15 image: \(note)")
+            }
+            try await settle(NSSize(width: 1728, height: 1084))
             try await show(Self.windowProcessesPageID)
             #expect(tableView.selectedRow == selected, "the Processes page kept its selection while another was shown")
+
+            // Item 17: the History page, chosen in the toolbar. Each cell of its table is the fact
+            // alone, and none is cut.
+            try Self.clickHistory(client)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the History page with its recorded rows") {
+                Self.modeControlsShow(client, history: true) && !((try? client.semanticRows(of: Self.historyTableID)) ?? []).isEmpty
+            }
+            try await settle(NSSize(width: 1728, height: 1084))
+            let historyTable = try #require((try view(Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)
+            let historyCells = Self.cutCells(of: historyTable)
+            let historyRows = try client.semanticRows(of: Self.historyTableID)
+            #expect(historyCells.checked > 10 && historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
+            report.append("History page: \(historyRows.count) row(s), first \(historyRows.first?.cells ?? []); \(historyCells.checked) headings and cells measured, "
+                + "cut: \(historyCells.cut.isEmpty ? "none" : historyCells.cut.joined(separator: "; "))")
+            if let note = try Self.captureWindowImage(window, name: "window-1728x1084-history") {
+                print("PX-073-G15 image: \(note)")
+            }
+            try Self.chooseLive(client)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Live again") {
+                Self.modeControlsShow(client, history: false)
+            }
+
+            // The image of the window as it opens, at its default size with nothing selected. In
+            // a capture run that state is made here: sorted by PID again, as the Default view
+            // sorts, and the selection cleared as a click on the empty part of the table clears it.
+            if prefilled {
+                for _ in 0..<2 where !headings().contains("PID ↑") {
+                    let shown = headings()
+                    try Self.chooseMenuItem(client, NodeId(377))
+                    try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "sorted by PID") {
+                        headings() != shown && headings().contains { $0.hasPrefix("PID ") }
+                    }
+                }
+                #expect(headings().contains("PID ↑"), "sorted by PID as the window opened: \(headings())")
+                tableView.deselectAll(nil)
+                try await expectNothingSelected()
+                try await settle(opened)
+            }
+            if let note = try Self.captureWindowImage(window, name: "window-default-nothing-selected") {
+                print("PX-073-G15 image: \(note)")
+            }
             try DashboardEvidence.write(report.joined(separator: "\n") + "\n", name: "px073g16-window")
             if let directory = ProcessInfo.processInfo.environment["PX073G16_CAPTURE_DIR"] {
                 try (report.joined(separator: "\n") + "\n").write(toFile: "\(directory)/window-report.txt", atomically: true, encoding: .utf8)
@@ -3330,6 +3868,22 @@ extension ProcessExplorerShellTests {
         note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true), key equivalent "
             + "\"\(confirm?.keyEquivalent ?? "")\"; Prepare Dry Run hidden \(prepare.isHiddenOrHasHiddenAncestor)")
         try expectWidth("Terminate, prepared", sheet)
+        // PX-073-G15, second round (item 15): while the request waits the sheet says it once. Its
+        // Texts are the title, one question naming the process, and one line saying how long
+        // Confirm stays open and what it sends; the opening note (514) and the status line (87,
+        // which still holds the request: the check above reads it) are not shown.
+        let sheetTexts = registry.allHandles.filter { handle in
+            handle.nodeType == .text && handle.view.window === sheet && !handle.view.isHiddenOrHasHiddenAncestor
+                && !((handle.view as? NSTextField)?.stringValue ?? "").isEmpty
+        }.map { ($0.nodeID.value, ($0.view as? NSTextField)?.stringValue ?? "") }
+        let question = ProcessExplorerShellTests.panelQuestion(registry, 0)
+        #expect(question == "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?", "\(question)")
+        #expect(sheetTexts.map(\.1).sorted() == [
+            "Confirm within 30 s. Nothing is sent to the process.", "Dry run: terminate rdash-busy (PID 4410)?", question,
+        ].sorted(), "the prepared sheet's texts: \(sheetTexts)")
+        #expect(sheetTexts.contains { $0.0 == 575 } && !sheetTexts.contains { $0.0 == 87 || $0.0 == 514 }, "\(sheetTexts.map(\.0))")
+        #expect(!actionStatus().isEmpty && sheetTexts.allSatisfy { !$0.1.contains("Prepared #") }, "no internal number is shown: \(sheetTexts)")
+        note("Terminate, prepared: the sheet shows \(sheetTexts.map(\.1))")
         try capture(sheet, "sheet-terminate-prepared")
         try await dismiss("Terminate", NodeId(459), by: NodeId(464))
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the prepared request discarded") {
@@ -3355,6 +3909,23 @@ extension ProcessExplorerShellTests {
             #expect(label(dialog) == title, "\(name): \(label(dialog))")
             try expectDialogKeys(name, sheet, keys)
             try expectWidth(name, sheet)
+            if dialog == NodeId(316) {
+                // PX-073-G15, second round (item 14): an About sheet opens with its title, and its
+                // Done is at the right of its button row, after a Spacer, like every other sheet's.
+                let children = inspector.snapshot().node(dialog)?.childIDs ?? []
+                let titleText = try #require(try view(NodeId(563)) as? NSTextField, "the About sheet's title is a Text")
+                let doneButton = try button(done)
+                let content = try #require(sheet.contentView)
+                #expect(children.first == NodeId(563) && children.last == NodeId(564), "\(name): children \(children.map(\.value))")
+                #expect(inspector.snapshot().node(NodeId(564))?.childIDs == [NodeId(565), done], "\(name): the button row is a Spacer, then Done")
+                #expect(titleText.stringValue == title && titleText.window === sheet && !titleText.isHiddenOrHasHiddenAncestor, "\(name): \(titleText.stringValue)")
+                let (titleFrame, doneFrame) = (titleText.convert(titleText.bounds, to: content), doneButton.convert(doneButton.bounds, to: content))
+                let insideWidth = content.alignmentRect(forFrame: content.frame).width
+                #expect(doneFrame.midX > content.bounds.midX && content.bounds.maxX - doneFrame.maxX < insideWidth / 4,
+                        "\(name): Done is at the right: \(doneFrame) in \(content.bounds)")
+                #expect(content.isFlipped ? titleFrame.minY < doneFrame.minY : titleFrame.minY > doneFrame.maxY, "\(name): the title is above Done")
+                note("sheet \(name): title \"\(titleText.stringValue)\" at x \(Int(titleFrame.minX))..\(Int(titleFrame.maxX)); Done at x \(Int(doneFrame.minX))..\(Int(doneFrame.maxX)) of \(Int(content.bounds.width))")
+            }
             try capture(sheet, file)
             try await dismiss(name, dialog, by: done)
         }
@@ -3463,14 +4034,16 @@ extension ProcessExplorerShellTests {
 
     /// Starts srtop over SSH, a generic client with a wire tap and its own outbox, runs `body`,
     /// then stops the client and ends every fixture process on a dedicated thread, never on the
-    /// main actor or the cooperative pool.
+    /// main actor or the cooperative pool. `socketTimeout` is how long srtop has to publish its
+    /// socket: longer for a run that fills its history first (`--prefill-history`).
     @MainActor
     fileprivate static func withAutomationExplorer(
         arguments: [String],
         clientCapabilities: CapabilitySet = [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1],
+        socketTimeout: Duration = .seconds(5),
         _ body: @MainActor (AutomationClient) async throws -> Void
     ) async throws {
-        let harness = try await Self.launch(arguments: arguments)
+        let harness = try await Self.launch(arguments: arguments, socketTimeout: socketTimeout)
         _ = NSApplication.shared
         let client = AutomationClient(
             transport: SSHTransport(configuration: harness.configuration),

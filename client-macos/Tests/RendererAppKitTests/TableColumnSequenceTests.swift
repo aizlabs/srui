@@ -183,9 +183,11 @@ struct TableColumnSequenceTests {
                 let place = shown[below(shown.count)], delta = CGFloat(below(200)) - 90
                 log.append("size \(place) by \(delta)")
                 TableColumnPresentationTests.resizeByHand(harness, column: place, by: delta)
-                var sized = widths ?? [:]
-                for column in table.tableColumns where !column.isHidden { sized[column.identifier] = column.width }
-                widths = sized
+                // The first time every width becomes the user's; then only the one that is resized.
+                if widths == nil {
+                    widths = Dictionary(uniqueKeysWithValues: shown.map { (table.tableColumns[$0].identifier, table.tableColumns[$0].width) })
+                }
+                widths?[table.tableColumns[place].identifier] = table.tableColumns[place].width
             case 9:
                 let width = CGFloat(420 + below(700))
                 log.append("window \(width)")

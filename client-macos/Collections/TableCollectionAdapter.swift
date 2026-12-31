@@ -91,8 +91,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     private var declaredIndexes: [NSUserInterfaceItemIdentifier: Int] = [:]
     /// What `setColumns` last applied.
     private var configured: (explicit: Bool, headings: [String])?
-    /// Whether the columns changed since the realized cells were built: a native column may
-    /// then stand for another declared one, though no row changed.
+    /// Whether a native column shows another declared one than when the realized cells were
+    /// built, though no row changed. A heading that only reads differently moves no cell.
     private var cellsMoved = false
 
     /// Applies `columns` to the view and to the cell projection, as
@@ -105,10 +105,18 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         let headings = declared ?? [fallbackTitle]
         if let configured, configured == (hasExplicitColumns, headings) { return }
         configured = (hasExplicitColumns, headings)
+        let shownBefore = declaredColumns(of: tableView)
         Self.reconcileColumns(in: tableView, columns: declared, fallbackTitle: fallbackTitle)
         columnIdentifiers = declared.map(Self.columnIdentifiers(for:)) ?? []
         declaredIndexes = Dictionary(columnIdentifiers.enumerated().map { ($0.element, $0.offset) }) { first, _ in first }
-        cellsMoved = true
+        if declaredColumns(of: tableView) != shownBefore { cellsMoved = true }
+    }
+
+    /// The declared column each native one shows.
+    private func declaredColumns(of tableView: NSTableView) -> [ObjectIdentifier: Int] {
+        Dictionary(uniqueKeysWithValues: tableView.tableColumns.enumerated().map { place, column in
+            (ObjectIdentifier(column), declaredIndexes[column.identifier] ?? place)
+        })
     }
 
     /// Inline rows, or cached model rows in index order. Does not densify uncached holes.
@@ -148,23 +156,23 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// The identifier of the `occurrence`th column headed `title`. No heading spells out that of
+    /// a repeated one (a first one's always starts `srui.column.`), so a column keeps its own,
+    /// and its width, whatever other headings come beside it.
     public static func columnIdentifier(for title: String, occurrence: Int = 1) -> NSUserInterfaceItemIdentifier {
         let key = title.isEmpty ? "column" : title
         if occurrence <= 1 {
             return NSUserInterfaceItemIdentifier("srui.column.\(key)")
         }
-        return NSUserInterfaceItemIdentifier("srui.column.\(key).\(occurrence)")
+        return NSUserInterfaceItemIdentifier("srui.column#\(occurrence).\(key)")
     }
 
-    /// One identifier per heading, all different whatever the headings are: a repeated one is
-    /// numbered, past any number another heading spells out (`Rate`, `Rate`, `Rate.2`).
+    /// One identifier per heading, all different whatever the headings are.
     public static func columnIdentifiers(for titles: [String]) -> [NSUserInterfaceItemIdentifier] {
         var seen: [String: Int] = [:]
-        var used: Set<NSUserInterfaceItemIdentifier> = []
         return titles.map { title in
             let key = title.isEmpty ? "column" : title
-            var occurrence = (seen[key] ?? 0) + 1
-            while !used.insert(columnIdentifier(for: title, occurrence: occurrence)).inserted { occurrence += 1 }
+            let occurrence = (seen[key] ?? 0) + 1
             seen[key] = occurrence
             return columnIdentifier(for: title, occurrence: occurrence)
         }

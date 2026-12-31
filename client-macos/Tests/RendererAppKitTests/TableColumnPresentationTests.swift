@@ -1080,7 +1080,73 @@ struct TableColumnPresentationTests {
                 #expect(try harness.cell(row: 0, column: index).stringValue == "cell-\(index)")
             }
         }
-        #expect(TableCollectionAdapter.columnIdentifiers(for: ["CPU", "CPU"]).map(\.rawValue) == ["srui.column.CPU", "srui.column.CPU.2"])
+        #expect(TableCollectionAdapter.columnIdentifiers(for: ["CPU", "CPU"]).map(\.rawValue) == ["srui.column.CPU", "srui.column#2.CPU"])
+    }
+
+    /// A heading that reads like a numbered repeat keeps its column, its width and its cells when
+    /// such a repeat is declared beside it; the new column is measured for its own.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aRepeatedHeadingTakesNothingFromOneThatLooksLikeIt(nodeType: TypeRef) throws {
+        let figure = "123456789012345678901.5 MiB"
+        for literal in ["Rate.2", "Rate#2"] {
+            let harness = try Harness(store: Self.collection(nodeType, columns: ["Rate", literal], rows: [[.string("1.0 MiB"), .string("2.0 MiB")]]))
+            defer { harness.window.close() }
+            Self.resizeByHand(harness, column: 1, by: 71)
+            let before = harness.widths
+            try harness.commit([
+                .setProperty(id: Self.collectionID, property: .columns, value: .list(["Rate", "Rate", literal].map { .string($0) })),
+                .modelUpdate(id: Self.modelID, index: 0, items: [
+                    ModelItem(itemID: ItemId(1), value: .list([.string("1.0 MiB"), .string(figure), .string("2.0 MiB")])),
+                ]),
+            ])
+            #expect([harness.widths[0], harness.widths[2]] == before, "\(literal): \(harness.widths), before \(before)")
+            let cell = try harness.cell(row: 0, column: 1)
+            #expect(cell.stringValue == figure && harness.widths[1] >= Self.needed(cell), "\(literal): \(harness.widths)")
+        }
+    }
+
+    /// A Tree's outline column has a least width of its own: a narrower column that is shown
+    /// there for a while has the user's width again elsewhere, also when another one was resized
+    /// meanwhile.
+    @Test
+    func aWidthTheOutlineColumnCannotHaveIsNotForgotten() throws {
+        func declare(_ headings: [String]) -> [SemanticModel.Operation] {
+            [.setProperty(id: Self.collectionID, property: .columns, value: .list(headings.map { .string($0) }))]
+        }
+        let harness = try Harness(store: Self.collection(.tree, columns: ["Name", "CPU", "Read"], rows: [[.string("a"), .string("b"), .string("c")]]))
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 1, by: 60 - harness.widths[1])
+        try harness.commit(declare(["CPU", "Name", "Read"]))
+        try #require(harness.widths[0] > 100, "the outline column's least width: \(harness.widths)")
+        Self.resizeByHand(harness, column: 2, by: 25)
+        let read = harness.widths[2]
+        try harness.commit(declare(["Name", "CPU", "Read"]))
+        #expect(harness.widths[1] == 60 && harness.widths[2] == read, "\(harness.widths)")
+    }
+
+    /// A heading that only reads differently reloads no cell of an inline Table's rows; columns
+    /// that change places reload those AppKit holds.
+    @Test
+    func onlyColumnsThatChangePlacesReloadTheRowsOfAnInlineTable() throws {
+        func items(_ rows: [[String]]) -> Value { .list(rows.map { .list($0.map { .string($0) }) }) }
+        func headings(_ titles: [String]) -> SemanticModel.Operation {
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))
+        }
+        var store = SemanticStore()
+        try store.createNode(id: Self.surfaceID, nodeType: .surface)
+        try store.createNode(id: Self.collectionID, nodeType: .table, parentID: Self.surfaceID, properties: [
+            (.columns, .list([.string("Name"), .string("Jobs (1)")])), (.items, items([["a", "1"], ["b", "2"]])),
+        ])
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        let adapter = try #require(harness.handle.modelAdapter as? TableCollectionAdapter)
+        try harness.commit([headings(["Name", "Jobs (2)"])])
+        #expect(adapter.lastRowUpdate == .none, "\(adapter.lastRowUpdate)")
+        try harness.commit([headings(["Name", "Jobs (3)"]), .setProperty(id: Self.collectionID, property: .items, value: items([["a", "1"], ["b", "3"]]))])
+        #expect(adapter.lastRowUpdate == .contentReload([1]), "the row that changed: \(adapter.lastRowUpdate)")
+        try harness.commit([headings(["Jobs (3)", "Name"])])
+        #expect(adapter.lastRowUpdate == .contentReload([0, 1]))
+        #expect(try harness.cell(row: 1, column: 0).stringValue == "b" && harness.cell(row: 1, column: 1).stringValue == "3")
     }
 
     /// An untitled column is shown for a cell above the rows in view: it is wide enough for it.
@@ -1089,16 +1155,25 @@ struct TableColumnPresentationTests {
         let harness = try Harness(store: Self.collection(nodeType, columns: ["Name", ""], rows: (0..<200).map { [.string("p-\($0)"), .string("")] }))
         defer { harness.window.close() }
         Self.resizeByHand(harness, column: 0, by: -300)
+        try #require(harness.columnLayout.userSized)
         harness.tableView.scrollRowToVisible(150)
         harness.window.contentView?.layoutSubtreeIfNeeded()
+        func rowTenIsOutOfView() -> Bool {
+            let rows = harness.tableView.rows(in: harness.tableView.visibleRect)
+            return rows.location > 100 && NSLocationInRange(150, rows)
+        }
+        try #require(rowTenIsOutOfView() && harness.tableView.tableColumns[1].isHidden)
         try harness.commit([.modelUpdate(id: Self.modelID, index: 10, items: [
             ModelItem(itemID: ItemId(11), value: .list([.string("p-10"), .string("a rather long tag for one row")])),
         ])])
+        #expect(rowTenIsOutOfView(), "the commit scrolled nothing")
         #expect(!harness.tableView.tableColumns[1].isHidden)
+        let revealed = harness.widths[1]
         harness.tableView.scrollRowToVisible(10)
         harness.window.contentView?.layoutSubtreeIfNeeded()
         let cell = try harness.cell(row: 10, column: 1)
-        #expect(harness.widths[1] >= Self.needed(cell), "\(harness.widths[1]) for \(Self.needed(cell))")
+        #expect(revealed >= Self.needed(cell), "\(revealed) when it was shown, for \(Self.needed(cell))")
+        #expect(harness.widths[1] == revealed)
     }
 
     /// A column added to a table the user has sized is wide enough for its heading and its

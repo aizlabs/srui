@@ -409,9 +409,14 @@ public final class TableColumnLayout: NSObject {
             table.columnAutoresizingStyle = .noColumnAutoresizing
             for column in table.tableColumns { column.resizingMask = .userResizingMask }
             isApplying = false
+            for index in columns.indices where !columns[index].native.isHidden { columns[index].width = columns[index].native.width }
         }
         guard userSized else { return }
-        for index in columns.indices where !columns[index].native.isHidden { columns[index].width = columns[index].native.width }
+        // Only the column that was resized: another may be wider than its own width just now (a
+        // Tree's outline column has a least width).
+        if let resized = notification.userInfo?["NSTableColumn"] as? NSTableColumn, let place = places[resized.identifier] {
+            columns[place].width = resized.width
+        }
         // The user's own widths can leave the columns wider than the table, or fit them again.
         reconcileSidewaysScroller(of: table)
     }
@@ -489,6 +494,9 @@ public final class TableColumnLayout: NSObject {
     /// Which of the columns that are no longer declared each new one was: the one that stood in
     /// its place, after the same column that is still declared. A heading that changes (a sort
     /// arrow) keeps its column's width; a column inserted elsewhere is a new one.
+    // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts as
+    // a new one and is sized afresh: nothing but the wording ties the two headings together;
+    // upgrade path: column identities declared by the server, apart from the headings.
     static func renamedColumns(
         from old: [NSUserInterfaceItemIdentifier], to new: [NSUserInterfaceItemIdentifier]
     ) -> [NSUserInterfaceItemIdentifier: Int] {

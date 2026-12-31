@@ -165,6 +165,21 @@ public final class ShortcutRouter {
         return root.window
     }
 
+    /// Whether `nodeID`, or a node above it, is `hidden` or `collapsed` in the committed tree. A
+    /// Dialog's own `visibility` says whether its sheet is up, and a sheet that is not gets no
+    /// keys: what is in it is not hidden by that.
+    func isHiddenInCommittedTree(_ nodeID: NodeId) -> Bool {
+        var current = store.getNode(nodeID)
+        while let checked = current {
+            let visibility = checked.getProperty(.visibility)?.asEnumToken
+            if checked.nodeType != .dialog, visibility == .visibilityHidden || visibility == .visibilityCollapsed {
+                return true
+            }
+            current = checked.parentID.flatMap { store.getNode($0) }
+        }
+        return false
+    }
+
     /// Why the committed semantic state keeps `nodeID` from acting, or `nil`: it is disabled, it
     /// or a node above it is `hidden` or `collapsed`, a Menu that holds it is disabled, or it sits
     /// on a Tabs page that is not shown. A menu item asks this too before it acts, whichever path

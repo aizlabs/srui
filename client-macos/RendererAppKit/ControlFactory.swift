@@ -1280,11 +1280,7 @@ public final class ControlFactory {
         }
         // Return is the primary action's key equivalent, unless a dialog key says otherwise.
         handle.isPrimaryAction = actionRole == .primary
-        if handle.nodeType == .button {
-            refreshKeyEquivalent(of: handle)
-        } else {
-            button.keyEquivalent = actionRole == .primary ? "\r" : ""
-        }
+        refreshKeyEquivalent(of: handle)
     }
 
     private func applyAlignment(to handle: RenderHandle) {

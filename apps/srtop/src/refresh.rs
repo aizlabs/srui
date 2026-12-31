@@ -1101,13 +1101,13 @@ impl ProcessView {
         );
         // The first scan's rows and figures are in the commit above.
         let stated = Stated {
-            figures: sample.clone(),
             processes: sample.as_ref().map(|sample| {
                 StatedProcesses::of(
                     sample,
                     unfiltered_rows.iter().map(|row| row.item_id).collect(),
                 )
             }),
+            ..Stated::default()
         };
         Ok((
             Self {
@@ -1846,6 +1846,10 @@ impl ProcessView {
             self.record_alerts(None);
             return self.publish_status_only(session, source_status, snapshot, rejected, summary);
         }
+        self.stated.processes_due = self
+            .sample
+            .as_ref()
+            .map(|sample| StatedProcesses::of(sample, confirmed_ids.clone()));
         // A watched process this generation no longer holds leaves a
         // tombstone that says how it left (PX-021), recorded now whatever the
         // commits do: it is what the server knows, not what a client holds.
@@ -2006,7 +2010,7 @@ impl ProcessView {
             self.gaps = gaps;
             self.search.observe(&self.rows);
             self.inspector.reread(&self.rows, &confirmed_ids);
-            self.state_processes(confirmed_ids);
+            self.state_processes();
             // Nothing was planned, so no tag change waited on a commit: a
             // retag or a retire takes a new generation, whose tags status is
             // always planned.
@@ -2048,18 +2052,46 @@ impl ProcessView {
         // scan confirmed its row (PX-013).
         self.inspector.reread(&self.rows, &confirmed_ids);
         if reached >= rows_end {
-            self.state_processes(confirmed_ids);
+            self.state_processes();
         }
         outcome.map(|()| result)
     }
 
-    /// Records the accepted sample whose rows a client now holds as the one
-    /// the window counts.
-    fn state_processes(&mut self, confirmed: HashSet<ItemId>) {
-        self.stated.processes = self
-            .sample
-            .as_ref()
-            .map(|sample| StatedProcesses::of(sample, confirmed));
+    /// The rows of the newest accepted scan reached the client, by its own
+    /// commit or by a later republication: they are what the window counts.
+    fn state_processes(&mut self) {
+        if let Some(due) = self.stated.processes_due.take() {
+            self.stated.processes = Some(due);
+        }
+    }
+
+    /// The graphs took `self.sample`: its figures, and the collection's as it
+    /// left them, are what the window states.
+    fn state_graphs(&mut self) {
+        self.stated.graphs = self.sample.clone().map(|sample| StatedGraphs {
+            sample,
+            processes: self
+                .unfiltered_rows
+                .iter()
+                .map(|row| (row.item_id, measured(row)))
+                .collect(),
+        });
+    }
+
+    /// The disk or the interface table took `self.sample`.
+    fn state_listing(&mut self, table: NodeId) {
+        let Some(sample) = self.sample.as_ref().filter(|_| self.dashboard.is_some()) else {
+            return;
+        };
+        let listing = self
+            .stated
+            .listing
+            .get_or_insert_with(crate::source::SystemSample::not_provided);
+        if table == crate::disks::DISK_TABLE {
+            listing.disks = sample.system.disks.clone();
+        } else {
+            listing.network = sample.system.network.clone();
+        }
     }
 
     /// The order this view publishes in (PX-009), or `None` while the
@@ -2335,7 +2367,9 @@ impl ProcessView {
             return Ok(0);
         }
         let target = self.disk_target();
-        self.disks.publish(session, target)
+        let published = self.disks.publish(session, target)?;
+        self.state_listing(crate::disks::DISK_TABLE);
+        Ok(published)
     }
 
     /// The disk activity section as the client holds it (PX-055).
@@ -2351,7 +2385,9 @@ impl ProcessView {
             return Ok(0);
         }
         let target = self.network_target();
-        self.network.publish(session, target)
+        let published = self.network.publish(session, target)?;
+        self.state_listing(crate::network::NETWORK_TABLE);
+        Ok(published)
     }
 
     /// The network activity section as the client holds it (PX-056).
@@ -2968,12 +3004,17 @@ impl ProcessView {
             refresh_sort_values(&mut self.rows, &target);
             self.ids.retain(&self.unfiltered_rows);
             self.search.observe(&self.rows);
+            self.state_processes();
             return Ok(result);
         }
 
         let (transactions, reached, outcome) =
             commit_reaching(session, &plan, max_ops, max_bytes, &mut self.published());
         result.transactions = transactions;
+        if reached >= rows_end {
+            // The collection's rows, a scan's that could not commit included.
+            self.state_processes();
+        }
         self.settle_disclosure(held, reached >= rows_end);
         self.settle_tag_counts(tag_counts, reached >= counts_end);
         refresh_sort_values(&mut self.rows, &target);
@@ -4536,6 +4577,9 @@ impl ProcessView {
         self.inspector.resume();
         // Age is time: what aged out while paused goes now (PX-090).
         let now = self.clock.now();
+        if let Some(dashboard) = &mut self.dashboard {
+            dashboard.resume(now);
+        }
         if let Some(history) = &mut self.history {
             history.expire(now);
         }
@@ -4739,8 +4783,8 @@ impl ProcessView {
         )?;
         self.dashboard = Some(dashboard);
         // The window's first figures are the sample the view started with.
-        self.stated.figures = self.sample.clone();
-        if let (Some(dashboard), Some(_)) = (&mut self.dashboard, &self.stated.figures) {
+        self.state_graphs();
+        if let (Some(dashboard), Some(_)) = (&mut self.dashboard, &self.stated.graphs) {
             dashboard.adopt_first_sample();
         }
         // The device tables lose `Rate baseline` and `Identity`, which the
@@ -4757,8 +4801,10 @@ impl ProcessView {
         })?;
         let disks = self.disk_target();
         self.disks.publish(session, disks)?;
+        self.state_listing(crate::disks::DISK_TABLE);
         let network = self.network_target();
         self.network.publish(session, network)?;
+        self.state_listing(crate::network::NETWORK_TABLE);
         // The drill-down starts with the inspector's current target.
         self.publish_drill(session);
         self.sync_window(session);
@@ -5165,7 +5211,7 @@ impl ProcessView {
                 .map(|(key, subject)| crate::dashboard::DrillTarget { key, subject }),
         )?;
         if success {
-            self.stated.figures = self.sample.clone();
+            self.state_graphs();
         }
         Ok(())
     }
@@ -5284,16 +5330,7 @@ impl ProcessView {
             .summary
             .get(&(summary::FRESHNESS_TEXT, PropertyRef::ROLE))
             == Some(&Value::from(EnumToken::from(srui_sdk::TextRole::Warning)));
-        let sampling = if self.sampling.frozen().is_some() {
-            "Paused"
-        } else if self.sampling.resuming() {
-            // Until the resume's sample is applied the rows and figures are
-            // still the frozen ones.
-            "Resuming"
-        } else {
-            ""
-        };
-        let figures = self.stated.figures.as_ref();
+        let figures = self.stated.graphs.as_ref().map(|graphs| &graphs.sample);
         let mut sampled = Vec::new();
         // `format_utc` names the zone itself.
         sampled.push(
@@ -5328,7 +5365,7 @@ impl ProcessView {
         // what its rates were measured over. The section's own device line,
         // with every count and warning, is in the card's About sheet; the
         // summary points there while that line warns.
-        let system = figures.map(|sample| &sample.system);
+        let system = self.stated.listing.as_ref();
         let warns = |line: &crate::summary::Line| line.role == srui_sdk::TextRole::Warning;
         let device_status_warning = [
             warns(&self.disks.lines().devices),
@@ -5364,12 +5401,12 @@ impl ProcessView {
             find_count: self.search.count_text(&self.rows),
             processes_status: left,
             sampled: sampled.join(" · "),
-            sampling,
             collector_error: warning,
             history_caption,
             history_help: self.history_line(),
             device_status,
             device_status_warning,
+            listing: self.stated.listing.clone(),
             device_rows: [self.disks.rows().len(), self.network.rows().len()],
             // A device that still has a row: one that left its table is not
             // selected, whatever was.
@@ -5388,31 +5425,14 @@ impl ProcessView {
                 &self.unconfirmed,
                 self.owner.names(),
                 &self.last_seen,
+                self.inspected_figures(),
             ),
             tagged: self
                 .inspector
                 .selected_row()
                 .map(|row| self.tags.is_tagged(&row.key)),
             any_tagged: self.tags.tagged() > 0,
-            history_values: match self.inspector.selected_row() {
-                Some(selected) => {
-                    // The row as the table shows it now, or as last held.
-                    let row = self
-                        .rows
-                        .iter()
-                        .chain(&self.unfiltered_rows)
-                        .find(|row| row.item_id == selected.item_id)
-                        .unwrap_or(selected);
-                    [ProcessField::Cpu, ProcessField::Resident].map(|field| {
-                        match &row.cells[field.index()] {
-                            Value::String(text) => text.clone(),
-                            Value::UnsignedInt(value) => value.to_string(),
-                            _ => String::new(),
-                        }
-                    })
-                }
-                None => [String::new(), String::new()],
-            },
+            history_values: self.inspected_figures().unwrap_or_default(),
             customize: self.customize_rows(),
             commands: self.chrome_model(),
             filter_bar_status: match self.search_status() {
@@ -5423,6 +5443,26 @@ impl ProcessView {
                     .to_string(),
             },
         }
+    }
+
+    /// The inspected process's CPU and memory as the window states them: those
+    /// of the sample its graphs hold, whatever newer rows committed. Of a
+    /// process that left, the ones it was last held with.
+    fn inspected_figures(&self) -> Option<[String; 2]> {
+        let selected = self.inspector.selected_row()?;
+        let item = selected.item_id;
+        let held = self
+            .rows
+            .iter()
+            .chain(&self.unfiltered_rows)
+            .find(|row| row.item_id == item);
+        Some(match (held, &self.stated.graphs) {
+            (Some(_), Some(graphs)) => graphs.processes.get(&item).cloned().unwrap_or_else(|| {
+                let word = crate::window::capitalized(crate::window::NOT_SAMPLED);
+                [word.clone(), word]
+            }),
+            (held, _) => measured(held.unwrap_or(selected)),
+        })
     }
 
     /// Whether the inspector's target is a row this view publishes now.
@@ -5777,7 +5817,11 @@ impl ProcessView {
         self.window_due = true;
         let selection = self.sync_selection_controls(session)?;
         let chrome = self.window_chrome();
-        let system = self.stated.figures.as_ref().map(|sample| &sample.system);
+        let system = self
+            .stated
+            .graphs
+            .as_ref()
+            .map(|graphs| &graphs.sample.system);
         let committed = match &mut self.dashboard {
             Some(dashboard) => dashboard.update_window(session, change, system, &chrome)?,
             None => false,
@@ -5948,10 +5992,13 @@ impl ProcessView {
                 }
                 committed += 1;
                 // A promotion replaces what a client's user selected before
-                // it arrived; a withdrawal alone does not.
-                if step.is_some() {
-                    self.device_stated[slot] = Some((session.current_revision(), wanted));
-                }
+                // it arrived. A withdrawal does not by itself, but one that
+                // follows a promotion still on its way ends in no selection:
+                // it is that promotion's outcome, from its revision on.
+                self.device_stated[slot] = match (*step, self.device_stated[slot]) {
+                    (Some(item), _) => Some((session.current_revision(), Some(item))),
+                    (None, stated) => stated.map(|(promoted, _)| (promoted, None)),
+                };
             }
             self.device_reported[slot] = wanted;
         }
@@ -6419,18 +6466,33 @@ impl ProcessView {
     }
 }
 
-/// What the window states of the samples: only what committed. The rows, the
-/// device tables, the graphs and the window commit apart, so an incoming
-/// sample ([`ProcessView::sample`]) may be ahead of what a client holds, and
-/// the server's collection keeps rows no scan confirms any more; neither says
-/// what the window may state.
+/// What the window states of the samples: only what committed. The process
+/// rows, each device table and the graphs commit apart, so each has its own
+/// record here, set where it commits, whichever path commits it. An incoming
+/// sample ([`ProcessView::sample`]) may be ahead of any of them, and the
+/// server's collection keeps rows no scan confirms any more; neither says what
+/// the window may state.
 #[derive(Debug, Default)]
 struct Stated {
-    /// The sample whose figures the graphs hold: every system figure of the
-    /// window, and the time it states, are this one's.
-    figures: Option<Sample>,
-    /// The newest accepted scan whose rows committed.
+    /// The graphs: every figure and the time the window states are theirs.
+    graphs: Option<StatedGraphs>,
+    /// The process rows: the scan they are of.
     processes: Option<StatedProcesses>,
+    /// The scan the newest accepted sample left, until its rows commit.
+    processes_due: Option<StatedProcesses>,
+    /// The device tables, each table's part of it set with that table: which
+    /// devices there are, what they are and whether the host total is stated.
+    listing: Option<crate::source::SystemSample>,
+}
+
+/// The sample the graphs hold.
+#[derive(Debug)]
+struct StatedGraphs {
+    sample: Sample,
+    /// Every process's CPU and memory as that sample had them, so the
+    /// inspector states them beside their graphs though newer rows committed.
+    /// Text cells of a collection the row ceiling bounds, replaced per sample.
+    processes: HashMap<ItemId, [String; 2]>,
 }
 
 /// What an accepted scan listed, for counting.
@@ -6450,6 +6512,15 @@ impl StatedProcesses {
             complete: sample.processes.complete,
         }
     }
+}
+
+/// The two figures of `row` that its graphs show too.
+fn measured(row: &Row) -> [String; 2] {
+    [ProcessField::Cpu, ProcessField::Resident].map(|field| match &row.cells[field.index()] {
+        Value::String(text) => text.clone(),
+        Value::UnsignedInt(value) => value.to_string(),
+        _ => String::new(),
+    })
 }
 
 /// The fewest characters of a restriction's own text a status line shows

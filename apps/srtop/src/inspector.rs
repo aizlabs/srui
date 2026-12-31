@@ -887,7 +887,8 @@ impl Inspector {
     /// share and resident memory. The same facts [`Self::view`] states in
     /// sentences, from the same row and details; a value that was not read
     /// is the word that says why, never a blank or a zero. `None` with no
-    /// process selected.
+    /// process selected. `figures` are the CPU share and the memory to state,
+    /// where they are not the row's own.
     pub(crate) fn summary(
         &self,
         rows: &[Row],
@@ -895,6 +896,7 @@ impl Inspector {
         unconfirmed: &HashSet<ItemId>,
         names: &AccountNames,
         last_seen: &LastSeen,
+        figures: Option<[String; 2]>,
     ) -> Option<crate::window::ProcessSummary> {
         let Selection::Process(selected) = &self.selection else {
             return None;
@@ -957,7 +959,9 @@ impl Inspector {
                 }
             }
         };
-        let cpu = cell_text(row, ProcessField::Cpu);
+        let [cpu, resident] = figures.unwrap_or_else(|| {
+            [ProcessField::Cpu, ProcessField::Resident].map(|field| cell_text(row, field))
+        });
         // The process table's CPU column counts 100% as one CPU.
         let cpu = if cpu.ends_with('%') {
             format!("{cpu} of one CPU")
@@ -972,7 +976,7 @@ impl Inspector {
                 parent,
                 started,
                 cpu,
-                cell_text(row, ProcessField::Resident),
+                resident,
             ],
             // A row the latest scan did not confirm is listed with an earlier
             // scan's figures: the status line says so.

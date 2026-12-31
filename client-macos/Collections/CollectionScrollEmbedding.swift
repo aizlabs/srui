@@ -37,7 +37,7 @@ enum CollectionScrollEmbedding {
 
         if fitToContent {
             minHeightConstraint?.isActive = false
-            let height = max(contentHeight, 1)
+            let height = fitHeight(contentHeight: contentHeight, scrollView: scrollView)
             if let existing = fitHeightConstraint {
                 existing.constant = height
                 existing.isActive = true
@@ -51,6 +51,23 @@ enum CollectionScrollEmbedding {
             fitHeightConstraint?.isActive = false
             minHeightConstraint?.isActive = true
         }
+    }
+
+    /// The height of a table that is as high as its rows: the rows, and the horizontal scroller
+    /// where it takes room of its own (the legacy style, "always show scroll bars"; an overlay
+    /// scroller is drawn over the rows).
+    static func fitHeight(contentHeight: CGFloat, scrollView: NSScrollView) -> CGFloat {
+        let scroller = scrollView.hasHorizontalScroller && scrollView.scrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: scrollView.horizontalScroller?.controlSize ?? .regular, scrollerStyle: .legacy) : 0
+        return max(contentHeight, 1) + scroller
+    }
+
+    /// Gives a table that is as high as its rows its height again, after its horizontal
+    /// scroller came, went or changed its style.
+    static func refreshFitHeight(of table: NSTableView, constraint: NSLayoutConstraint?) {
+        guard let constraint, constraint.isActive, let scrollView = table.enclosingScrollView else { return }
+        let height = fitHeight(contentHeight: tableContentHeight(table), scrollView: scrollView)
+        if abs(constraint.constant - height) > 0.01 { constraint.constant = height }
     }
 
     static func tableContentHeight(_ tableView: NSTableView) -> CGFloat {

@@ -595,6 +595,10 @@ public final class ControlFactory {
                 let hasExplicitColumns = adapter?.hasExplicitColumns ?? false
                 if !hasExplicitColumns {
                     table.tableColumns.first?.title = label ?? defaultLabel(for: handle.nodeType)
+                    // The label is the heading: its column is measured for it (PX-073-G15).
+                    if let node = store?.getNode(handle.nodeID) {
+                        refreshColumnPresentation(in: handle, for: node, store: store)
+                    }
                 }
             }
 

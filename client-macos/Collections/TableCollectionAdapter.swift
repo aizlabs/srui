@@ -247,6 +247,12 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         attachViewportObservation(scrollView: scrollView, tableView: tableView)
     }
 
+    /// The horizontal scroller may have come, gone or changed its style: a table that is as
+    /// high as its rows makes room for it (`CollectionScrollEmbedding.fitHeight`).
+    public func refreshFitHeight(of table: NSTableView) {
+        CollectionScrollEmbedding.refreshFitHeight(of: table, constraint: fitHeightConstraint)
+    }
+
     public func attachViewportObservation(scrollView: NSScrollView, tableView: NSTableView) {
         observedTableView = tableView
         let clipView = scrollView.contentView

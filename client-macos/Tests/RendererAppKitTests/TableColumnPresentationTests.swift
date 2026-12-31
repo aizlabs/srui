@@ -436,6 +436,13 @@ struct TableColumnPresentationTests {
         ]
     }
 
+    /// The rule for a column without a unit, over the cells of successive rows.
+    static func holdsFigures(_ cells: [Value]) -> Bool {
+        var evidence = TableColumnLayout.Evidence()
+        for (row, cell) in cells.enumerated() { evidence.note(cell, in: .inline(row)) }
+        return evidence.holdsFigures
+    }
+
     /// The width a cell's text needs to be drawn whole in its font.
     static func needed(_ cell: NSTextField) -> CGFloat {
         let font = cell.font ?? TablePresentation.textFont
@@ -455,10 +462,10 @@ struct TableColumnPresentationTests {
             #expect(TablePresentation.cellKind(of: .string(blank)) == .blank, "\(blank)")
         }
         #expect(TablePresentation.cellKind(of: .unsignedInt(3)) == .figure && TablePresentation.cellKind(of: .bool(true)) == .text)
-        #expect(TablePresentation.holdsFigures([.string("\u{2014}"), .string("12.0/s"), .float64(2)]))
-        #expect(!TablePresentation.holdsFigures([.string("\u{2014}"), .string("")]), "dashes only: no figure makes it numeric")
-        #expect(!TablePresentation.holdsFigures([]))
-        #expect(!TablePresentation.holdsFigures([.string("12.0/s"), .string("3proxy")]), "one name among the figures: text")
+        #expect(Self.holdsFigures([.string("\u{2014}"), .string("12.0/s"), .float64(2)]))
+        #expect(!Self.holdsFigures([.string("\u{2014}"), .string("")]), "dashes only: no figure makes it numeric")
+        #expect(!Self.holdsFigures([]))
+        #expect(!Self.holdsFigures([.string("12.0/s"), .string("3proxy")]), "one name among the figures: text")
 
         // Mounted, with no `column_units` at all, and with every unit `none`.
         for units in [nil, Array(repeating: "none", count: Self.deviceColumns.count)] as [[String]?] {
@@ -596,11 +603,11 @@ struct TableColumnPresentationTests {
         harness.columnLayout.isUserResizing = { _ in false }
         let users = harness.widths
         harness.layout(width: 500)
-        // AppKit's own autoresizing may still move the column it resizes; ours move none.
-        #expect(harness.widths[2] == users[2] && harness.widths[3] == users[3] && harness.widths[7] == users[7])
+        #expect(harness.widths == users, "no width moves, the flexible column's included")
         #expect(harness.scrollView.hasHorizontalScroller == harness.columnLayout.columnsOverflow(harness.tableView))
         #expect(harness.scrollView.hasHorizontalScroller, "the user's columns are wider than 500 pt")
         harness.layout(width: 1700)
+        #expect(harness.widths == users)
         #expect(harness.scrollView.hasHorizontalScroller == harness.columnLayout.columnsOverflow(harness.tableView))
     }
 
@@ -728,5 +735,230 @@ struct TableColumnPresentationTests {
         #expect(harness.scrollView.hasHorizontalScroller, "a changed heading")
         harness.layout(width: 900)
         #expect(!harness.scrollView.hasHorizontalScroller, "everything fits again")
+    }
+
+    // MARK: - Second review of #169
+
+    /// The native columns by declared identifier: the same whatever order the user gave them.
+    static func shape(_ harness: Harness) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: harness.tableView.tableColumns.map { column in
+            (column.identifier.rawValue, "width \(column.width) hidden \(column.isHidden) heading \(column.headerCell.alignment.rawValue)")
+        })
+    }
+
+    static func resizeByHand(_ harness: Harness, column: Int, by delta: CGFloat) {
+        harness.columnLayout.isUserResizing = { _ in true }
+        harness.tableView.tableColumns[column].width += delta
+        harness.columnLayout.isUserResizing = { _ in false }
+    }
+
+    /// A column hidden for being empty shows its first cell also in a table the user has sized,
+    /// whether the cell comes with a commit or is scrolled to; no width of the user's changes.
+    @Test(arguments: [TypeRef.table, .tree], [false, true])
+    func aHiddenColumnAppearsWithItsFirstCellInATableTheUserSized(nodeType: TypeRef, scrolled: Bool) throws {
+        func cells(_ index: Int, _ tag: String) -> [Value] { [.string("process-\(index)"), .string(tag)] }
+        let harness = try Harness(store: Self.collection(
+            nodeType, columns: ["Name", ""], rows: (0..<200).map { cells($0, scrolled && $0 == 150 ? "tagged" : "") }
+        ))
+        defer { harness.window.close() }
+        let tag = harness.tableView.tableColumns[1]
+        try #require(tag.isHidden)
+        Self.resizeByHand(harness, column: 0, by: -200)
+        try #require(harness.columnLayout.userSized)
+        let name = harness.widths[0]
+        if scrolled {
+            harness.tableView.scrollRowToVisible(150)
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        } else {
+            try harness.commit([.modelUpdate(id: Self.modelID, index: 1, items: [
+                ModelItem(itemID: ItemId(2), value: .list(cells(1, "tagged"))),
+            ])])
+        }
+        #expect(!tag.isHidden, "its first cell is there to read")
+        let cell = try harness.cell(row: scrolled ? 150 : 1, column: 1)
+        #expect(cell.stringValue == "tagged" && tag.width >= Self.needed(cell), "\(tag.width) for \(Self.needed(cell))")
+        #expect(harness.widths[0] == name, "the user's width stays")
+    }
+
+    /// A column of dashes whose first figure is far down becomes numeric when that row comes
+    /// into view, and stays so: later refreshes, wherever the table is scrolled, do not turn it
+    /// back. A text cell that is seen makes it text for as long as its row holds it.
+    @Test(arguments: [TypeRef.table, .tree])
+    func aFigureBelowManyDashesMakesItsColumnNumericForGood(nodeType: TypeRef) throws {
+        let long = "123456789012345678901234567890.5 MiB"
+        func cells(_ index: Int, _ rate: String? = nil) -> [Value] {
+            [.string(rate ?? (index == 150 ? long : "\u{2014}")), .string("process-\(index)")]
+        }
+        func update(_ index: Int, _ rate: String?) -> SemanticModel.Operation {
+            .modelUpdate(id: Self.modelID, index: UInt64(index), items: [
+                ModelItem(itemID: ItemId(UInt64(index) + 1), value: .list(cells(index, rate))),
+            ])
+        }
+        let harness = try Harness(store: Self.collection(nodeType, columns: ["Rate", "Name"], rows: (0..<200).map { cells($0) }), width: 340)
+        defer { harness.window.close() }
+        func show(_ row: Int) {
+            harness.tableView.scrollRowToVisible(row)
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        }
+        func expectFigure(_ what: String) throws {
+            #expect(harness.columnLayout.numericColumns == [true, false], "\(what)")
+            #expect(harness.tableView.tableColumns[0].headerCell.alignment == .right, "\(what)")
+            let shown = harness.tableView.rows(in: harness.tableView.visibleRect).location
+            let cell = try harness.cell(row: shown, column: 0)
+            #expect(cell.alignment == .right && cell.font == TablePresentation.numericFont, "\(what)")
+        }
+        #expect(harness.columnLayout.numericColumns == [false, false], "dashes only: text")
+        show(150)
+        try expectFigure("in view")
+        let figure = try harness.cell(row: 150, column: 0)
+        #expect(figure.stringValue == long && harness.widths[0] >= Self.needed(figure), "not cut: \(harness.widths[0]) for \(Self.needed(figure))")
+        #expect(harness.scrollView.hasHorizontalScroller, "the rest scrolls sideways")
+        for row in [150, 0, 150, 0] {
+            show(row)
+            try harness.commit([update(3, "\u{2014}")])
+            try expectFigure("refreshed at row \(row)")
+        }
+        // A name among the figures, off the first rows: text once seen, on every refresh.
+        try harness.commit([update(120, "3proxy")])
+        show(120)
+        #expect(harness.columnLayout.numericColumns[0] == false)
+        for row in [0, 150] {
+            show(row)
+            try harness.commit([update(3, "\u{2014}")])
+            #expect(harness.columnLayout.numericColumns[0] == false, "still held at row 120, refreshed at row \(row)")
+        }
+        try harness.commit([update(120, "7.0 MiB")])
+        try expectFigure("the name is gone")
+    }
+
+    /// The user may drag a Tree's columns into another order, and its adapter gives each its own
+    /// cells wherever it is: alignment, font and width stay with the column too, through a
+    /// refresh and for a row that is scrolled to.
+    @Test
+    func aTreeWhoseColumnsWereDraggedKeepsEachColumnsKindAndWidth() throws {
+        let columns = ["Name", "Kind", "Resident"]
+        func cells(_ index: Int, _ resident: String? = nil) -> [Value] {
+            [.string("process-\(index)"), .string("a kind of process"), .string(resident ?? (index == 150 ? "123456789012.5 MiB" : "\(index % 9).2 MiB"))]
+        }
+        let rows = (0..<200).map { cells($0) }
+        let harness = try Harness(store: Self.collection(.tree, columns: columns, rows: rows))
+        defer { harness.window.close() }
+        let table = harness.tableView
+        let mounted = Self.shape(harness)
+        table.moveColumn(2, toColumn: 0)
+        #expect(table.tableColumns.map(\.title) == ["Resident", "Name", "Kind"])
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 1, items: [ModelItem(itemID: ItemId(2), value: .list(cells(1, "3.0 MiB")))])])
+        #expect(table.tableColumns.map(\.title) == ["Resident", "Name", "Kind"], "the user's order")
+        #expect(Self.shape(harness) == mounted, "each column as it was mounted")
+        #expect(harness.columnLayout.numericColumns == [false, false, true], "in declared order")
+        func expectCells(_ row: Int) throws {
+            let resident = try harness.cell(row: row, column: 0), kind = try harness.cell(row: row, column: 2)
+            #expect(resident.stringValue.hasSuffix("MiB") && resident.alignment == .right && resident.font == TablePresentation.numericFont)
+            #expect(kind.stringValue == "a kind of process" && kind.alignment == .natural && kind.font == TablePresentation.textFont)
+        }
+        try expectCells(1)
+        table.scrollRowToVisible(150)
+        harness.window.contentView?.layoutSubtreeIfNeeded()
+        try expectCells(150)
+        let figure = try harness.cell(row: 150, column: 0)
+        #expect(table.tableColumns[0].width >= Self.needed(figure), "the longer figure widened its own column")
+        #expect(Self.shape(harness)["srui.column.Kind"] == mounted["srui.column.Kind"], "and no other text column")
+    }
+
+    /// A Tree whose `columns` are cleared looks as one mounted without them.
+    @Test(arguments: [false, true])
+    func aTreeThatLosesItsHeadingsLooksAsOneMountedWithoutThem(sizedByHand: Bool) throws {
+        let store = try Self.collection(.tree, columns: Self.deviceColumns, rows: (0..<12).map { Self.deviceRow($0) })
+        let harness = try Harness(store: store, width: 400)
+        defer { harness.window.close() }
+        if sizedByHand { Self.resizeByHand(harness, column: 0, by: 300) }
+        try #require(harness.scrollView.hasHorizontalScroller)
+        harness.tableView.scroll(NSPoint(x: 60, y: 0))
+        try harness.commit([.clearProperty(id: Self.collectionID, property: .columns)])
+        let fresh = try Harness(store: harness.store, width: 400)
+        defer { fresh.window.close() }
+        func look(_ harness: Harness) -> [String] {
+            let table = harness.tableView, scroll = harness.scrollView
+            return [
+                "header \(table.headerView != nil)", "scroller \(scroll.hasHorizontalScroller)", "hand \(harness.columnLayout.userSized)",
+                "style \(table.columnAutoresizingStyle.rawValue)", "masks \(table.tableColumns.map(\.resizingMask.rawValue))",
+                "hidden \(table.tableColumns.map(\.isHidden))", "widths \(harness.widths)", "table \(table.frame.width)", "x \(scroll.contentView.bounds.minX)",
+            ]
+        }
+        #expect(look(harness) == look(fresh))
+        // Its one column follows the window, as the fresh one's does.
+        harness.layout(width: 700)
+        fresh.layout(width: 700)
+        #expect(look(harness) == look(fresh))
+    }
+
+    /// Without `columns` a Table's heading is its label: a label that changes or is cleared
+    /// measures it again.
+    @Test
+    func aTableWithoutColumnsIsMeasuredForItsLabel() throws {
+        var store = SemanticStore()
+        try store.createNode(id: Self.surfaceID, nodeType: .surface, properties: [
+            (.paddingRole, .enumToken(.paddingRoleNone)), (.horizontalAlignment, .enumToken(.horizontalAlignmentFill)),
+        ])
+        try store.createNode(id: Self.collectionID, nodeType: .table, parentID: Self.surfaceID, properties: [
+            (.label, .string("Kind")), (.items, .list([.string("a"), .string("b")])), (.grow, .float64(1)),
+        ])
+        let harness = try Harness(store: store, width: 330)
+        defer { harness.window.close() }
+        #expect(!harness.scrollView.hasHorizontalScroller)
+        let long = "A label that is much longer than the narrow pane the table stands in is wide"
+        for operation in [
+            SemanticModel.Operation.setProperty(id: Self.collectionID, property: .label, value: .string(long)),
+            .clearProperty(id: Self.collectionID, property: .label),
+        ] {
+            try harness.commit([operation])
+            let fresh = try Harness(store: harness.store, width: 330)
+            defer { fresh.window.close() }
+            #expect(harness.tableView.tableColumns.map(\.title) == fresh.tableView.tableColumns.map(\.title))
+            #expect(harness.widths == fresh.widths && harness.widths[0] >= harness.headingWidths[0], "\(harness.widths)")
+            #expect(harness.scrollView.hasHorizontalScroller == fresh.scrollView.hasHorizontalScroller)
+        }
+    }
+
+    /// An inline table inside a Scroll is as high as its rows; a horizontal scroller that takes
+    /// room of its own ("always show scroll bars") adds its height, so it covers no row.
+    @Test(arguments: [TypeRef.table, .tree])
+    func anInlineTableMakesRoomForAScrollerThatTakesRoom(nodeType: TypeRef) throws {
+        let scrollID = NodeId(5), columnID = NodeId(6)
+        var store = SemanticStore()
+        try store.createNode(id: Self.surfaceID, nodeType: .surface)
+        try store.createNode(id: scrollID, nodeType: .scroll, parentID: Self.surfaceID)
+        try store.createNode(id: columnID, nodeType: .column, parentID: scrollID, properties: [
+            (.horizontalAlignment, .enumToken(.horizontalAlignmentFill)),
+        ])
+        let figure = "123456789012345678901234567890"
+        try store.createNode(id: Self.collectionID, nodeType: nodeType, parentID: columnID, properties: [
+            (.columns, .list(["Name", "Read", "Written"].map { .string($0) })),
+            (.items, .list((0..<4).map { .list([.string("disk-\($0)"), .string(figure), .string(figure)]) })),
+        ])
+        let harness = try Harness(store: store, width: 1000)
+        defer { harness.window.close() }
+        let scroll = harness.scrollView, table = harness.tableView
+        scroll.scrollerStyle = .legacy
+        func layout(_ width: CGFloat) {
+            harness.layout(width: width)
+            harness.window.contentView?.layoutSubtreeIfNeeded()
+        }
+        func rowsWhole() -> Bool {
+            let last = table.convert(table.rect(ofRow: 3), to: scroll.contentView)
+            return scroll.contentView.bounds.maxY >= last.maxY - 0.5
+        }
+        layout(1000)
+        #expect(!scroll.hasHorizontalScroller && rowsWhole())
+        let height = scroll.frame.height
+        layout(400)
+        try #require(scroll.hasHorizontalScroller)
+        #expect(rowsWhole(), "the scroller covers no row: clip \(scroll.contentView.bounds), last row \(table.rect(ofRow: 3))")
+        #expect(abs(scroll.frame.height - height - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)) < 0.5)
+        layout(1000)
+        #expect(!scroll.hasHorizontalScroller && abs(scroll.frame.height - height) < 0.5, "and gives the room back")
+        scroll.scrollerStyle = .overlay
+        layout(400)
+        #expect(scroll.hasHorizontalScroller && abs(scroll.frame.height - height) < 0.5, "an overlay scroller takes none")
     }
 }

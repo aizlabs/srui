@@ -683,6 +683,12 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
         attachViewportObservation(scrollView: scrollView, outlineView: outlineView)
     }
 
+    /// The horizontal scroller may have come, gone or changed its style: a table that is as
+    /// high as its rows makes room for it (`CollectionScrollEmbedding.fitHeight`).
+    public func refreshFitHeight(of table: NSTableView) {
+        CollectionScrollEmbedding.refreshFitHeight(of: table, constraint: fitHeightConstraint)
+    }
+
     public func attachViewportObservation(scrollView: NSScrollView, outlineView: NSOutlineView) {
         observedOutlineView = outlineView
         let clipView = scrollView.contentView

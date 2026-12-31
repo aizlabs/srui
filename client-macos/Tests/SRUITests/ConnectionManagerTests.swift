@@ -1591,6 +1591,47 @@ struct ConnectionManagerTests {
         await manager.shutdown()
     }
 
+    /// PX-073-G15: a removed connection's running session keeps its windows; moving one writes no
+    /// frame, so the entry removed with the connection does not come back.
+    @Test("a removed connection's open window stores no frame")
+    func removalDetachesTheFrameStoreOfALiveSession() async throws {
+        let temporary = TemporaryConnectionStore()
+        defer { temporary.cleanUp() }
+        let saved = SavedConnection(label: "Live", host: "live.example", user: "alice", sessionID: "live-session")
+        try await temporary.store.save([saved])
+        let suiteName = "srui.tests.connection-frames.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let harness = ConnectionAttemptHarness()
+        let manager = ConnectionManager(store: temporary.store, attemptFactory: { harness.makeAttempt($0) })
+        manager.windowFrameDefaults = defaults
+        await manager.load()
+        manager.connect(id: saved.id)
+        let renderer = try #require(harness.requests.first).context.renderer
+        var tree = SemanticStore()
+        try tree.createNode(id: 1, nodeType: .surface, properties: [(.label, .string("Window"))])
+        try renderer.layoutRenderer.mount(store: tree)
+        let window = try #require(renderer.layoutRenderer.registry.handle(for: 1)?.window)
+        defer { window.close() }
+        let key = SurfaceFrameStore.key(forScope: saved.id.uuidString)
+        func userMoves(to origin: NSPoint) {
+            window.setFrame(NSRect(origin: origin, size: NSSize(width: 420, height: 300)), display: false)
+            NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: window)
+            NotificationCenter.default.post(name: NSWindow.didEndLiveResizeNotification, object: window)
+        }
+        userMoves(to: NSPoint(x: 40, y: 40))
+        #expect(defaults.object(forKey: key) != nil, "a saved connection's frame is kept")
+
+        manager.remove(id: saved.id)
+        #expect(manager.hasActiveAttemptForTesting(saved.id), "its session still runs")
+        #expect(defaults.object(forKey: key) == nil, "removed with the connection")
+        userMoves(to: NSPoint(x: 80, y: 60))
+        #expect(defaults.object(forKey: key) == nil, "and not written again")
+        await manager.waitForPersistenceForTesting()
+        await manager.shutdown()
+    }
+
     @Test("removal saves remain ordered and shutdown waits for them")
     func removalPersistenceIsOrderedThroughShutdown() async throws {
         let temporary = TemporaryConnectionStore()

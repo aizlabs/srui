@@ -90,8 +90,9 @@ public final class LayoutRenderer {
         ([NSScreen.main].compactMap { $0 } + NSScreen.screens.filter { $0 !== NSScreen.main }).map(\.visibleFrame)
     }
 
-    /// Observers of each Surface window's moves and resizes, removed when the window closes.
-    private var frameObservers: [ObjectIdentifier: [NSObjectProtocol]] = [:]
+    /// The observer of each Surface window's moves and resizes, dropped when this renderer closes
+    /// the window, and with this renderer when its owner lets go of both.
+    private(set) var frameObservers: [ObjectIdentifier: SurfaceFrameObserver] = [:]
 
     /// Whether this renderer is placing a window itself: such a frame is not the user's.
     private var isPlacingWindow = false
@@ -1006,7 +1007,7 @@ public final class LayoutRenderer {
         }
         if let window = handle.window {
             // PX-073-G07: the window a remount rebuilds opens where its predecessor was.
-            if let frame = surfaceFrameMemory[node.id] {
+            if let frame = rememberedFrame(of: node.id) {
                 isPlacingWindow = true
                 window.setFrame(frame, display: false)
                 isPlacingWindow = false
@@ -1400,12 +1401,13 @@ public final class LayoutRenderer {
     // MARK: - Where a window opens (PX-073-G15; §10, §22.5)
 
     /// Places a Surface window once its shell (a Toolbar) is in place: at its predecessor's
-    /// frame, else at the frame the user last gave it in an earlier launch, else at the content
+    /// frame while that is on a screen, else at the frame the user last gave it in an earlier launch
+    /// (likewise), else at the content
     /// size of its `preferred_size`. Without any of them the window is left as it is.
     private func placeWindow(_ window: NSWindow, of handle: RenderHandle) {
         isPlacingWindow = true
         defer { isPlacingWindow = false }
-        if let frame = surfaceFrameMemory[handle.nodeID] {
+        if let frame = rememberedFrame(of: handle.nodeID) {
             if window.frame != frame {
                 window.setFrame(frame, display: false)
             }
@@ -1426,6 +1428,15 @@ public final class LayoutRenderer {
             ),
             display: false
         )
+    }
+
+    /// The frame `nodeID`'s window had before a remount, while some of it is on a screen: the
+    /// screen it was on may have been unplugged since. (Without any screen there is nothing to
+    /// check it against, and nothing better to do.)
+    private func rememberedFrame(of nodeID: NodeId) -> NSRect? {
+        guard let frame = surfaceFrameMemory[nodeID] else { return nil }
+        let screens = screenVisibleFrames()
+        return screens.isEmpty || screens.contains { $0.intersects(frame) } ? frame : nil
     }
 
     /// The frame of `window` for a content of `contentSize`, no larger than `visibleFrame` and
@@ -1449,23 +1460,14 @@ public final class LayoutRenderer {
     /// and `didMove` once a drag has moved the window. A frame this renderer sets itself is
     /// not written.
     private func observeFrame(of window: NSWindow, nodeID: NodeId) {
-        stopObservingFrame(of: window)
-        let center = NotificationCenter.default
-        let names = [NSWindow.didEndLiveResizeNotification, NSWindow.didMoveNotification]
-        frameObservers[ObjectIdentifier(window)] = names.map { name in
-            center.addObserver(forName: name, object: window, queue: nil) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let window, !self.isPlacingWindow else { return }
-                    self.surfaceFrameStore?.save(window.frame, for: nodeID)
-                }
-            }
+        frameObservers[ObjectIdentifier(window)] = SurfaceFrameObserver(window: window) { [weak self] frame in
+            guard let self, !self.isPlacingWindow else { return }
+            self.surfaceFrameStore?.save(frame, for: nodeID)
         }
     }
 
     private func stopObservingFrame(of window: NSWindow) {
-        for observer in frameObservers.removeValue(forKey: ObjectIdentifier(window)) ?? [] {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        frameObservers.removeValue(forKey: ObjectIdentifier(window))
     }
 
     // MARK: - Graph presentation by context (PX-073-G15)

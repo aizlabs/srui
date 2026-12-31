@@ -991,7 +991,9 @@ public final class ConnectionManager {
         if activeTokens[connectionID] == nil {
             discardContext(for: connectionID)
         }
-        // PX-073-G15: the removed entry's window frames go with it.
+        // PX-073-G15: the removed entry's window frames go with it. A session still running keeps
+        // its windows, and moving one must not write the entry again.
+        contexts[connectionID]?.renderer.layoutRenderer.surfaceFrameStore = nil
         if let windowFrameDefaults {
             SurfaceFrameStore.removeAll(scope: connectionID.uuidString, from: windowFrameDefaults)
         }

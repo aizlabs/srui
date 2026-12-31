@@ -219,4 +219,55 @@ struct WindowFramePlacementTests {
         #expect(frames.frame(for: Self.surface) == nil && frames.frame(for: NodeId(100)) == nil, "the oldest are gone")
         #expect(frames.frame(for: NodeId(119)) != nil)
     }
+
+    // MARK: - c: screens that are gone, and lifetimes
+
+    /// A frame remembered in this session is used only while it is on a screen: after the
+    /// screen was unplugged a remount, and a renderer that takes the session over, open the
+    /// window where one without that memory would.
+    @Test
+    func aRememberedFrameThatIsOnNoScreenIsNotUsed() throws {
+        let external = NSRect(x: 5000, y: 0, width: 1600, height: 1000)
+        let onExternal = NSRect(x: 5200, y: 100, width: 700, height: 480)
+        let operations = Self.tree(preferred: Size(width: 900, height: 600), toolbar: true)
+        let launch = try Launch(operations, screens: [Self.screen, external])
+        defer { launch.close() }
+        launch.userSetsFrame(onExternal)
+        try launch.renderer.mount(store: launch.store)
+        #expect(launch.window.frame == onExternal, "its screen is still there")
+
+        let presentation = launch.renderer.localWindowPresentation
+        launch.renderer.screenVisibleFrames = { [Self.screen] }
+        try launch.renderer.mount(store: launch.store)
+        #expect(Self.screen.contains(launch.window.frame) && launch.contentSize == NSSize(width: 900, height: 600), "\(launch.window.frame)")
+
+        // Adopted from the renderer of the connection's previous session.
+        let successor = LayoutRenderer()
+        successor.screenVisibleFrames = { [Self.screen] }
+        successor.adoptLocalWindowPresentation(presentation)
+        try successor.mount(store: launch.store)
+        let window = try #require(successor.registry.handle(for: Self.surface)?.window)
+        defer { window.close() }
+        #expect(Self.screen.contains(window.frame), "\(window.frame)")
+    }
+
+    /// A renderer whose window is closed by its owner takes its observers with it.
+    @Test
+    func theFrameObserversEndWithTheirRenderer() async throws {
+        weak var renderer: LayoutRenderer?
+        weak var observer: SurfaceFrameObserver?
+        let suite = try Suite()
+        defer { suite.remove() }
+        try autoreleasepool {
+            let launch = try Launch(Self.tree(preferred: nil), frames: suite.frames(scope: "connection-A"))
+            renderer = launch.renderer
+            observer = launch.renderer.frameObservers.values.first
+            try #require(observer != nil)
+            launch.close()
+        }
+        // The mount's own task holds the renderer until it has run.
+        for _ in 0..<200 where renderer != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(renderer == nil)
+        #expect(observer == nil, "nothing else keeps the registration")
+    }
 }

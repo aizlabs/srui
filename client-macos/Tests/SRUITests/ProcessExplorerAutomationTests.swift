@@ -2625,15 +2625,23 @@ extension ProcessExplorerShellTests {
     /// also one scrolled out of sight sideways: a table too narrow for its columns scrolls, and a
     /// cell is drawn in full where its column is as wide as its text. With `figures`, the rows of
     /// the table's model, only the columns that hold figures there are measured, whatever the
-    /// renderer made of them; one it does not show as figures (right-aligned), or none of whose
-    /// cells could be measured, is reported too. `checked` counts cells, not headings.
+    /// renderer made of them; one that is missing, not shown, not shown as figures
+    /// (right-aligned), or none of whose cells could be measured, is reported too. `checked`
+    /// counts cells, not headings; `wholeRows` the rows every shown column of which was measured.
     @MainActor
-    fileprivate static func cutCells(of table: NSTableView, figures rowsHeld: [[String]]? = nil) -> (checked: Int, cut: [String]) {
+    fileprivate static func cutCells(
+        of table: NSTableView, figures rowsHeld: [[String]]? = nil
+    ) -> (checked: Int, wholeRows: Int, cut: [String]) {
         var checked = 0
         var cut: [String] = []
         let rows = table.rows(in: table.visibleRect)
         let figureColumns = rowsHeld.map(figureColumns(of:))
         if let figureColumns, figureColumns.isEmpty { cut.append("the model has no column of figures") }
+        // No column was dragged here, so a native column stands at its declared place.
+        for missing in (figureColumns ?? []).sorted() where missing >= table.numberOfColumns || table.tableColumns[missing].isHidden {
+            cut.append("column \(missing) holds figures and is not shown")
+        }
+        var measuredInRow: [Int: Int] = [:]
         for (index, column) in table.tableColumns.enumerated() where !column.isHidden {
             if let figureColumns {
                 guard figureColumns.contains(index) else { continue }
@@ -2652,13 +2660,15 @@ extension ProcessExplorerShellTests {
                 guard let cell = table.view(atColumn: index, row: row, makeIfNecessary: true) else { continue }
                 guard let field = (cell as? NSTextField) ?? (cell as? NSTableCellView)?.textField, let text = field.cell else { continue }
                 measured += 1
+                measuredInRow[row, default: 0] += 1
                 let needed = text.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: field.bounds.height)).width
                 if needed > field.frame.width + 0.5 {
                     cut.append("\(column.title) row \(row) \"\(field.stringValue)\" needs \(needed) pt of \(field.frame.width)")
                 }
             }
         }
-        return (checked, cut)
+        let shown = table.tableColumns.filter { !$0.isHidden }.count
+        return (checked, measuredInRow.values.filter { $0 == shown }.count, cut)
     }
 
     /// The columns of `rows` that hold figures: every cell is a number, with a unit or without, a
@@ -3218,8 +3228,8 @@ extension ProcessExplorerShellTests {
             let historyTable = try #require((try view(Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)
             let historyCells = Self.cutCells(of: historyTable)
             let historyRows = try client.semanticRows(of: Self.historyTableID)
-            // At least one whole row of cells.
-            #expect(historyCells.checked >= historyTable.tableColumns.filter { !$0.isHidden }.count && historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
+            #expect(historyCells.wholeRows >= 1, "every shown column of a row was measured: \(historyCells.checked) cells")
+            #expect(historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
             report.append("History page: \(historyRows.count) row(s), first \(historyRows.first?.cells ?? []); \(historyCells.checked) cells measured, "
                 + "cut: \(historyCells.cut.isEmpty ? "none" : historyCells.cut.joined(separator: "; "))")
             if let note = try Self.captureWindowImage(window, name: "window-1728x1084-history") {

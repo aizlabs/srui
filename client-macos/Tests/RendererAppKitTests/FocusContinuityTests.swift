@@ -14,6 +14,9 @@
 //    A text field the user was not in never gets it.
 //  - A control a stale session holds back gets the focus back once the session is live, through a
 //    remount too, unless the user moved the focus meanwhile.
+//  - The same node id with another type of control behind it is not the control that had it.
+//  - A rebuilt window is key only when the one it replaces was; no window takes the keyboard from
+//    another session's.
 //  - A Dialog's sheet keeps its own focus while it is up.
 //  - Another renderer of the same saved connection takes the focus over.
 //  - No scroller takes the focus; a Tabs' strip comes before its page.
@@ -124,8 +127,14 @@ struct FocusContinuityTests {
 
         /// Another incarnation: the old replica goes, then the new one's snapshot arrives.
         func replace(with changes: [Op] = []) throws {
+            var next = store
+            for op in changes { try op.apply(to: &next) }
+            try replace(by: next)
+        }
+
+        func replace(by next: SemanticStore) throws {
             try renderer.mount(store: SemanticStore())
-            for op in changes { try op.apply(to: &store) }
+            store = next
             try renderer.mount(store: store)
         }
 
@@ -285,6 +294,186 @@ struct FocusContinuityTests {
             harness.live()
             #expect(harness.focused().node == Self.find, "\(harness.focused())")
         }
+        // Moved away and back to where the focus was put: that is a choice too.
+        for remounts in [false, true] {
+            #expect(harness.focus(node))
+            harness.cut()
+            #expect(harness.focused().node == Self.table)
+            #expect(harness.focus(Self.find) && harness.focus(Self.table))
+            if remounts { try harness.resume() }
+            harness.live()
+            #expect(harness.focused().node == Self.table, "\(harness.focused())")
+        }
+    }
+
+    /// A commit that takes the control with the focus out of the window moves the focus itself.
+    @Test
+    func aCommitWhileStaleIsNoMoveOfTheUsers() throws {
+        let harness = try Harness()
+        defer { harness.close() }
+        #expect(harness.focus(Self.go))
+        harness.cut()
+        #expect(harness.focused().node == Self.overview)
+        var next = harness.store
+        let gone = [Op.deleteNode(id: Self.overview)]
+        try next.apply(gone)
+        try harness.renderer.apply(transaction: Transaction(baseRevision: harness.store.revision, operations: gone), newStore: next)
+        harness.store = next
+        harness.live()
+        #expect(harness.focused().node == Self.go, "\(harness.focused())")
+    }
+
+    /// The transport is live while a replaced session's tree goes, and only then is it said to be
+    /// replaced: a window in which nothing had the focus still does not end up in a text field.
+    @Test
+    func aWindowWithoutAFocusIsRememberedThroughALiveReplacement() throws {
+        let harness = try Harness()
+        defer { harness.close() }
+        harness.window().makeFirstResponder(nil)
+        try harness.renderer.mount(store: SemanticStore())
+        harness.renderer.setSessionWindowStatus("session replaced — rebuilding")
+        try harness.renderer.mount(store: harness.store)
+        harness.live()
+        #expect(harness.focused().node == Self.overview, "\(harness.focused())")
+    }
+
+    /// A node id is one node's only within a session (§6.2): another incarnation may give a
+    /// button's to a text field, or an editable text's to one that is read only.
+    @Test
+    func anotherControlUnderTheSameNodeIDIsNotFocused() throws {
+        func other(_ changed: NodeId, _ node: (TypeRef, [(PropertyRef, Value)])) throws -> SemanticStore {
+            var store = SemanticStore()
+            for op in Self.tree() {
+                if case let .createNode(id, _, parent, _, _) = op, id == changed {
+                    try store.createNode(id: id, nodeType: node.0, parentID: parent, properties: node.1)
+                } else {
+                    try op.apply(to: &store)
+                }
+            }
+            return store
+        }
+        for (node, successor) in [
+            (Self.go, try other(Self.go, (.textInput, [(.value, .string("a field"))]))),
+            (Self.go, try other(Self.go, (.toggle, [(.label, .string("Go"))]))),
+            (Self.note, try other(Self.note, (.textArea, [(.value, .string("some text")), (.readOnly, .bool(true))]))),
+        ] {
+            let harness = try Harness()
+            defer { harness.close() }
+            #expect(harness.focus(node))
+            harness.cut()
+            try harness.replace(by: successor)
+            harness.live()
+            #expect(harness.focused().node == Self.overview, "#\(node.value): \(harness.focused())")
+        }
+    }
+
+    // MARK: - Which window is key
+
+    /// What the renderers of one application do to its key window, without a real one: a test host
+    /// has none.
+    @MainActor
+    final class Desktop {
+        var key: NSWindow?
+        /// The window that is key once the key one closes.
+        var next: NSWindow?
+        /// Each window presented, by the renderer's surface, and whether as key.
+        var presented: [(node: NodeId, asKey: Bool)] = []
+
+        func adopt(_ renderer: LayoutRenderer) {
+            // A session's window that is closed is key no more: AppKit makes another one key.
+            renderer.keyWindow = { [weak self] in
+                guard let key = self?.key, key.isVisible || !(key.contentView is SurfaceContentView) else { return self?.next }
+                return key
+            }
+            renderer.presentWindow = { [weak self, weak renderer] window, asKey in
+                SurfacePresentation.concealed.present(window)
+                if asKey { self?.key = window }
+                let node = renderer?.registry.surfaceHandles.first { $0.window === window }?.nodeID
+                if let node { self?.presented.append((node, asKey)) }
+            }
+        }
+
+        func keyed() -> [NodeId] {
+            defer { presented = [] }
+            return presented.filter(\.asKey).map(\.node)
+        }
+    }
+
+    static func session(_ desktop: Desktop, surfaces: [NodeId] = [1, 2]) throws -> (LayoutRenderer, SemanticStore) {
+        var store = SemanticStore()
+        for id in surfaces {
+            try store.createNode(id: id, nodeType: .surface)
+            try store.createNode(id: NodeId(id.value + 10), nodeType: .textInput, parentID: id)
+        }
+        let renderer = LayoutRenderer(menuBar: ServerMenuBar())
+        desktop.adopt(renderer)
+        try renderer.mount(store: store)
+        renderer.showWindows()
+        return (renderer, store)
+    }
+
+    @Test
+    func aRebuiltWindowIsKeyOnlyWhenItsPredecessorWas() throws {
+        let desktop = Desktop()
+        let (a, store) = try Self.session(desktop)
+        defer { for handle in a.registry.surfaceHandles { handle.window?.close() } }
+        func window(_ renderer: LayoutRenderer, _ id: NodeId) -> NSWindow { renderer.registry.handle(for: id)!.window! }
+        #expect(desktop.keyed() == [1], "one of the windows that open together")
+        // As the session controller renders a snapshot: a mount, then its windows shown.
+        func rebuild(_ renderer: LayoutRenderer, emptyFirst: Bool = false, betweenTrees: () -> Void = {}) throws {
+            if emptyFirst {
+                try renderer.mount(store: SemanticStore())
+                betweenTrees()
+            }
+            try renderer.mount(store: store)
+            renderer.showWindows()
+        }
+        for key in [NodeId(2), 1] {
+            for emptyFirst in [false, true] {
+                desktop.key = window(a, key)
+                try rebuild(a, emptyFirst: emptyFirst)
+                #expect(desktop.keyed() == [key], "the one that was, not the last: \(key), \(emptyFirst)")
+                #expect(desktop.key === window(a, key))
+            }
+        }
+        // Another session's window, where the user is typing, keeps the keyboard.
+        let (b, _) = try Self.session(desktop, surfaces: [1])
+        defer { for handle in b.registry.surfaceHandles { handle.window?.close() } }
+        #expect(desktop.keyed().isEmpty, "nor does a first window take it from one")
+        for typing in [window(b, 1), NSWindow()] {
+            typing.isReleasedWhenClosed = false
+            desktop.key = typing
+            for emptyFirst in [false, true] { try rebuild(a, emptyFirst: emptyFirst) }
+            #expect(desktop.keyed().isEmpty && desktop.key === typing)
+        }
+        // The user goes to another window between the two trees.
+        desktop.key = window(a, 1)
+        try rebuild(a, emptyFirst: true) { desktop.key = window(b, 1) }
+        #expect(desktop.keyed().isEmpty && desktop.key === window(b, 1))
+        // That AppKit makes the other session's window key meanwhile is not the user's doing;
+        // going on from there is.
+        desktop.next = window(b, 1)
+        for emptyFirst in [false, true] {
+            desktop.key = window(a, 1)
+            try rebuild(a, emptyFirst: emptyFirst)
+            #expect(desktop.keyed() == [1])
+        }
+        let elsewhere = NSWindow()
+        elsewhere.isReleasedWhenClosed = false
+        try rebuild(a, emptyFirst: true) { desktop.key = elsewhere }
+        #expect(desktop.keyed().isEmpty && desktop.key === elsewhere)
+        desktop.next = nil
+        // The next tree has one more window, first: the key one is still the one to get it back.
+        desktop.key = nil
+        let (c, _) = try Self.session(desktop, surfaces: [2])
+        defer { for handle in c.registry.surfaceHandles { handle.window?.close() } }
+        #expect(desktop.keyed() == [2])
+        try c.mount(store: store)
+        c.showWindows()
+        #expect(desktop.keyed() == [2])
+        // Asked for, the session comes to the front, one window as key.
+        a.bringWindowsToFront()
+        #expect(desktop.keyed().count == 1)
     }
 
     // MARK: - Sheets, and another renderer

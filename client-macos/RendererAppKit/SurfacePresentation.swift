@@ -59,16 +59,45 @@ public enum SurfacePresentation: Equatable, Sendable {
     /// again — gets a visible, interactive window rather than the transparent, click-through one a
     /// previous `concealed` presentation left behind. `1` is `NSWindow`'s own default alpha; a host
     /// that wants a translucent surface sets its alpha after presenting.
-    public func present(_ window: NSWindow) {
+    ///
+    /// Without `asKey` the window is ordered in just behind the key window, which keeps the
+    /// keyboard, and one that is in already keeps its place (PX-073-G12). Neither form activates
+    /// the application.
+    public func present(_ window: NSWindow, asKey: Bool = true) {
         switch self {
         case .onScreen:
             window.alphaValue = 1
             window.ignoresMouseEvents = false
-            window.makeKeyAndOrderFront(nil)
+            if asKey {
+                window.makeKeyAndOrderFront(nil)
+            } else if !window.isVisible {
+                if let key = Self.keyWindow {
+                    window.order(.below, relativeTo: key.windowNumber)
+                } else {
+                    window.orderFront(nil)
+                }
+            }
         case .concealed:
             window.alphaValue = 0
             window.ignoresMouseEvents = true
             window.orderBack(nil)
         }
+    }
+
+    /// The application's key window, or while it is not active, and has none, its frontmost one:
+    /// the one that will be key when the user comes back to it.
+    public static var keyWindow: NSWindow? {
+        let application = NSApplication.shared
+        return application.keyWindow ?? application.orderedWindows.first { $0.isVisible && $0.canBecomeKey }
+    }
+
+    /// Whether making one of the windows `own` key would take the keyboard from another session's
+    /// window, or a sheet on one: the user may be typing there.
+    public static func takesKeyFromAnotherSession(
+        own: [NSWindow], keyWindow: NSWindow? = SurfacePresentation.keyWindow
+    ) -> Bool {
+        guard let keyWindow else { return false }
+        let holder = keyWindow.sheetParent ?? keyWindow
+        return holder.contentView is SurfaceContentView && !own.contains { $0 === holder }
     }
 }

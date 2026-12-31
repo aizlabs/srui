@@ -17,8 +17,9 @@
 // So the renderer notes, per window, the node that has the focus (and a text editor's selection)
 // just before either, and afterwards gives it back to that node's control. When the control is
 // only held back by the stale session, the window's main collection has the focus meanwhile and
-// the control gets it back when the session is live, unless the user moved the focus. When the
-// control is gone, or not shown or not enabled any more, the focus stays with the main
+// the control gets it back when the session is live, unless the user moved the focus, even back
+// to where it was put. When the control is gone, or is another one under the same node id (another
+// incarnation's), or not shown or not enabled any more, the focus stays with the main
 // collection: the first shown List, Table or Tree with a selection, else the first shown one.
 // Without one nothing has it. A text field the user was not in is never chosen.
 //
@@ -42,10 +43,17 @@ import SemanticModel
 public struct RememberedFocus: Equatable, Sendable {
     /// `nil` when nothing in the window had the focus.
     public var nodeID: NodeId?
+    /// What the node was: a node id names one node only within a session (§6.2), so another
+    /// incarnation's node of that id is the same control only when it is of the same type and
+    /// takes text as before.
+    public var nodeType: TypeRef?
+    public var isEditable: Bool
     public var selection: NSRange?
 
-    public init(nodeID: NodeId? = nil, selection: NSRange? = nil) {
+    public init(nodeID: NodeId? = nil, nodeType: TypeRef? = nil, isEditable: Bool = false, selection: NSRange? = nil) {
         self.nodeID = nodeID
+        self.nodeType = nodeType
+        self.isEditable = isEditable
         self.selection = selection
     }
 }
@@ -66,18 +74,25 @@ extension LayoutRenderer {
     var currentFocus: [NodeId: RememberedFocus] {
         let focused = focusedViews(in: registry.allHandles)
         return Dictionary(ownedWindows.map { owner, window in
-            let focus = focused.first { $0.window === window }
-            return (owner, RememberedFocus(nodeID: focus?.nodeID, selection: focus?.selection))
+            guard let focus = focused.first(where: { $0.window === window }),
+                  let handle = registry.handle(for: focus.nodeID) else { return (owner, RememberedFocus()) }
+            return (owner, RememberedFocus(
+                nodeID: focus.nodeID, nodeType: handle.nodeType, isEditable: takesText(handle), selection: focus.selection
+            ))
         }) { first, _ in first }
     }
 
+    /// Whether the user can type in the control of `handle`, as its node says: a stale session's
+    /// fields take no typing for the moment.
+    private func takesText(_ handle: RenderHandle) -> Bool {
+        (handle.nodeType == .textInput || handle.nodeType == .textArea) && !handle.publishedReadOnly
+    }
+
     /// Notes what has the focus in each window. A focus that is waiting for its control stays
-    /// noted while the user leaves the focus where it was put meanwhile.
+    /// noted: the user has not moved it.
     func rememberFocus() {
-        for (owner, focus) in currentFocus {
-            if let standIn = focusStandIns[owner], standIn == focus.nodeID { continue }
+        for (owner, focus) in currentFocus where focusWaits[owner] == nil {
             focusMemory[owner] = focus
-            focusStandIns[owner] = nil
         }
     }
 
@@ -86,14 +101,12 @@ extension LayoutRenderer {
     func returnFocus(rebuilt: Bool = false) {
         for (owner, window) in ownedWindows {
             guard let wanted = focusMemory[owner] else { continue }
-            let isNew = rebuilt || focusStandIns[owner] != nil
-            let current = currentFocus[owner]?.nodeID
-            // The user moved the focus while its control could not take it: theirs is newer.
-            if let standIn = focusStandIns[owner], standIn != current, current != wanted.nodeID {
-                forgetFocus(of: owner)
-                continue
-            }
-            if let nodeID = wanted.nodeID, let handle = registry.handle(for: nodeID) {
+            let isNew = rebuilt || focusWaits[owner] != nil
+            let wasMoving = isMovingFocus
+            isMovingFocus = true
+            defer { isMovingFocus = wasMoving }
+            if let nodeID = wanted.nodeID, let handle = registry.handle(for: nodeID),
+               handle.nodeType == wanted.nodeType, takesText(handle) == wanted.isEditable {
                 controlFactory.placeToolbarItems(of: window)
                 if openSearch(handle, of: owner, in: window) { continue }
                 if focus(handle, in: window, selection: wanted.selection, isNew: isNew) {
@@ -101,14 +114,30 @@ extension LayoutRenderer {
                     continue
                 }
                 if handle.showsStaleReason, !shortcutRouter.isHiddenInCommittedTree(nodeID) {
-                    let collection = mainCollection(of: owner, in: window)
-                    focusCollection(collection, in: window)
-                    focusStandIns[owner] = .some(collection?.nodeID)
+                    // Already waiting: the focus is where it was put.
+                    if focusWaits[owner] != nil { continue }
+                    focusCollection(mainCollection(of: owner, in: window), in: window)
+                    awaitFocus(of: owner, in: window)
                     continue
                 }
             }
             focusCollection(mainCollection(of: owner, in: window), in: window)
             forgetFocus(of: owner)
+        }
+    }
+
+    /// Keeps the focus of `owner` noted until its control can take it, or until the first change
+    /// of the window's focus that is not the renderer's: the user's choice is the newer one,
+    /// also when it is where the focus was put.
+    private func awaitFocus(of owner: NodeId, in window: NSWindow) {
+        focusWaits[owner] = window.observe(\.firstResponder) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isMovingFocus,
+                      // AppKit opening a search field puts the focus where it is wanted.
+                      self.currentFocus[owner]?.nodeID != self.focusMemory[owner]?.nodeID
+                          || self.focusMemory[owner] == nil else { return }
+                self.forgetFocus(of: owner)
+            }
         }
     }
 
@@ -120,12 +149,12 @@ extension LayoutRenderer {
         let present = surfacesShown ? Set(ownedWindows.map(\.owner)) : registry.nodeIDs
         focusMemory = focusMemory.filter { present.contains($0.key) }
         focusOpenings = focusOpenings.filter { present.contains($0.key) }
-        focusStandIns = focusStandIns.filter { present.contains($0.key) }
+        focusWaits = focusWaits.filter { present.contains($0.key) }
     }
 
     private func forgetFocus(of owner: NodeId) {
         focusMemory[owner] = nil
-        focusStandIns[owner] = nil
+        focusWaits[owner] = nil
         focusOpenings[owner] = nil
     }
 
@@ -138,7 +167,7 @@ extension LayoutRenderer {
               !shortcutRouter.isHiddenInCommittedTree(handle.nodeID) else { return false }
         guard focusOpenings[owner] == nil else { return true }
         window.makeFirstResponder(nil)
-        focusStandIns[owner] = .some(nil)
+        awaitFocus(of: owner, in: window)
         focusOpenings[owner] = search.searchField.observe(\.isHidden) { [weak self] _, _ in
             // After the turn in which AppKit shows the field and puts the focus in it.
             DispatchQueue.main.async {

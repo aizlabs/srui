@@ -101,6 +101,8 @@ public final class RenderHandle {
     /// not enabled and restores this value when live again (PX-022-G03,
     /// `ControlFactory.applyEnabledState(to:)`).
     public internal(set) var publishedEnabled = true
+    /// The `readOnly` state the server last published for this node (absent means editable).
+    var publishedReadOnly = false
     /// The dialog key (`return` or `escape`) of a Button's `shortcut`, when it holds one
     /// (PX-016-G03): bound as the button's native key equivalent, not through `shortcutBinding`.
     public internal(set) var dialogKey: ShortcutNamedKey?

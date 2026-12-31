@@ -672,6 +672,7 @@ public final class ControlFactory {
 
         case .readOnly:
             let readOnly = value?.asBool ?? false
+            handle.publishedReadOnly = readOnly
             if let adapter = handle.textAdapter {
                 adapter.applyReadOnly(readOnly)
             } else {

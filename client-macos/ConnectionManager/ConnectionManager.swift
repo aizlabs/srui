@@ -539,7 +539,10 @@ final class SheetSessionWindowAlertPresenter: SessionWindowAlertPresenting {
                 interrupted()
             }
         }
-        window.makeKeyAndOrderFront(nil)
+        // Not while the user is in another session's window: the sheet waits on its own.
+        if !SurfacePresentation.takesKeyFromAnotherSession(own: [window]) {
+            window.makeKeyAndOrderFront(nil)
+        }
         panel.beginSheetModal(for: window) { _ in
             _ = sheet.finish()
         }
@@ -975,7 +978,7 @@ public final class ConnectionManager {
             return false
         }
 
-        context.renderer.showWindows()
+        context.renderer.bringWindowsToFront()
         return true
     }
 

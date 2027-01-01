@@ -1,0 +1,61 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G19",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "the owner's review of the dashboard window on 2027-01-01 (D1 §4 invariant 3, §§10, 12.2, 22.4, 22.5, 22.8, 23); no protocol, registry or node change",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "DB": "docs/process-explorer/design/dashboard.md",
+   "MP": "docs/process-explorer/design/metrics-profile.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G19-001",
+   "feature": "While the pointer is over a graph a readout beside it says the samples' time and each series' swatch, name and value with its unit or a gap's reason; it is there with the first event, through every new sample and the axis's motion, is cut by nothing, takes no click and no focus, and ends with the pointer, the graph, its window, a sheet or the active application. The arrow keys show the same readout at the sample",
+   "scope": "client-macos/RendererAppKit/MetricsReadoutRendering.swift; client-macos/RendererAppKit/MetricsRendering.swift refreshCrosshair, trackPointer",
+   "source_refs": [
+    "D1",
+    "DB",
+    "MP"
+   ],
+   "owner": "PX-073-G19",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G19.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G19-002",
+   "feature": "A Text of a wrapping Row is placed at whole points, so it never wraps in a frame that lost a fraction: no figure without its unit, no caption without its last word, on a display of any scale. A Split's divider is at a whole point. A narrow gauge or compact graph shortens a name, never a figure",
+   "scope": "client-macos/RendererAppKit/WrappingRowRendering.swift naturalSize, arrange; client-macos/RendererAppKit/SplitRendering.swift applyProportionsIfNeeded; client-macos/RendererAppKit/MetricsRendering.swift MetricsFigureLine",
+   "source_refs": [
+    "D1",
+    "DB",
+    "MP"
+   ],
+   "owner": "PX-073-G19",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G19.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G19-003",
+   "feature": "The selected process's CPU graph is a share of one CPU, doubled for a process that uses more, and every plain graph states the value of its top line with its unit",
+   "scope": "apps/srtop/src/dashboard.rs process_cpu_axis, process_cpu_top; client-macos/RendererAppKit/MetricsRendering.swift scaleLabels, niceBound(atLeast:unit:)",
+   "source_refs": [
+    "D1",
+    "DB",
+    "MP"
+   ],
+   "owner": "PX-073-G19",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G19.md"
+   ]
+  }
+ ]
+}

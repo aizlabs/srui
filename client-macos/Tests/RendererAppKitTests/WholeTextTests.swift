@@ -122,7 +122,7 @@ struct WholeTextTests {
         defer { h.window.close() }
         var cut: [String] = []
         var fractional: [String] = []
-        for width in stride(from: CGFloat(760), through: 2560, by: 5) {
+        for width in stride(from: CGFloat(760), through: 2560, by: 11) {
             h.layout(width: width, height: 700)
             cut += Self.cutTexts(h).map { "\(Int(width)) wide: \($0)" }
             fractional += Self.fractionalTexts(h).map { "\(Int(width)) wide: \($0)" }

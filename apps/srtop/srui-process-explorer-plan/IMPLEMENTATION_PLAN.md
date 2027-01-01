@@ -3116,10 +3116,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G19 — Repair what the owner found in the dashboard window
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G18
+**Read:** D1 §4 invariant 3, §§7.1, 10, 12.2, 22.4, 22.5, 22.8, 23; metrics-profile.md §§5.2, 5.4, 8.3, 9; dashboard.md §5; window-chrome.md §4; PX-073-G15, PX-073-G16 and PX-073-G18 completion notes
+
+##### Build
+
+The owner examined the redesigned window on 2027-01-01 and reported faults; this ticket repairs them, one commit per fault, and takes further ones from the same review. (A) A graph's time was only in the system tooltip, which every new sample took away: as soon as the pointer is over a graph, and for as long as it stays, a readout beside it says the samples' time and each series' swatch, name and value with its unit, cut by nothing, never taking a click or the focus; the arrow keys show the same readout at the sample. (B) The small graphs' figures lost their unit (`96.6`, `3.1`). (C) and (D) The cards' captions were cut so that they read as something else (`swap`, `of 4 logical`). (E) The process's CPU graph was scaled to its own largest value and no graph said its scale: a nearly idle process is drawn nearly idle, and every plain graph states the value of its top line. The client stays generic.
+
+##### Out of scope
+
+No protocol, registry or metrics-profile schema change, no node added or removed, no new window region. The History switch and tab stay as they are until the owner decides. No change to what is sampled or recorded.
+
+##### Verification / acceptance criteria
+
+In native AppKit tests from the metrics fixtures: the first pointer event shows the readout, it follows the pointer and stays through new samples and the axis's motion with the line under the pointer, at every height a plain graph has; it ends with the pointer, the graph, its window, a sheet and the active application; it is no key window, no accessibility element and lets clicks through; it is whole at every place of a window and a screen. No Text of a card or a figure line needs more height than its frame has at any window width from 760 to 2560 points, and every Text is placed at whole points. Every plain graph states its top value with its unit before it gives room to its time axis. In srtop's tests: the process CPU axis is a share of one CPU, doubles before a larger sample, and comes down for another process and once those samples left. Over srtop in the unchanged client: each of the window's graphs reads under the pointer with units while samples arrive, and images of the window in both appearances were looked at. Each repair's test fails with the defect put back.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G19.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18, PX-073-G19
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

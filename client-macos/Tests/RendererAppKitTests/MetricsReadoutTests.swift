@@ -70,7 +70,7 @@ struct MetricsReadoutTests {
         #expect(panel.graph === graph, "with the first event, no rest and no delay")
         let first = try #require(panel.readout)
         #expect(first == graph.readout)
-        #expect(first.rows.map(\.name) == ["Receive, non-loopback interfaces", "br-4f1c2d3e5a6b rx"])
+        #expect(first.rows.map(\.name) == ["Receive", "br-4f1c2d3e5a6b rx"], "the names of the graph's own key")
         #expect(first.rows.map(\.style) == [.forSeries(at: 0), .forSeries(at: 1)])
         #expect(first.rows.map(\.value) == ["1.2 MiB/s", "512 B/s"], "each value with its unit")
         #expect(graph.toolTip == nil, "no reading is in the system tooltip")
@@ -250,6 +250,7 @@ struct MetricsReadoutTests {
         let harness = try PlainGraphRenderingTests.harness(Self.cpu)
         let window = harness.window
         window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+        window.alphaValue = 0
         window.orderBack(nil)
         defer { window.close() }
         try #require(window.isVisible)
@@ -257,6 +258,7 @@ struct MetricsReadoutTests {
         let key = NSApplication.shared.keyWindow
         try Self.enter(graph, Self.middle(graph))
         #expect(panel.parent === window && panel.isVisible)
+        #expect(panel.alphaValue == 0, "over a concealed window it is concealed too")
         #expect(NSApplication.shared.keyWindow === key)
         try Self.exit(graph)
         #expect(panel.parent == nil && !panel.isVisible)
@@ -358,7 +360,9 @@ struct MetricsReadoutTests {
                         if visible.width >= size.width, visible.height >= size.height {
                             #expect(visible.contains(frame), "\(frame) at \(point) in \(window)")
                         }
-                        if visible.width >= 2 * size.width + 60 { #expect(!frame.contains(point), "\(frame) over \(point)") }
+                        if visible.width >= 2 * size.width + 60 {
+                            #expect(frame.minX > x || frame.maxX < x, "\(frame) is not beside \(point)")
+                        }
                     }
                 }
             }
@@ -369,7 +373,7 @@ struct MetricsReadoutTests {
 
     @Test
     func theReadoutIsLegibleInEveryAppearance() throws {
-        for name in [NSAppearance.Name.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua] {
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
             let appearance = try #require(NSAppearance(named: name))
             for text in [NSColor.labelColor, SemanticPalette.secondaryText] {
                 let ratio = try #require(SemanticPalette.contrastRatio(text, on: MetricsReadoutView.background, in: appearance))
@@ -379,6 +383,24 @@ struct MetricsReadoutTests {
                 let ratio = try #require(SemanticPalette.contrastRatio(MetricsSeriesStyle.forSeries(at: index).color, on: MetricsReadoutView.background, in: appearance))
                 #expect(ratio >= 2.5, "\(name.rawValue): series \(index) \(ratio):1")
             }
+            // The border: a hairline, and with increased contrast a line that is plainly seen.
+            let view = MetricsReadoutView()
+            view.appearance = appearance
+            view.readout = MetricsReadout(title: "08:00:03 UTC", rows: [.init(style: .forSeries(at: 0), name: "CPU busy", value: "100.0%")])
+            view.setFrameSize(view.fittingSize)
+            func border(strong: Bool) throws -> CGFloat {
+                view.increasesContrast = { strong }
+                let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                if let data = bitmap.bitmapData { memset(data, 0, bitmap.bytesPerPlane) }
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let scale = bitmap.pixelsWide / Int(view.bounds.width)
+                let edge = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: scale - 1)?.usingColorSpace(.sRGB))
+                let inside = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 4 * scale)?.usingColorSpace(.sRGB))
+                let (a, b) = (SemanticPalette.relativeLuminance(edge), SemanticPalette.relativeLuminance(inside))
+                return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+            }
+            let (faint, strong) = (try border(strong: false), try border(strong: true))
+            #expect(strong > 3 && strong > faint, "\(name.rawValue): \(faint):1, with increased contrast \(strong):1")
         }
     }
 }

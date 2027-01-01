@@ -4089,6 +4089,27 @@
       ]
     },
     {
+      "id": "PX-073-G19",
+      "key": "owner-review",
+      "title": "Repair what the owner found in the dashboard window",
+      "depends_on": [
+        "PX-073-G18"
+      ],
+      "gate": "none",
+      "build": "The owner examined the redesigned window on 2027-01-01 and reported faults; this ticket repairs them, one commit per fault, and takes further ones from the same review. (A) A graph's time was only in the system tooltip, which every new sample took away: as soon as the pointer is over a graph, and for as long as it stays, a readout beside it says the samples' time and each series' swatch, name and value with its unit, cut by nothing, never taking a click or the focus; the arrow keys show the same readout at the sample. (B) The small graphs' figures lost their unit (`96.6`, `3.1`). (C) and (D) The cards' captions were cut so that they read as something else (`swap`, `of 4 logical`). (E) The process's CPU graph was scaled to its own largest value and no graph said its scale: a nearly idle process is drawn nearly idle, and every plain graph states the value of its top line. The client stays generic.",
+      "verify": "In native AppKit tests from the metrics fixtures: the first pointer event shows the readout, it follows the pointer and stays through new samples and the axis's motion with the line under the pointer, at every height a plain graph has; it ends with the pointer, the graph, its window, a sheet and the active application; it is no key window, no accessibility element and lets clicks through; it is whole at every place of a window and a screen. No Text of a card or a figure line needs more height than its frame has at any window width from 760 to 2560 points, and every Text is placed at whole points. Every plain graph states its top value with its unit before it gives room to its time axis. In srtop's tests: the process CPU axis is a share of one CPU, doubles before a larger sample, and comes down for another process and once those samples left. Over srtop in the unchanged client: each of the window's graphs reads under the pointer with units while samples arrive, and images of the window in both appearances were looked at. Each repair's test fails with the defect put back.",
+      "out": "No protocol, registry or metrics-profile schema change, no node added or removed, no new window region. The History switch and tab stay as they are until the owner decides. No change to what is sampled or recorded.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §4 invariant 3, §§7.1, 10, 12.2, 22.4, 22.5, 22.8, 23; metrics-profile.md §§5.2, 5.4, 8.3, 9; dashboard.md §5; window-chrome.md §4; PX-073-G15, PX-073-G16 and PX-073-G18 completion notes",
+      "sources": "",
+      "file": "tickets/PX-073-G19-owner-review.md",
+      "deps": [
+        "reconnect-cost"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -4112,7 +4133,8 @@
         "PX-016-G03",
         "PX-073-G16",
         "PX-073-G17",
-        "PX-073-G18"
+        "PX-073-G18",
+        "PX-073-G19"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -4144,7 +4166,8 @@
         "dialog-choice-select-tabs",
         "window-layout",
         "open-by-cpu",
-        "reconnect-cost"
+        "reconnect-cost",
+        "owner-review"
       ]
     },
     {
@@ -4254,6 +4277,7 @@
     "PX-073-G15",
     "PX-073-G17",
     "PX-073-G18",
+    "PX-073-G19",
     "PX-073-G06",
     "PX-091",
     "PX-092",

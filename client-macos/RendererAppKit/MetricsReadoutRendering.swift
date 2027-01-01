@@ -64,6 +64,8 @@ public struct MetricsReadout: Equatable, Sendable {
         }
         let shared = taken.count == 1 ? taken.first.map { Int64(clamping: $0) } : nil
         title = Self.time(epochUnixMs: snapshot.epochUnixMs, offset: shared ?? offset, utcOffsetSeconds: utcOffsetSeconds)
+        // The short name a graph's own key uses; the subject too where two series share it.
+        let labels = snapshot.series.map(\.label)
         rows = zip(snapshot.series, indices).enumerated().map { position, entry in
             let (series, index) = entry
             let value: String
@@ -77,7 +79,8 @@ public struct MetricsReadout: Equatable, Sendable {
             case nil:
                 value = "no sample"
             }
-            return Row(style: .forSeries(at: position), name: MetricsAccessibility.seriesLabel(series), value: value)
+            let shared = labels.filter { $0 == series.label }.count > 1
+            return Row(style: .forSeries(at: position), name: shared ? MetricsAccessibility.seriesLabel(series) : series.label, value: value)
         }
     }
 
@@ -147,6 +150,8 @@ public final class MetricsReadoutPanel: NSPanel {
         if place != frame { setFrame(place, display: false) }
         // A window that is not on screen has no readout on screen either.
         guard window.isVisible else { return detach() }
+        // Nor is it to be seen over a window that is not (`SurfacePresentation.concealed`).
+        alphaValue = window.alphaValue
         if parent !== window {
             detach()
             window.addChildWindow(self, ordered: .above)
@@ -258,16 +263,13 @@ final class MetricsReadoutView: NSView {
 
     override var fittingSize: NSSize { measure().size }
 
-    /// Whether the person asked for more contrast: a full border, and no secondary text.
-    private static var increasesContrast: Bool {
-        let names: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
-        let match = NSAppearance.currentDrawing().bestMatch(from: names)
-        return match == .accessibilityHighContrastAqua || match == .accessibilityHighContrastDarkAqua
-    }
+    /// Whether the person asked for more contrast: a full border, and no secondary text. The
+    /// system setting unless a test pins it (§22.8).
+    var increasesContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let readout else { return }
-        let strong = Self.increasesContrast
+        let strong = increasesContrast()
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
         Self.background.setFill()
         shape.fill()

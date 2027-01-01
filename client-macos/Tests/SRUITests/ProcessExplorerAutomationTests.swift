@@ -3854,6 +3854,8 @@ extension ProcessExplorerShellTests {
             let tree = inspector.snapshot()
             return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID 4410 ")
                 && tree.node(NodeId(436))?.state.enabled == true && tree.node(NodeId(432))?.state.enabled == true
+                // The inspector's buttons are shown by the window's own commit, which follows.
+                && registry.view(for: NodeId(328))?.isHiddenOrHasHiddenAncestor == false
         }
 
         // 1. The toolbar: the window's `NSToolbar`, its items the nodes' controls, in order.

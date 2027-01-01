@@ -771,15 +771,23 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         e.children(window::INSPECTOR_ACTIONS),
         [TAG_TOGGLE, window::INSPECTOR_TERMINATE]
     );
-    // The action controls themselves are the Terminate sheet's: the two
-    // status lines, and Prepare as its default button beside its Cancel.
+    // The Terminate sheet's body holds a question only while one waits
+    // (PX-073-G21), and its buttons are Cancel and, under an expired
+    // question, Prepare as Ask Again. The shell's status line is not shown.
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BODY),
+        []
+    );
+    assert_eq!(
+        e.children(srui_process_explorer::ACTIONS_ROW),
         [
-            srui_process_explorer::ACTIONS_STATUS,
-            srui_process_explorer::ACTIONS_OBSERVED
+            srui_process_explorer::ACTION_CANCEL,
+            srui_process_explorer::ACTIONS_STATUS
         ]
     );
+    assert!(e
+        .children(window::PARKED)
+        .contains(&srui_process_explorer::ACTIONS_ROW));
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BUTTONS),
         [

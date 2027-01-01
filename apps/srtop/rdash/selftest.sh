@@ -169,6 +169,47 @@ OUT=$(PATH="$ROOT/bin:$PATH" SRUI_RDASH_INSTALLER=srui-r1-install.sh FAKE_CALLS=
 STATUS=$?
 expect "SRUI_RDASH_ANSWER_CLIENT=maybe is refused, nothing installed" sh -c '[ "$1" = 2 ] && [ -z "$2" ]' _ "$STATUS" "$(calls)"
 
+# PX-073-G21: the package launcher's arguments, with /bin/echo standing in for srtop so the exact
+# command line is read back: real Terminate by default, --read-only without it, --no-dashboard the
+# R1 window.
+echo "== srtop-dashboard-launch.sh"
+LAUNCH=$RDASH_DIR/srtop-dashboard-launch.sh
+launch() { OUT=$(SRTOP_BIN=/bin/echo bash "$LAUNCH" "$@" 2>&1); STATUS=$?; }
+launched() { # description expected-output args...
+  local description=$1 expected=$2
+  shift 2
+  launch "$@"
+  if [ "$STATUS" = 0 ] && [ "$OUT" = "$expected" ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+refused() { # description args...
+  local description=$1
+  shift
+  launch "$@"
+  if [ "$STATUS" = 2 ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+}
+launched "the default is the dashboard with Terminate" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --actions terminate" /s/srtop.sock
+launched "the dashboard at an interval" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --actions terminate --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000
+launched "--read-only is the dashboard without any action" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900" /s/srtop.sock --read-only
+launched "--read-only at an interval, either order" \
+  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000 --read-only
+launched "--no-dashboard is the R1 window, read-only" "--socket /s/srtop.sock --live-source" /s/srtop.sock --no-dashboard
+launched "--no-dashboard at an interval, either order" "--socket /s/srtop.sock --live-source --refresh-interval-ms 2000" \
+  /s/srtop.sock --refresh-interval-ms 2000 --no-dashboard
+launched "--read-only changes nothing of the R1 window" "--socket /s/srtop.sock --live-source" \
+  /s/srtop.sock --no-dashboard --read-only
+refused "no socket is refused"
+refused "an option where the socket belongs is refused" --read-only
+refused "another option is refused" /s/srtop.sock --actions dry-run
+refused "--read-only twice is refused" /s/srtop.sock --read-only --read-only
+refused "--no-dashboard twice is refused" /s/srtop.sock --no-dashboard --no-dashboard
+refused "an interval twice is refused" /s/srtop.sock --refresh-interval-ms 1000 --refresh-interval-ms 2000
+refused "an interval without its value is refused" /s/srtop.sock --refresh-interval-ms
+
 # ---------------------------------------------------------------------------------------------
 echo "== checklist-session.sh (PX-073-G09)"
 REPO_HEAD=$(git -C "$RDASH_DIR" rev-parse HEAD)

@@ -811,3 +811,59 @@ fn the_windows_question_survives_a_reconnect() {
     assert_eq!(again.status, EventAckStatus::Duplicate as i32);
     assert_eq!(client.click(asked.confirm).status, rejected());
 }
+
+/// PX-073-G21: what the package's launcher starts, over the fake host: the
+/// window with `--actions terminate`. Without PID file descriptors (macOS, a
+/// kernel before 5.3) Terminate… is disabled, its help and the inspector say
+/// why, and a click is rejected; on Linux it asks, and the terminator refuses
+/// to hold a process no live scan of this host produced, so the sheet stays,
+/// says that nothing was sent and offers only Close.
+#[test]
+fn the_window_with_terminate_is_truthful_about_what_it_can_send() {
+    use srui_process_explorer::chrome::{TB_TERMINATE, TERMINATE_CANCEL};
+    use srui_process_explorer::window::TERMINATE_NOTE;
+    use srui_process_explorer::ACTIONS_OBSERVED;
+    use srui_sdk::{ACCESSIBLE_DESCRIPTION, LABEL};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let _server = Server::start(
+        &socket,
+        &[
+            "--fake-host",
+            "--dashboard",
+            "--process-history",
+            "900",
+            "--actions",
+            "terminate",
+        ],
+    );
+    let mut client = Client::hello(&socket);
+    let text = |client: &Client, node, property| match client.property(node, property) {
+        Some(Value::String(text)) => text,
+        other => panic!("{node:?}: {other:?}"),
+    };
+    assert!(!client.enabled(TB_TERMINATE), "nothing is selected");
+    client.select(4410);
+    if client.enabled(TB_TERMINATE) {
+        assert!(cfg!(target_os = "linux"));
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), "");
+        assert_eq!(client.click(TB_TERMINATE).status, processed());
+        let panel = client.panel(0).expect("one click asks");
+        assert_eq!(client.click(panel.confirm).status, processed());
+        assert!(client.panel(0).is_none());
+        let note = text(&client, TERMINATE_NOTE, TEXT);
+        assert!(note.ends_with("so nothing was sent."), "{note}");
+        assert_eq!(text(&client, TERMINATE_CANCEL, LABEL), "Close");
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), "", "no outcome");
+    } else {
+        let why = text(&client, TB_TERMINATE, ACCESSIBLE_DESCRIPTION);
+        assert!(
+            why.starts_with("Terminating a process needs Linux 5.3")
+                || why.starts_with("This server's system does not let"),
+            "{why}"
+        );
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), why);
+        assert_eq!(client.click(TB_TERMINATE).status, rejected());
+        assert!(client.panel(0).is_none());
+    }
+}

@@ -359,6 +359,17 @@ impl Harness {
         })
     }
 
+    /// Starts recording the selected process, whose history then outlives the
+    /// selection.
+    fn record_selected(&mut self) {
+        use srui_process_explorer::refresh::CommandOf;
+        let revision = self.session.current_revision();
+        assert!(self
+            .view
+            .request_recording(&self.session, CLIENT, revision, CommandOf::Inspector)
+            .unwrap());
+    }
+
     fn select(&mut self, pid: u32) {
         let item = self.item(pid);
         self.view
@@ -1757,6 +1768,7 @@ fn a_failed_listing_keeps_the_device_series_and_records_a_gap() {
 fn the_drill_down_follows_a_search_jump_at_once_even_while_paused() {
     let mut h = Harness::new(vec![steady(0)], steady, true);
     h.select(300);
+    h.record_selected();
     for second in 1..=3 {
         h.refresh_at(second * SECOND);
     }
@@ -2697,11 +2709,7 @@ fn four_recordings_stay_within_every_bound(what: &str, step: fn(u64) -> Step) {
     h.select_device(NETWORK_TABLE, NETWORK_MODEL, "eth0");
     for pid in 300..304 {
         h.select(pid);
-        let revision = h.session.current_revision();
-        assert!(h
-            .view
-            .request_recording(&h.session, revision, None)
-            .unwrap());
+        h.record_selected();
     }
     h.select(304);
     let warm = 905;
@@ -3022,6 +3030,7 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
     // A selection replaces the drill-down's series at once, from what the
     // history recorded (no sample in between); the hint follows.
     h.select(1);
+    h.record_selected();
     for second in 74..=85 {
         h.refresh_at(second * SECOND);
     }
@@ -3205,6 +3214,7 @@ fn a_process_cpu_graph_is_scaled_to_one_cpu_and_grows_in_doublings() {
     let percent = |top: f64| AxisSpec::share(Unit::Percent, top).to_value(namespace);
     assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0), "before a selection");
     h.select(300);
+    h.record_selected();
     for (second, top) in [(1, 100.0), (2, 100.0), (3, 200.0), (4, 400.0), (5, 400.0)] {
         h.refresh_at(second * SECOND);
         assert_eq!(axis(&h, DRILL_GRAPH), percent(top), "after second {second}");
@@ -3472,6 +3482,28 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
     assert_eq!(promoted(&h), Some(h.item(300)), "the same row");
     h.view.clear_selection(&h.session).unwrap();
     assert_eq!(promoted(&h), None);
+}
+
+/// Recording other processes during a pre-fill selects each of them for a
+/// moment; the table still tells the first client the process the inspector
+/// describes, after the last of them.
+#[test]
+fn a_prefill_with_recordings_keeps_its_selection_in_the_table() {
+    let mut h = Harness::new(vec![measured(0, 2)], steady, true);
+    let clock = Arc::clone(&h.clock);
+    h.view
+        .prefill(
+            &h.session,
+            &mut h.source,
+            &|step| *clock.0.lock().unwrap() += step,
+            (20, Duration::from_millis(SECOND)),
+            (300, "sda", "eth0"),
+            &[(300, 0), (1, 9)],
+        )
+        .unwrap();
+    assert_eq!(h.view.history().unwrap().recordings().len(), 2);
+    assert_eq!(h.view.inspector().selected(), Some(h.item(300)));
+    assert_eq!(h.view.promoted_selection(), Some(h.item(300)));
 }
 
 /// `--prefill-history` is refused with any source but the fake host

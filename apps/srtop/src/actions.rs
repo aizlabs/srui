@@ -1821,9 +1821,11 @@ impl ActionGate {
         }
         let key = targets
             .selected()
-            .filter(|_| self.confirm_parent.is_none() || targets.selection_published())
             .ok_or_else(|| refused(Refusal::NothingSelected))?;
         let target = self.admit(targets, &key, account).map_err(refused)?;
+        if self.confirm_parent.is_some() && !targets.selection_published() {
+            return Err(refused(Refusal::NothingSelected));
+        }
         if self.next_slot >= self.panel_slots {
             return Err(refused(Refusal::PanelsExhausted {
                 limit: self.panel_slots,
@@ -2343,6 +2345,11 @@ impl ActionGate {
                 }
             }
         })
+    }
+
+    /// Whether no process at all can be acted on now, whichever is selected.
+    pub(crate) fn acts_on_none(&self) -> bool {
+        self.writable().is_err() || self.hold.is_some() || self.executor.unavailable().is_some()
     }
 
     /// The controls this gate's state calls for.

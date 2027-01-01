@@ -5694,14 +5694,14 @@ impl Dashboard {
     /// [`window::GRAPH_BAND`] with the disclosure button's icon and label and
     /// the meter line's two rate texts: nothing is created, deleted or
     /// moved. Commits nothing when the window already says all of it.
-    /// Returns whether anything was committed.
+    /// Returns the revision of that commit, if there was one.
     pub fn update_window(
         &mut self,
         session: &Session,
         change: WindowChange,
         system: Option<&SystemSample>,
         chrome: &Chrome,
-    ) -> Result<bool, SessionError> {
+    ) -> Result<Option<u64>, SessionError> {
         let mut staged = self.clone();
         match change {
             WindowChange::Refresh => {}
@@ -5710,13 +5710,13 @@ impl Dashboard {
             WindowChange::FilterBar(shown) => staged.filter_bar_shown = shown,
             WindowChange::Page(page) | WindowChange::ShowPage(page) => {
                 if !staged.has_tab(page, chrome) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 staged.page = page;
             }
             // One sheet at a time (the stores refuse a second presented
             // Dialog): one is presented only while none is.
-            WindowChange::Sheet(Some(_)) if staged.sheet.is_some() => return Ok(false),
+            WindowChange::Sheet(Some(_)) if staged.sheet.is_some() => return Ok(None),
             WindowChange::Sheet(sheet) => staged.sheet = sheet,
             WindowChange::Section(section) => staged.section = section,
             WindowChange::Select(item) => staged.selected = item,
@@ -5752,7 +5752,7 @@ impl Dashboard {
             if KEEP_UNPUBLISHED_WINDOW_STATE {
                 *self = staged;
             }
-            return Ok(false);
+            return Ok(None);
         }
         let selected = staged.customizing().1;
         let committed = session.transaction_with_result(|ui, _| {
@@ -5769,11 +5769,12 @@ impl Dashboard {
             place(ui, window::METER_LINE, &order)
         })?;
         staged.customize = rows;
+        let revision = committed.transaction.new_revision;
         if staged.sheet != self.sheet {
-            staged.sheet_from = staged.sheet.map(|_| committed.transaction.new_revision);
+            staged.sheet_from = staged.sheet.map(|_| revision);
         }
         *self = staged;
-        Ok(true)
+        Ok(Some(revision))
     }
 
     /// What the toolbar, the menus and the sheets read that is not in the
@@ -6260,6 +6261,7 @@ impl Dashboard {
             )
         };
         let left = match self.page {
+            _ if chrome.notice.is_some() => chrome.notice.clone().unwrap_or_default(),
             Page::Disks => listed(0, "device", "devices"),
             Page::Network => listed(1, "interface", "interfaces"),
             Page::Recorded => recorded.map_or_else(String::new, |view| {
@@ -6268,6 +6270,17 @@ impl Dashboard {
             Page::Processes | Page::Alerts | Page::Explanations => chrome.processes_status.clone(),
         };
         targets.push(text(window::STATUS_LEFT, &left));
+        // Why a command was not carried out is told apart from what is always
+        // there.
+        targets.push((
+            window::STATUS_LEFT,
+            PropertyRef::ROLE,
+            enum_value(if chrome.notice.is_some() {
+                TextRole::Warning
+            } else {
+                TextRole::Status
+            }),
+        ));
         // The right side also says how long the host has been up, while
         // the Uptime meter is shown: its place since the meter line holds
         // four meters (PX-073-G15).

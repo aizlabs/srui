@@ -103,6 +103,8 @@ pub struct Tags {
     generation: u64,
     /// What the last request did, until the next one.
     outcome: Option<String>,
+    /// Whether that was to refuse.
+    refused: bool,
 }
 
 /// Where the tagged processes are, for the tags status (PX-020).
@@ -142,6 +144,7 @@ impl Tags {
     fn changed(&mut self, outcome: String) {
         self.generation += 1;
         self.outcome = Some(outcome);
+        self.refused = false;
     }
 
     /// Tags `row`, or untags it when it is tagged. A thread row is refused.
@@ -271,6 +274,12 @@ impl Tags {
     /// Records a request that changed no tag, and why.
     pub(crate) fn refuse(&mut self, why: String) {
         self.changed(why);
+        self.refused = true;
+    }
+
+    /// Why the last request changed no tag, if it did not.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.outcome.as_deref().filter(|_| self.refused)
     }
 
     /// The tagged process instances that are not in `collection`: they have

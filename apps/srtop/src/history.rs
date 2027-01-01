@@ -1496,6 +1496,16 @@ impl History {
         Ok(())
     }
 
+    /// The selection is `key` from now on, or nothing (PX-073-G20): the live
+    /// history of any other process ends here, not at the next sample, which
+    /// does not see a selection that left and came back between two. Only
+    /// where the user starts the recordings.
+    pub fn select(&mut self, key: Option<&ProcessKey>) {
+        if self.by_hand {
+            self.processes.retain(|entry| Some(&entry.key) == key);
+        }
+    }
+
     /// Stops the recording of `key` at `now`: it takes nothing more and is
     /// kept whole. While its process is still `selected`, the live history
     /// goes on from where the recording was. Returns whether it was being

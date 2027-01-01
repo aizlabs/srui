@@ -71,6 +71,7 @@ pub mod threads;
 pub mod tree;
 pub mod window;
 
+use refresh::CommandOf;
 use srui_sdk::*;
 use srui_sessiond::{Session, SessionError};
 
@@ -1075,8 +1076,8 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
 
     // The recording control of the selected process, in its four places, and
     // the Recorded page's buttons (PX-073-G20). Each click names only its
-    // control, fixed here; of the event only the revision it was made at is
-    // read, and no process is touched.
+    // control, fixed here; of the event only its client and the revision it
+    // was made at are read, and no process is touched.
     session.on(RECORD_BUTTON, ACTIVATE, command(record_requested));
     session.on(MP_RECORD, ACTIVATE, command(record_chosen));
     session.on(CT_RECORD, ACTIVATE, command(record_chosen));
@@ -1423,57 +1424,57 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     session.on(
         TB_TAG,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Toggle)
         }),
     );
     session.on(
         MP_TAG,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Toggle)
         }),
     );
     session.on(
         CT_TAG,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Toggle)
         }),
     );
     session.on(
         CR_TAG,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Toggle)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Toggle)
         }),
     );
     session.on(
         MP_TAG_DESCENDANTS,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Descendants)
         }),
     );
     session.on(
         CT_TAG_DESCENDANTS,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Descendants)
         }),
     );
     session.on(
         CR_TAG_DESCENDANTS,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Descendants)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Descendants)
         }),
     );
     session.on(
         MP_TAGS_CLEAR,
         ACTIVATE,
-        command(|view, session, _| {
-            refresh::tag_requested(view, session, refresh::TagRequest::Clear)
+        command(|view, session, event| {
+            selected_tags(view, session, event, refresh::TagRequest::Clear)
         }),
     );
     // Each Terminate… asks its one question at once (PX-073-G21).
@@ -1618,26 +1619,36 @@ fn interval_preset(view: &refresh::SharedView, session: &Session, milliseconds: 
     }
 }
 
+/// One tag command of the toolbar or a menu.
+fn selected_tags(
+    view: &refresh::SharedView,
+    session: &Session,
+    event: &srui_protocol::Event,
+    request: refresh::TagRequest,
+) {
+    refresh::tag_requested(view, session, event, request, CommandOf::Row);
+}
+
 /// One activation of the recording control on the button above the selected
 /// process's graphs.
 fn record_requested(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
-    request_recording(view, session, event, None);
+    request_recording(view, session, event, CommandOf::Inspector);
 }
 
 /// The same in the Process menu or in a row's context menu, which are about
 /// the row their client shows selected.
 fn record_chosen(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
-    request_recording(view, session, event, Some(&event.client_instance_id));
+    request_recording(view, session, event, CommandOf::Row);
 }
 
 fn request_recording(
     view: &refresh::SharedView,
     session: &Session,
     event: &srui_protocol::Event,
-    menu_of: Option<&[u8]>,
+    of: CommandOf,
 ) {
-    let observed = event.observed_revision;
-    let changed = refresh::lock_view(view).request_recording(session, observed, menu_of);
+    let (client, observed) = (&event.client_instance_id, event.observed_revision);
+    let changed = refresh::lock_view(view).request_recording(session, client, observed, of);
     if let Err(error) = changed {
         eprintln!("srtop: recording not published: {error}");
     }
@@ -1941,16 +1952,19 @@ pub fn install_thread_handlers(session: &Session, view: &refresh::SharedView) {
 /// None touches a process: a tag only marks published rows.
 pub fn install_tag_handlers(session: &Session, view: &refresh::SharedView) {
     let toggle = std::sync::Arc::clone(view);
-    session.on(TAG_TOGGLE, ACTIVATE, move |session, _| {
-        refresh::tag_requested(&toggle, session, refresh::TagRequest::Toggle);
+    session.on(TAG_TOGGLE, ACTIVATE, move |session, event| {
+        let request = refresh::TagRequest::Toggle;
+        refresh::tag_requested(&toggle, session, event, request, CommandOf::Inspector);
     });
     let descendants = std::sync::Arc::clone(view);
-    session.on(TAG_DESCENDANTS, ACTIVATE, move |session, _| {
-        refresh::tag_requested(&descendants, session, refresh::TagRequest::Descendants);
+    session.on(TAG_DESCENDANTS, ACTIVATE, move |session, event| {
+        let request = refresh::TagRequest::Descendants;
+        refresh::tag_requested(&descendants, session, event, request, CommandOf::Inspector);
     });
     let clear = std::sync::Arc::clone(view);
-    session.on(TAGS_CLEAR, ACTIVATE, move |session, _| {
-        refresh::tag_requested(&clear, session, refresh::TagRequest::Clear);
+    session.on(TAGS_CLEAR, ACTIVATE, move |session, event| {
+        let request = refresh::TagRequest::Clear;
+        refresh::tag_requested(&clear, session, event, request, CommandOf::Inspector);
     });
 }
 

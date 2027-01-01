@@ -15,7 +15,7 @@ use srui_process_explorer::history::{
 };
 use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::recorded::{self, *};
-use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView, MOVED_GUARD};
+use srui_process_explorer::refresh::{lock_view, CommandOf, ProcessView, SharedView, MOVED_GUARD};
 use srui_process_explorer::saved_views::{SavedViews, SharedSavedViews};
 use srui_process_explorer::settings_file::SettingsStore;
 use srui_process_explorer::source::*;
@@ -290,9 +290,11 @@ impl Explorer {
         view.dashboard_timer_fired(&self.session);
     }
 
-    /// Long enough for a button that came up or moved to be answered.
+    /// Long enough for a button that came up or moved to be enabled, by the
+    /// refresh loop's timer.
     fn settle(&mut self) {
         self.set_clock(self.at + u64::try_from(MOVED_GUARD.as_millis()).unwrap());
+        lock_view(&self.view).dashboard_timer_fired(&self.session);
     }
 
     /// An activation by a client that had applied `observed`.
@@ -927,7 +929,14 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 4");
     for control in RECORD_CONTROLS {
         assert_eq!(e.label(control), "Start Recording");
-        assert!(!e.enabled(control) && e.refused(control), "{control:?}");
+        if [CT_RECORD, CR_RECORD].contains(&control) {
+            // What a context menu says first is of the row selected before.
+            assert!(e.enabled(control), "{control:?}");
+            e.click(control);
+            assert_eq!(e.text(window::STATUS_LEFT), all_held(), "{control:?}");
+        } else {
+            assert!(!e.enabled(control) && e.refused(control), "{control:?}");
+        }
         let help = e.help(control);
         assert!(help.contains("4 recordings are held"), "{help}");
         assert!(help.contains("remove one"), "{help}");
@@ -941,11 +950,12 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     // Asked past the control: still refused.
     let revision = e.session.current_revision();
     assert!(!lock_view(&e.view)
-        .request_recording(&e.session, revision, None)
+        .request_recording(&e.session, ALICE, revision, CommandOf::Inspector)
         .unwrap());
     assert_eq!(held(&e), four);
     // Three minutes on nothing has gone either.
     e.scans(5..=180);
+    e.settle();
     assert_eq!(held(&e), four);
     // One removed: there is room, and the others keep their order.
     e.click(recorded::entry(1).remove);
@@ -1060,23 +1070,31 @@ fn a_remove_that_has_only_just_come_up_is_not_applied() {
     e.record(300);
     e.record(301);
     e.scans(1..=2);
+    e.settle();
     e.click(recorded::entry(0).stop);
-    e.click(recorded::entry(0).remove);
+    // Until it has stood long enough it is disabled, and says so like any
+    // disabled button: no enabled one ignores a click.
+    assert!(!e.enabled(recorded::entry(0).remove));
+    assert!(e.refused(recorded::entry(0).remove));
     assert_eq!(e.entries().len(), 2, "the recording is still there");
     let guard = u64::try_from(MOVED_GUARD.as_millis()).unwrap();
     let stopped = e.at;
-    e.set_clock(stopped + guard - 1);
-    e.click(recorded::entry(0).remove);
-    assert_eq!(e.entries().len(), 2);
-    e.set_clock(stopped + guard);
+    e.tick(stopped + guard - 1);
+    assert!(e.refused(recorded::entry(0).remove));
+    assert_eq!(
+        lock_view(&e.view).dashboard_stale_due(),
+        Some(Duration::from_millis(1))
+    );
+    e.tick(stopped + guard);
+    assert!(e.enabled(recorded::entry(0).remove));
     e.click(recorded::entry(0).remove);
     assert_eq!(e.entries().len(), 1);
     // Likewise where a process ended under the pointer.
     e.host.end(301);
     e.scan(3);
-    e.click(recorded::entry(1).remove);
+    assert!(e.refused(recorded::entry(1).remove));
     assert_eq!(e.entries().len(), 1);
-    e.set_clock(4 * SECOND);
+    e.scan(4);
     e.click(recorded::entry(1).remove);
     assert!(e.entries().is_empty());
     assert!(e.visible(RECORDED_EMPTY));
@@ -1094,11 +1112,357 @@ fn a_stop_that_has_only_just_moved_is_not_applied() {
     e.click(recorded::entry(0).stop);
     e.scan(3);
     e.click(recorded::entry(0).remove);
-    e.click(recorded::entry(1).stop);
+    assert!(e.refused(recorded::entry(1).stop));
     assert_eq!(e.entries()[0].4, "Stop", "worker-301 is still recorded");
     e.settle();
     e.click(recorded::entry(1).stop);
     assert_eq!(e.entries()[0].4, "Remove");
+}
+
+/// The ordinary way to a process, over a slow connection: a right-click
+/// selects its row, and the command is chosen before the window has srtop's
+/// answer. Its report always comes first, so the command is for that row, in
+/// each place, if the word it was chosen under is what applies to it; where it
+/// is not, or the row cannot be recorded, the status bar says why.
+#[test]
+fn a_command_chosen_at_once_on_another_row_is_for_that_row() {
+    let said = |e: &Explorer| e.text(window::STATUS_LEFT);
+    for control in RECORD_CONTROLS {
+        let mut e = Explorer::start();
+        // Row 300 is selected; 301 is right-clicked and Start chosen.
+        e.select(300);
+        let seen = e.session.current_revision();
+        let next = e.row(MODEL, 301).unwrap().0;
+        e.select_as(ALICE, seen, TABLE, next);
+        e.press(seen, control);
+        assert_eq!(e.marked(MODEL), [301], "{control:?}");
+        assert_eq!(said(&e), "7 processes · 1 selected");
+        // Both recorded: Stop, chosen on the other one, is for it.
+        e.record(300);
+        let seen = e.session.current_revision();
+        e.select_as(ALICE, seen, TABLE, next);
+        e.press(seen, control);
+        assert_eq!(e.marked(MODEL), [300], "{control:?}");
+        // The word said of the row before does not apply to this one.
+        e.select(300);
+        let seen = e.session.current_revision();
+        e.select_as(ALICE, seen, TABLE, next);
+        e.press(seen, control);
+        assert_eq!(e.marked(MODEL), [300], "{control:?}");
+        assert_eq!(
+            said(&e),
+            "Nothing stopped: worker-301 (PID 301) is not being recorded."
+        );
+        let seen = e.session.current_revision();
+        e.select(300);
+        e.press(seen, control);
+        assert_eq!(e.marked(MODEL), [300], "{control:?}");
+        assert_eq!(said(&e), "worker-300 (PID 300) is being recorded already.");
+    }
+    // With nothing selected before, the context menu offers it too.
+    let mut e = Explorer::start();
+    let seen = e.session.current_revision();
+    for control in RECORD_CONTROLS {
+        let in_a_row = [CT_RECORD, CR_RECORD].contains(&control);
+        assert_eq!(e.enabled(control), in_a_row, "{control:?}");
+    }
+    let first = e.row(MODEL, 300).unwrap().0;
+    e.select_as(ALICE, seen, TABLE, first);
+    e.press(seen, CT_RECORD);
+    assert_eq!(e.marked(MODEL), [300]);
+    // And beside the rows, where there is none to record, it says so.
+    lock_view(&e.view)
+        .select_item(&e.session, ALICE, None)
+        .unwrap();
+    e.click(CT_RECORD);
+    assert_eq!(said(&e), NOTHING_SELECTED);
+    // For ten seconds, by the clock, and until the next command that is
+    // carried out.
+    let refused = e.at;
+    e.tick(refused + 9_999);
+    assert_eq!(said(&e), NOTHING_SELECTED);
+    e.tick(refused + 10_000);
+    assert_eq!(said(&e), "7 processes · none selected");
+    assert!(lock_view(&e.view).dashboard_stale_due().is_none());
+    e.click(CT_RECORD);
+    e.select(301);
+    e.click(CT_RECORD);
+    assert_eq!(said(&e), "7 processes · 1 selected");
+}
+
+/// Tags likewise: the command of a menu is for the row its window shows, and
+/// what cannot be tagged is said in the status bar.
+#[test]
+fn a_tag_chosen_at_once_on_another_row_is_for_that_row() {
+    use srui_process_explorer::chrome::{CT_TAG, CT_TAG_DESCENDANTS, TB_TAG};
+    let tagged = |e: &Explorer| -> Vec<u32> {
+        let tagged = |pid: &u32| match e.row(MODEL, *pid).unwrap().1.last() {
+            Some(Value::String(cell)) => !cell.is_empty(),
+            other => panic!("{other:?}"),
+        };
+        (300..306).filter(tagged).collect()
+    };
+    for control in [CT_TAG, TB_TAG, TAG_TOGGLE, CT_TAG_DESCENDANTS] {
+        let mut e = Explorer::start();
+        e.select(300);
+        let seen = e.session.current_revision();
+        let next = e.row(MODEL, 301).unwrap().0;
+        e.select_as(ALICE, seen, TABLE, next);
+        e.press(seen, control);
+        assert_eq!(tagged(&e), [301], "{control:?}");
+    }
+    // Another client has selected another row since: still her own row.
+    let mut e = Explorer::start();
+    e.select(300);
+    let others = e.row(MODEL, 301).unwrap().0;
+    e.select_as(BOB, e.session.current_revision(), TABLE, others);
+    e.click(CT_TAG);
+    assert_eq!(tagged(&e), [300]);
+    // The inspector's button says Untag of one process and not of the next.
+    assert_eq!(e.label(TAG_TOGGLE), "Untag");
+    let seen = e.session.current_revision();
+    e.select(302);
+    e.press(seen, TAG_TOGGLE);
+    assert_eq!(tagged(&e), [300]);
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        srui_process_explorer::refresh::CHANGED_MEANWHILE
+    );
+    // A thread has no tag.
+    e.host.threads.push((303, 3031, "helper".into()));
+    lock_view(&e.view)
+        .set_user_threads(&e.session, Some(true))
+        .unwrap();
+    e.scan(1);
+    let thread = lock_view(&e.view).item_ids()[..]
+        .iter()
+        .copied()
+        .find(|item| {
+            let pid = |pid: u32| e.row(MODEL, pid).map(|row| row.0);
+            ![1, 300, 301, 302, 303, 304, 305]
+                .into_iter()
+                .any(|known| pid(known) == Some(*item))
+        })
+        .expect("the thread is listed");
+    e.select_in(TABLE, thread);
+    e.click(CT_TAG);
+    assert_eq!(tagged(&e), [300]);
+    assert!(
+        e.text(window::STATUS_LEFT).contains("is a thread"),
+        "{}",
+        e.text(window::STATUS_LEFT)
+    );
+}
+
+/// What a client was told counts from the very commit that told it: with
+/// another thread committing without pause, a click made on exactly the
+/// revision that named the process, or that brought the button, is carried
+/// out.
+#[test]
+fn what_a_control_says_counts_from_its_own_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    /// The revisions that last changed the control's label, the inspector's
+    /// title and the enabled state of the first entry's Stop.
+    #[derive(Debug, Default)]
+    struct Told([AtomicU64; 3]);
+    impl CommitValidator for Told {
+        fn check(
+            &self,
+            before: &SemanticStore,
+            ops: &[Operation],
+            _: &SemanticStore,
+        ) -> Result<(), StoreError> {
+            let watched = [
+                (RECORD_BUTTON, PropertyRef::LABEL),
+                (window::INSPECTOR_TITLE, TEXT),
+                (recorded::entry(0).stop, PropertyRef::VISIBILITY),
+            ];
+            for op in ops {
+                let Operation::SetProperty { id, property, .. } = op else {
+                    continue;
+                };
+                for (told, control) in self.0.iter().zip(watched) {
+                    if (*id, *property) == control {
+                        told.store(before.revision().get() + 1, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut e = Explorer::start();
+    let told = Arc::new(Told::default());
+    e.session
+        .add_commit_validator(Arc::clone(&told) as Arc<dyn CommitValidator>);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (session, stopped) = (Arc::clone(&e.session), Arc::clone(&stop));
+    let busy = std::thread::spawn(move || {
+        let mut title = 0_u64;
+        while !stopped.load(Ordering::SeqCst) {
+            title += 1;
+            session
+                .transaction(|ui| ui.set(HEADING, TEXT, format!("{title}").as_str()))
+                .unwrap();
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let at = |which: usize| told.0[which].load(Ordering::SeqCst);
+        let (one, other) = (e.row(MODEL, 300).unwrap().0, e.row(MODEL, 301).unwrap().0);
+        for round in 0..100 {
+            e.select_as(BOB, e.session.current_revision(), TABLE, one);
+            e.select_as(BOB, e.session.current_revision(), TABLE, other);
+            // Alice has selected nothing: what she means is what she reads.
+            e.press(at(1), RECORD_BUTTON);
+            assert_eq!(e.marked(MODEL), [301], "{round}: Start as named");
+            e.press(at(0), RECORD_BUTTON);
+            assert!(e.marked(MODEL).is_empty(), "{round}: Stop as offered");
+            e.press(at(0), RECORD_BUTTON);
+            e.settle();
+            let (stop, remove) = (recorded::entry(0).stop, recorded::entry(0).remove);
+            e.press(at(2), stop);
+            assert!(e.marked(MODEL).is_empty(), "{round}: the entry's Stop");
+            e.settle();
+            e.press(at(2), remove);
+            assert!(e.entries().is_empty(), "{round}: the entry's Remove");
+        }
+    }));
+    stop.store(true, Ordering::SeqCst);
+    busy.join().unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The refresh loop itself, paused with four recordings and so waiting for
+/// nothing: a Stop tells it that there is a deadline now. It enables the
+/// button, and takes the recording off once its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_refresh_loop_learns_of_a_recording_stopped_while_paused() {
+    use tokio_util::sync::CancellationToken;
+    let mut e = Explorer::with_window(60);
+    for pid in 300..304 {
+        e.record(pid);
+    }
+    e.scan(1);
+    e.settle();
+    let stop = CancellationToken::new();
+    let mut host = Host::default();
+    host.start(300, "first", "worker-300");
+    let polling = tokio::spawn(srui_process_explorer::refresh::poll(
+        Arc::clone(&e.view),
+        host,
+        Arc::clone(&e.session),
+        Duration::from_secs(300),
+        stop.clone(),
+    ));
+    e.click(SAMPLING_PAUSE);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lock_view(&e.view).dashboard_stale_due().is_none());
+    // The loop has read that and waits for none.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let until = |what: &'static str, done: Box<dyn Fn(&Explorer) -> bool>| {
+        let e = &e;
+        async move {
+            let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                while !done(e) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            assert!(waited.await.is_ok(), "{what}");
+        }
+    };
+    let stop_entry = |e: &Explorer, slot: usize| {
+        let stopping = DomainEvent::new(
+            None,
+            slot as u64 + 1,
+            format!("px073g20-loop-{slot}"),
+            e.session.current_revision(),
+            recorded::entry(slot).stop,
+            ACTIVATE,
+            Vec::new(),
+        )
+        .with_client_instance_id(BOB.to_vec())
+        .to_wire();
+        // A refused publication is an error of the handler.
+        let _ = e.session.process_event(&stopping).unwrap();
+    };
+    let at = e.at;
+    stop_entry(&e, 0);
+    assert!(!e.enabled(recorded::entry(0).remove));
+    *e.clock.0.lock().unwrap() = Duration::from_millis(at + 600);
+    until(
+        "Remove is enabled",
+        Box::new(|e| e.enabled(recorded::entry(0).remove)),
+    )
+    .await;
+    // Waiting for its end, which is then a minute away.
+    *e.clock.0.lock().unwrap() = Duration::from_millis(at + 60_001);
+    until("its time is over", Box::new(|e| e.entries().len() == 3)).await;
+    // And it tries again what could not be published. (The others moved up, so
+    // their buttons come back a moment later.)
+    *e.clock.0.lock().unwrap() = Duration::from_millis(at + 61_000);
+    until(
+        "the next one's Stop is enabled",
+        Box::new(|e| e.enabled(recorded::entry(1).stop)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    *e.refuse.0.lock().unwrap() = vec![recorded::entry(1).stop.get()];
+    stop_entry(&e, 1);
+    assert_eq!(e.entries()[0].4, "Stop");
+    e.refuse.0.lock().unwrap().clear();
+    until(
+        "it is tried again",
+        Box::new(|e| e.entries()[0].4 == "Remove"),
+    )
+    .await;
+    stop.cancel();
+    polling.await.unwrap();
+}
+
+/// Rules 1 and 4: selecting another process ends the live view at once, also
+/// where the first is selected again before the next sample. So nothing read
+/// before that is brought back, and everything read since is kept at a Start.
+#[test]
+fn a_selection_between_two_samples_ends_the_live_view() {
+    let mut e = Explorer::start();
+    e.select(300);
+    e.scans(1..=3);
+    e.select(301);
+    e.select(300);
+    assert!(e.live().is_none_or(|live| live.is_empty()));
+    e.scan(4);
+    assert_eq!(sampled(&e.live().unwrap()), [4]);
+    // The same after a Stop, whose live view goes on only while selected.
+    e.click(RECORD_BUTTON);
+    e.scan(5);
+    e.click(RECORD_BUTTON);
+    e.select(301);
+    e.select(300);
+    e.scans(6..=8);
+    e.click(RECORD_BUTTON);
+    e.scan(9);
+    assert_eq!(sampled(&e.recorded()[0].1), [4, 5, 6, 7, 8, 9]);
+}
+
+/// At four recordings held, the caption of a process that has ended says
+/// that, as its button does: removing one would not let it start.
+#[test]
+fn an_exit_comes_before_the_want_of_a_place() {
+    let mut e = Explorer::start();
+    for pid in 300..304 {
+        e.record(pid);
+    }
+    e.scan(1);
+    e.select(304);
+    e.host.end(304);
+    e.scan(2);
+    assert_eq!(e.help(RECORD_BUTTON), PROCESS_ENDED);
+    assert_eq!(
+        e.text(window::HISTORY_CAPTION),
+        "Not recorded. The process ended at 14:00:02 UTC."
+    );
 }
 
 /// A button does what its label said to the user who pressed it: an activation
@@ -1114,15 +1478,22 @@ fn an_activation_of_the_control_as_it_was_does_nothing() {
     e.event(ALICE, before, CT_RECORD, ACTIVATE, Vec::new())
         .expect("admitted");
     assert_eq!(e.marked(MODEL), [300], "301 was not started by a Stop");
-    // The same label for another process is another offer: not applied.
+    // The same label for a process another client has selected meanwhile is
+    // another offer: not applied, and said.
     let before = e.session.current_revision();
-    e.select(302);
-    e.press(before, CT_RECORD);
+    let others = e.row(MODEL, 302).unwrap().0;
+    e.select_as(BOB, before, TABLE, others);
+    e.press(before, RECORD_BUTTON);
     assert_eq!(e.marked(MODEL), [300], "302 was not chosen by that user");
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        srui_process_explorer::refresh::CHANGED_MEANWHILE
+    );
     // Likewise Stop, where both are recorded.
-    e.click(RECORD_BUTTON);
+    e.click_as(BOB, RECORD_BUTTON);
     let before = e.session.current_revision();
-    e.select(300);
+    let others = e.row(MODEL, 300).unwrap().0;
+    e.select_as(BOB, before, TABLE, others);
     assert_eq!(e.label(RECORD_BUTTON), "Stop Recording");
     e.press(before, RECORD_BUTTON);
     assert_eq!(e.marked(MODEL), [300, 302]);
@@ -1150,6 +1521,10 @@ fn an_entry_s_button_is_for_the_recording_that_was_there() {
     assert_eq!(e.entries()[0].0, 0, "301 is in the place 300 had");
     e.press(running, stop);
     assert_eq!(e.marked(MODEL), [301], "Alice's Stop was for 300");
+    assert_eq!(
+        e.text(window::STATUS_LEFT),
+        srui_process_explorer::refresh::ENTRY_CHANGED_MEANWHILE
+    );
     e.click_as(BOB, stop);
     e.settle();
     e.press(stopped, remove);
@@ -1227,7 +1602,7 @@ fn recording_changes_no_process_action() {
     e.settle();
     e.click(recorded::entry(0).stop);
     offered(&e);
-    e.scan(3);
+    e.scan(4);
     e.click(recorded::entry(0).remove);
     offered(&e);
     // The question is the user's until they answer it: a recording another
@@ -1581,8 +1956,8 @@ fn an_ended_process_is_not_offered_again_while_it_stays_selected() {
         e.scans(1..=2);
         e.host.end(300);
         e.scan(3);
+        e.settle();
         if removed {
-            e.settle();
             e.click(recorded::entry(0).remove);
             assert!(e.entries().is_empty());
             assert!(!e.enabled(RECORD_BUTTON));
@@ -1845,6 +2220,7 @@ fn a_refused_publication_of_a_recording_is_tried_again_while_paused() {
         e.refuse.0.lock().unwrap().clear();
         e.tick(4 * SECOND);
         assert!(shown(&e), "{refused}");
+        e.settle();
         assert!(
             lock_view(&e.view).dashboard_stale_due().is_none(),
             "{refused}: and then nothing is due"
@@ -1862,6 +2238,7 @@ fn a_removed_recording_leaves_nothing_in_the_tree() {
     e.record(301);
     e.scan(2);
     e.select(302);
+    e.settle();
     e.click(recorded::entry(0).stop);
     e.settle();
     e.click(recorded::entry(0).remove);
@@ -1876,10 +2253,11 @@ fn a_removed_recording_leaves_nothing_in_the_tree() {
     }
 }
 
-/// A command of a menu is about the row its window shows selected, as
-/// Terminate… is (PX-073-G21): where another client has selected another
-/// process since, it does nothing. The button stands over the graphs of the
-/// process it is for, which every window shows.
+/// A command of a menu is about the row its window shows selected: where
+/// another client has selected another process since, it brings the inspector
+/// back to that row first, as a right-click on a row not selected does. The
+/// button stands over the graphs of the process it is for, which every window
+/// shows.
 #[test]
 fn a_menu_s_command_is_about_the_row_its_window_shows() {
     for menu in [MP_RECORD, CT_RECORD, CR_RECORD] {
@@ -1888,15 +2266,25 @@ fn a_menu_s_command_is_about_the_row_its_window_shows() {
         e.select(300);
         let now = e.session.current_revision();
         e.select_as(BOB, now, TABLE, others);
-        // Alice has seen that the command is for 301 now, and still has 300
-        // selected: her right-click on it reports nothing.
+        // Alice still has 300 selected: her right-click on it reports nothing.
         e.click(menu);
-        assert!(e.marked(MODEL).is_empty(), "{menu:?}");
+        assert_eq!(e.marked(MODEL), [300], "{menu:?}");
+        assert_eq!(e.text(window::INSPECTOR_TITLE), "worker-300");
+        // Bob still has 301 selected. The word is of Alice's row now.
         e.click_as(BOB, menu);
-        assert_eq!(e.marked(MODEL), [301], "{menu:?}");
-        e.click(menu);
-        assert_eq!(e.marked(MODEL), [301], "nor does Stop: {menu:?}");
+        assert_eq!(e.marked(MODEL), [300], "{menu:?}");
+        assert_eq!(
+            e.text(window::STATUS_LEFT),
+            "Nothing stopped: worker-301 (PID 301) is not being recorded."
+        );
+        e.click_as(BOB, menu);
+        assert_eq!(e.marked(MODEL), [300, 301], "{menu:?}");
+        // The button is for the process the inspector names, whoever selected
+        // it.
         e.click(RECORD_BUTTON);
+        assert_eq!(e.marked(MODEL), [300], "{menu:?}");
+        e.select(300);
+        e.click(menu);
         assert!(e.marked(MODEL).is_empty(), "{menu:?}");
         // What she selects then is hers again.
         e.select(302);
@@ -1923,6 +2311,11 @@ fn a_selection_a_search_has_replaced_records_nothing() {
     for control in RECORD_CONTROLS {
         e.press(before, control);
         assert_eq!(e.marked(MODEL), [302], "{control:?}");
+        assert_eq!(
+            e.text(window::STATUS_LEFT),
+            srui_process_explorer::refresh::CHANGED_MEANWHILE,
+            "{control:?}"
+        );
     }
     // Once her window shows the match, the command is about it.
     e.click(CT_RECORD);

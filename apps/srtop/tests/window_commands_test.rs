@@ -1408,7 +1408,9 @@ fn every_row_of_6_1_and_6_2_resolves_to_its_item_with_todays_rule_and_effect() {
                 MV_ALL,
                 TB_SAVED_VIEW,
             ]
-            .contains(&place.item);
+            .contains(&place.item)
+                // Never off for the sake of the row selected before.
+                || IN_A_ROW.contains(&place.item);
             if !arranged && !one_of_many {
                 assert_eq!(
                     new.enabled(place.item),
@@ -2766,6 +2768,16 @@ impl Explorer {
     }
 }
 
+/// The commands of a row's context menu that are about its process.
+const IN_A_ROW: [NodeId; 6] = [
+    CT_TAG,
+    CR_TAG,
+    CT_TAG_DESCENDANTS,
+    CR_TAG_DESCENDANTS,
+    CT_TERMINATE,
+    CR_TERMINATE,
+];
+
 /// Item 9: with nothing selected an inspector is a title and one caption,
 /// and every control that acts on the selected process is disabled: the
 /// shell's own, which the toolbar, the menus and the context menus mirror.
@@ -2808,8 +2820,15 @@ fn nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_proce
                 "{node:?}"
             );
         }
+        // A row's context menu is the exception: it opens before srtop knows
+        // its row, so it is never off for the sake of the one before.
         for item in acts {
-            assert!(!e.enabled(item), "{item:?} ({})", e.label(item));
+            assert_eq!(
+                e.enabled(item),
+                IN_A_ROW.contains(&item),
+                "{item:?} ({})",
+                e.label(item)
+            );
         }
         // The mirror is a mirror: the shell's own controls say it.
         for control in [TAG_TOGGLE, TAG_DESCENDANTS, ACTION_PREPARE] {
@@ -3370,8 +3389,6 @@ fn the_first_publication_enables_no_command_that_needs_a_process() {
         ACTION_PREPARE,
         TB_TERMINATE,
         MP_TERMINATE,
-        CT_TERMINATE,
-        CR_TERMINATE,
         window::INSPECTOR_TERMINATE,
         TAG_TOGGLE,
         TB_TAG,
@@ -3825,13 +3842,7 @@ fn the_window_follows_what_a_partly_failed_sample_committed() {
     assert!(e.shown(INSPECTOR_STATUS));
     assert_eq!(e.text(window::STATUS_LEFT), "35 processes · none selected");
     // Its record is no target: neither tag command applies to it.
-    for node in [
-        TAG_TOGGLE,
-        TB_TAG,
-        CR_TAG,
-        MP_TAG_DESCENDANTS,
-        ACTION_PREPARE,
-    ] {
+    for node in [TAG_TOGGLE, TB_TAG, MP_TAG_DESCENDANTS, ACTION_PREPARE] {
         assert!(!e.enabled(node), "{node:?}");
     }
 }

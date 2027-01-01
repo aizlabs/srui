@@ -1458,6 +1458,21 @@ pub const SAVED_FOLLOWERS: [(NodeId, NodeId); 4] = [
     (MV_SAVED_RESTORE, crate::SAVED_VIEWS_RESTORE),
 ];
 
+/// The commands of a row's context menu that act on the row's process. The
+/// menu opens, and selects its row, before
+/// srtop knows of it, so what its first look says is still of the row selected
+/// before. They are therefore never disabled for the sake of the selected
+/// process: a choice that cannot be is refused in words. (So is recording's,
+/// [`crate::recorded::targets`].)
+const ROW_ITEMS: [NodeId; 6] = [
+    CT_TAG,
+    CR_TAG,
+    CT_TAG_DESCENDANTS,
+    CR_TAG_DESCENDANTS,
+    CT_TERMINATE,
+    CR_TERMINATE,
+];
+
 /// The other items that open the Terminate sheet: each follows Prepare.
 pub const TERMINATE_ITEMS: [NodeId; 4] = [TB_TERMINATE, MP_TERMINATE, CT_TERMINATE, CR_TERMINATE];
 
@@ -1481,6 +1496,9 @@ pub struct Model {
     pub any_tagged: bool,
     /// Whether any process is being recorded (PX-073-G20).
     pub any_recorded: bool,
+    /// Whether no process at all can be terminated now: this server only
+    /// reads, its host cannot, or its rows are not current.
+    pub terminates_none: bool,
 }
 
 /// One property a chrome node should hold: `None` is no such property.
@@ -1569,6 +1587,15 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
     }
     for item in TERMINATE_ITEMS {
         follow(&mut targets, item, crate::ACTION_PREPARE);
+    }
+    for (item, property, value) in &mut targets {
+        let terminates = [CT_TERMINATE, CR_TERMINATE].contains(item);
+        if *property == PropertyRef::ENABLED
+            && ROW_ITEMS.contains(item)
+            && !(terminates && model.terminates_none)
+        {
+            *value = Some(Value::Bool(true));
+        }
     }
 
     // Sampling.

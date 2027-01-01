@@ -918,16 +918,28 @@ fn a_process_that_cannot_be_terminated_says_why_and_offers_only_close() {
 /// same, and a click on it is refused.
 #[test]
 fn a_disabled_terminate_says_why() {
-    let says = |w: &mut Window, why: &str| {
+    // A row's context menu opens before srtop knows its row, so what its
+    // Terminate… says first is of the one before: it is off only where no
+    // process at all can be terminated, and the sheet says why otherwise.
+    let says_of = |w: &mut Window, of_the_process: bool, why: &str| {
         for item in ITEMS {
+            if of_the_process && [CT_TERMINATE, CR_TERMINATE].contains(&item) {
+                assert!(w.enabled(item), "{item:?}: {why}");
+                assert_eq!(w.help(item), why, "{item:?}");
+                w.click(item);
+                assert_eq!(w.note(), why);
+                w.click(TERMINATE_CANCEL);
+                continue;
+            }
             assert!(!w.enabled(item), "{item:?}: {why}");
             assert_eq!(w.help(item), why, "{item:?}");
             assert!(disabled(&w.try_click(item)), "{item:?}: {why}");
         }
         assert!(!w.presented() && w.panel().is_none());
     };
+    let says = |w: &mut Window, why: &str| says_of(w, false, why);
     let mut w = window();
-    says(&mut w, "Select a process to terminate it.");
+    says_of(&mut w, true, "Select a process to terminate it.");
     w.select(4101);
     for item in ITEMS {
         assert!(w.enabled(item));
@@ -943,7 +955,7 @@ fn a_disabled_terminate_says_why() {
     w.sample(host());
     assert!(ITEMS.iter().all(|item| w.enabled(*item)));
     w.sample(without(4101));
-    says(&mut w, "This process has ended.");
+    says_of(&mut w, true, "This process has ended.");
 
     // A host without PID file descriptors: the window also says it in the
     // inspector, and everything else of it works.
@@ -1296,8 +1308,9 @@ fn a_command_about_the_process_its_window_shows_is_always_asked() {
 }
 
 /// What the server remembers of its clients' selections is bounded: the one
-/// that reported longest ago is forgotten, and is then asked about the
-/// process it is shown, never refused for what it once chose.
+/// that reported longest ago is forgotten. Its window may still show the row
+/// it chose, so what it means is not known, and a command of it is refused,
+/// with the way on, until it selects again or a search selects for it.
 #[test]
 fn only_so_many_clients_selections_are_remembered() {
     use srui_process_explorer::refresh::MAX_DISCLOSURE_CLIENTS;
@@ -1316,8 +1329,94 @@ fn only_so_many_clients_selections_are_remembered() {
     assert!(w.panel().is_none(), "still remembered");
     w.click(TERMINATE_CANCEL);
     select(&mut w, b"one more", spare);
+    for item in ITEMS {
+        w.click(item);
+        w.says_only(
+            "Cannot terminate spare (PID 4103)",
+            "The selected process was changed elsewhere: click another row, then the one you mean.",
+        );
+        w.click(TERMINATE_CANCEL);
+    }
+    w.select(4101);
+    w.click(CT_TERMINATE);
+    assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+    w.click(TERMINATE_CANCEL);
+    // One whose match came after the last report that was forgotten shows it.
+    select(&mut w, b"yet one more", worker);
+    lock_view(&w.view)
+        .set_search_from(&w.session, b"yet one more", "spare")
+        .unwrap();
+    w.client = b"px073g21-just-attached";
     w.click(CT_TERMINATE);
     assert_eq!(w.title(), "Terminate spare (PID 4103)?");
+}
+
+/// A client that never selected a row itself shows the match of a search. A
+/// Terminate… it gave over one match is not about the next, other one that had
+/// come up on the server meanwhile, nor about what another client selected
+/// before this one could read it.
+#[test]
+fn a_command_overtaken_by_another_match_asks_about_no_process() {
+    let why =
+        "The selected process was changed elsewhere: click another row, then the one you mean.";
+    let mut w = window();
+    for text in ["worker", "spare"] {
+        let seen = w.session.current_revision();
+        lock_view(&w.view)
+            .set_search_from(&w.session, CLIENT, text)
+            .unwrap();
+        if text == "spare" {
+            let click = w.click_seen_at(CLIENT, CT_TERMINATE, seen);
+            w.deliver(&click);
+            w.says_only("Cannot terminate spare (PID 4103)", why);
+            w.click(TERMINATE_CANCEL);
+        }
+    }
+    w.click(CT_TERMINATE);
+    assert_eq!(w.title(), "Terminate spare (PID 4103)?");
+
+    let mut w = window();
+    w.client = OTHER_CLIENT;
+    w.select(4101);
+    let seen = w.session.current_revision();
+    w.select(4103);
+    let click = w.click_seen_at(CLIENT, CT_TERMINATE, seen);
+    w.deliver(&click);
+    w.says_only("Cannot terminate spare (PID 4103)", why);
+}
+
+/// The ordinary way, over a slow connection: a right-click on a row that is
+/// not selected, and Terminate… before the window has srtop's answer. It is
+/// about that row: asked, or refused in words where it cannot be terminated,
+/// whichever row was selected before.
+#[test]
+fn terminate_chosen_at_once_on_another_row_is_about_that_row() {
+    for item in [CT_TERMINATE, CR_TERMINATE] {
+        for before in [None, Some(4103), Some(1)] {
+            let mut w = window();
+            if let Some(before) = before {
+                w.select(before);
+            }
+            for (pid, title) in [
+                (4101, "Terminate worker (PID 4101)?"),
+                (1, "Cannot terminate init (PID 1)"),
+            ] {
+                let seen = w.session.current_revision();
+                let row = w.item(pid);
+                let (row, click) = (
+                    w.selected_at(CLIENT, row, seen),
+                    w.click_seen_at(CLIENT, item, seen),
+                );
+                w.deliver(&row);
+                let outcome = w.deliver(&click);
+                assert!(matches!(outcome, EventOutcome::Processed { .. }), "{title}");
+                assert_eq!(w.title(), title, "{item:?} after {before:?}");
+                assert!(w.presented());
+                w.click(TERMINATE_CANCEL);
+            }
+            assert!(w.sent().is_empty());
+        }
+    }
 }
 
 /// The revisions a click is compared with are those of the very commits that
@@ -1650,7 +1749,8 @@ fn a_recording_shows_the_end_of_the_process_terminated() {
         .ends_with("when the process ended."));
     // Neither command is offered for it again.
     for item in ITEMS {
-        assert!(!w.enabled(item), "{item:?}");
+        let in_a_row = [CT_TERMINATE, CR_TERMINATE].contains(&item);
+        assert_eq!(w.enabled(item), in_a_row, "{item:?}");
     }
     assert!(!w.enabled(recorded::RECORD_BUTTON));
     assert_eq!(w.sent().len(), 1);

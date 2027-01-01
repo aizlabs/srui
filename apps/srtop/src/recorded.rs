@@ -264,14 +264,13 @@ pub fn caption(
             format!("Recorded until {} UTC, when the process ended.", at(offset))
         }
         // A recording of it that was stopped is the Recorded page's.
-        Some(RecordedState::Stopped(_)) | None if full && offer.refusal.is_some() => {
-            format!(
+        Some(RecordedState::Stopped(_)) | None => match ended {
+            // First: no place made free would let one start that has ended.
+            Some(offset) => format!("Not recorded. The process ended at {} UTC.", at(offset)),
+            None if full && offer.refusal.is_some() => format!(
                 "Live: not recorded. {MAX_RECORDINGS} recordings are held: remove one to start \
                  another."
-            )
-        }
-        Some(RecordedState::Stopped(_)) | None => match ended {
-            Some(offset) => format!("Not recorded. The process ended at {} UTC.", at(offset)),
+            ),
             None => "Live: not recorded.".to_string(),
         },
     }
@@ -285,6 +284,9 @@ pub struct EntryView {
     pub state: String,
     /// The newest figures; `None` once it is not recorded any more.
     pub figures: Option<String>,
+    /// Whether its button has stood long enough to be enabled
+    /// ([`crate::refresh::MOVED_GUARD`]).
+    pub ready: bool,
 }
 
 /// What the window says of the recordings; `None` in [`window::Chrome`]
@@ -594,10 +596,14 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
     };
     for node in RECORD_CONTROLS {
         targets.push((node, PropertyRef::LABEL, Value::from(view.offer.label())));
+        // A context menu opens before srtop knows its row: what its first
+        // look says is of the row selected before, so it is never off for
+        // that one's sake, and a choice that cannot be is refused in words.
+        let of_its_row = [CT_RECORD, CR_RECORD].contains(&node);
         targets.push((
             node,
             PropertyRef::ENABLED,
-            Value::Bool(view.offer.refusal.is_none()),
+            Value::Bool(of_its_row || view.offer.refusal.is_none()),
         ));
         targets.push((
             node,
@@ -617,6 +623,11 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
     for slot in 0..MAX_RECORDINGS {
         let ids = entry(slot);
         let held = view.entries.iter().find(|entry| entry.slot == slot);
+        // Disabled while it has only just come up or moved.
+        let ready = held.is_some_and(|held| held.ready);
+        for button in [ids.stop, ids.remove] {
+            targets.push((button, PropertyRef::ENABLED, Value::Bool(ready)));
+        }
         targets.push(shown(ids.row, held.is_some()));
         let Some(held) = held else {
             // A place nothing is in offers nothing, and keeps nothing of

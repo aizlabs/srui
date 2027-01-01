@@ -178,7 +178,7 @@ use srui_semantic_tree::{
     DEFAULT_MAX_MODEL_TREE_DEPTH,
 };
 use srui_sessiond::{Session, SessionError};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -204,12 +204,23 @@ const TRANSACTION_ENVELOPE_BYTES: usize = 64;
 /// so the first real selection takes it over.
 const PREFILL_CLIENT: &[u8] = b"srtop-prefill";
 
-/// How long a button of the Recorded page has stood where it is, for what it
-/// is, before it is answered (PX-073-G20): Remove comes up where Stop was, and
-/// the next entry where a removed one was, so the second click of a double
-/// click would do what nobody asked to, and it can have seen the button it
-/// falls on.
+/// How long a button of the Recorded page is disabled once it has come up, or
+/// has moved (PX-073-G20): Remove comes up where Stop was, and the next entry
+/// where a removed one was, so the second click of a double click would do
+/// what nobody asked to, and it can have seen the button it falls on.
 pub const MOVED_GUARD: Duration = Duration::from_millis(600);
+/// How long the status bar says why a command was not carried out: time to
+/// read a sentence, and then the page's own words come back.
+pub const NOTICE_FOR: Duration = Duration::from_secs(10);
+/// How many changes of a control's word are remembered ([`Said`]): a client
+/// further behind than that is told to choose again.
+pub const MAX_SAID: usize = 32;
+/// Why a command that arrived over an older state is not carried out.
+pub const CHANGED_MEANWHILE: &str =
+    "The selection changed before this command arrived: choose the row and the command again.";
+/// The same for a button of the Recorded page.
+pub const ENTRY_CHANGED_MEANWHILE: &str =
+    "Nothing more was done: the recordings had changed before this command arrived.";
 /// The meter that shows or hides the status bar's leading process count in
 /// the dashboard's window.
 const PROCESS_COUNT_METER: crate::meters::Meter = crate::meters::Meter::Processes;
@@ -832,6 +843,19 @@ pub struct ProcessView {
     /// was taken at ([`Self::selection_shown_to`]). Bounded
     /// ([`Self::record_choice`]), and gone with this view.
     chosen: HashMap<Vec<u8>, (u64, Option<ProcessKey>)>,
+    /// The newest report of a client that is no longer in `chosen`, once there
+    /// was one: a client without an entry may be the one that made it.
+    forgotten: Option<u64>,
+    /// The process the window's inspector names, and the revision from which
+    /// it does.
+    inspected_from: Option<(ProcessKey, u64)>,
+    /// What the recording control said (`Stop Recording`), and the
+    /// inspector's Tag button (`Untag`).
+    said_stop: Said,
+    said_untag: Said,
+    /// Why the last command was not carried out, and when that was: what the
+    /// status bar says for [`NOTICE_FOR`].
+    notice: Option<(String, Duration)>,
     /// Whether the Terminate sheet is to be dismissed and the commit that
     /// dismisses it was refused: the next publication tries again.
     question_leaving: bool,
@@ -850,10 +874,9 @@ pub struct ProcessView {
     /// view applied last asked, while no dashboard is installed
     /// (PX-073-G16): kept so a view saved next keeps it.
     carried_window: (bool, bool),
-    /// What each recording button was last published to do (PX-073-G20): the
-    /// selected process's control, then the button of each place of the
-    /// Recorded page.
-    recording_offers: [Offered; 1 + crate::history::MAX_RECORDINGS],
+    /// What the button of each place of the Recorded page was last published
+    /// to do (PX-073-G20).
+    recording_offers: [Offered; crate::history::MAX_RECORDINGS],
     /// Whether a change to the recordings is not published in full yet: a
     /// refused commit, tried again without waiting for a sample.
     recordings_due: bool,
@@ -878,7 +901,51 @@ pub struct ProcessView {
     explain_view: Option<crate::explain_view::ExplainView>,
 }
 
-/// What a recording button does (PX-073-G20).
+/// Where a command about the selected process was given in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOf {
+    /// In the inspector, which names the process.
+    Inspector,
+    /// In a row's context menu, the Process menu or the toolbar, which are
+    /// about the row their client shows selected.
+    Row,
+}
+
+/// What a client shows selected in the process list, as far as the server
+/// knows ([`ProcessView::shown_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown<'a> {
+    Process(&'a ProcessKey),
+    Nothing,
+    /// It may be any row.
+    Unknown,
+}
+
+/// Which of its two words a control said, by the revision from which it did:
+/// the newest [`MAX_SAID`] changes.
+#[derive(Debug, Default)]
+struct Said(VecDeque<(u64, bool)>);
+
+impl Said {
+    fn note(&mut self, revision: u64, word: bool) {
+        if self.0.back().is_some_and(|(_, last)| *last == word) {
+            return;
+        }
+        if self.0.len() >= MAX_SAID {
+            self.0.pop_front();
+        }
+        self.0.push_back((revision, word));
+    }
+
+    /// The word a client that had applied `observed` read.
+    fn at(&self, observed: u64) -> Option<bool> {
+        let said = self.0.iter().rev().find(|(from, _)| *from <= observed);
+        said.map(|(_, word)| *word)
+    }
+}
+
+/// What a recording button does (PX-073-G20): the control of the selected
+/// process starts and stops, the buttons of the Recorded page stop and remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordingAct {
     Start,
@@ -886,7 +953,7 @@ enum RecordingAct {
     Remove,
 }
 
-/// What a recording button offers, and for what: the process instance, which
+/// What a button of the Recorded page offers, and for what: the process instance, which
 /// of its recordings ([`crate::history::Recorded::generation`]), and where
 /// the button stands in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,12 +965,14 @@ struct RecordingOffer {
 }
 
 /// An offer as it was published: the revision a client has to have applied to
-/// have read it, and when that was.
-#[derive(Debug, Default)]
+/// have read it, and when that was. Its button is published enabled once it
+/// has stood for [`MOVED_GUARD`]; `ready` is whether it is.
+#[derive(Debug, Clone, Default)]
 struct Offered {
     offer: Option<RecordingOffer>,
     revision: u64,
     at: Duration,
+    ready: bool,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1235,6 +1304,11 @@ impl ProcessView {
                 prefilled: None,
                 promotion: None,
                 chosen: HashMap::new(),
+                forgotten: None,
+                inspected_from: None,
+                said_stop: Said::default(),
+                said_untag: Said::default(),
+                notice: None,
                 question_leaving: false,
                 device_stated: [None, None],
                 window_due: false,
@@ -3744,19 +3818,16 @@ impl ProcessView {
         self.publish_selection(session)
     }
 
-    /// Whether the inspector's process is the one `client` showed selected
-    /// when it had seen revision `observed`, as far as the server knows
-    /// (PX-073-G21), so that a command it sent then means that process. A
-    /// selection is client-local (§22.5) and the inspector is shared: after
-    /// another client's selection this one still shows its own row, and a
-    /// right-click on that row reports nothing, because it is selected
-    /// already. What it shows is what it reported last, or what was promoted
-    /// after that; compared by the whole [`ProcessKey`]. A client that shows
-    /// nothing selected, one that has just attached for instance, means the
-    /// process the inspector names.
-    pub fn selection_shown_to(&self, client: &[u8], observed: u64) -> bool {
+    /// What `client` showed selected when it had applied revision `observed`
+    /// (PX-073-G21): what it reported last, or what was promoted after that.
+    /// Its report always arrives before the command it gives next. Unknown
+    /// where it had not yet the match of a search, which takes the place of
+    /// whatever it shows; and where it has no entry and one was forgotten
+    /// that no later promotion replaced.
+    fn shown_to(&self, client: &[u8], observed: u64) -> Shown<'_> {
         let reported = self.chosen.get(client);
-        let promoted = self.promotion.as_ref().filter(|last| {
+        let reported_at = reported.map(|(at, _)| *at).or(self.forgotten);
+        if let Some(last) = &self.promotion {
             // A search promotes its match again with every letter typed: a
             // client that had an earlier one of these shows the same row.
             let from = if observed >= last.revision {
@@ -3764,31 +3835,115 @@ impl ProcessView {
             } else {
                 last.since
             };
-            observed >= from && reported.is_none_or(|(reported, _)| *reported < from)
-        });
-        let shown = match promoted {
-            // Withdrawn, its row is deselected again.
-            Some(last) => (self.promoted == Some(last.item)).then_some(&last.key),
-            None => reported.and_then(|(_, key)| key.as_ref()),
-        };
-        shown.is_none_or(|key| {
-            self.inspector
+            if observed < from {
+                return Shown::Unknown;
+            }
+            if reported_at.is_none_or(|at| at < from) {
+                // Withdrawn, its row is deselected again.
+                return if self.promoted == Some(last.item) {
+                    Shown::Process(&last.key)
+                } else {
+                    Shown::Nothing
+                };
+            }
+        }
+        match reported {
+            Some((_, Some(key))) => Shown::Process(key),
+            Some((_, None)) => Shown::Nothing,
+            None if self.forgotten.is_some() => Shown::Unknown,
+            None => Shown::Nothing,
+        }
+    }
+
+    /// Whether a client that had applied `observed` read the inspector's
+    /// process there, or that there is none.
+    fn inspected_at(&self, observed: u64) -> bool {
+        let inspected = self.inspector.selected_row().map(|row| &row.key);
+        match (inspected, &self.inspected_from) {
+            (None, _) => true,
+            (Some(key), Some((named, from))) => key == named && observed >= *from,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether the inspector's process is the one `client` showed selected
+    /// when it had seen revision `observed`, as far as the server knows
+    /// (PX-073-G21), so that a command it sent then means that process. A
+    /// selection is client-local (§22.5) and the inspector is shared: after
+    /// another client's selection this one still shows its own row, and a
+    /// right-click on that row reports nothing, because it is selected
+    /// already. Compared by the whole [`ProcessKey`]. A client that shows
+    /// nothing selected, one that has just attached for instance, means the
+    /// process the inspector named to it. One whose selection is not known
+    /// means none.
+    pub fn selection_shown_to(&self, client: &[u8], observed: u64) -> bool {
+        match self.shown_to(client, observed) {
+            Shown::Process(key) => self
+                .inspector
                 .selected_row()
-                .is_some_and(|row| row.key == *key)
-        })
+                .is_some_and(|row| row.key == *key),
+            Shown::Nothing => self.inspected_at(observed),
+            Shown::Unknown => false,
+        }
+    }
+
+    /// Brings the inspector to the process a command of `client` is about,
+    /// given `of` a place of the window by a client that had applied
+    /// `observed`; or says why there is none. A command of a row is about the
+    /// row its client shows selected, which is selected here as a right-click
+    /// on a row not selected yet selects it. One in the inspector is about
+    /// the process it named to that client, or that the client has selected
+    /// since.
+    fn aim(
+        &mut self,
+        session: &Session,
+        client: &[u8],
+        observed: u64,
+        of: CommandOf,
+    ) -> Result<Result<(), String>, SessionError> {
+        let inspected = self.selection_shown_to(client, observed)
+            || (of == CommandOf::Inspector && self.inspected_at(observed));
+        if inspected {
+            return Ok(Ok(()));
+        }
+        let item = match self.shown_to(client, observed) {
+            Shown::Process(key) if of == CommandOf::Row => self
+                .rows
+                .iter()
+                .find(|row| row.key == *key)
+                .map(|row| row.item_id),
+            _ => return Ok(Err(CHANGED_MEANWHILE.to_string())),
+        };
+        let Some(item) = item else {
+            return Ok(Err(
+                "The selected process is no longer in the list.".to_string()
+            ));
+        };
+        self.select_item(session, client, Some(item))?;
+        Ok(Ok(()))
+    }
+
+    /// Has the status bar say `why` a command was not carried out, for
+    /// [`NOTICE_FOR`].
+    fn refuse_command(&mut self, session: &Session, why: String) {
+        self.notice = Some((why, self.clock.now()));
+        self.sync_window(session);
+        // The refresh loop's timer takes it back.
+        self.wake_observation();
     }
 
     /// Records what `client` reported selected: the process of `row`, or
     /// nothing. At most [`MAX_DISCLOSURE_CLIENTS`] clients are remembered;
-    /// the one that reported longest ago is forgotten for another, and is
-    /// then one that shows nothing selected.
+    /// the one that reported longest ago is forgotten for another, and what a
+    /// client without an entry shows is then not known ([`Self::shown_to`]).
     fn record_choice(&mut self, session: &Session, client: &[u8], row: Option<&Row>) {
         if self.chosen.len() >= MAX_DISCLOSURE_CLIENTS && !self.chosen.contains_key(client) {
             // lc-debt: as `Disclosure::record`; drop a client's entry on its
             // detach once the SDK reports one.
             let oldest = self.chosen.iter().min_by_key(|(_, (at, _))| *at);
-            if let Some(oldest) = oldest.map(|(client, _)| client.clone()) {
+            if let Some((oldest, at)) = oldest.map(|(client, (at, _))| (client.clone(), *at)) {
                 self.chosen.remove(&oldest);
+                self.forgotten = self.forgotten.max(Some(at));
             }
         }
         if let Some(last) = &mut self.promotion {
@@ -4466,6 +4621,43 @@ impl ProcessView {
                 crate::tags::who(selected)
             ),
         })
+    }
+
+    /// [`Self::request_tags`] in the dashboard's window, given `of` a place of
+    /// it by `client`, which had applied `observed`: for the process
+    /// [`Self::aim`] says. The inspector's button also has to have said then
+    /// what it does now (`Tag` or `Untag`). What is refused, here or by the
+    /// request, the status bar says.
+    pub fn command_tags(
+        &mut self,
+        session: &Session,
+        client: &[u8],
+        observed: u64,
+        request: TagRequest,
+        of: CommandOf,
+    ) -> Result<Refreshed, SessionError> {
+        if request != TagRequest::Clear {
+            let tagged = |view: &Self| {
+                let inspected = view.inspector.selected_row();
+                inspected.is_some_and(|row| view.tags.is_tagged(&row.key))
+            };
+            let aimed = self.aim(session, client, observed, of)?;
+            let refused = aimed.err().or_else(|| {
+                let flips = (request, of) == (TagRequest::Toggle, CommandOf::Inspector);
+                (flips && self.said_untag.at(observed) != Some(tagged(self)))
+                    .then(|| CHANGED_MEANWHILE.to_string())
+            });
+            if let Some(why) = refused {
+                self.refuse_command(session, why);
+                return Ok(Refreshed::default());
+            }
+        }
+        self.notice = None;
+        let published = self.request_tags(session, request);
+        if let Some(why) = self.tags.refused().map(str::to_string) {
+            self.refuse_command(session, why);
+        }
+        published
     }
 
     /// Applies one tag request (PX-020) and republishes: the rows whose tag
@@ -5228,24 +5420,25 @@ impl ProcessView {
         for scan in 0..scans {
             advance(interval);
             self.refresh(session, source)?;
+            let mut left = scan == 0;
             for (recorded, _) in recordings.iter().filter(|(_, at)| *at == scan) {
                 // As a user does: select the process, start, and go back.
                 let item = row_of(self, *recorded).map(|row| row.item_id);
                 self.select_item(session, PREFILL_CLIENT, item)?;
-                self.request_recording(session, session.current_revision(), None)?;
-                let item = row_of(self, pid).map(|row| row.item_id);
-                self.select_item(session, PREFILL_CLIENT, item)?;
+                let now = session.current_revision();
+                self.request_recording(session, PREFILL_CLIENT, now, CommandOf::Inspector)?;
+                left = true;
             }
-            if scan > 0 {
-                continue;
-            }
-            if let Some(row) = row_of(self, pid) {
+            if let Some(row) = row_of(self, pid).filter(|_| left) {
                 self.select_item(session, PREFILL_CLIENT, Some(row.item_id))?;
                 // No client reported it: the table has to say it, so the
                 // first one to attach shows the row its inspector describes.
                 self.prefilled = Some(row.item_id);
                 let promoted = Planned::new(Effect::Promote(self.mode.node(), Box::new(row)));
                 self.publish_controls_reaching(session, vec![promoted]).0?;
+            }
+            if scan > 0 {
+                continue;
             }
             for (slot, rows, name) in [
                 (0, self.disks.rows(), disk),
@@ -5370,13 +5563,36 @@ impl ProcessView {
 
     /// How long until the dashboard has something to do without a sample, on
     /// this view's monotonic clock: a series' `stale` deadline (PX-073-G01),
-    /// or the end of a recording's time (PX-073-G20). What the refresh loop's
-    /// own deadline timer waits for; `None` while there is nothing.
+    /// or the end of a recording's time (PX-073-G20), or what the window says
+    /// or disables for a while only. What the refresh loop's own deadline
+    /// timer waits for; `None` while there is nothing. Whoever makes one
+    /// between samples wakes the loop ([`Self::wake_observation`]).
     pub fn dashboard_stale_due(&self) -> Option<Duration> {
-        [self.series_stale_due(), self.recordings_due_in()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.series_stale_due(),
+            self.recordings_due_in(),
+            self.passing_due_in(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// How long until the status bar takes back what it says for a while, or a
+    /// button of the Recorded page has stood long enough to be enabled.
+    fn passing_due_in(&self) -> Option<Duration> {
+        let moved = self
+            .recording_offers
+            .iter()
+            .filter(|offered| offered.offer.is_some() && !offered.ready)
+            .map(|offered| offered.at + MOVED_GUARD);
+        let notice = self.notice.iter().map(|(_, since)| *since + NOTICE_FOR);
+        let due = moved.chain(notice).min()?;
+        Some(match due.saturating_sub(self.clock.now()) {
+            // Over, and its publication was refused.
+            Duration::ZERO if self.window_due => OBSERVATION_RECHECK,
+            left => left,
+        })
     }
 
     /// How long until a recording's end is older than the window, or until a
@@ -5416,8 +5632,11 @@ impl ProcessView {
             .history
             .as_mut()
             .is_some_and(|history| history.expire_ended(now));
+        let passed = self.window_due || self.passing_due_in() == Some(Duration::ZERO);
         if expired || self.recordings_due {
             self.retry_recordings(session);
+        } else if passed {
+            self.sync_window(session);
         }
         let Some(due) = self
             .dashboard
@@ -5527,6 +5746,9 @@ impl ProcessView {
     /// resume); commits nothing when the drill-down already shows it, so an
     /// unchanged target keeps the wire idle.
     fn sync_drill_target(&mut self, session: &Session) {
+        if let Some(history) = &mut self.history {
+            history.select(self.inspector.selected_row().map(|row| &row.key));
+        }
         let Some(dashboard) = &self.dashboard else {
             return;
         };
@@ -5575,7 +5797,7 @@ impl ProcessView {
     /// two sides, the history caption and the device pages' status lines,
     /// all from what the view holds and already publishes elsewhere. Every
     /// time is UTC, the server's clock, and says so.
-    fn window_chrome(&self) -> crate::window::Chrome {
+    fn window_chrome(&self, offers: &[Offered]) -> crate::window::Chrome {
         let meters = if self.meters.header() {
             self.meters
                 .groups()
@@ -5667,9 +5889,10 @@ impl ProcessView {
             processes,
             find_count: self.search.count_text(&self.rows),
             processes_status: left,
+            notice: self.notice.as_ref().map(|(why, _)| why.clone()),
             sampled: sampled.join(" · "),
             collector_error: warning,
-            recorded: self.recorded_view(),
+            recorded: self.recorded_view(offers),
             device_status,
             device_status_warning,
             listing: self.stated.listing.clone(),
@@ -5885,6 +6108,10 @@ impl ProcessView {
                     .iter()
                     .any(crate::history::Recorded::is_recording)
             }),
+            terminates_none: self
+                .actions
+                .as_ref()
+                .is_some_and(|gate| crate::actions::lock_actions(gate).acts_on_none()),
             ..crate::chrome::Model::default()
         }
     }
@@ -5899,7 +6126,8 @@ impl ProcessView {
         let Some(dashboard) = &self.dashboard else {
             return false;
         };
-        let model = dashboard.commands(&self.window_chrome());
+        let offers = self.recording_offers_at(self.clock.now());
+        let model = dashboard.commands(&self.window_chrome(&offers));
         let targets = session.with_store(|store| crate::chrome::targets(store, &model));
         match crate::chrome::apply(session, &targets, reassert) {
             Ok(committed) => committed,
@@ -6016,7 +6244,11 @@ impl ProcessView {
             change => change,
         };
         let selection = self.sync_selection_controls(session)?;
-        let chrome = self.window_chrome();
+        let now = self.clock.now();
+        let over = |since: Duration| now >= since + NOTICE_FOR;
+        self.notice = self.notice.take().filter(|(_, since)| !over(*since));
+        let offers = self.recording_offers_at(now);
+        let chrome = self.window_chrome(&offers);
         let system = self
             .stated
             .graphs
@@ -6024,51 +6256,70 @@ impl ProcessView {
             .map(|graphs| &graphs.sample.system);
         let committed = match &mut self.dashboard {
             Some(dashboard) => dashboard.update_window(session, change, system, &chrome)?,
-            None => false,
+            None => None,
         };
         self.window_due = false;
-        // What the recording buttons offer, from the revision that said so.
-        let (revision, at) = (session.current_revision(), self.clock.now());
-        let offers = self.recording_offers_now();
-        for (offered, offer) in self.recording_offers.iter_mut().zip(offers) {
-            if offered.offer != offer {
-                *offered = Offered {
-                    offer,
-                    revision,
-                    at,
-                };
-            }
+        // What the window says now, from the revision of the very commit that
+        // said it. Where nothing had to be committed a client reads the same
+        // as before of something else: no revision it has is late enough.
+        let revision = committed.unwrap_or_else(|| session.current_revision() + 1);
+        let mut waits = false;
+        for (offered, next) in self.recording_offers.iter_mut().zip(offers) {
+            waits |= next.offer.is_some() && !next.ready;
+            *offered = Offered {
+                revision: if next.offer == offered.offer {
+                    offered.revision
+                } else {
+                    revision
+                },
+                ..next
+            };
+        }
+        if self.inspected_from.as_ref().map(|(key, _)| key) != chrome.inspected.as_ref() {
+            self.inspected_from = chrome.inspected.clone().map(|key| (key, revision));
+        }
+        if let Some(recorded) = &chrome.recorded {
+            self.said_stop.note(revision, recorded.offer.stop);
+        }
+        self.said_untag.note(revision, chrome.tagged == Some(true));
+        if waits {
+            // The refresh loop's timer enables it.
+            self.wake_observation();
         }
         self.follow_question(session);
-        Ok(committed || selection)
+        Ok(committed.is_some() || selection)
     }
 
-    /// What each recording button offers as this view is now, in the order of
-    /// [`Self::recording_offers`]; `None` where it is disabled or not shown.
-    fn recording_offers_now(&self) -> [Option<RecordingOffer>; 1 + crate::history::MAX_RECORDINGS] {
+    /// What the buttons of the Recorded page offer at `now`, each with since
+    /// when and whether it has stood long enough; its revision is the
+    /// publication's to say.
+    fn recording_offers_at(&self, now: Duration) -> [Offered; crate::history::MAX_RECORDINGS] {
+        let mut offers = self.recording_offers_now().into_iter();
+        std::array::from_fn(|slot| {
+            let (offer, before) = (offers.next().flatten(), &self.recording_offers[slot]);
+            let at = if offer == before.offer {
+                before.at
+            } else {
+                now
+            };
+            Offered {
+                ready: offer.is_some() && now.saturating_sub(at) >= MOVED_GUARD,
+                offer,
+                revision: before.revision,
+                at,
+            }
+        })
+    }
+
+    /// What each button of the Recorded page is for as this view is now;
+    /// `None` where no recording is.
+    fn recording_offers_now(&self) -> [Option<RecordingOffer>; crate::history::MAX_RECORDINGS] {
         let mut offers = std::array::from_fn(|_| None);
         let Some(history) = self.history.as_ref().filter(|history| history.is_by_hand()) else {
             return offers;
         };
-        if let Some(row) = self.inspector.selected_row() {
-            let offer = self.recording_offer(history);
-            if offer.refusal.is_none() {
-                offers[0] = Some(RecordingOffer {
-                    act: if offer.stop {
-                        RecordingAct::Stop
-                    } else {
-                        RecordingAct::Start
-                    },
-                    key: row.key.clone(),
-                    generation: history
-                        .recorded(&row.key)
-                        .map_or(0, crate::history::Recorded::generation),
-                    place: 0,
-                });
-            }
-        }
         for (place, recorded) in history.recordings().iter().enumerate() {
-            offers[1 + recorded.slot()] = Some(RecordingOffer {
+            offers[recorded.slot()] = Some(RecordingOffer {
                 act: if recorded.is_recording() {
                     RecordingAct::Stop
                 } else {
@@ -6082,18 +6333,9 @@ impl ProcessView {
         offers
     }
 
-    /// What `button` was pressed for by a client that had applied `observed`:
-    /// its offer, if that client had been told it and it still holds.
-    fn answered(&self, button: usize, observed: u64) -> Option<RecordingOffer> {
-        let offered = &self.recording_offers[button];
-        let offer = offered.offer.clone()?;
-        let holds = self.recording_offers_now()[button].as_ref() == Some(&offer);
-        (observed >= offered.revision && holds).then_some(offer)
-    }
-
-    /// What the window says of the recordings (PX-073-G20), or `None` while
-    /// srtop keeps no process history.
-    fn recorded_view(&self) -> Option<crate::recorded::RecordedView> {
+    /// What the window says of the recordings (PX-073-G20), whose buttons
+    /// offer `offers`, or `None` while srtop keeps no process history.
+    fn recorded_view(&self, offers: &[Offered]) -> Option<crate::recorded::RecordedView> {
         use crate::recorded;
         let history = self
             .history
@@ -6131,6 +6373,7 @@ impl ProcessView {
                         let [cpu, resident] = dashboard.recorded_figures(entry.key());
                         recorded::figures(&cpu, &resident)
                     }),
+                    ready: offers[entry.slot()].ready,
                 }
             })
             .collect();
@@ -6179,29 +6422,59 @@ impl ProcessView {
         }
     }
 
-    /// One activation of the recording control (PX-073-G20), made by a
-    /// client that had applied `observed`: what the control offered it, for
-    /// the process it offered it for. Where that has changed since, the user
-    /// saw another control, and nothing is done. `menu_of` names the client
-    /// where the command came from one of its menus, which are about the row
-    /// it shows selected: nothing is done where that is another process than
-    /// the inspector's ([`Self::selection_shown_to`], as for Terminate…). The
-    /// button stands over the graphs of the process it is for. Touches no
-    /// process. Returns whether a recording started or stopped.
+    /// One activation of the recording control (PX-073-G20), made `of` a place
+    /// of the window by `client`, which had applied `observed`: for the
+    /// process [`Self::aim`] says, what the control's word was there. Where
+    /// that word does not fit the process, or it cannot be recorded, nothing
+    /// is done and the status bar says why. Touches no process. Returns
+    /// whether a recording started or stopped.
     pub fn request_recording(
         &mut self,
         session: &Session,
+        client: &[u8],
         observed: u64,
-        menu_of: Option<&[u8]>,
+        of: CommandOf,
     ) -> Result<bool, SessionError> {
-        let meant = menu_of.is_none_or(|client| self.selection_shown_to(client, observed));
-        let offer = self.answered(0, observed).filter(|_| meant);
-        self.change_recordings(session, offer)
+        if !self.history.as_ref().is_some_and(History::is_by_hand) {
+            return Ok(false);
+        }
+        let aimed = self.aim(session, client, observed, of)?;
+        let stop = aimed.and_then(|()| {
+            let said = self.said_stop.at(observed);
+            self.recording_meant(said.ok_or(CHANGED_MEANWHILE)?)
+        });
+        match stop {
+            Ok((act, key)) => self.change_recordings(session, act, &key),
+            Err(why) => {
+                self.refuse_command(session, why);
+                Ok(false)
+            }
+        }
+    }
+
+    /// What Stop Recording (`stop`) or Start Recording means for the
+    /// inspector's process now, or why it means nothing.
+    fn recording_meant(&self, stop: bool) -> Result<(RecordingAct, ProcessKey), String> {
+        let (Some(history), Some(row)) = (&self.history, self.inspector.selected_row()) else {
+            return Err(crate::recorded::NOTHING_SELECTED.to_string());
+        };
+        let offer = self.recording_offer(history);
+        let named = || crate::question::named(&crate::tags::who(row));
+        match (stop, offer.stop, offer.refusal) {
+            (true, true, _) => Ok((RecordingAct::Stop, row.key.clone())),
+            (false, false, None) => Ok((RecordingAct::Start, row.key.clone())),
+            (false, false, Some(why)) => Err(why),
+            (true, false, _) => Err(format!(
+                "Nothing stopped: {} is not being recorded.",
+                named()
+            )),
+            (false, true, _) => Err(format!("{} is being recorded already.", named())),
+        }
     }
 
     /// Stops the recording in place `slot` of the Recorded page (PX-073-G20),
-    /// by [`Self::answered`]'s rule and once the button has stood for
-    /// [`MOVED_GUARD`]. Returns whether it stopped.
+    /// if it is the one the button was for where its client had applied
+    /// `observed`. Returns whether it stopped.
     pub fn stop_recording(
         &mut self,
         session: &Session,
@@ -6212,7 +6485,7 @@ impl ProcessView {
     }
 
     /// Removes the stopped or ended recording in place `slot` of the Recorded
-    /// page, by the same rules. Returns whether it went.
+    /// page, by the same rule. Returns whether it went.
     pub fn remove_recording(
         &mut self,
         session: &Session,
@@ -6229,40 +6502,50 @@ impl ProcessView {
         act: RecordingAct,
         observed: u64,
     ) -> Result<bool, SessionError> {
-        let stood = self
-            .clock
-            .now()
-            .saturating_sub(self.recording_offers[1 + slot].at);
-        let offer = self
-            .answered(1 + slot, observed)
-            .filter(|offer| offer.act == act && stood >= MOVED_GUARD);
-        self.change_recordings(session, offer)
+        let now = self.recording_offers_now();
+        let offered = &self.recording_offers[slot];
+        let meant = now[slot]
+            .as_ref()
+            .filter(|offer| offered.offer.as_ref() == Some(*offer) && offer.act == act);
+        let Some(key) = meant
+            .filter(|_| observed >= offered.revision)
+            .map(|offer| offer.key.clone())
+        else {
+            self.refuse_command(session, ENTRY_CHANGED_MEANWHILE.to_string());
+            return Ok(false);
+        };
+        self.change_recordings(session, act, &key)
     }
 
+    /// Does `act` to the recording of `key`, and publishes it.
     fn change_recordings(
         &mut self,
         session: &Session,
-        offer: Option<RecordingOffer>,
+        act: RecordingAct,
+        key: &ProcessKey,
     ) -> Result<bool, SessionError> {
         let now = self.clock.now();
-        let selected = self.drill_subject();
-        let changed = match (offer, &mut self.history) {
-            (Some(RecordingOffer { act, key, .. }), Some(history)) => match act {
-                RecordingAct::Start => {
-                    selected.is_some_and(|(_, subject)| history.start(now, &key, &subject).is_ok())
-                }
-                RecordingAct::Stop => {
-                    history.stop(now, &key, selected.is_some_and(|(held, _)| held == key))
-                }
-                RecordingAct::Remove => history
-                    .recorded(&key)
-                    .map(crate::history::Recorded::slot)
-                    .is_some_and(|slot| history.remove(slot)),
-            },
-            _ => false,
+        let selected = self.drill_subject().filter(|(held, _)| held == key);
+        let Some(history) = &mut self.history else {
+            return Ok(false);
+        };
+        let changed = match act {
+            RecordingAct::Start => {
+                selected.is_some_and(|(_, subject)| history.start(now, key, &subject).is_ok())
+            }
+            RecordingAct::Stop => history.stop(now, key, selected.is_some()),
+            RecordingAct::Remove => history
+                .recorded(key)
+                .map(crate::history::Recorded::slot)
+                .is_some_and(|slot| history.remove(slot)),
         };
         if changed {
-            self.publish_recordings(session)?;
+            self.notice = None;
+            let published = self.publish_recordings(session);
+            // Its end, or the next try of a refused publication, is a deadline
+            // the refresh loop does not know of: it may wait for none.
+            self.wake_observation();
+            published?;
         }
         Ok(changed)
     }
@@ -7341,10 +7624,25 @@ impl ProcessView {
     }
 }
 
-/// Dispatches one tag button's `ACTIVATE` to the shared view (PX-020).
-/// Nothing the event carries is read.
-pub fn tag_requested(view: &std::sync::Mutex<ProcessView>, session: &Session, request: TagRequest) {
-    if let Err(error) = lock_view(view).request_tags(session, request) {
+/// Dispatches one `ACTIVATE` of a tag command to the shared view (PX-020).
+/// The shell reads nothing of the event; in the dashboard's window its
+/// `client_instance_id` and `observed_revision` say which process it is about
+/// ([`ProcessView::command_tags`]).
+pub fn tag_requested(
+    view: &std::sync::Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+    request: TagRequest,
+    of: CommandOf,
+) {
+    let mut view = lock_view(view);
+    let published = if view.dashboard.is_some() {
+        let client = &event.client_instance_id;
+        view.command_tags(session, client, event.observed_revision, request, of)
+    } else {
+        view.request_tags(session, request)
+    };
+    if let Err(error) = published {
         eprintln!("srtop: tags not published: {error}");
     }
 }

@@ -823,6 +823,9 @@ pub struct Chrome {
     pub find_count: String,
     /// The Processes page's status bar text: row count, selection, filters.
     pub processes_status: String,
+    /// Why the last command was not carried out, while the status bar says it
+    /// in place of what the shown page lists.
+    pub notice: Option<String>,
     /// The status bar's right side, after the sampling state: the time of the sample whose figures the window
     /// states (UTC), the interval and the source.
     pub sampled: String,

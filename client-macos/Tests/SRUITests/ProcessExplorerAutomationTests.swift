@@ -3388,10 +3388,13 @@ extension ProcessExplorerShellTests {
     @MainActor
     func everyGraphReadsUnderThePointerAndStatesItsScaleAndNoTextIsCut() async throws {
         let capturing = ProcessInfo.processInfo.environment[Self.readoutCaptureVariable] != nil
-        let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"] : ["--refresh-interval-ms", "500"]
+        // A card's width follows its figure's words, so its graph's right end moves under a
+        // pointer that rests: the pointer stands further in, where the history has to reach.
+        let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"]
+            : ["--refresh-interval-ms", "500", "--prefill-history", "300"]
         try await Self.withAutomationExplorer(
             arguments: ["--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run"] + sampling,
-            socketTimeout: capturing ? .seconds(120) : .seconds(5)
+            socketTimeout: .seconds(120)
         ) { client in
             let residentGraph = NodeId(329)
             client.inspector = client.controller.makeSemanticInspector()
@@ -3435,7 +3438,11 @@ extension ProcessExplorerShellTests {
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): two more samples") {
                     (view.snapshot?.newestOffset ?? 0) >= newest + 1000
                 }
-                let readout = try #require(panel.graph === view ? panel.readout : nil, "\(name): still there after new samples")
+                let readout = try #require(view.readout, "\(name): still there after new samples")
+                // There is one panel, and a graph of another suite may have it between two awaits
+                // of this one: the pointer that moves has it back.
+                view.mouseMoved(with: try event(.mouseEntered))
+                #expect(panel.graph === view && panel.parent === window && panel.readout == view.readout, "\(name): in the panel")
                 #expect(readout.title.hasSuffix("UTC") || readout.title.hasSuffix("UTC)"), "\(name): \(readout.title)")
                 #expect(readout.rows.count == view.snapshot?.series.count)
                 for row in readout.rows {

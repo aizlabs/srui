@@ -161,6 +161,8 @@ public final class MetricsReadoutPanel: NSPanel {
     /// How often the reading shown was made anew: nothing between two frames of a graph's motion,
     /// two events or two commits is a reason to.
     private(set) var showCount = 0
+    /// How often a reading had the run loop take another turn, so that what changed is drawn.
+    private(set) var turnsAsked = 0
 
     public init() {
         super.init(
@@ -196,7 +198,10 @@ public final class MetricsReadoutPanel: NSPanel {
         turns = CFRunLoopObserverCreateWithHandler(nil, activities, true, .max) { [weak self] observer, _ in
             MainActor.assumeIsolated {
                 // What changed is drawn in the next turn, which must not wait for an event.
-                if self?.reconcile() == true { CFRunLoopWakeUp(CFRunLoopGetMain()) }
+                if self?.reconcile() == true {
+                    self?.turnsAsked += 1
+                    CFRunLoopWakeUp(CFRunLoopGetMain())
+                }
                 guard self?.windows.anyObject == nil else { return }
                 self?.turns = nil
                 CFRunLoopObserverInvalidate(observer)

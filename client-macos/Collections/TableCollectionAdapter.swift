@@ -181,38 +181,85 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
     }
 
-    /// The native column of `columns`, in their order, that each heading of `titles` takes
-    /// (`nil`: a new one), and those left over.
+    /// Which column of `old` each column of `new` is, by place; `nil`: a new one. Columns are
+    /// given by the identifiers of their headings, `nil` for one without a heading: that one has no
+    /// name to be known by (`columnIdentifiers(for:)` only numbers them), so it is known by its
+    /// place.
     ///
     /// First the columns that keep their heading: one inserted among them must not take over the
-    /// next one's native column and, with it, its width. Then a heading that changed stays where
-    /// it was, in the column beside the one before it. A column without a heading has no name to
-    /// be known by, and several may have none (`columnIdentifiers(for:)` only numbers them), so it
-    /// is known by its place: when one of them gets a heading, the others stay where they are.
-    /// What is left is used for what is new.
+    /// next one. Then those that stand between the same two of them, in their order: as many as
+    /// before are the same ones, whatever their headings say now, and where one came or went it is
+    /// the one that is unlike the others, named among unnamed ones or the other way round. Last, a
+    /// column without a heading that stands where none was is the next one that is missing: it
+    /// moved. The work is linear in the number of columns.
+    public static func pairedColumns(
+        _ new: [NSUserInterfaceItemIdentifier?], with old: [NSUserInterfaceItemIdentifier?]
+    ) -> [Int?] {
+        let places = Dictionary(old.enumerated().compactMap { place, name in name.map { ($0, place) } }) { first, _ in first }
+        var paired = new.map { name in name.flatMap { places[$0] } }
+        // The columns between two that kept their heading, by the place of the one before them.
+        let kept = Set(paired.compactMap { $0 })
+        var gone: [Int: [Int]] = [:], come: [Int: [Int]] = [:]
+        var before = -1
+        for place in old.indices {
+            if kept.contains(place) { before = place } else { gone[before, default: []].append(place) }
+        }
+        before = -1
+        for index in new.indices {
+            if let place = paired[index] { before = place } else { come[before, default: []].append(index) }
+        }
+        var moved = Set(old.indices.filter { old[$0] == nil })
+        for (before, indexes) in come {
+            let places = gone[before] ?? []
+            var surplus = abs(indexes.count - places.count)
+            var index = 0, place = 0
+            while index < indexes.count, place < places.count {
+                let alike = (new[indexes[index]] == nil) == (old[places[place]] == nil)
+                if alike || surplus == 0 {
+                    paired[indexes[index]] = places[place]
+                    moved.remove(places[place])
+                    (index, place) = (index + 1, place + 1)
+                } else {
+                    surplus -= 1
+                    if indexes.count > places.count { index += 1 } else { place += 1 }
+                }
+            }
+        }
+        var left = moved.sorted()[...]
+        for index in new.indices where new[index] == nil && paired[index] == nil && !left.isEmpty {
+            paired[index] = left.removeFirst()
+        }
+        return paired
+    }
+
+    /// The native column of `columns`, in their order, that each heading of `titles` takes
+    /// (`nil`: one has to be made), and those left over: the one it is (`pairedColumns`), so that
+    /// it keeps its width, and for a new heading one that is no longer wanted.
     static func claimColumns(
         _ titles: [String], _ identifiers: [NSUserInterfaceItemIdentifier], from columns: [NSTableColumn]
     ) -> (claimed: [NSTableColumn?], unused: [NSTableColumn]) {
-        var claimed = [NSTableColumn?](repeating: nil, count: titles.count)
-        var free = columns
-        func claim(_ column: NSTableColumn, for index: Int) {
-            claimed[index] = column
-            free.removeAll { $0 === column }
+        let paired = pairedColumns(
+            zip(titles, identifiers).map { $0.isEmpty ? nil : $1 },
+            with: columns.map { $0.title.isEmpty ? nil : $0.identifier }
+        )
+        let taken = Set(paired.compactMap { $0 })
+        var free = columns.indices.filter { !taken.contains($0) }[...]
+        let claimed = paired.map { place in (place ?? free.popFirst()).map { columns[$0] } }
+        return (claimed, free.map { columns[$0] })
+    }
+
+    /// Makes `ordered` the columns of `tableView`, in that order, and takes `unused` off it. Only
+    /// a column that is not in its place is moved.
+    static func arrangeColumns(_ ordered: [NSTableColumn], removing unused: [NSTableColumn], in tableView: NSTableView) {
+        for leftover in unused { tableView.removeTableColumn(leftover) }
+        let held = Set(tableView.tableColumns.map(ObjectIdentifier.init))
+        for column in ordered where !held.contains(ObjectIdentifier(column)) { tableView.addTableColumn(column) }
+        var places = tableView.tableColumns
+        for (target, column) in ordered.enumerated() where target < places.count && places[target] !== column {
+            guard let current = places.firstIndex(where: { $0 === column }) else { continue }
+            tableView.moveColumn(current, toColumn: target)
+            places.insert(places.remove(at: current), at: target)
         }
-        for index in titles.indices where !titles[index].isEmpty {
-            if let column = free.first(where: { !$0.title.isEmpty && $0.identifier == identifiers[index] }) { claim(column, for: index) }
-        }
-        for index in titles.indices where claimed[index] == nil {
-            let before = index == 0 ? nil : claimed[index - 1]
-            if index > 0, before == nil { continue }
-            let start = before.flatMap { before in columns.firstIndex { $0 === before } }.map { $0 + 1 } ?? 0
-            let beside = columns[start...].prefix { column in free.contains { $0 === column } }
-            if let column = beside.first(where: { $0.title.isEmpty == titles[index].isEmpty }) ?? beside.first { claim(column, for: index) }
-        }
-        for index in titles.indices where claimed[index] == nil {
-            if let column = free.first(where: { $0.title.isEmpty == titles[index].isEmpty }) ?? free.first { claim(column, for: index) }
-        }
-        return (claimed, free)
     }
 
     public static func reconcileColumns(
@@ -233,17 +280,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
                 ordered.append(column)
             }
 
-            for leftover in unused {
-                tableView.removeTableColumn(leftover)
-            }
-            for column in ordered where tableView.tableColumns.contains(column) == false {
-                tableView.addTableColumn(column)
-            }
-            for (target, column) in ordered.enumerated() {
-                if let current = tableView.tableColumns.firstIndex(of: column), current != target {
-                    tableView.moveColumn(current, toColumn: target)
-                }
-            }
+            arrangeColumns(ordered, removing: unused, in: tableView)
             return
         }
 

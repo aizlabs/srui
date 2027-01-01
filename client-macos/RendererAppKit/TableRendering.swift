@@ -442,23 +442,25 @@ public final class TableColumnLayout: NSObject {
     /// Takes the collection as it is after its rows, headings or units changed.
     func update(_ source: TableColumnSource, in table: NSTableView) {
         let sameRows = self.source.map { $0.modelID == source.modelID } ?? false
-        let previous = columns, previousPlaces = places
+        let previous = columns
         self.source = source
         isReplacing = false
         let native = Dictionary(table.tableColumns.map { ($0.identifier, $0) }) { first, _ in first }
-        // A column without a heading is known by its place alone, as the adapters know it
-        // (`TableCollectionAdapter.claimColumns`).
-        let unnamed = Set(
-            previous.filter(\.title.isEmpty).map(\.identifier) + table.tableColumns.filter(\.title.isEmpty).map(\.identifier)
+        // The adapters give each heading its native column by the same rule (`claimColumns`).
+        // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts
+        // as a new one and is sized afresh: nothing but the wording ties the two headings together;
+        // upgrade path: column identities declared by the server, apart from the headings.
+        let paired = TableCollectionAdapter.pairedColumns(
+            source.columns.map { native[$0]?.title.isEmpty == false ? $0 : nil },
+            with: previous.map { $0.title.isEmpty ? nil : $0.identifier }
         )
-        let renamed = Self.renamedColumns(from: previous.map(\.identifier), to: source.columns, unnamed: unnamed)
         columns = source.columns.enumerated().compactMap { index, identifier in
             guard let native = native[identifier] else { return nil }
             var column = Column(
                 identifier: identifier, native: native, title: native.title,
                 unit: index < source.units.count && source.units[index]
             )
-            guard let known = (unnamed.contains(identifier) ? renamed[identifier] : previousPlaces[identifier] ?? renamed[identifier]).map({ previous[$0] }) else { return column }
+            guard let known = paired[index].map({ previous[$0] }) else { return column }
             column.width = known.width
             // The user's widths stay the user's, but a heading that changed is not cut for it,
             // now or when the column is shown again: a sort arrow the server wrote into it is
@@ -507,42 +509,6 @@ public final class TableColumnLayout: NSObject {
         if hadHeader, table.headerView == nil { presentWithoutHeadings(table) }
         hadHeader = table.headerView != nil
         present(in: table)
-    }
-
-    /// Which of the columns that are no longer declared each new one was: the one that stood in
-    /// its place, after the same column that is still declared. A heading that changes (a sort
-    /// arrow) keeps its column's width; a column inserted elsewhere is a new one. Those in
-    /// `unnamed` have no heading: they are never the same by their identifier, which only numbers
-    /// them. Of several in one place they are each other's first, and one that stands where none
-    /// was is the first that is left: a column without a heading that moved.
-    // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts as
-    // a new one and is sized afresh: nothing but the wording ties the two headings together;
-    // upgrade path: column identities declared by the server, apart from the headings.
-    static func renamedColumns(
-        from old: [NSUserInterfaceItemIdentifier], to new: [NSUserInterfaceItemIdentifier],
-        unnamed: Set<NSUserInterfaceItemIdentifier> = []
-    ) -> [NSUserInterfaceItemIdentifier: Int] {
-        let kept = Set(old).intersection(new).subtracting(unnamed)
-        var gone: [NSUserInterfaceItemIdentifier?: [Int]] = [:]
-        var before: NSUserInterfaceItemIdentifier?
-        for (place, identifier) in old.enumerated() {
-            if kept.contains(identifier) { before = identifier } else { gone[before, default: []].append(place) }
-        }
-        var renamed: [NSUserInterfaceItemIdentifier: Int] = [:]
-        before = nil
-        for identifier in new {
-            if kept.contains(identifier) {
-                before = identifier
-            } else if let places = gone[before], !places.isEmpty {
-                let alike = places.firstIndex { unnamed.contains(old[$0]) == unnamed.contains(identifier) }
-                renamed[identifier] = gone[before]?.remove(at: alike ?? 0)
-            }
-        }
-        var left = gone.values.joined().filter { unnamed.contains(old[$0]) }.sorted()
-        for identifier in new where unnamed.contains(identifier) && renamed[identifier] == nil && !left.isEmpty {
-            renamed[identifier] = left.removeFirst()
-        }
-        return renamed
     }
 
     /// Reads what `rows` say of each column's kind; returns the columns whose kind changed.

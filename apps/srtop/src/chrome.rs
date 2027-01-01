@@ -31,6 +31,7 @@
 use crate::dashboard::{Panel, PANEL_BUTTONS};
 use crate::meters::{Meter, MeterAction, METER_BUTTONS};
 use crate::panel_layout::PanelAction;
+use crate::sort::SortOrder;
 use crate::window;
 use crate::ColumnAction;
 use srui_sdk::{
@@ -1458,13 +1459,8 @@ pub const SAVED_FOLLOWERS: [(NodeId, NodeId); 4] = [
     (MV_SAVED_RESTORE, crate::SAVED_VIEWS_RESTORE),
 ];
 
-/// The commands of a row's context menu that act on the row's process. The
-/// menu opens, and selects its row, before
-/// srtop knows of it, so what its first look says is still of the row selected
-/// before. They are therefore never disabled for the sake of the selected
-/// process: a choice that cannot be is refused in words. (So is recording's,
-/// [`crate::recorded::targets`].)
-const ROW_ITEMS: [NodeId; 6] = [
+/// The commands of a row's context menu that act on the row's process.
+pub(crate) const ROW_ITEMS: [NodeId; 6] = [
     CT_TAG,
     CR_TAG,
     CT_TAG_DESCENDANTS,
@@ -1472,6 +1468,19 @@ const ROW_ITEMS: [NodeId; 6] = [
     CT_TERMINATE,
     CR_TERMINATE,
 ];
+
+/// Those of the Process menu.
+const PROCESS_ITEMS: [NodeId; 3] = [MP_TAG, MP_TAG_DESCENDANTS, MP_TERMINATE];
+
+/// Whether `item` is a command of a menu that acts on one process. A context
+/// menu opens, and selects its row, before srtop knows of it, and any menu may
+/// stand open while another client selects: what it says first is of the
+/// process selected before. Its commands are therefore never disabled for the
+/// sake of the selected process, and a choice that cannot be is refused in
+/// words. (So are recording's, [`crate::recorded::targets`].)
+fn is_menu_command(item: NodeId) -> bool {
+    ROW_ITEMS.contains(&item) || PROCESS_ITEMS.contains(&item)
+}
 
 /// The other items that open the Terminate sheet: each follows Prepare.
 pub const TERMINATE_ITEMS: [NodeId; 4] = [TB_TERMINATE, MP_TERMINATE, CT_TERMINATE, CR_TERMINATE];
@@ -1488,14 +1497,8 @@ pub struct Model {
     pub selected: Option<Item>,
     /// What the view-name sheet's Save does.
     pub name_use: Option<NameUse>,
-    /// The process list's columns, in order.
-    pub columns: Vec<ProcessField>,
     /// Whether the tree shows the processes.
     pub tree: bool,
-    /// Whether any process is tagged.
-    pub any_tagged: bool,
-    /// Whether any process is being recorded (PX-073-G20).
-    pub any_recorded: bool,
     /// Whether no process at all can be terminated now: this server only
     /// reads, its host cannot, or its rows are not current.
     pub terminates_none: bool,
@@ -1569,49 +1572,32 @@ impl Shell<'_> {
 /// The process list's headings (PX-073-G15): each column's short name, with
 /// the direction on the sort key, where the shell's say the unit in words
 /// (`CPU (100% = 1 CPU)`; the inspector and About the CPU figures say that
-/// now). The tag column is named only while something is tagged: unnamed and
-/// empty, a client gives it no width. Of the table; the tree has the parent's
-/// after them.
-pub fn headings(store: &SemanticStore, model: &Model) -> Vec<Value> {
-    let shell = Shell(store);
-    let sorted = |field: ProcessField| {
-        crate::SORT_BUTTONS
-            .iter()
-            .find(|(_, sorted)| *sorted == field)
-            .map(|(button, _)| shell.label(*button))
-            .and_then(|title| title.chars().last())
-            .filter(|arrow| *arrow == '↑' || *arrow == '↓')
-    };
-    let mut headings: Vec<Value> = model
-        .columns
+/// now). The tag column is named only while something is `tagged`, and the
+/// recording mark's, before the name, only while something is `recorded`:
+/// unnamed and empty, a client gives one no width. Of the table; the tree has
+/// the parent's after them. They belong to the rows, and are published with them
+/// (`ProcessView::plan_headed_rows`), not with this module's nodes.
+pub(crate) fn headings(
+    columns: &[ProcessField],
+    sort: Option<SortOrder>,
+    recorded: bool,
+    tagged: bool,
+) -> Vec<Value> {
+    let mut headings: Vec<Value> = columns
         .iter()
         .map(|field| {
-            Value::String(match sorted(*field) {
-                Some(arrow) => format!("{} {arrow}", field.button_name()),
-                None => field.button_name().to_string(),
-            })
+            let sorted = sort.filter(|sort| sort.field == *field);
+            let title = crate::sort::sort_button_label(*field, sorted.map(|sort| sort.direction));
+            Value::from(title.strip_prefix("Sort by ").unwrap_or(&title))
         })
         .collect();
-    // The recording mark's column, before the name: named, like the tag
-    // column, only while something is in it.
-    let mark = model
-        .columns
+    let named = |on: bool, heading: &str| Value::from(if on { heading } else { "" });
+    let mark = columns
         .iter()
         .position(|field| *field == ProcessField::Name)
         .unwrap_or(headings.len());
-    headings.insert(
-        mark,
-        Value::from(if model.any_recorded {
-            crate::recorded::MARK_HEADING
-        } else {
-            ""
-        }),
-    );
-    headings.push(Value::from(if model.any_tagged {
-        crate::tags::TAG_HEADING
-    } else {
-        ""
-    }));
+    headings.insert(mark, named(recorded, crate::recorded::MARK_HEADING));
+    headings.push(named(tagged, crate::tags::TAG_HEADING));
     headings
 }
 
@@ -1638,10 +1624,9 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         follow(&mut targets, item, crate::ACTION_PREPARE);
     }
     for (item, property, value) in &mut targets {
-        let terminates = [CT_TERMINATE, CR_TERMINATE].contains(item);
         if *property == PropertyRef::ENABLED
-            && ROW_ITEMS.contains(item)
-            && !(terminates && model.terminates_none)
+            && is_menu_command(*item)
+            && !(TERMINATE_ITEMS.contains(item) && model.terminates_none)
         {
             *value = Some(Value::Bool(true));
         }
@@ -1769,35 +1754,6 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         CUSTOMIZE_RESTORE,
         shell.enabled(model.section.restore()),
     ));
-
-    let mut headings = headings(store, model);
-    let listed = |node: NodeId| {
-        shell
-            .0
-            .get_node(node)
-            .and_then(|node| node.get_property(PropertyRef::COLUMNS))
-            .and_then(|columns| match columns {
-                Value::List(columns) => Some(columns.len()),
-                _ => None,
-            })
-    };
-    // Only where the shell's own list has as many columns: its units and
-    // sensitivities are per column.
-    if listed(crate::TABLE) == Some(headings.len()) {
-        targets.push((
-            crate::TABLE,
-            PropertyRef::COLUMNS,
-            Some(Value::List(headings.clone())),
-        ));
-    }
-    headings.push(Value::from(crate::tree::PARENT_HEADING));
-    if listed(crate::TREE) == Some(headings.len()) {
-        targets.push((
-            crate::TREE,
-            PropertyRef::COLUMNS,
-            Some(Value::List(headings)),
-        ));
-    }
 
     // The inspector's line under Terminate… shows while it says something:
     // what became of the last request, or that this server cannot terminate
@@ -1958,27 +1914,8 @@ pub fn operations(
                 }
             }
         }
-        // A collection's headings change with its per-column lists in one
-        // operation: the store holds the three to each other (PX-094).
-        let headings = changed
-            .iter()
-            .find(|target| target.1 == PropertyRef::COLUMNS)
-            .and_then(|target| target.2.clone());
-        let renamed = headings.is_some();
-        if let Some(headings) = headings {
-            let mut together = vec![(PropertyRef::COLUMNS, headings)];
-            for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
-                if let Some(value) = held.get_property(property) {
-                    together.push((property, value.clone()));
-                }
-            }
-            operations.push(Operation::batch_property_set(*id, together));
-        }
         for (_, property, value) in changed {
             if replaced && (*property == PropertyRef::ITEMS || *property == PropertyRef::VALUE) {
-                continue;
-            }
-            if renamed && *property == PropertyRef::COLUMNS {
                 continue;
             }
             match value {

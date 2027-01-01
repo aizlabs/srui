@@ -22,6 +22,7 @@
 
 import Accessibility
 import AppKit
+import Collections
 import Darwin
 import Foundation
 import Metrics
@@ -66,7 +67,7 @@ extension ProcessExplorerShellTests {
             let pauseButton = try #require(client.renderer.registry.view(for: pause.id) as? NSButton)
 
             var origins: [String] = []
-            var nativeRevisions: [Int: ClosedRange<UInt64>] = [:]
+            var nativeRevisions: [Int: UInt64] = [:]
             var automatedEvents: [Int: (handle: SemanticNodeHandle, event: Event)] = [:]
             var retention: [String] = []
 
@@ -98,10 +99,9 @@ extension ProcessExplorerShellTests {
             }
             @MainActor func clickNatively(expecting label: String) async throws {
                 try await whileSettlementIsHeld("native") {
-                    let low = client.applier.currentSnapshot.revision.value
+                    // What the button showed, which the replica can be ahead of (§12.2).
+                    nativeRevisions[origins.count] = client.controller.nativeRenderedRevisionForTesting.value
                     NativeActivation.click(pauseButton)
-                    let high = client.applier.currentSnapshot.revision.value
-                    nativeRevisions[origins.count] = low...high
                 }
                 origins.append("native")
                 try await client.waitForLabel(Self.automationPauseID, label)
@@ -149,8 +149,8 @@ extension ProcessExplorerShellTests {
             #expect(events.map(\.wire.eventSeq) == Array(firstSeq..<(firstSeq + 4)),
                     "native and automated events share one contiguous event_seq space")
             for (index, event) in events.enumerated() {
-                if let range = nativeRevisions[index] {
-                    #expect(range.contains(event.wire.observedRevision), "native observed_revision \(event.wire.observedRevision) in \(range)")
+                if let rendered = nativeRevisions[index] {
+                    #expect(event.wire.observedRevision == rendered, "native observed_revision")
                 }
                 if let automated = automatedEvents[index] {
                     #expect(event.wire.observedRevision == automated.handle.observedRevision.value)
@@ -2715,7 +2715,8 @@ extension ProcessExplorerShellTests {
     /// same window:
     ///
     ///  - with nothing selected the inspector shows its title and one caption and nothing else, and
-    ///    the toolbar's Tag and Terminate… and the Process menu's items for them are not enabled;
+    ///    the toolbar's Tag and Terminate… are not enabled (the Process menu's commands for them
+    ///    are, and say in words that nothing is selected);
     ///  - a run with a settings file shows the Saved view pop-up in the toolbar, titled `Default`;
     ///  - on each of Processes, Disks and Network the tab strip and the page's first Row are one
     ///    line wherever both fit (at 1280, 1728 and 760 points wide here), the Row's content right
@@ -2938,8 +2939,9 @@ extension ProcessExplorerShellTests {
                     scroll.reflectScrolledClipView(clip)
                 }
             }
-            /// Item 9: with nothing selected the inspector is a title and one caption, and nothing
-            /// that acts on a process is enabled.
+            /// Item 9: with nothing selected the inspector is a title and one caption, and no
+            /// button that acts on a process is enabled. (A menu's command is never off for the
+            /// sake of the selection: window-chrome.md section 12, R9.)
             @MainActor func expectNothingSelected() async throws {
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "nothing selected: the inspector is a title and one caption") {
                     let tree = inspector.snapshot()
@@ -2948,7 +2950,7 @@ extension ProcessExplorerShellTests {
                         && inspectorLeaves() == [Self.windowInspectorTitleID.value, Self.windowInspectorCaptionID.value]
                 }
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… are not enabled with nothing selected") {
-                    processCommandsEnabled().allSatisfy { !$0 }
+                    processCommandsEnabled() == [false, false, false, false, true, true, true]
                 }
                 // The content's Buttons then: without the inspector's Tag and Terminate… (79, 328).
                 let unselectedButtons = try Self.contentButtons(client, in: window).sorted()
@@ -5167,24 +5169,38 @@ extension ProcessExplorerShellTests {
                 menu.delegate?.menuNeedsUpdate?(menu)
                 #expect(table.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
             }
+            // What AppKit shows, not what the replica holds: a commit is published, then rendered.
             @MainActor func marked() -> [String] {
-                ((try? client.semanticRows(of: NodeId(5))) ?? []).filter { $0.cells.count > 2 && $0.cells[1] == Self.recordedMark }.map { $0.cells[2] }
+                (0..<table.numberOfRows).compactMap { row in
+                    let cells = (table.dataSource as? TableCollectionAdapter)?.rowContent(at: row)?.cells ?? []
+                    return cells.count > 2 && cells[1] == Self.recordedMark ? cells[2] : nil
+                }
+            }
+            @MainActor func shownColumns() -> [String] {
+                Array(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3))
+            }
+            /// The window says of `name`, the selected process, that `word` applies to it.
+            @MainActor func says(_ word: String, of name: String) -> Bool {
+                (registry.view(for: NodeId(487)) as? NSTextField)?.stringValue == name
+                    && registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == word
+                    && (registry.view(for: Self.recordButtonID) as? NSButton)?.title == word
             }
             // Nothing is selected yet, and then a row that is not recorded.
             for name in ["rdash-busy", "sshd"] {
                 try rightClick(name)
                 try Self.chooseMenuItem(client, Self.recordMenuItems.table)
-                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") { marked().contains(name) }
-                #expect(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3) == ["PID", "Rec", "Name"])
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") {
+                    marked().contains(name) && shownColumns() == ["PID", "Rec", "Name"] && says("Stop Recording", of: name)
+                }
                 // The next one is chosen over Start Recording again.
                 try rightClick("systemd")
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a row that is not recorded") {
-                    registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Start Recording"
+                    says("Start Recording", of: "systemd")
                 }
             }
             try rightClick("sshd")
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a recorded one") {
-                registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Stop Recording"
+                says("Stop Recording", of: "sshd")
             }
             try rightClick("rdash-net")
             try Self.chooseMenuItem(client, Self.recordMenuItems.table)

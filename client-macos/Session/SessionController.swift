@@ -17,10 +17,11 @@
 //   `WELCOME.initial_revision > 0`) replace the replica; incremental transactions never do.
 // - §18.2 Event settlement: server event frontiers raise `last_acked_event_seq`, while
 //   per-event acknowledgements selectively drain the outbox's retry set.
-// - §12.2 / §22.5 Observed revision of collection interactions: a List/Table/Tree
-//   `SELECTION_CHANGED` and a Tree `EXPANSION_CHANGED` carry the revision the native tree
-//   shows, which advances in the main-actor turn that renders a commit (PX-018-G02); every
-//   other event keeps the applier's published revision.
+// - §7.7 / §12.2 / §22.5 Observed revision of native interactions: every one of them carries
+//   the revision the native tree shows, which advances in the main-actor turn that renders a
+//   commit (PX-018-G02, PX-073-G21). Two kinds of event are not read off the native tree:
+//   a `TEXT_EDIT` carries the published revision (§18.3), and an in-process automation action
+//   that of its handle's snapshot.
 // - §18.3 / §22.6 Native text editing: local drafts are claimed on MainActor, assigned a
 //   monotonic `edit_seq`, and reconciled against `RESUME_OK` / `RESYNC_REQUIRED` discard lists
 //   before any native mutation runs.
@@ -633,7 +634,7 @@ public final class SessionController: @unchecked Sendable {
     /// Highest revision whose committed value has finished applying to the native renderer.
     private var lastRenderedRevision: UInt64 = 0
     /// The revision of the committed state the native tree shows, for the `observed_revision` of
-    /// collection selection and Tree disclosure events (PX-018-G02; §12.2, §22.5).
+    /// native interactions (PX-018-G02; §7.7, §12.2, §22.5).
     ///
     /// Unlike `lastRenderedRevision`, which the transaction lane records several suspensions after
     /// the render, this advances on the main actor in the same synchronous turn that mounts or
@@ -1302,19 +1303,14 @@ public final class SessionController: @unchecked Sendable {
         }
 
         let source = semanticInspectionSourceSnapshot()
-        // PX-018-G02: a collection selection or disclosure says which rows the user saw, so it
-        // carries the revision the native tree shows. The applier publishes a commit before the
-        // main-actor render that applies it, and a click in between acted on the earlier rows.
-        // Every other action keeps the published revision it has always carried.
-        let observedRevision = Self.stampsRenderedRevision(
-            action,
-            on: source.transaction.store.getNode(nodeID)?.nodeType
+        // The applier publishes a commit before the main-actor render that applies it, and a
+        // click in between acted on what stood there before: another row, or a button that said
+        // Start where the commit has it say Stop. So the event carries the revision the native
+        // tree shows (§7.7). It is admitted against the published state all the same.
+        let observedRevision = Self.renderedObservedRevision(
+            rendered: nativeRenderedRevision,
+            published: source.transaction.revision
         )
-            ? Self.renderedObservedRevision(
-                rendered: nativeRenderedRevision,
-                published: source.transaction.revision
-            )
-            : source.transaction.revision
         let request = SemanticActionRequest(
             nodeID: nodeID,
             expectedEpoch: source.epoch,
@@ -1332,21 +1328,6 @@ public final class SessionController: @unchecked Sendable {
             reportNativeSemanticActionError(error)
         } catch {
             SessionDiagnostics.error("Interaction dispatch failed: \(error)")
-        }
-    }
-
-    /// Whether a native `action` on a node of `nodeType` is stamped with the rendered revision
-    /// (PX-018-G02): `SELECTION_CHANGED`, both forms, on a `List`, `Table` or `Tree`, and a Tree's
-    /// `EXPANSION_CHANGED`. `ACTIVATE`, `VALUE_CHANGED`, `TEXT_EDIT` (§18.3) and the selection of
-    /// a `Select`, `ChoiceGroup` or `Tabs` keep the applier's published revision.
-    static func stampsRenderedRevision(_ action: SemanticAction, on nodeType: TypeRef?) -> Bool {
-        switch action {
-        case .selectionChanged, .selectionCleared:
-            return nodeType == .list || nodeType == .table || nodeType == .tree
-        case .expansionChanged:
-            return nodeType == .tree
-        case .activate, .valueChanged:
-            return false
         }
     }
 
@@ -1368,6 +1349,9 @@ public final class SessionController: @unchecked Sendable {
         laneEpoch: UInt64,
         renderer: AppKitRenderer
     ) {
+        // The published revision, not the rendered one: a draft is the user's own text, ordered
+        // by its `edit_seq` and reconciled with what the replica holds (§18.3), and says nothing
+        // of what stood beside it.
         let observedRevision = applier.currentSnapshot.revision
         guard let ownership = currentSharedOwnership() else {
             // A committed edit may arrive after stop() has retired the binding. Record its

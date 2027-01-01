@@ -2618,7 +2618,8 @@ fn one_heading_carries_the_direction_and_without_saved_views_there_is_no_pop_up(
     assert_eq!(checked(&e, MV_SORT_PID), Some(Value::Bool(false)));
     assert_eq!(e.label(MV_SORT_PID), "PID");
     assert!(!e.shown(TB_SAVED_VIEW));
-    // Chosen: the heading and the item say the same, in the same commit.
+    // Chosen: the heading says it in the commit that begins to reorder the
+    // rows, and the item follows.
     let revision = e.session.current_revision();
     e.send(
         MV_SORT_PID,
@@ -2642,9 +2643,12 @@ fn one_heading_carries_the_direction_and_without_saved_views_there_is_no_pop_up(
             })
         })
     };
-    assert!(commit_of(TABLE, PropertyRef::COLUMNS).is_some());
-    assert_eq!(
-        commit_of(TABLE, PropertyRef::COLUMNS),
-        commit_of(MV_SORT_CPU, PropertyRef::LABEL)
-    );
+    let moved = commits.iter().position(|operations| {
+        operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::ModelInsert { id, .. } if *id == MODEL))
+    });
+    assert!(moved.is_some());
+    assert_eq!(commit_of(TABLE, PropertyRef::COLUMNS), moved);
+    assert!(commit_of(MV_SORT_CPU, PropertyRef::LABEL) >= moved);
 }

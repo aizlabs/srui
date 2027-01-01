@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-035 — Apply actions to a frozen tagged target set
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-034
+**Dependencies:** PX-032
 **Read:** D1 §§7.7, 12, 18.2, 27; D2 T24, T32
 
 ### Standing execution contract

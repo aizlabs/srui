@@ -10,7 +10,7 @@
 
 Evolve verified pieces of the existing process-monitor example into a useful Linux-host/macOS-client explorer under apps/srtop. Preserve the example; the product starts read-only. Initial tickets describe acceptance slices, not a requirement to rewrite working plumbing. Deliver installable R1, then safe single-target termination. Broader htop scopes are later commitments.
 
-**PX-000–PX-008** produce R0. Before further feature expansion, run PX-042, PX-009/PX-010 and PX-010-G01, then PX-068 for basic columns. The installable R1 gate is **PX-027**, including PX-026-G01 packaging/privacy/native verification. **PX-031** adds confirmed single-process termination independently of advanced actions. PX-095 and PX-090–PX-094 can follow without waiting for Linux parity. PX-088 remains the later coverage audit.
+**PX-000–PX-008** produce R0. Before further feature expansion, run PX-042, PX-009/PX-010 and PX-010-G01, then PX-068 for basic columns. The installable R1 gate is **PX-027**, including PX-026-G01 packaging/privacy/native verification. **PX-031** adds confirmed single-process termination independently of advanced actions. PX-095 and PX-090–PX-094 can follow without waiting for Linux parity. Since 2027-01-01, by the owner's decision, the htop controls (PX-073-G22, PX-033, PX-032, PX-035, then up to PX-041) come right after the dashboard release and before PX-091–PX-097. PX-088 remains the later coverage audit; PX-043, PX-045 and PX-052 are now required for it.
 
 Edition 1.1 incorporated a partial checkout/source audit and a passing process-monitor test command; see BASELINE.md for exact revision and limits. It does not certify all runtime capabilities or live Linux/native behavior. PX-000 refreshes evidence at the implementation revision and records missing reusable capabilities. The authoritative design is unchanged.
 
@@ -1439,7 +1439,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-032 — Add explicit Stop and Continue actions
 
 **Phase:** D · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-031
+**Dependencies:** PX-033
 **Read:** D1 §§18.2, 27; D2 T24, T32
 
 ##### Build
@@ -1464,7 +1464,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-033 — Add explicit force termination without automatic escalation
 
 **Phase:** D · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-032
+**Dependencies:** PX-031, PX-073-G22
 **Read:** D1 §§7.7, 18.2, 27; D2 T24, T32
 
 ##### Build
@@ -1489,7 +1489,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-034 — Add an advanced signal chooser
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-033
+**Dependencies:** PX-035
 **Read:** D1 §§6.4, 7.7, 27; D2 T24, T32; sources H4
 
 ##### Build
@@ -1514,7 +1514,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-035 — Apply actions to a frozen tagged target set
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-034
+**Dependencies:** PX-032
 **Read:** D1 §§7.7, 12, 18.2, 27; D2 T24, T32
 
 ##### Build
@@ -1564,7 +1564,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-036 — Read and change nice values with operation-specific safety
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-035, PX-035-G01
+**Dependencies:** PX-034, PX-035-G01
 **Read:** D1 §27; D2 T32; sources K5
 
 ##### Build
@@ -1804,6 +1804,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 Add virtual, resident, shared/private estimate, code/data/stack/library fields, and swap where reliably available. Distinguish a cheap RSS-minus-shared estimate from precise private memory; do not label them as equivalent.
 Use the catalogue to explain unsupported historical fields rather than filling them with zeros. Verify host page size at runtime; never hardcode 4 KiB.
+Add **Memory %**, as htop's MEM% has it: resident memory as a share of the host's physical memory, with one decimal, sortable, in the process list and the tree, and among the columns the dashboard's window shows by default.
 
 ##### Out of scope
 
@@ -3212,6 +3213,56 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-071-G01 — Raise the metrics profile's bound on graphs in a session
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G06
+**Read:** D1 §§4, 11.1, 26; metrics-profile.md §§3 (N1–N3), 6 (S4), 9, 10; PX-071, PX-072, PX-073 and PX-073-G20 completion notes
+
+##### Build
+
+The metrics profile allows 16 `SeriesGraph` nodes in a session's lifetime, and the dashboard's window with four recordings uses all of them. Sixteen recordings with two graphs each need about 40. Raise that one bound (S4) to the number PX-073-G22 needs, with its reason and the memory it costs written into metrics-profile.md. Every changed limit is a new major version of the profile (N3), so publish the next major with its own URI suffix; nothing else in it changes. Server, SDK and client implement the new major and negotiate exactly one major per session. Decide and record whether the earlier major stays implemented beside it: an older client then shows the text form, or four recordings with graphs, and never half of either.
+Recompute the worst-case item, descriptor and byte totals of section 6 for the new number against the generic store's limits (§26), and lower the samples per series if the total does not fit rather than raising a generic limit.
+
+##### Out of scope
+
+No other change to the profile, no raised §26 limit, no srtop change beyond choosing the major, no change to the standard registry.
+
+##### Verification / acceptance criteria
+
+Conformance vectors for the new major: the last admitted graph and the first refused one in one transaction and over a session's lifetime, in Rust and Swift, with exact manifest counts; negotiation between old and new server and client in both directions ends in one major or in the fallback; the earlier major's vectors pass unchanged where it is still implemented. Memory of a client and a server with the full number of graphs and samples is measured and written into the completion note.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-071-G01.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
+#### PX-073-G22 — Record up to 16 processes at once
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G20, PX-071-G01
+**Read:** D1 §§12, 22, 26; dashboard.md §§6.5, 7, 11.3; window-chrome.md §12 (drawing of the Recorded page with sixteen recordings); PX-073-G20 and PX-085 tickets
+
+##### Build
+
+The owner asked on 2027-01-01 for the Recorded page to hold sixteen processes. Raise the limit from 4 to 16 recordings, each with its CPU and its resident memory for 15 minutes, in the page PX-073-G20 built: rows of a minimum height that scroll while column headings and time axis stay in place.
+Restate the bounds of dashboard.md section 7 from measurements and keep them: history memory of the server, traffic in the steady state and in the worst case, nodes, snapshot size and time on reconnecting. Four recordings cost about 1.3 KB per second; sixteen must not cost four times that for rows nobody sees: send the samples of rows that are not visible together and less often, or not until they are scrolled into view, and never leave a hole in a line that was shown complete. Every wording that names the limit takes it from one place. A client without the new profile major keeps a usable page with the number of recordings that fits it, and says how many that is.
+
+##### Out of scope
+
+No writing to disk, no recording without the user starting it, no further recorded figure, no alert or comparison.
+
+##### Verification / acceptance criteria
+
+With sixteen recordings on the fake and on a Linux host: every bound of section 7 measured and asserted, in the steady state, while scrolling, with renames and exits in the same second, and for reconnecting after a short and a long cut; the seventeenth start is refused with the reason and nothing is dropped; rows keep their order; scrolling shows complete lines; the client's processor time with the page open is measured with four and with sixteen. The page at 760 by 560 and at full screen, in both appearances, is compared with the drawing. Each rule's test fails with the rule broken.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G22.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-074 — Add display preferences and remaining navigation modes
 
 **Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
@@ -3571,7 +3622,7 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 #### PX-088 — Close the pinned Linux htop feature ledger
 
 **Phase:** I · **Scope size:** S · **Status:** planned · **Gate:** R3
-**Dependencies:** PX-087, PX-041, PX-059, PX-067, PX-075
+**Dependencies:** PX-087, PX-041, PX-059, PX-067, PX-075, PX-043, PX-045, PX-052
 **Read:** D1 §§31–32; D2 T33–T34; sources H1–H8
 
 ##### Build

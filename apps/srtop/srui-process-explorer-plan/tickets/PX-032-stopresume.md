@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-032 — Add explicit Stop and Continue actions
 
 **Phase:** D · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-031
+**Dependencies:** PX-033
 **Read:** D1 §§18.2, 27; D2 T24, T32
 
 ### Standing execution contract

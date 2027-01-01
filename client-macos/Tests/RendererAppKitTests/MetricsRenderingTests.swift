@@ -319,7 +319,7 @@ struct MetricsRenderingTests {
         for _ in 0..<5 { graph.moveCrosshair(by: -1) }
         #expect(graph.crosshairDescription == "08:00:00\nCPU busy: warming up 1s, since 08:00:00", "a gap is announced, never read as zero")
         graph.setCrosshair(atViewX: graph.plotRect.maxX)
-        #expect(graph.toolTip?.contains("0.0% of 8 logical CPUs") == true)
+        #expect(graph.readout?.rows.map(\.value) == ["0.0%"])
 
         // Unavailable state: fixture 04's gauge warms up and its series ends in a collector error.
         let network = try MetricsHarness(fixture: "04-gaps-and-staleness.json", capable: true)
@@ -346,8 +346,7 @@ struct MetricsRenderingTests {
             #expect(series.accessibilityValue() as? String == "0.0% of 8 logical CPUs, sample time unknown")
             graph.setCrosshair(atViewX: graph.plotRect.maxX)
             #expect(graph.crosshairDescription?.hasPrefix(MetricsFormat.unknownClock) == true)
-            #expect(graph.toolTip?.hasPrefix(MetricsFormat.unknownClock) == true)
-            #expect(graph.toolTip?.contains("[blue solid] CPU busy: ") == true, "the tooltip names the trace style")
+            #expect(graph.readout?.title == "sample time unknown")
             for _ in 0..<6 { graph.moveCrosshair(by: -1) }
             let first = try #require(graph.crosshairDescription)
             #expect(!first.contains("unknown") && first.contains("warming up 1s, since "), "epoch + 0 is representable: \(first)")
@@ -442,7 +441,7 @@ struct MetricsRenderingTests {
             let labels = ["CPU busy"] + (count > 1 ? (2...count).map { "Series \($0)" } : [])
             #expect(legend.entries.map(\.fullLabel) == labels)
             #expect(legend.entries.map(\.shownLabel) == labels, "no axis mark without a secondary axis")
-            #expect(Set(styles.map(\.name)).count == count, "every series' style differs")
+            #expect(Set(styles.map { "\($0.colorIndex) \($0.dashed)" }).count == count, "every series' style differs")
             if count == 18 {
                 #expect(styles[11].dashed == false && styles[12].dashed && styles[17].dashed)
             }
@@ -477,8 +476,8 @@ struct MetricsRenderingTests {
         #expect(harness.sent == 0)
     }
 
-    @Test("The crosshair readout and tooltip carry each series' trace style")
-    func tooltipSwatchesMatchTraces() throws {
+    @Test("The crosshair's readout carries each series' trace style")
+    func readoutSwatchesMatchTraces() throws {
         for count in [3, 18] {
             let harness = try MetricsHarness(store: try seriesStore(count: count), capable: true)
             harness.place(NSSize(width: 1000, height: 700))
@@ -486,15 +485,10 @@ struct MetricsRenderingTests {
             graph.setCrosshair(atViewX: graph.plotRect.maxX)
             graph.display()
             let styles = (0..<count).map { MetricsSeriesStyle.forSeries(at: $0) }
-            #expect(graph.crosshairRows.map(\.style) == styles)
-            #expect(graph.crosshairRows.map(\.style) == graph.lastTraceStyles)
-            #expect(graph.crosshairRows.first?.text.hasPrefix("CPU busy: ") == true)
-            let tooltip = try #require(graph.toolTip)
-            #expect(tooltip.contains("[blue solid] CPU busy: ") && tooltip.contains("[orange solid] Series 2: "))
-            if count == 18 {
-                #expect(tooltip.contains("[blue dashed] Series 13: "))
-            }
-            #expect(graph.crosshairDescription?.contains("[") == false, "the announcement carries no style words")
+            let rows = try #require(graph.readout).rows
+            #expect(rows.map(\.style) == styles)
+            #expect(rows.map(\.style) == graph.lastTraceStyles)
+            #expect(rows.map(\.name) == ["CPU busy"] + (2...count).map { "Series \($0)" })
             #expect(harness.sent == 0)
         }
     }
@@ -507,12 +501,12 @@ struct MetricsRenderingTests {
         let graph = try #require(harness.graph())
         // 37.4% is the mean over (1000, 2000]: at 1500 the reading is 37.4%, not 12.5%.
         graph.setCrosshair(offset: 1500)
-        #expect(graph.crosshairRows.first?.text == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
         graph.setCrosshair(offset: 2000)
-        #expect(graph.crosshairRows.first?.text == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
         // Inside the warming-up gap the reading is the gap, never the value after it.
         graph.setCrosshair(offset: 500)
-        #expect(graph.crosshairRows.first?.text == "CPU busy: warming up 1s, since 08:00:00")
+        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: warming up 1s, since 08:00:00")
         #expect(harness.sent == 0)
     }
 
@@ -523,7 +517,9 @@ struct MetricsRenderingTests {
         gauge.display()
         let okDetail = try #require(gauge.lastDetailText)
         #expect(okDetail.hasPrefix("of 8 logical CPUs, sampled "), "\(okDetail)")
-        #expect(gauge.toolTip == "CPU 37.4%\n\(okDetail)")
+        #expect(gauge.fullReading == "CPU 37.4%\n\(okDetail)")
+        #expect(gauge.view(gauge, stringForToolTip: 0, point: .zero, userData: nil) == gauge.fullReading)
+        #expect(gauge.toolTip == nil, "asked for when it is shown, not set again with every sample")
 
         let fixture = try MetricsFixtures.load("04-gaps-and-staleness.json")
         var store = try MetricsFixtures.capableSetupState("04-gaps-and-staleness.json").0
@@ -533,9 +529,28 @@ struct MetricsRenderingTests {
         staleGauge.display()
         #expect(staleGauge.snapshot?.displayText == "12.5% (stale)")
         #expect(staleGauge.lastDetailText == "of 8 logical CPUs, last good value sampled 08:00:04")
-        #expect(staleGauge.toolTip == "CPU 12.5% (stale)\nof 8 logical CPUs, last good value sampled 08:00:04")
+        #expect(staleGauge.fullReading == "CPU 12.5% (stale)\nof 8 logical CPUs, last good value sampled 08:00:04")
         #expect(staleGauge.accessibilityValue() as? String == staleGauge.snapshot?.summary, "the A2 value stays the server's summary")
         #expect(ok.sent == 0 && stale.sent == 0)
+    }
+
+    /// PX-073-G19: a figure is never shown without its unit, whatever room its name leaves it.
+    @Test("A narrow gauge and a compact graph shorten a name, never the figure")
+    func aNarrowFigureLineShortensTheNameNeverTheFigure() throws {
+        let harness = try MetricsHarness(fixture: "07-unsupported-client-fallback.json", capable: true)
+        let gauge = MetricsGaugeView(frame: NSRect(x: 0, y: 0, width: 200, height: 48))
+        gauge.update(snapshot: try #require(harness.gauge()).snapshot)
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)]
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: attributes).width }
+        for room in stride(from: CGFloat(200), to: width("37.4%"), by: -3) {
+            gauge.setFrameSize(NSSize(width: room, height: 48))
+            try PlainGraphRenderingTests.draw(gauge)
+            let line = try #require(gauge.lastFigureLine)
+            #expect(line.hasSuffix("37.4%") && width(line) <= room, "\(room) pt: \(line)")
+            #expect(line == "CPU 37.4%" || line == "37.4%" || line.contains("\u{2026} "), "a cut name says so: \(line)")
+            let long = MetricsFigureLine.text(name: "Receive, non-loopback interfaces", figure: "1.2 MiB/s", width: room + 40, attributes: attributes)
+            #expect(long.hasSuffix("1.2 MiB/s") && width(long) <= room + 40, "\(long)")
+        }
     }
 
     @Test("During the scroll animation the new interval value is drawn up to the moving right edge")
@@ -556,7 +571,7 @@ struct MetricsRenderingTests {
         #expect(abs(last.x - layout.width) < 0.001, "the trace reaches the animated right edge")
         #expect(abs(last.y - 0.42 * layout.height) < 0.001, "at the new 42.0% value, which covers (4000, 5000]")
         graph.setCrosshair(atViewX: graph.plotRect.maxX)
-        #expect(graph.crosshairRows.first?.text == "CPU busy: 42.0% of 8 logical CPUs, sampled 08:00:05", "the crosshair agrees with the trace")
+        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 42.0% of 8 logical CPUs, sampled 08:00:05", "the crosshair agrees with the trace")
         now += 0.2
         graph.animationTick()
         #expect(!graph.isAnimating && graph.displayedRightOffset == 5000)
@@ -609,7 +624,7 @@ struct MetricsRenderingTests {
         #expect(graph.crosshairOffset == 4250)
         let snapshot = try #require(graph.snapshot)
         let reading = MetricsAccessibility.itemText(snapshot.series[0], at: 0, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: 0)
-        #expect(graph.crosshairRows.first?.text == "Memory used: \(reading)")
+        #expect(graph.crosshairDescription?.components(separatedBy: "\n")[1] == "Memory used: \(reading)")
         #expect(reading.hasPrefix(MetricsFormat.value(0, unit: .bytes)), "\(reading)")
         #expect(harness.sent == 0)
     }

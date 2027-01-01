@@ -157,7 +157,8 @@ struct RowBaselineAndLineHeightTests {
         label.maximumNumberOfLines = 0
         label.lineBreakMode = .byWordWrapping
         let probe = NSTextField(labelWithString: Self.longRight)
-        let single = probe.intrinsicContentSize
+        // A Text is placed at whole points (PX-073-G19).
+        let single = NSSize(width: ceil(probe.intrinsicContentSize.width), height: probe.intrinsicContentSize.height)
         let row = WrappingRowView()
         row.addArrangedSubview(label)
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 200))
@@ -191,15 +192,17 @@ struct RowBaselineAndLineHeightTests {
         #expect(abs(row.frame.height - single.height) < 0.5)
     }
 
-    /// The status bar's case: a Text whose natural width grows by half a point (a new second in
-    /// a clock, a digit of another width) in a row with room to spare. Its natural width is set
-    /// exactly here, by the width hint a `preferred_size` gives a Text.
+    /// The status bar's case: a Text whose natural width grows by a fraction of a point (a new
+    /// second in a clock, a digit of another width) in a row with room to spare. Its natural width
+    /// is set exactly here, by the width hint a `preferred_size` gives a Text; it is placed at the
+    /// whole point above it (PX-073-G19).
     @Test
-    func aTextThatGrowsByHalfAPointWrapsAtItsNewWidthNotItsOldOne() throws {
+    func aTextThatGrowsByAFractionOfAPointWrapsAtItsNewWidthNotItsOldOne() throws {
         let label = SizeReportingLabel(labelWithString: Self.longRight)
         label.maximumNumberOfLines = 0
         label.lineBreakMode = .byWordWrapping
-        let single = NSTextField(labelWithString: Self.longRight).intrinsicContentSize
+        let measured = NSTextField(labelWithString: Self.longRight).intrinsicContentSize
+        let single = NSSize(width: ceil(measured.width), height: measured.height)
         let other = SizeReportingLabel(labelWithString: "131 processes")
         other.maximumNumberOfLines = 0
         other.lineBreakMode = .byWordWrapping
@@ -209,7 +212,7 @@ struct RowBaselineAndLineHeightTests {
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 200))
         host.addSubview(row)
         // As `ControlFactory` tags a `preferred_size`: the Text's natural width in its row.
-        let hint = label.widthAnchor.constraint(equalToConstant: single.width - 0.5)
+        let hint = label.widthAnchor.constraint(equalToConstant: single.width - 1)
         hint.priority = .defaultHigh
         hint.identifier = ControlFactory.sizeHintIdentifier
         NSLayoutConstraint.activate([
@@ -219,13 +222,13 @@ struct RowBaselineAndLineHeightTests {
             hint,
         ])
         host.layoutSubtreeIfNeeded()
-        #expect(label.preferredMaxLayoutWidth == single.width - 0.5, "placed half a point short of its line")
-        // Half a point more, with the row as wide as ever: everything fits on one line.
-        hint.constant = single.width
+        #expect(label.preferredMaxLayoutWidth == single.width - 1, "placed a point short of its line")
+        // A fraction more, with the row as wide as ever: everything fits on one line.
+        hint.constant = single.width - 0.6
         WrappingRowView.contentDidChange(in: label)
         host.layoutSubtreeIfNeeded()
         #expect(abs(label.alignmentRect(forFrame: label.frame).width - single.width) < 0.01)
-        #expect(label.preferredMaxLayoutWidth == single.width, "told its new width, half a point from the old one")
+        #expect(label.preferredMaxLayoutWidth == single.width, "told its new width, a point from the old one")
         #expect(abs(row.frame.height - single.height) < 0.5, "one line: \(row.frame.height) for \(single.height)")
         #expect(row.lines.count == 1)
     }

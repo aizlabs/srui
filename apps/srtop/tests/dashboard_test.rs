@@ -3035,6 +3035,76 @@ fn the_memory_graph_is_scaled_to_the_hosts_totals_and_shows_swap_only_while_conf
     );
 }
 
+/// PX-073-G19 (the owner's review): the scale of a process's CPU graph is a
+/// statement, not the process's own largest value. It is the whole of one CPU
+/// for a process that uses less, the next doubling for one that uses more,
+/// it holds every sample the graph shows, and it starts again for another
+/// process and once the larger samples have left the window. Resident memory
+/// has no total of its own: it is scaled from zero to its data.
+#[test]
+fn a_process_cpu_graph_is_scaled_to_one_cpu_and_grows_in_doublings() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    let using = |n: u64, percent: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", percent),
+        ];
+        step
+    };
+    let idle = |n: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![record(1, "i", "init", 1), record(300, "w", "worker", 0)];
+        step
+    };
+    let steps = [0, 0, 100, 150, 201, 30]
+        .into_iter()
+        .enumerate()
+        .map(|(n, percent)| using(n as u64, percent))
+        .collect();
+    let mut h = Harness::new(steps, idle, true);
+    let namespace = h.view.dashboard().unwrap().namespace();
+    let axis = |h: &Harness, graph: NodeId| {
+        h.session.with_store(|store| {
+            store
+                .get_node(graph)
+                .unwrap()
+                .get_property(namespace.prop(props::PRIMARY_AXIS))
+                .cloned()
+                .unwrap()
+        })
+    };
+    let percent = |top: f64| AxisSpec::share(Unit::Percent, top).to_value(namespace);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0), "before a selection");
+    h.select(300);
+    for (second, top) in [(1, 100.0), (2, 100.0), (3, 200.0), (4, 400.0), (5, 400.0)] {
+        h.refresh_at(second * SECOND);
+        assert_eq!(axis(&h, DRILL_GRAPH), percent(top), "after second {second}");
+    }
+    assert_eq!(
+        axis(&h, DRILL_RESIDENT_GRAPH),
+        AxisSpec::zero_based(Unit::Bytes).to_value(namespace)
+    );
+    // Another process is another scale, and the first one's comes back whole.
+    h.select(1);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0));
+    h.select(300);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(400.0));
+    // The samples over one CPU leave the recording: the scale comes down.
+    let mut second = 6;
+    while h.series(DRILL_GRAPH)[0]
+        .1
+        .iter()
+        .any(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 100.0))
+    {
+        assert_ne!(axis(&h, DRILL_GRAPH), percent(100.0), "second {second}");
+        h.refresh_at(second * SECOND);
+        second += 1;
+        assert!(second < 2000, "a recording is bounded");
+    }
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0));
+}
+
 /// `--prefill-history` (the fake host fixture's only): the scans it takes
 /// are one interval apart on the view's clock, and the process, the disk
 /// and the interface it selects record their own histories from the first.

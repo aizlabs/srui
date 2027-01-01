@@ -190,7 +190,7 @@ struct PlainGraphRenderingTests {
     // MARK: - b: heights
 
     /// Draws a graph that is in no window (so no layout resizes it) at its current size.
-    static func draw(_ graph: MetricsGraphView) throws {
+    static func draw(_ graph: NSView) throws {
         let bitmap = try #require(graph.bitmapImageRepForCachingDisplay(in: graph.bounds))
         graph.cacheDisplay(in: graph.bounds, to: bitmap)
     }

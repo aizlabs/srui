@@ -6,7 +6,7 @@
 // PX-071 `metrics-profile.md` sections 4-6, 8.3, 9; D1 §11, §12.2, §22, §22.8). A fixed, trusted
 // renderer: the server sends sampled values and their meaning, never geometry or drawing code.
 // Everything drawn here is local presentation recomputed from the replica at the view's own size
-// and cadence, so resizing, density, axis ticks, the crosshair, tooltips and motion send nothing
+// and cadence, so resizing, density, axis ticks, the crosshair, its readout and motion send nothing
 // (§12.2: commits are not frames). Gaps are drawn as gaps, never as zero and never bridged; the
 // right edge is the newest sample, never a client clock (spec 5.7). Reduced motion turns the one
 // animation (the time axis scrolling to a new sample) into a jump.
@@ -22,18 +22,31 @@
 // view's accessibility focus to first responder). Once focused, the arrow keys step a local
 // crosshair through the samples and each reading is announced, and Escape removes it.
 //
+// Reading a graph with the pointer (PX-073-G19): while the pointer is over the graph, the
+// crosshair is the vertical line under it and a readout beside it says what the samples there are
+// (`MetricsReadoutRendering.swift`). The crosshair stays at the pointer's place, not at a sample:
+// as the time axis moves on under a pointer that rests, the line stays under the pointer and the
+// readout follows what has come there. A crosshair placed with the arrow keys stays at its sample,
+// with the same readout beside it, until Escape or until the focus goes. No reading is ever in the
+// system tooltip. Like every hover effect of macOS it works in each window of the active
+// application, the key window or not, and not while another application is active.
+//
 // Presentation by context (PX-073-G15): a graph is drawn *plain* when the nearest ancestor
 // group (Row or Column) that holds an Importance `role` holds `emphasized` or `de_emphasized`
 // (a card, a detail pane), and as the full chart otherwise (`LayoutRenderer` reads the role
 // from the committed tree at mount and whenever an ancestor's role changes, in place). Plain
 // means no value axis, no tick or grid labels and no background of its own: at most two faint
 // guide lines, the line with a soft area fill under it for one series and lines only for
-// several. A guide line is the system separator colour as it is, barely there on a card in
+// several. The one figure it states is its scale (PX-073-G19): the value of its top line, with
+// its unit, small, on that line at the left (at the right for a secondary axis), in a band of its
+// own so that no trace crosses it. A scale that is not stated makes a nearly idle subject look
+// busy; a low graph gives up its time axis before it gives up its scale. A guide line is the system separator colour as it is, barely there on a card in
 // either appearance; so are the full chart's grid lines. An axis that declares its bounds (a
 // `share` axis) is drawn between exactly those; an auto-scaled one (`zero_based`, `signed`) is
 // drawn in a plain graph up to a nice number at least a tenth above its largest shown value, so
 // a trace never lies on the plot's top edge (`plainValueRange`; the full chart's range and tick
-// labels are the layout's own, unchanged). One series has no legend (the server states the figure in a Text beside the
+// labels are the layout's own, unchanged). The nice number is nice in the unit it is stated in
+// (`5 MiB/s`, not 5,000,000 bytes), and never below what its unit can state. One series has no legend (the server states the figure in a Text beside the
 // graph); several have one headline row above the plot, an entry per series: colour key, the
 // series' short label in the secondary colour, its newest value emphasised. The compact text
 // mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
@@ -56,7 +69,7 @@ import AppKit
 import Metrics
 import SemanticModel
 
-/// The presentation time zone for sample times read aloud and in tooltips: the client's current
+/// The presentation time zone for sample times read aloud and in readouts: the client's current
 /// offset from UTC, as fixed for the view's lifetime (tests pin it).
 enum MetricsPresentationClock {
     static func currentUTCOffsetSeconds() -> Int32 {
@@ -81,8 +94,8 @@ public final class MetricsAccessibilityElement: NSAccessibilityElement {
 }
 
 /// How one series is drawn: a palette colour, solid for the first twelve series and dashed after,
-/// so colour is never the only channel. The trace, its legend swatch and its crosshair-readout
-/// swatch all use the same style (local presentation; spec 5.4 leaves colour to the client).
+/// so colour is never the only channel. The trace, its legend swatch and its readout swatch all
+/// use the same style (local presentation; spec 5.4 leaves colour to the client).
 public struct MetricsSeriesStyle: Equatable, Sendable {
     public let colorIndex: Int
     public let dashed: Bool
@@ -101,8 +114,6 @@ public struct MetricsSeriesStyle: Equatable, Sendable {
 
     @MainActor public var color: NSColor { MetricsGraphView.palette[colorIndex] }
     public var dashPattern: [CGFloat]? { dashed ? [4, 2] : nil }
-    /// The style in words, for the plain-text system tooltip.
-    public var name: String { "\(Self.colorNames[colorIndex]) \(dashed ? "dashed" : "solid")" }
 
     /// Strokes a short sample of the trace style ending at `rect`'s right edge.
     @MainActor func drawSwatch(in rect: NSRect) {
@@ -171,12 +182,36 @@ public struct MetricsPlainLegendLayout: Equatable, Sendable {
     public var height: CGFloat = 0
 }
 
+/// One line of a name and a figure, as a compact graph and a gauge draw it (PX-073-G19): where
+/// the two do not fit the name is cut with `…`, then left out; the figure keeps its unit.
+enum MetricsFigureLine {
+    static func text(name: String, figure: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> String {
+        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= width }
+        let whole = "\(name) \(figure)"
+        guard !fits(whole) else { return whole }
+        var characters = Array(name)
+        while characters.count > 1 {
+            characters.removeLast()
+            let line = "\(String(characters))\u{2026} \(figure)"
+            if fits(line) { return line }
+        }
+        return figure
+    }
+}
+
 /// The words at the two ends of a graph's time axis.
 public struct MetricsTimeAxisLabels: Equatable, Sendable {
     /// The window's length: `15 min ago`.
     public let left: String
     /// `now`, or the newest item's time in UTC (`08:00:04 UTC`) when the graph is not current.
     public let right: String
+}
+
+/// The stated scale of a plain graph: the value of its top line on each value axis, or `nil`
+/// where it is not stated (PX-073-G19).
+public struct MetricsScaleLabels: Equatable, Sendable {
+    public var primary: String?
+    public var secondary: String?
 }
 
 /// The wording of a graph's time axis (PX-073-G15): never a local clock without its zone.
@@ -222,12 +257,6 @@ public enum MetricsTimeAxis {
     }
 }
 
-/// One row of the drawn crosshair readout: the series' style swatch and its reading.
-public struct MetricsCrosshairRow: Equatable, Sendable {
-    public let style: MetricsSeriesStyle
-    public let text: String
-}
-
 /// The native `SeriesGraph`.
 @MainActor
 public final class MetricsGraphView: NSView {
@@ -257,11 +286,6 @@ public final class MetricsGraphView: NSView {
         .font: NSFont.systemFont(ofSize: 10),
         .foregroundColor: SemanticPalette.secondaryText,
     ]
-    /// The crosshair readout is content, not a label: primary colour.
-    static let readoutAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 10),
-        .foregroundColor: NSColor.labelColor,
-    ]
     /// A plain graph's headline row: the label small and secondary, the value emphasised.
     static let plainLabelAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 11),
@@ -275,6 +299,8 @@ public final class MetricsGraphView: NSView {
     static let plainLegendKeyWidth: CGFloat = 10
     static let plainLegendSpacing: CGFloat = 16
     static let plainTimeAxisHeight: CGFloat = 14
+    /// The band over a plain plot's top line that states its value.
+    static let plainScaleHeight: CGFloat = 13
     /// The least room between the words at the two ends of the time axis.
     static let timeAxisLeastGap: CGFloat = 8
     static let timeAxisAttributes: [NSAttributedString.Key: Any] = [
@@ -319,8 +345,17 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastLayout: MetricsPlotLayout?
     public private(set) var crosshairOffset: Int64?
     public private(set) var crosshairDescription: String?
-    /// The drawn crosshair readout: one row per series with its style swatch.
-    public private(set) var crosshairRows: [MetricsCrosshairRow] = []
+    /// What the readout beside the crosshair says; `nil` without a crosshair.
+    public private(set) var readout: MetricsReadout?
+    /// Where the last draw put the crosshair's line, or `nil` when it drew none.
+    public private(set) var lastCrosshairX: CGFloat?
+    /// What the crosshair stands at: the pointer's place (in window coordinates, so that it stays
+    /// where the pointer is whatever the graph does), or a sample of the timeline.
+    private enum CrosshairAnchor {
+        case pointer(NSPoint)
+        case sample(Int64)
+    }
+    private var crosshairAnchor: CrosshairAnchor?
     /// The legend, tick labels and trace styles of the last full draw (local presentation).
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
@@ -328,6 +363,8 @@ public final class MetricsGraphView: NSView {
     /// What the last draw put at the ends of the time axis (an empty left end where only the
     /// right one had room), or `nil` when it drew none.
     public private(set) var lastTimeAxisLabels: MetricsTimeAxisLabels?
+    /// The scale the last plain draw stated over its top line, or `nil` when it drew none.
+    public private(set) var lastScaleLabels: MetricsScaleLabels?
     /// The headline row, the guide lines and the area fills of the last plain draw.
     public private(set) var lastPlainLegend: MetricsPlainLegendLayout?
     public private(set) var lastGuideCount = 0
@@ -352,6 +389,11 @@ public final class MetricsGraphView: NSView {
         // its height to what must keep its own (a table's rows) down to the mount's least
         // height, where it draws its compact form.
         setContentCompressionResistancePriority(Self.heightCompressionPriority, for: .vertical)
+        // `.inVisibleRect`: AppKit keeps the area at what is seen of the graph.
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self, userInfo: nil
+        ))
     }
 
     /// Vertical compression resistance of a graph: below `windowSizeStayPut`.
@@ -469,7 +511,7 @@ public final class MetricsGraphView: NSView {
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
         rebuildAccessibilityElements()
-        if let crosshairOffset { setCrosshair(offset: crosshairOffset) }
+        refreshCrosshair()
         needsDisplay = true
     }
 
@@ -497,7 +539,14 @@ public final class MetricsGraphView: NSView {
             self.animation = nil
             stopTimer()
         }
+        // The axis moved under a pointer that rests: another sample is there now.
+        refreshCrosshair()
         needsDisplay = true
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow !== window { setCrosshair(offset: nil) }
     }
 
     public override func viewDidMoveToWindow() {
@@ -505,14 +554,22 @@ public final class MetricsGraphView: NSView {
         if window == nil { stopTimer() }
     }
 
+    /// The graph or a container of it was collapsed.
+    public override func viewDidHide() {
+        super.viewDidHide()
+        setCrosshair(offset: nil)
+    }
+
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
     /// a secondary axis's tick labels to its right.
     public var plotRect: NSRect {
         if presentation == .plain {
-            // Edge to edge: under the headline row, over the time axis when there is room.
+            // Edge to edge: under the headline row and the scale, over the time axis when there
+            // is room.
             let legend = plainLegendLayout().height
             let axis = plainShowsTimeAxis ? Self.plainTimeAxisHeight : 0
-            return NSRect(x: 0, y: axis, width: bounds.width, height: Swift.max(0, bounds.height - axis - legend - 1))
+            let scale = plainShowsScale ? Self.plainScaleHeight : 1
+            return NSRect(x: 0, y: axis, width: bounds.width, height: Swift.max(0, bounds.height - axis - legend - scale))
         }
         let right = snapshot?.secondaryAxis == nil ? Self.rightMargin : Self.secondaryAxisMargin
         return NSRect(
@@ -595,9 +652,38 @@ public final class MetricsGraphView: NSView {
         return layout
     }
 
-    /// Whether a plain graph has room for its time axis under a plot of a useful height.
+    /// Whether a plain graph has room for its time axis under a plot of a useful height (and its
+    /// scale over it, which has the first claim).
     private var plainShowsTimeAxis: Bool {
         bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + 2 * Self.plainTimeAxisHeight
+    }
+
+    /// Whether a plain graph has room to state its scale over a plot of a useful height.
+    private var plainShowsScale: Bool {
+        bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + Self.plainScaleHeight
+    }
+
+    /// What a plain graph states over its top line: the value drawn there on each axis. An
+    /// auto-scaled axis that shows no value yet has no scale to state.
+    func scaleLabels(_ layout: MetricsPlotLayout) -> MetricsScaleLabels {
+        func text(_ axis: MetricsSeriesAxis, _ spec: MetricsAxis?, _ range: MetricsAxisRange?) -> String? {
+            guard let spec, let range else { return nil }
+            let drawn = layout.series.contains { $0.axis == axis && !$0.segments.isEmpty }
+            guard spec.intent == .share || drawn else { return nil }
+            return Self.scaleText(Self.plainValueRange(range, axis: spec).upperBound, unit: spec.unit)
+        }
+        return MetricsScaleLabels(
+            primary: text(.primary, snapshot?.primaryAxis, layout.primaryRange),
+            secondary: text(.secondary, snapshot?.secondaryAxis, layout.secondaryRange)
+        )
+    }
+
+    /// A scale's figure in the words of `MetricsFormat`, without a decimal that says nothing:
+    /// `100%`, `5 MiB/s`, `7.4 GiB`.
+    static func scaleText(_ value: Double, unit: MetricsUnit) -> String {
+        let text = MetricsFormat.value(value, unit: unit)
+        guard let decimal = text.range(of: ".0") else { return text }
+        return text.replacingCharacters(in: decimal, with: "")
     }
 
     /// The headline row of a plain graph with several series, for the current size: the entries
@@ -717,18 +803,36 @@ public final class MetricsGraphView: NSView {
         return step * magnitude
     }
 
+    /// The smallest bound of an auto-scaled axis that is at least `value`, nice in the unit it is
+    /// stated in and stated exactly by `MetricsFormat`: bytes in binary steps and no smaller than
+    /// 1 KiB, a count in whole numbers, every other unit in tenths.
+    static func niceBound(atLeast value: Double, unit: MetricsUnit) -> Double {
+        guard value > 0, value.isFinite else { return value }
+        switch unit {
+        case .bytes, .bytesPerSecond:
+            guard value > 1024 else { return 1024 }
+            let scale = pow(1024, floor(log2(value) / 10))
+            let bound = niceBound(atLeast: value / scale)
+            return (bound >= 1000 ? 1024 : bound) * scale
+        case .count:
+            return ceil(niceBound(atLeast: value) - 1e-9)
+        default:
+            return ceil(niceBound(atLeast: value) * 10 - 1e-6) / 10
+        }
+    }
+
     /// The values a plain graph draws between its plot's bottom and top edge for an axis whose
     /// layout range is `range` (PX-073-G15). A `share` axis declares its bounds and keeps them
     /// exactly. An auto-scaled axis (`zero_based`, `signed`), whose layout range ends at its
     /// largest shown value, gets headroom: a nice number at least `plainHeadroom` times that
     /// value, and the same below zero for a `signed` axis that shows negative values. The bound
-    /// is nice so that it holds still while samples arrive under it.
+    /// is nice so that it holds still while samples arrive under it, and can be stated.
     public static func plainValueRange(_ range: MetricsAxisRange, axis: MetricsAxis) -> ClosedRange<Double> {
         guard axis.intent != .share, range.upper > range.lower else {
             return range.lower...Swift.max(range.lower, range.upper)
         }
-        let upper = range.upper > 0 ? niceBound(atLeast: range.upper * plainHeadroom) : range.upper
-        let lower = range.lower < 0 ? -niceBound(atLeast: -range.lower * plainHeadroom) : range.lower
+        let upper = range.upper > 0 ? niceBound(atLeast: range.upper * plainHeadroom, unit: axis.unit) : range.upper
+        let lower = range.lower < 0 ? -niceBound(atLeast: -range.lower * plainHeadroom, unit: axis.unit) : range.lower
         return lower...upper
     }
 
@@ -766,12 +870,14 @@ public final class MetricsGraphView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
+        refreshCrosshair()
     }
 
     public override func draw(_ dirtyRect: NSRect) {
         drawCount += 1
         lastTimeAxisLabels = nil
         lastPlainLegend = nil
+        lastScaleLabels = nil
         lastGuideCount = 0
         lastAreaFillCount = 0
         // The full chart has a background of its own; a plain graph shows what it sits on.
@@ -793,7 +899,7 @@ public final class MetricsGraphView: NSView {
             drawAxes(layout, snapshot: snapshot, in: rect)
             drawLegend()
         case .plain:
-            drawPlainChrome(snapshot: snapshot, in: rect)
+            drawPlainChrome(layout, snapshot: snapshot, in: rect)
         }
         // One series in a plain graph: a soft fill under its line.
         let fillsArea = presentation == .plain && layout.series.count == 1
@@ -868,23 +974,22 @@ public final class MetricsGraphView: NSView {
                 path.stroke()
             }
         }
-        if let crosshairOffset, layout.rightOffset > layout.leftOffset {
-            let x = rect.minX + CGFloat(Double(crosshairOffset - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset)) * rect.width
+        lastCrosshairX = crosshairX(layout, in: rect)
+        if let x = lastCrosshairX {
             let line = NSBezierPath()
             line.move(to: NSPoint(x: x, y: rect.minY))
             line.line(to: NSPoint(x: x, y: rect.maxY))
             SemanticPalette.secondaryText.setStroke()
             line.stroke()
-            drawCrosshairReadout(in: rect)
         }
         lastTraceStyles = traceStyles
         NSGraphicsContext.restoreGraphicsState()
     }
 
     /// What a plain graph draws around its lines: at most two faint guide lines, the headline
-    /// row of several series, and the time axis's ends when there is room. No value axis, no
-    /// tick labels, no frame.
-    private func drawPlainChrome(snapshot: MetricsGraphSnapshot, in rect: NSRect) {
+    /// row of several series, the scale on the top line, and the time axis's ends when there is
+    /// room. No value axis, no tick labels, no frame.
+    private func drawPlainChrome(_ layout: MetricsPlotLayout, snapshot: MetricsGraphSnapshot, in rect: NSRect) {
         lastLegend = MetricsLegendLayout()
         lastTickLabels = ([], [])
         let guides: [CGFloat] = rect.height >= 40 ? [0.5, 1] : [1]
@@ -914,9 +1019,30 @@ public final class MetricsGraphView: NSView {
                 withAttributes: Self.plainValueAttributes
             )
         }
+        if plainShowsScale { drawScale(scaleLabels(layout), over: rect) }
         if plainShowsTimeAxis {
             drawTimeAxis(snapshot: snapshot, in: rect, baseline: 1)
         }
+    }
+
+    /// The value of the top line, on that line: the primary axis's at the left, away from the
+    /// headline figure a server puts at the right over a small graph, the secondary's at the
+    /// right. A figure the graph is too narrow for is left out, never cut.
+    private func drawScale(_ labels: MetricsScaleLabels, over rect: NSRect) {
+        var labels = labels
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: Self.timeAxisAttributes).width }
+        let primaryWidth = labels.primary.map(width) ?? 0
+        if primaryWidth > rect.width { labels.primary = nil }
+        if let secondary = labels.secondary, primaryWidth + Self.timeAxisLeastGap + width(secondary) > rect.width {
+            labels.secondary = nil
+        }
+        if let text = labels.primary {
+            (text as NSString).draw(at: NSPoint(x: rect.minX, y: rect.maxY), withAttributes: Self.timeAxisAttributes)
+        }
+        if let text = labels.secondary {
+            (text as NSString).draw(at: NSPoint(x: rect.maxX - width(text), y: rect.maxY), withAttributes: Self.timeAxisAttributes)
+        }
+        lastScaleLabels = labels
     }
 
     /// The two ends of the time axis under the plot: the window's length, and `now` or a UTC
@@ -946,27 +1072,6 @@ public final class MetricsGraphView: NSView {
         }
         if let more = legend.moreRect {
             ("+\(legend.hiddenCount) more" as NSString).draw(at: NSPoint(x: more.minX, y: more.minY + 1), withAttributes: Self.legendAttributes)
-        }
-    }
-
-    /// The crosshair readout drawn inside the plot: each series' swatch and reading, as many rows
-    /// as fit (the system tooltip and the announcement carry every row).
-    private func drawCrosshairReadout(in rect: NSRect) {
-        guard !crosshairRows.isEmpty else { return }
-        let rowHeight = Self.legendRowHeight
-        let fitting = Swift.min(crosshairRows.count, Swift.max(0, Int((rect.height - 4) / rowHeight)))
-        guard fitting > 0 else { return }
-        let width = Swift.min(rect.width - 4, 260)
-        let panel = NSRect(x: rect.minX + 2, y: rect.maxY - 2 - CGFloat(fitting) * rowHeight, width: width, height: CGFloat(fitting) * rowHeight)
-        NSColor.windowBackgroundColor.withAlphaComponent(0.85).setFill()
-        panel.fill()
-        for (index, row) in crosshairRows.prefix(fitting).enumerated() {
-            let y = panel.maxY - CGFloat(index + 1) * rowHeight
-            row.style.drawSwatch(in: NSRect(x: panel.minX + 2, y: y, width: Self.legendSwatchWidth, height: rowHeight))
-            (row.text as NSString).draw(
-                in: NSRect(x: panel.minX + Self.legendSwatchWidth + 6, y: y + 1, width: panel.width - Self.legendSwatchWidth - 8, height: rowHeight),
-                withAttributes: Self.readoutAttributes
-            )
         }
     }
 
@@ -1015,7 +1120,8 @@ public final class MetricsGraphView: NSView {
                 case .gap(_, let reason): return reason.word
                 }
             } ?? "no samples"
-            ("\(series.label) \(newest)" as NSString).draw(at: NSPoint(x: 12, y: y), withAttributes: attributes)
+            let line = MetricsFigureLine.text(name: series.label, figure: newest, width: bounds.width - 12, attributes: attributes)
+            (line as NSString).draw(at: NSPoint(x: 12, y: y), withAttributes: attributes)
             y -= 14
         }
     }
@@ -1066,18 +1172,73 @@ public final class MetricsGraphView: NSView {
     /// The A2 elements, axes first, then series in legend order.
     public var accessibilityElements: [MetricsAccessibilityElement] { elements }
 
-    // MARK: Crosshair, tooltip and keyboard (local only)
+    // MARK: Crosshair, readout and keyboard (local only)
 
-    /// Places the crosshair at an offset of the graph's timeline and words what it covers.
+    /// Places the crosshair at an offset of the graph's timeline, where it stays; `nil` takes the
+    /// crosshair and its readout away.
     public func setCrosshair(offset: Int64?) {
-        crosshairOffset = offset
-        guard let offset, let snapshot else {
-            crosshairDescription = nil
-            crosshairRows = []
-            toolTip = nil
-            needsDisplay = true
-            return
+        guard offset != nil || crosshairAnchor != nil else { return }
+        crosshairAnchor = offset.map(CrosshairAnchor.sample)
+        refreshCrosshair(claimsReadout: true)
+    }
+
+    /// Places the crosshair where a pointer at `x` of the view would (at the nearest edge of the
+    /// plot when it is beside it).
+    public func setCrosshair(atViewX x: CGFloat) {
+        let plot = plotRect
+        trackPointer(at: convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil))
+    }
+
+    /// The pointer is at `point` of the window.
+    private func trackPointer(at point: NSPoint) {
+        // Under a sheet nothing of the window can be used.
+        guard window?.attachedSheet == nil else { return }
+        crosshairAnchor = .pointer(point)
+        refreshCrosshair(claimsReadout: true)
+    }
+
+    /// Ends a reading the pointer made; one made with the arrow keys stays.
+    func endPointerReading() {
+        if case .pointer = crosshairAnchor { setCrosshair(offset: nil) }
+    }
+
+    /// Where the crosshair's line is drawn in a plot at `rect`.
+    private func crosshairX(_ layout: MetricsPlotLayout, in rect: NSRect) -> CGFloat? {
+        guard let crosshairOffset else { return nil }
+        if case .pointer(let point) = crosshairAnchor { return convert(point, from: nil).x }
+        guard layout.rightOffset > layout.leftOffset else { return nil }
+        let fraction = Double(crosshairOffset - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset)
+        return rect.minX + CGFloat(fraction) * rect.width
+    }
+
+    /// Reads the replica again at the crosshair's place and brings the line, the words and the
+    /// readout up to date. A pointer's place that the graph no longer shows (it was scrolled or
+    /// resized under a pointer that rests) has no reading until it does again.
+    /// `claimsReadout`: somebody just asked for this reading (`MetricsReadoutPanel.show`).
+    func refreshCrosshair(claimsReadout: Bool = false) {
+        guard let anchor = crosshairAnchor else {
+            guard crosshairOffset != nil || readout != nil else { return }
+            return clearReading()
         }
+        guard let snapshot, let layout = currentLayout() else { return clearReading() }
+        let plot = plotRect
+        let point: NSPoint
+        let offset: Int64
+        switch anchor {
+        case .pointer(let pointer):
+            // Over the plot, its headline row or its time axis, as far as the graph is seen.
+            let place = convert(pointer, from: nil)
+            guard !isCompact, plot.width > 0, place.x >= plot.minX, place.x <= plot.maxX,
+                  visibleRect.intersection(bounds).insetBy(dx: -0.5, dy: -0.5).contains(place) else { return clearReading() }
+            offset = layout.offset(atX: Double(place.x - plot.minX))
+            point = pointer
+        case .sample(let sample):
+            offset = sample
+            crosshairOffset = sample
+            let x = crosshairX(layout, in: plot) ?? plot.maxX
+            point = convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil)
+        }
+        crosshairOffset = offset
         let time = MetricsFormat.sampleClock(
             epochUnixMs: snapshot.epochUnixMs,
             offset: offset,
@@ -1091,35 +1252,41 @@ public final class MetricsGraphView: NSView {
             return "\(MetricsAccessibility.seriesLabel(series)): \(text)"
         }
         crosshairDescription = ([time] + lines).joined(separator: "\n")
-        crosshairRows = lines.enumerated().map { MetricsCrosshairRow(style: .forSeries(at: $0.offset), text: $0.element) }
-        // The plain-text system tooltip names each row's trace style; the announcement does not.
-        toolTip = ([time] + crosshairRows.map { "[\($0.style.name)] \($0.text)" }).joined(separator: "\n")
+        let reading = MetricsReadout(snapshot, at: offset, utcOffsetSeconds: utcOffsetSeconds)
+        readout = reading
+        MetricsReadoutPanel.shared.show(reading, at: point, for: self, claims: claimsReadout)
         needsDisplay = true
     }
 
-    /// Places the crosshair under a point in view coordinates.
-    public func setCrosshair(atViewX x: CGFloat) {
-        guard let layout = currentLayout() else { return }
-        setCrosshair(offset: layout.offset(atX: Double(x - plotRect.minX)))
+    private func clearReading() {
+        crosshairOffset = nil
+        crosshairDescription = nil
+        readout = nil
+        MetricsReadoutPanel.shared.dismiss(self)
+        needsDisplay = true
     }
 
-    public override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(
-            rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
+    public override func mouseEntered(with event: NSEvent) {
+        trackPointer(at: event.locationInWindow)
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        setCrosshair(atViewX: convert(event.locationInWindow, from: nil).x)
+        trackPointer(at: event.locationInWindow)
+    }
+
+    /// A press that began on the graph: the pointer may leave it before the button is released.
+    public override func mouseDragged(with event: NSEvent) {
+        trackPointer(at: event.locationInWindow)
     }
 
     public override func mouseExited(with event: NSEvent) {
-        setCrosshair(offset: nil)
+        endPointerReading()
+    }
+
+    /// A reading made with the arrow keys goes with the keyboard focus.
+    public override func resignFirstResponder() -> Bool {
+        if case .sample = crosshairAnchor { setCrosshair(offset: nil) }
+        return super.resignFirstResponder()
     }
 
     /// Every item offset of every series, ascending (the stops of keyboard navigation).
@@ -1163,7 +1330,7 @@ public final class MetricsGraphView: NSView {
 
 /// The native `Gauge`: a segmented level for a `share` gauge with a figure, a number otherwise.
 @MainActor
-public final class MetricsGaugeView: NSView {
+public final class MetricsGaugeView: NSView, NSViewToolTipOwner {
     public static let segments = 10
     public static let compactWidth: CGFloat = 120
 
@@ -1173,10 +1340,10 @@ public final class MetricsGaugeView: NSView {
     public private(set) var lastFilledSegments: Double?
     /// The secondary line drawn at the last draw: denominator and sample time (`detailText`).
     public private(set) var lastDetailText: String?
+    /// The name and the figure as the last draw wrote them (`MetricsFigureLine`).
+    public private(set) var lastFigureLine: String?
     /// Presentation offset from UTC for the sample time (local; never sent).
-    public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds() {
-        didSet { refreshToolTip() }
-    }
+    public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1197,19 +1364,27 @@ public final class MetricsGaugeView: NSView {
         self.snapshot = snapshot
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
-        refreshToolTip()
         needsDisplay = true
     }
 
     /// The figure with its denominator and sample time, also when compact mode or a narrow view
     /// cuts the drawn lines short. The accessibility value stays the server's summary (A2).
-    private func refreshToolTip() {
-        guard let snapshot else {
-            toolTip = nil
-            return
-        }
+    public var fullReading: String? {
+        guard let snapshot else { return nil }
         let first = "\(snapshot.label) \(snapshot.displayText)"
-        toolTip = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds).map { "\(first)\n\($0)" } ?? first
+        return snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds).map { "\(first)\n\($0)" } ?? first
+    }
+
+    /// The gauge's tooltip is asked for when it is shown (PX-073-G19): set with every sample, as
+    /// `toolTip` was, its words took it away again before the pointer had rested.
+    public func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        fullReading ?? ""
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        removeAllToolTips()
+        addToolTip(bounds, owner: self, userData: nil)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -1220,15 +1395,22 @@ public final class MetricsGaugeView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: snapshot.state == .ok ? NSColor.labelColor : SemanticPalette.secondaryText,
         ]
-        let text = "\(snapshot.label) \(snapshot.displayText)" as NSString
-        text.draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
+        let line = MetricsFigureLine.text(
+            name: snapshot.label, figure: snapshot.displayText, width: bounds.width, attributes: attributes
+        )
+        lastFigureLine = line
+        (line as NSString).draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
         // Secondary line: the denominator and the figure's sample time (spec 5.4, 6), which the
         // suppressed fallback sentence would otherwise have carried.
         let detail = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds)
         lastDetailText = nil
         if let detail {
             lastDetailText = detail
+            // One line, cut with `…` where it does not fit: wrapped, its last words would be gone.
+            let cut = NSMutableParagraphStyle()
+            cut.lineBreakMode = .byTruncatingTail
             let detailAttributes: [NSAttributedString.Key: Any] = [
+                .paragraphStyle: cut,
                 .font: NSFont.systemFont(ofSize: 10),
                 .foregroundColor: SemanticPalette.secondaryText,
             ]

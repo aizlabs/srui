@@ -162,6 +162,88 @@ struct PlainGraphGuideAndHeadroomTests {
         }
     }
 
+    /// PX-073-G19: a bound is nice in the unit it is stated in, and stated exactly.
+    @Test
+    func aStatedBoundIsNiceInItsUnitAndStatedExactly() {
+        func stated(_ value: Double, _ unit: MetricsUnit) -> String {
+            MetricsGraphView.scaleText(MetricsGraphView.niceBound(atLeast: value, unit: unit), unit: unit)
+        }
+        #expect(stated(3.2 * 1024 * 1024, .bytesPerSecond) == "4 MiB/s")
+        #expect(stated(21.5 * 1024 * 1024, .bytes) == "25 MiB")
+        #expect(stated(1000 * 1024, .bytes) == "1 MiB" && stated(900 * 1024 * 1024, .bytes) == "1 GiB")
+        #expect(stated(1.1, .bytesPerSecond) == "1 KiB/s", "an idle disk is not scaled to a byte")
+        #expect(stated(0.44, .percent) == "0.5%" && stated(0.11, .percent) == "0.2%")
+        #expect(stated(1.1, .count) == "2" && stated(11, .count) == "12")
+        #expect(stated(72, .operationsPerSecond) == "80 ops/s")
+        #expect(MetricsGraphView.scaleText(100, unit: .percent) == "100%")
+        #expect(MetricsGraphView.scaleText(7.4 * 1024 * 1024 * 1024, unit: .bytes) == "7.4 GiB")
+        for unit in [MetricsUnit.bytes, .bytesPerSecond, .percent, .count, .operationsPerSecond] {
+            for exponent in stride(from: -2.0, through: 12, by: 0.037) {
+                let value = pow(10, exponent)
+                let bound = MetricsGraphView.niceBound(atLeast: value, unit: unit)
+                #expect(bound >= value * (1 - 1e-9), "\(value) \(unit) -> \(bound)")
+                if value >= 1024 { #expect(bound <= value * 1.34, "\(value) \(unit) -> \(bound)") }
+            }
+        }
+    }
+
+    // MARK: - The stated scale (PX-073-G19, the owner's review)
+
+    /// Every plain graph says what its top line stands for, over that line and clear of its
+    /// traces, at every height that leaves a plot; a low graph gives up its time axis first.
+    @Test
+    func aPlainGraphStatesTheValueOfItsTopLine() throws {
+        let network = try Self.graph(PlainGraphRenderingTests.network, .plain)
+        let cpu = try Self.graph(PlainGraphRenderingTests.cpu, .plain)
+        for (name, appearance) in try Self.appearances {
+            _ = try Self.render(network, on: SemanticPalette.cardBackground, in: appearance)
+            _ = try Self.render(cpu, on: SemanticPalette.cardBackground, in: appearance)
+            #expect(cpu.lastScaleLabels == MetricsScaleLabels(primary: "100%"), "\(name): a stated range")
+            let top = try #require(network.drawnValueRange(for: .primary)).upperBound
+            #expect(network.lastScaleLabels?.primary == MetricsGraphView.scaleText(top, unit: .bytesPerSecond))
+            #expect(network.lastScaleLabels?.primary?.hasSuffix("iB/s") == true, "with its unit")
+        }
+        // On pixels: the figure is drawn right over the top line, at its left end.
+        let appearance = try #require(NSAppearance(named: .aqua))
+        let bitmap = try Self.render(cpu, on: SemanticPalette.cardBackground, in: appearance)
+        let card = try Self.luminance(bitmap, x: Int(cpu.plotRect.midX), y: 4)
+        func inked(_ columns: Range<Int>) throws -> Bool {
+            let rows = Int(cpu.plotRect.maxY) + 2..<Int(cpu.plotRect.maxY + MetricsGraphView.plainScaleHeight)
+            return try rows.contains { try Self.rowContrasts(bitmap, y: $0, columns: columns, ground: card).contains { $0 > 3 } }
+        }
+        #expect(try inked(0..<28), "the scale's figure at the left")
+        #expect(try !inked(60..<320), "and nothing under a headline figure at the right")
+
+        for height in stride(from: CGFloat(24), through: 150, by: 1) {
+            cpu.setFrameSize(NSSize(width: 236, height: height))
+            _ = try Self.render(cpu, on: SemanticPalette.cardBackground, in: appearance)
+            #expect(cpu.plotRect.height >= MetricsGraphView.plainPlotHeight - 1, "a plot at \(height) pt: \(cpu.plotRect)")
+            if height >= MetricsGraphView.plainPlotHeight + MetricsGraphView.plainScaleHeight {
+                #expect(cpu.lastScaleLabels?.primary == "100%", "at \(height) pt")
+            }
+            if cpu.lastTimeAxisLabels != nil { #expect(cpu.lastScaleLabels != nil, "the scale before the time axis: \(height) pt") }
+        }
+        // The full chart states its scale on its value axis.
+        let full = try Self.graph(PlainGraphRenderingTests.cpu, .full)
+        _ = try Self.render(full, on: SemanticPalette.cardBackground, in: appearance)
+        #expect(full.lastScaleLabels == nil && full.lastTickLabels.primary.last == "100.0%")
+    }
+
+    /// An auto-scaled graph that shows no sample has no scale to state; a stated range has.
+    @Test
+    func aGraphWithoutSamplesStatesOnlyAScaleItWasGiven() throws {
+        let harness = try PlainGraphRenderingTests.harness(PlainGraphRenderingTests.network)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        #expect(graph.scaleLabels(try #require(graph.currentLayout())).primary != nil)
+        let samples = try #require(graph.snapshot).series.map(\.samples.count)
+        _ = try harness.commit(samples.enumerated().compactMap { index, count in
+            count == 0 ? nil : .modelDelete(id: ModelId(UInt64(101 + index)), index: 0, count: UInt64(count), itemIds: [])
+        })
+        try #require(graph.snapshot?.series.allSatisfy(\.samples.isEmpty) == true)
+        #expect(graph.scaleLabels(try #require(graph.currentLayout())).primary == nil)
+    }
+
     @Test
     func anAutoScaledPlainGraphLeavesHeadroomAboveItsLargestValue() throws {
         let graph = try Self.graph(PlainGraphRenderingTests.network, .plain)
@@ -173,7 +255,7 @@ struct PlainGraphGuideAndHeadroomTests {
         #expect(drawn.lowerBound == 0, "a zero-based axis still starts at zero")
         #expect(drawn.upperBound >= largest * 1.1, "at least a tenth above \(largest): \(drawn.upperBound)")
         #expect(drawn.upperBound <= largest * 1.5, "and not a plot that is mostly headroom: \(drawn.upperBound)")
-        #expect(drawn.upperBound == MetricsGraphView.niceBound(atLeast: largest * 1.1), "a nice number")
+        #expect(drawn.upperBound == MetricsGraphView.niceBound(atLeast: largest * 1.1, unit: .bytesPerSecond), "a nice number")
 
         // On pixels: no trace in the top fourteenth of the plot, and a trace below it.
         let plot = graph.plotRect

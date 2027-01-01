@@ -55,6 +55,9 @@
 //   old width, reported two lines, and the row was two lines high although every child fitted
 //   on one. For the same reason a line that fits within the half-point tolerance of the line
 //   break does not shrink its Texts by that fraction.
+// - A Text is measured and placed at whole points (PX-073-G19), so its frame is as wide as the
+//   width it was laid out for on every display: `96.6%` used to read `96.6`, and `of 7.4 GiB ·
+//   swap none` to read `of 7.4 GiB · swap`, where half a point was lost to the pixel grid.
 // - Nothing here sends anything: line breaks are local geometry (§22.5).
 //
 // Line breaks come from each child's own constraints (`fittingSize`), never the row's: every
@@ -526,7 +529,12 @@ public final class WrappingRowView: NSView {
             // width when its insets are applied: it is 0 wide, not less.
             measured = NSSize(width: max(0, ceil(aligned.width - 0.01)), height: max(0, ceil(aligned.height - 0.01)))
         }
-        return NSSize(width: hints.bounded(hints.preferred ?? measured.width), height: measured.height)
+        let width = hints.bounded(hints.preferred ?? measured.width)
+        guard Self.wraps(view) else { return NSSize(width: width, height: measured.height) }
+        // Whole points (PX-073-G19): a label in no window measures to half a point, and a frame on
+        // a display of one pixel per point drops that half; the Text then wraps in its frame
+        // (`3.1 MiB` reads `3.1`), on a line that was made one Text high.
+        return NSSize(width: min(ceil(width - 0.01), max(hints.minimum, hints.maximum)), height: measured.height)
     }
 
     // MARK: - Resolving flexible lengths
@@ -720,7 +728,11 @@ public final class WrappingRowView: NSView {
             var room = available - gaps(line)
             let bases = items.map(\.base).reduce(0, +)
             if bases > room, bases <= room + 0.5 { room = bases }
-            let widths = Self.resolveFlexibleWidths(items, available: room)
+            // A Text is placed at whole points, as it is measured (`naturalSize`): what is left of
+            // a shared or shrunk width is less than a point.
+            let widths = zip(line, Self.resolveFlexibleWidths(items, available: room)).map { entry, width in
+                entry.solid && Self.wraps(entry.view) ? floor(width + 0.01) : width
+            }
             let filled = widths.reduce(0, +) + gaps(line)
             let leftover = max(0, available - filled)
             let side = effectiveLineAlignment

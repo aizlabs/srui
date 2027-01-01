@@ -1043,6 +1043,9 @@ struct Drill {
     /// inspector's values follow, so a value never reads as current beside a
     /// graph that ends in a gap.
     figures: [Option<Reading>; 2],
+    /// The top of the CPU graph's value axis as published, percent of one
+    /// CPU ([`process_cpu_top`]).
+    cpu_top: f64,
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -2489,19 +2492,20 @@ impl Dashboard {
                 .map(|index| index + 1)
         };
         let summary = drill_idle_summary(history);
-        let spec = |label: &str, ids: GraphIds, child_index: Option<usize>, unit: Unit| GraphSpec {
-            parent: window::HISTORY_GROUP,
-            child_index,
-            ids,
-            label: label.to_string(),
-            value_description: summary.clone(),
-            fallback_label: format!("{label} samples, {FALLBACK_TIME_ZONE_NOTE}"),
-            epoch_unix_ms,
-            window_ms: history.window_ms(),
-            primary_axis: AxisSpec::zero_based(unit),
-            secondary_axis: None,
-            utc_offset_seconds: 0,
-        };
+        let spec =
+            |label: &str, ids: GraphIds, child_index: Option<usize>, axis: AxisSpec| GraphSpec {
+                parent: window::HISTORY_GROUP,
+                child_index,
+                ids,
+                label: label.to_string(),
+                value_description: summary.clone(),
+                fallback_label: format!("{label} samples, {FALLBACK_TIME_ZONE_NOTE}"),
+                epoch_unix_ms,
+                window_ms: history.window_ms(),
+                primary_axis: axis,
+                secondary_axis: None,
+                utc_offset_seconds: 0,
+            };
         let index = after(m, window::HISTORY_CPU_ROW);
         let graph = m.create_graph(spec(
             "Selected process CPU history",
@@ -2511,7 +2515,7 @@ impl Dashboard {
                 FIRST_MODEL + DRILL_SLOT * MODELS_PER_GRAPH,
             ),
             index,
-            Unit::Percent,
+            process_cpu_axis(ONE_CPU_PERCENT),
         ))?;
         hint_fallback_height(m, DRILL_FALLBACK)?;
         let index = after(m, window::HISTORY_RESIDENT_ROW);
@@ -2523,7 +2527,8 @@ impl Dashboard {
                 FIRST_MODEL + DRILL_RESIDENT_SLOT * MODELS_PER_GRAPH,
             ),
             index,
-            Unit::Bytes,
+            // A process has no total of its own: from zero to its data.
+            AxisSpec::zero_based(Unit::Bytes),
         ))?;
         hint_fallback_height(m, window::DRILL_RESIDENT_FALLBACK)?;
         self.drill = Some(Drill {
@@ -2533,6 +2538,7 @@ impl Dashboard {
             summary,
             marked: Vec::new(),
             figures: [None; 2],
+            cpu_top: ONE_CPU_PERCENT,
         });
         Ok(())
     }
@@ -3404,6 +3410,7 @@ impl Dashboard {
         history: Option<&History>,
         target: Option<DrillTarget<'_>>,
     ) -> Result<(), StoreError> {
+        let namespace = self.namespace();
         let Some(drill) = &mut self.drill else {
             return Ok(());
         };
@@ -3418,6 +3425,11 @@ impl Dashboard {
             if let Some(shown) = drill.shown.take() {
                 m.remove_series(&drill.graph, shown.cpu)?;
                 m.remove_series(&drill.resident_graph, shown.resident)?;
+                // Another process, or none: its scale starts again.
+                if drill.cpu_top != ONE_CPU_PERCENT {
+                    set_process_cpu_top(m, &drill.graph, namespace, ONE_CPU_PERCENT)?;
+                    drill.cpu_top = ONE_CPU_PERCENT;
+                }
             }
             if let Some((target, _)) = recorded {
                 let subject_key = format!("process:{:016x}", key_digest(target.key));
@@ -3503,7 +3515,21 @@ impl Dashboard {
                 }
                 figures[series.index()] = want.last().map(|(_, reading)| *reading);
                 held_figures[series.index()] = newest_reading(&want);
-                mirror(m, &graphs[series.index()], id, &want)?;
+                let graph = &graphs[series.index()];
+                // The CPU graph's scale is a step that holds every sample it
+                // shows: raised before a larger sample is published (a share
+                // above its range is refused), lowered once the larger ones
+                // have left the window.
+                let top = (series == ProcessSeries::CpuShare).then(|| process_cpu_top(&want));
+                if let Some(top) = top.filter(|top| *top > drill.cpu_top) {
+                    set_process_cpu_top(m, graph, namespace, top)?;
+                    drill.cpu_top = top;
+                }
+                mirror(m, graph, id, &want)?;
+                if let Some(top) = top.filter(|top| *top < drill.cpu_top) {
+                    set_process_cpu_top(m, graph, namespace, top)?;
+                    drill.cpu_top = top;
+                }
             }
             drill.figures = held_figures;
             Some(figures)
@@ -4141,6 +4167,46 @@ const SWAP_SERIES_ONLY_WHEN_CONFIGURED: bool = true;
 /// of `top` bytes.
 fn memory_axis(top: f64) -> AxisSpec {
     AxisSpec::share(Unit::Bytes, top)
+}
+
+/// The whole of one CPU, in the unit of a process's CPU share.
+const ONE_CPU_PERCENT: f64 = 100.0;
+
+/// The value axis of a process's CPU graph (PX-073-G19, the owner's review):
+/// a share of `top` percent of one CPU.
+fn process_cpu_axis(top: f64) -> AxisSpec {
+    AxisSpec::share(Unit::Percent, top)
+}
+
+/// The top of a process's CPU graph for the items it shows: the whole of one
+/// CPU, so that a nearly idle process looks nearly idle, and for a process
+/// that used more the next doubling that holds its largest sample (200%,
+/// 400%, 800%, …).
+fn process_cpu_top(items: &[(u64, Reading)]) -> f64 {
+    let largest = items
+        .iter()
+        .fold(0.0, |largest: f64, (_, reading)| match reading {
+            Reading::Sample(value) => largest.max(*value),
+            Reading::Gap(_) => largest,
+        });
+    let mut top = ONE_CPU_PERCENT;
+    while top < largest {
+        top *= 2.0;
+    }
+    top.min(MAX_ABS_VALUE)
+}
+
+fn set_process_cpu_top(
+    m: &mut MetricsTxn<'_>,
+    graph: &SeriesGraph,
+    namespace: MetricsNamespace,
+    top: f64,
+) -> Result<(), StoreError> {
+    m.apply(Operation::set_property(
+        graph.node(),
+        namespace.prop(props::PRIMARY_AXIS),
+        process_cpu_axis(top).to_value(namespace),
+    ))
 }
 
 fn swap_reading(swap: &crate::source::Figure<SwapFigures>) -> Reading {

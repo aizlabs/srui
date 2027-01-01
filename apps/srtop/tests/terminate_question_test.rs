@@ -1742,7 +1742,7 @@ fn a_recording_shows_the_end_of_the_process_terminated() {
     second(&mut w, without(4101));
     assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
     let entry = recorded::entry(0);
-    assert!(w.string(entry.state, TEXT).contains(" · ended "));
+    assert!(w.string(entry.state, TEXT).starts_with("Ended "));
     assert!(w.is_shown(entry.remove) && !w.is_shown(entry.stop));
     assert!(w
         .string(HISTORY_CAPTION, TEXT)

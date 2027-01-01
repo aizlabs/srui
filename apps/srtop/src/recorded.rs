@@ -17,11 +17,15 @@
 //!   cell has no colour and no description of its own. The character is red by
 //!   itself; its column's heading, [`MARK_HEADING`], says what it means, to
 //!   the eye and to VoiceOver.
-//! * **The page** is created once. Each recording has one of
-//!   [`MAX_RECORDINGS`] entries while it is held; starting, stopping or
-//!   removing one sets properties and moves that entry, and creates and
-//!   deletes no node. Its text, its buttons and its lines come from the
-//!   recording in that place, never from an event.
+//! * **The page** is one row per recording over the page's whole width: who it
+//!   is and its one button at the left, then its two graphs, each under a line
+//!   of its figures. One line of column headings stands over the rows and one
+//!   time axis under them; only the rows scroll. It is created once. Each
+//!   recording has one of [`MAX_RECORDINGS`] rows, with two graphs of its own,
+//!   while it is held: starting, stopping or removing one sets properties,
+//!   moves at most the row that comes up, and creates and deletes no node. Its
+//!   texts, its buttons and its lines come from the recording in that place,
+//!   never from an event.
 //! * **Nothing here touches a process.** The page's buttons act on a
 //!   recording; no handler of it names a process or an action.
 
@@ -29,8 +33,8 @@ use crate::history::{RecordedState, MAX_RECORDINGS};
 use crate::window;
 use srui_sdk::metrics::format_clock;
 use srui_sdk::{
-    Column, EnumToken, NodeId, Operation, PaddingRole, PropertyRef, Size, SpacingRole, SplitAxis,
-    TextRole, TypeRef, Value, Visibility,
+    Column, EnumToken, NodeId, Operation, PropertyRef, Size, SpacingRole, TextRole, TypeRef, Value,
+    Visibility,
 };
 
 /// The cell of a recorded process's row; every other row's is empty.
@@ -39,25 +43,31 @@ pub const MARK_CELL: &str = "🔴";
 /// empty otherwise, so a client gives it no width.
 pub const MARK_HEADING: &str = "Rec";
 
-/// The sentence of an empty page, in the place of its list and graphs.
+/// The sentence of an empty page, in the place of its rows.
 pub const RECORDED_EMPTY: NodeId = NodeId::new(577);
-/// The page's `Split`: the recordings on the left, their graphs on the right.
-pub const RECORDED_SPLIT: NodeId = NodeId::new(578);
-pub const RECORDED_LIST: NodeId = NodeId::new(579);
-pub const RECORDED_ENTRIES: NodeId = NodeId::new(580);
-pub const RECORDED_GRAPHS: NodeId = NodeId::new(581);
-pub const RECORDED_CPU_ROW: NodeId = NodeId::new(582);
-pub const RECORDED_CPU_HEADING: NodeId = NodeId::new(583);
-pub const RECORDED_CPU_CAPTION: NodeId = NodeId::new(584);
-pub const RECORDED_CPU_GRAPH: NodeId = NodeId::new(585);
-pub const RECORDED_CPU_FALLBACK: NodeId = NodeId::new(586);
-pub const RECORDED_RESIDENT_HEADING: NodeId = NodeId::new(587);
-pub const RECORDED_RESIDENT_GRAPH: NodeId = NodeId::new(588);
-pub const RECORDED_RESIDENT_FALLBACK: NodeId = NodeId::new(589);
+/// The headings, the rows and the time axis: one figure, whose graphs are its
+/// parts. A client draws a graph in a de-emphasized group of a de-emphasized
+/// group without a scale and a time axis of its own, and gives all those of one
+/// timeline one right edge.
+pub const RECORDED_FIGURE: NodeId = NodeId::new(578);
+pub const RECORDED_HEADINGS: NodeId = NodeId::new(579);
+pub const RECORDED_PROCESS_HEADING: NodeId = NodeId::new(580);
+pub const RECORDED_CPU_HEADING: NodeId = NodeId::new(581);
+pub const RECORDED_RESIDENT_HEADING: NodeId = NodeId::new(582);
+/// The lines over and under the rows, where one that scrolls may be cut.
+pub const RECORDED_RULE_ABOVE: NodeId = NodeId::new(583);
+pub const RECORDED_RULE_BELOW: NodeId = NodeId::new(584);
+/// The `Scroll` of the rows, and the column of them in it.
+pub const RECORDED_LIST: NodeId = NodeId::new(585);
+pub const RECORDED_ENTRIES: NodeId = NodeId::new(586);
+/// The time axis under the rows: its two ends under each column of graphs.
+pub const RECORDED_AXIS: NodeId = NodeId::new(587);
+/// What stands under the rows' first column.
+pub const RECORDED_AXIS_SPACER: NodeId = NodeId::new(588);
+pub const RECORDED_CPU_AXIS: AxisIds = axis_ids(589);
+pub const RECORDED_RESIDENT_AXIS: AxisIds = axis_ids(593);
 /// What is kept, for how long and where.
-pub const RECORDED_NOTE: NodeId = NodeId::new(590);
-const ENTRY_BASE: u64 = 591;
-const NODES_PER_ENTRY: u64 = 7;
+pub const RECORDED_NOTE: NodeId = NodeId::new(597);
 /// Above the selected process's graphs: their title, and the recording
 /// control at the right.
 pub const HISTORY_HEADER: NodeId = NodeId::new(619);
@@ -73,50 +83,131 @@ pub const CR_RECORD: NodeId = NodeId::new(626);
 pub const CR_RECORD_SEPARATOR: NodeId = NodeId::new(627);
 /// Shows the page, as Show Disks and Show Network show theirs.
 pub const MV_RECORDED: NodeId = NodeId::new(628);
-/// What holds each of the two graphs, which share the page's height: a graph
-/// node takes no layout hint of its own (metrics-profile.md rule S2).
-pub const RECORDED_CPU_BODY: NodeId = NodeId::new(629);
-pub const RECORDED_RESIDENT_BODY: NodeId = NodeId::new(630);
-/// The line of the second graph's title.
-pub const RECORDED_RESIDENT_ROW: NodeId = NodeId::new(631);
-/// The first and last node of this module's range, and how many it holds.
+/// The first node of the first row: the rows follow the controls.
+const ENTRY_BASE: u64 = 629;
+const NODES_PER_ENTRY: u64 = 27;
+/// The three runs of this module's nodes: the page's own, the recording
+/// control's, and the rows'.
+const RUNS: [(NodeId, NodeId); 3] = [
+    (RECORDED_EMPTY, RECORDED_NOTE),
+    (HISTORY_HEADER, MV_RECORDED),
+    (NodeId::new(ENTRY_BASE), LAST_NODE),
+];
 pub const FIRST_NODE: NodeId = RECORDED_EMPTY;
-pub const LAST_NODE: NodeId = RECORDED_RESIDENT_ROW;
-pub const NODE_COUNT: usize = (LAST_NODE.get() - FIRST_NODE.get() + 1) as usize;
+pub const LAST_NODE: NodeId = NodeId::new(ENTRY_BASE + MAX_RECORDINGS as u64 * NODES_PER_ENTRY - 1);
+pub const NODE_COUNT: usize = {
+    let (mut count, mut run) = (0, 0);
+    while run < RUNS.len() {
+        count += RUNS[run].1.get() - RUNS[run].0.get() + 1;
+        run += 1;
+    }
+    count as usize
+};
 const _: () = assert!(
     FIRST_NODE.get() == window::LAST_VISUAL_NODE.get() + 1
-        && ENTRY_BASE + MAX_RECORDINGS as u64 * NODES_PER_ENTRY == HISTORY_HEADER.get()
+        && RECORDED_NOTE.get() < HISTORY_HEADER.get()
+        && ENTRY_BASE == MV_RECORDED.get() + 1
         && LAST_NODE.get() < crate::actions::PANEL_RANGE_START
 );
+
+/// Whether `node` is one of this module's.
+pub fn is_node(node: NodeId) -> bool {
+    RUNS.iter()
+        .any(|(first, last)| (first.get()..=last.get()).contains(&node.get()))
+}
 
 /// The four places of the recording control.
 pub const RECORD_CONTROLS: [NodeId; 4] = [RECORD_BUTTON, MP_RECORD, CT_RECORD, CR_RECORD];
 
-/// One entry of the page's list.
+/// The time axis under one column of graphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisIds {
+    pub row: NodeId,
+    /// `15 min ago`.
+    pub start: NodeId,
+    pub spacer: NodeId,
+    /// `now`, or when nothing is recorded any more the time of the last sample.
+    pub end: NodeId,
+}
+
+const fn axis_ids(base: u64) -> AxisIds {
+    AxisIds {
+        row: NodeId::new(base),
+        start: NodeId::new(base + 1),
+        spacer: NodeId::new(base + 2),
+        end: NodeId::new(base + 3),
+    }
+}
+
+/// One graph of a row, under the line of its figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellIds {
+    pub column: NodeId,
+    pub line: NodeId,
+    /// The newest value, while the process is recorded.
+    pub now: NodeId,
+    /// `average 97% · peak 99%`.
+    pub summary: NodeId,
+    pub spacer: NodeId,
+    /// The value of the graph's top line.
+    pub top: NodeId,
+    pub graph: NodeId,
+    pub fallback: NodeId,
+}
+
+const fn cell_ids(base: u64) -> CellIds {
+    CellIds {
+        column: NodeId::new(base),
+        line: NodeId::new(base + 1),
+        now: NodeId::new(base + 2),
+        summary: NodeId::new(base + 3),
+        spacer: NodeId::new(base + 4),
+        top: NodeId::new(base + 5),
+        graph: NodeId::new(base + 6),
+        fallback: NodeId::new(base + 7),
+    }
+}
+
+/// One row of the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryIds {
     pub row: NodeId,
+    /// The line between this row and the one before it, which the first row
+    /// does not show.
+    pub rule: NodeId,
+    /// Who it is and its button, in the middle of the row's height.
+    pub side: NodeId,
+    pub above: NodeId,
     pub text: NodeId,
     pub name: NodeId,
-    /// `PID 4410 · running`.
+    /// `PID 4410`.
+    pub process: NodeId,
+    /// `🔴 Recording since 14:36 UTC`.
     pub state: NodeId,
-    /// The newest CPU share and resident memory, while it is recorded.
-    pub figures: NodeId,
     pub stop: NodeId,
     pub remove: NodeId,
+    pub below: NodeId,
+    pub cpu: CellIds,
+    pub resident: CellIds,
 }
 
-/// The entry of the recording in place `slot`.
+/// The row of the recording in place `slot`.
 pub const fn entry(slot: usize) -> EntryIds {
     let base = ENTRY_BASE + slot as u64 * NODES_PER_ENTRY;
     EntryIds {
         row: NodeId::new(base),
-        text: NodeId::new(base + 1),
-        name: NodeId::new(base + 2),
-        state: NodeId::new(base + 3),
-        figures: NodeId::new(base + 4),
-        stop: NodeId::new(base + 5),
-        remove: NodeId::new(base + 6),
+        rule: NodeId::new(base + 1),
+        side: NodeId::new(base + 2),
+        above: NodeId::new(base + 3),
+        text: NodeId::new(base + 4),
+        name: NodeId::new(base + 5),
+        process: NodeId::new(base + 6),
+        state: NodeId::new(base + 7),
+        stop: NodeId::new(base + 8),
+        remove: NodeId::new(base + 9),
+        below: NodeId::new(base + 10),
+        cpu: cell_ids(base + 11),
+        resident: cell_ids(base + 19),
     }
 }
 
@@ -179,17 +270,24 @@ pub fn all_held() -> String {
     )
 }
 
-pub const PAGE_DESCRIPTION: &str = "The processes you recorded: one entry each, and two graphs \
-     with one line per recording on one time axis. Stopping or removing a recording never touches \
-     its process.";
+pub const PAGE_DESCRIPTION: &str =
+    "The processes you recorded: one row each, with its CPU and its \
+     resident memory over the same time. Stopping or removing a recording never touches its \
+     process.";
 pub const EMPTY_TEXT: &str = "To record a process, select it and choose Start Recording above its \
      graphs, or right-click it in the list.";
 pub const STOP_LABEL: &str = "Stop";
-pub const STOP_DESCRIPTION: &str =
-    "Stops this recording. What was recorded stays here. The process is not touched.";
 pub const REMOVE_LABEL: &str = "Remove";
-pub const REMOVE_DESCRIPTION: &str =
-    "Removes this recording and its lines. The process is not touched.";
+
+/// The help of a row's Stop or Remove: which process it is about, and that the
+/// process is not.
+fn button_help(stop: bool, who: &str) -> String {
+    if stop {
+        format!("Stops recording {who}. What was recorded stays here. The process is not touched.")
+    } else {
+        format!("Removes the recording of {who}. The process is not touched.")
+    }
+}
 
 /// A window length in words: `15 minutes`, `45 seconds`.
 pub fn window_words(window_ms: u64) -> String {
@@ -206,7 +304,7 @@ pub fn graphs_title(window_ms: u64) -> String {
     format!("Last {}", window_words(window_ms))
 }
 
-/// The line under the list and the graphs.
+/// The line under the rows.
 pub fn note(window_ms: u64) -> String {
     format!(
         "Keeps the last {} of up to {MAX_RECORDINGS} processes in srtop's memory. Nothing is \
@@ -232,13 +330,37 @@ pub fn page_status(held: usize, recording: usize) -> String {
     }
 }
 
-/// A recording's second line: which process, and whether it is recorded.
-pub fn state_line(subject: &str, state: RecordedState, epoch_unix_ms: u64) -> String {
+/// Since when a recording goes on, or when it was stopped or its process
+/// ended.
+pub fn state_line(state: RecordedState, since_ms: u64, epoch_unix_ms: u64) -> String {
     let at = |offset: u64| format_clock(epoch_unix_ms.saturating_add(offset), 0);
     match state {
-        RecordedState::Recording => format!("{subject} · running"),
-        RecordedState::Stopped(offset) => format!("{subject} · stopped {} UTC", at(offset)),
-        RecordedState::Ended(offset, _) => format!("{subject} · ended {} UTC", at(offset)),
+        // To the minute: `14:36`.
+        RecordedState::Recording => format!("Recording since {} UTC", &at(since_ms)[..5]),
+        RecordedState::Stopped(offset) => format!("Stopped {} UTC", at(offset)),
+        RecordedState::Ended(offset, _) => format!("Ended {} UTC", at(offset)),
+    }
+}
+
+/// The words at the two ends of the time axis, in the client's own for a graph
+/// that has one (`15 min ago`, `now`). `until` is when the last line ends where
+/// none goes on: the graphs then end there, not now.
+pub fn axis_words(window_ms: u64, until: Option<u64>, epoch_unix_ms: u64) -> [String; 2] {
+    let seconds = window_ms / 1000;
+    let length = if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    };
+    match until {
+        None => [format!("{length} ago"), "now".to_string()],
+        Some(offset) => [
+            format!("{length} before"),
+            format!(
+                "{} UTC",
+                format_clock(epoch_unix_ms.saturating_add(offset), 0)
+            ),
+        ],
     }
 }
 
@@ -276,14 +398,27 @@ pub fn caption(
     }
 }
 
-/// A recording as the page's list states it.
+/// What stands over one graph of a row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Figures {
+    /// The newest value; empty once nothing is recorded any more.
+    pub now: String,
+    pub summary: String,
+    pub top: String,
+}
+
+/// A recording as its row states it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryView {
     pub slot: usize,
     pub name: String,
+    /// `PID 4410`.
+    pub process: String,
+    /// [`state_line`].
     pub state: String,
-    /// The newest figures; `None` once it is not recorded any more.
-    pub figures: Option<String>,
+    pub recording: bool,
+    /// CPU, then resident memory.
+    pub figures: [Figures; 2],
     /// Whether its button has stood long enough to be enabled
     /// ([`crate::refresh::MOVED_GUARD`]).
     pub ready: bool,
@@ -298,25 +433,15 @@ pub struct RecordedView {
     pub title: String,
     pub help: String,
     pub note: String,
+    /// The two ends of the time axis ([`axis_words`]).
+    pub axis: [String; 2],
     /// In the order they were started.
     pub entries: Vec<EntryView>,
 }
 
 impl RecordedView {
     pub fn recording(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.figures.is_some())
-            .count()
-    }
-}
-
-/// The two figures of an entry: the values, or one word where both are gone.
-pub fn figures(cpu: &str, resident: &str) -> String {
-    if cpu == resident {
-        cpu.to_string()
-    } else {
-        format!("{cpu} · {resident}")
+        self.entries.iter().filter(|entry| entry.recording).count()
     }
 }
 
@@ -335,17 +460,20 @@ fn visibility(shown: bool) -> Value {
     })
 }
 
-/// The least width of the page's list, in points: a layout hint (§10).
-const LIST_MIN_WIDTH: f64 = 268.0;
-/// The least height of a graph, in points: two lines of its key, its scale
-/// and a plot, twice in the height the process table keeps.
-const GRAPH_MIN_HEIGHT: f64 = 88.0;
-/// The graphs' `grow` beside the list's 1: the drawing's proportion.
-const GRAPHS_SHARE: f64 = 4.0;
+/// The width of the rows' first column, in points: a layout hint (§10), and
+/// fixed, so that no text of a row moves its graphs. It fits `🔴 Recording since
+/// 14:36 UTC`.
+const SIDE_WIDTH: f64 = 168.0;
+/// The width each column of graphs asks for, in points: the same basis for
+/// all, so that what the page has over makes them equally wide whatever their
+/// texts say.
+const CELL_WIDTH: f64 = 200.0;
+/// The least height of the rows' `Scroll`, in points: one row.
+const LIST_MIN_HEIGHT: f64 = 96.0;
 
 /// The operations that create the page's content under [`window::PAGE_RECORDED`]
-/// and the control above the selected process's graphs; the two graphs and
-/// their fallback tables are the dashboard's to create.
+/// and the control above the selected process's graphs; the graphs and their
+/// fallback tables are the dashboard's to create.
 pub fn create_operations() -> Vec<Operation> {
     use srui_sdk::HorizontalAlignment::Fill;
     let node =
@@ -353,7 +481,6 @@ pub fn create_operations() -> Vec<Operation> {
             Operation::create_node(id, kind, Some(parent), None, properties)
         };
     let label = |text: &str| (PropertyRef::LABEL, Value::from(text));
-    let help = |text: &str| (PropertyRef::ACCESSIBLE_DESCRIPTION, Value::from(text));
     let spacing = |role: SpacingRole| (PropertyRef::SPACING_ROLE, enum_value(role));
     let grow = |share: f64| (PropertyRef::GROW, Value::Float64(share));
     let fill = || (PropertyRef::HORIZONTAL_ALIGNMENT, enum_value(Fill));
@@ -370,137 +497,226 @@ pub fn create_operations() -> Vec<Operation> {
         )
     };
     let page = window::PAGE_RECORDED;
+    // A graph in one of these within another is a part of that figure.
+    let part = || {
+        (
+            PropertyRef::ROLE,
+            enum_value(srui_sdk::Importance::DeEmphasized),
+        )
+    };
+    let filled = || {
+        (
+            PropertyRef::VERTICAL_ALIGNMENT,
+            enum_value(srui_sdk::VerticalAlignment::Fill),
+        )
+    };
+    // One fixed column and two that share the rest alike: in the headings, in
+    // every row and in the time axis.
+    let fixed = |id: NodeId| {
+        [
+            Column::op_set_minimum_size_for(id, Size::new(SIDE_WIDTH, 0.0)),
+            Column::op_set_maximum_size_for(id, Size::new(SIDE_WIDTH, f64::from(u16::MAX))),
+        ]
+    };
+    let shares = |id: NodeId| {
+        [
+            Column::op_set_preferred_size_for(id, Size::new(CELL_WIDTH, 0.0)),
+            Operation::set_property(id, PropertyRef::GROW, 1.0),
+        ]
+    };
     let mut operations = vec![
         text(RECORDED_EMPTY, page, EMPTY_TEXT, TextRole::Body),
         // It holds the page's height while there is nothing else on it.
         Operation::set_property(RECORDED_EMPTY, PropertyRef::GROW, 1.0),
         node(
-            RECORDED_SPLIT,
-            TypeRef::SPLIT,
+            RECORDED_FIGURE,
+            TypeRef::COLUMN,
             page,
             vec![
-                label("Recordings and graphs"),
-                help(
-                    "The recordings on the left, their graphs on the right. Drag the divider to \
-                     trade one for the other; its position stays on this computer.",
-                ),
-                (PropertyRef::SPLIT_AXIS, enum_value(SplitAxis::SideBySide)),
+                label("Recordings"),
+                spacing(SpacingRole::Tight),
+                fill(),
                 grow(1.0),
+                part(),
                 hidden(),
             ],
         ),
+        node(
+            RECORDED_HEADINGS,
+            TypeRef::ROW,
+            RECORDED_FIGURE,
+            vec![spacing(SpacingRole::Relaxed)],
+        ),
+        text(
+            RECORDED_PROCESS_HEADING,
+            RECORDED_HEADINGS,
+            "Process",
+            TextRole::Caption,
+        ),
+        text(
+            RECORDED_CPU_HEADING,
+            RECORDED_HEADINGS,
+            "CPU, % of one CPU",
+            TextRole::Caption,
+        ),
+        text(
+            RECORDED_RESIDENT_HEADING,
+            RECORDED_HEADINGS,
+            "Resident memory",
+            TextRole::Caption,
+        ),
+        node(
+            RECORDED_RULE_ABOVE,
+            TypeRef::SEPARATOR,
+            RECORDED_FIGURE,
+            Vec::new(),
+        ),
+        // Only the rows scroll. Where they need less than there is, they share
+        // all of it (`grow`).
         node(
             RECORDED_LIST,
             TypeRef::SCROLL,
-            RECORDED_SPLIT,
-            vec![label("Recordings"), grow(1.0)],
+            RECORDED_FIGURE,
+            vec![label("Recorded processes"), grow(1.0)],
         ),
-        Column::op_set_minimum_size_for(RECORDED_LIST, Size::new(LIST_MIN_WIDTH, 0.0)),
+        Column::op_set_minimum_size_for(RECORDED_LIST, Size::new(0.0, LIST_MIN_HEIGHT)),
         node(
             RECORDED_ENTRIES,
             TypeRef::COLUMN,
             RECORDED_LIST,
-            vec![
-                label("Recorded processes"),
-                spacing(SpacingRole::Relaxed),
-                fill(),
-                (PropertyRef::PADDING_ROLE, enum_value(PaddingRole::Normal)),
-            ],
+            vec![spacing(SpacingRole::Tight), fill(), grow(1.0)],
         ),
         node(
-            RECORDED_GRAPHS,
-            TypeRef::COLUMN,
-            RECORDED_SPLIT,
-            vec![
-                label("Graphs of the recordings"),
-                spacing(SpacingRole::Tight),
-                fill(),
-                grow(GRAPHS_SHARE),
-                // Plain lines without a frame, as in the inspector.
-                (
-                    PropertyRef::ROLE,
-                    enum_value(srui_sdk::Importance::DeEmphasized),
-                ),
-                (PropertyRef::PADDING_ROLE, enum_value(PaddingRole::Normal)),
-            ],
+            RECORDED_RULE_BELOW,
+            TypeRef::SEPARATOR,
+            RECORDED_FIGURE,
+            Vec::new(),
+        ),
+        node(
+            RECORDED_AXIS,
+            TypeRef::ROW,
+            RECORDED_FIGURE,
+            vec![spacing(SpacingRole::Relaxed)],
+        ),
+        node(
+            RECORDED_AXIS_SPACER,
+            TypeRef::SPACER,
+            RECORDED_AXIS,
+            Vec::new(),
         ),
     ];
-    // Each graph under the line of its title; the two share the height.
-    for (body, row, heading, words) in [
-        (
-            RECORDED_CPU_BODY,
-            RECORDED_CPU_ROW,
-            RECORDED_CPU_HEADING,
-            "CPU",
-        ),
-        (
-            RECORDED_RESIDENT_BODY,
-            RECORDED_RESIDENT_ROW,
-            RECORDED_RESIDENT_HEADING,
-            "Resident memory",
-        ),
-    ] {
+    for axis in [RECORDED_CPU_AXIS, RECORDED_RESIDENT_AXIS] {
         operations.push(node(
-            row,
+            axis.row,
             TypeRef::ROW,
-            RECORDED_GRAPHS,
-            vec![spacing(SpacingRole::Tight)],
+            RECORDED_AXIS,
+            vec![label("Time axis"), spacing(SpacingRole::Tight)],
         ));
-        operations.push(text(heading, row, words, TextRole::Body));
+        operations.push(text(axis.start, axis.row, "", TextRole::Caption));
         operations.push(node(
-            body,
-            TypeRef::COLUMN,
-            RECORDED_GRAPHS,
-            vec![fill(), grow(1.0)],
+            axis.spacer,
+            TypeRef::SPACER,
+            axis.row,
+            vec![grow(1.0)],
         ));
-        operations.push(Column::op_set_minimum_size_for(
-            body,
-            Size::new(0.0, GRAPH_MIN_HEIGHT),
-        ));
+        operations.push(text(axis.end, axis.row, "", TextRole::Caption));
     }
-    operations.extend([
-        text(
-            RECORDED_CPU_CAPTION,
-            RECORDED_CPU_ROW,
-            "% of one CPU",
-            TextRole::Caption,
-        ),
-        text(RECORDED_NOTE, page, "", TextRole::Caption),
-    ]);
+    for id in [RECORDED_PROCESS_HEADING, RECORDED_AXIS_SPACER] {
+        operations.extend(fixed(id));
+    }
+    for id in [
+        RECORDED_CPU_HEADING,
+        RECORDED_RESIDENT_HEADING,
+        RECORDED_CPU_AXIS.row,
+        RECORDED_RESIDENT_AXIS.row,
+    ] {
+        operations.extend(shares(id));
+    }
+    operations.push(text(RECORDED_NOTE, page, "", TextRole::Caption));
     for slot in 0..MAX_RECORDINGS {
         let ids = entry(slot);
-        operations.push(node(
-            ids.row,
-            TypeRef::ROW,
-            RECORDED_ENTRIES,
-            vec![
-                spacing(SpacingRole::Normal),
-                (
-                    PropertyRef::VERTICAL_ALIGNMENT,
-                    enum_value(srui_sdk::VerticalAlignment::Center),
-                ),
-                hidden(),
-            ],
-        ));
-        operations.push(node(
-            ids.text,
-            TypeRef::COLUMN,
-            ids.row,
-            vec![spacing(SpacingRole::None), fill(), grow(1.0)],
-        ));
-        operations.push(text(ids.name, ids.text, "", TextRole::Body));
-        operations.push(text(ids.state, ids.text, "", TextRole::Caption));
-        operations.push(text(ids.figures, ids.text, "", TextRole::Caption));
-        for (button, words, described) in [
-            (ids.stop, STOP_LABEL, STOP_DESCRIPTION),
-            (ids.remove, REMOVE_LABEL, REMOVE_DESCRIPTION),
-        ] {
+        operations.extend([
+            node(
+                ids.rule,
+                TypeRef::SEPARATOR,
+                RECORDED_ENTRIES,
+                vec![hidden()],
+            ),
+            node(
+                ids.row,
+                TypeRef::ROW,
+                RECORDED_ENTRIES,
+                vec![spacing(SpacingRole::Relaxed), filled(), grow(1.0), hidden()],
+            ),
+            node(
+                ids.side,
+                TypeRef::COLUMN,
+                ids.row,
+                vec![spacing(SpacingRole::Tight)],
+            ),
+            node(ids.above, TypeRef::SPACER, ids.side, vec![grow(1.0)]),
+            node(
+                ids.text,
+                TypeRef::COLUMN,
+                ids.side,
+                vec![spacing(SpacingRole::None), fill()],
+            ),
+            node(
+                ids.name,
+                TypeRef::TEXT,
+                ids.text,
+                vec![
+                    (PropertyRef::TEXT, Value::from("")),
+                    (
+                        PropertyRef::ROLE,
+                        enum_value(srui_sdk::Importance::Emphasized),
+                    ),
+                ],
+            ),
+            text(ids.process, ids.text, "", TextRole::Caption),
+            text(ids.state, ids.text, "", TextRole::Caption),
+        ]);
+        for (button, words) in [(ids.stop, STOP_LABEL), (ids.remove, REMOVE_LABEL)] {
             operations.push(node(
                 button,
                 TypeRef::BUTTON,
-                ids.row,
-                vec![label(words), help(described), hidden()],
+                ids.side,
+                vec![label(words), hidden()],
             ));
+        }
+        operations.push(node(ids.below, TypeRef::SPACER, ids.side, vec![grow(1.0)]));
+        operations.extend(fixed(ids.side));
+        for cell in [ids.cpu, ids.resident] {
+            operations.extend([
+                node(
+                    cell.column,
+                    TypeRef::COLUMN,
+                    ids.row,
+                    vec![spacing(SpacingRole::Tight), fill(), part()],
+                ),
+                node(
+                    cell.line,
+                    TypeRef::ROW,
+                    cell.column,
+                    vec![spacing(SpacingRole::Normal)],
+                ),
+                node(
+                    cell.now,
+                    TypeRef::TEXT,
+                    cell.line,
+                    vec![
+                        (PropertyRef::TEXT, Value::from("")),
+                        (
+                            PropertyRef::ROLE,
+                            enum_value(srui_sdk::Importance::Emphasized),
+                        ),
+                    ],
+                ),
+                text(cell.summary, cell.line, "", TextRole::Caption),
+                node(cell.spacer, TypeRef::SPACER, cell.line, vec![grow(1.0)]),
+                text(cell.top, cell.line, "", TextRole::Caption),
+            ]);
+            operations.extend(shares(cell.column));
         }
     }
     // The title of the selected process's graphs, with the control at the
@@ -618,8 +834,12 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
         Value::String(tab_title(held)),
     ));
     targets.push(shown(RECORDED_EMPTY, held == 0));
-    targets.push(shown(RECORDED_SPLIT, held > 0));
+    targets.push(shown(RECORDED_FIGURE, held > 0));
     targets.push(text(RECORDED_NOTE, &view.note));
+    for axis in [RECORDED_CPU_AXIS, RECORDED_RESIDENT_AXIS] {
+        targets.push(text(axis.start, &view.axis[0]));
+        targets.push(text(axis.end, &view.axis[1]));
+    }
     for slot in 0..MAX_RECORDINGS {
         let ids = entry(slot);
         let held = view.entries.iter().find(|entry| entry.slot == slot);
@@ -629,44 +849,70 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
             targets.push((button, PropertyRef::ENABLED, Value::Bool(ready)));
         }
         targets.push(shown(ids.row, held.is_some()));
-        let Some(held) = held else {
-            // A place nothing is in offers nothing, and keeps nothing of
-            // the recording that was there.
-            targets.push(shown(ids.stop, false));
-            targets.push(shown(ids.remove, false));
-            targets.push((ids.row, PropertyRef::LABEL, Value::from("")));
-            for node in [ids.name, ids.state, ids.figures] {
-                targets.push(text(node, ""));
-            }
-            continue;
-        };
-        targets.push((
-            ids.row,
-            PropertyRef::LABEL,
-            Value::String(format!("{}, {}", held.name, held.state)),
-        ));
-        targets.push(text(ids.name, &held.name));
-        targets.push(text(ids.state, &held.state));
-        targets.push(text(
-            ids.figures,
-            held.figures.as_deref().unwrap_or_default(),
-        ));
-        targets.push(shown(ids.figures, held.figures.is_some()));
-        targets.push(shown(ids.stop, held.figures.is_some()));
-        targets.push(shown(ids.remove, held.figures.is_none()));
+        let first = view.entries.first().map(|first| first.slot);
+        targets.push(shown(ids.rule, held.is_some() && first != Some(slot)));
+        targets.push(shown(ids.stop, held.is_some_and(|held| held.recording)));
+        targets.push(shown(ids.remove, held.is_some_and(|held| !held.recording)));
+        // A place nothing is in says nothing, and keeps nothing of the
+        // recording that was there.
+        let who = held.map_or_else(String::new, |held| {
+            let name = window::cut_chars(&held.name, window::MAX_VISIBLE_TEXT_CHARS / 2);
+            format!("{name} ({})", held.process)
+        });
+        for (button, stop) in [(ids.stop, true), (ids.remove, false)] {
+            let help = held.map_or_else(String::new, |_| button_help(stop, &who));
+            targets.push((
+                button,
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                Value::String(help),
+            ));
+        }
+        let (mut named, mut state) = (String::new(), String::new());
+        if let Some(held) = held {
+            let (first, rest) = held.state.split_at(1);
+            let said = format!("{}{rest}", first.to_lowercase());
+            named = format!("{}, {}, {said}", held.name, held.process);
+            state = if held.recording {
+                format!("{MARK_CELL} {}", held.state)
+            } else {
+                held.state.clone()
+            };
+        }
+        targets.push((ids.row, PropertyRef::LABEL, Value::String(named)));
+        targets.push(text(ids.name, held.map_or("", |held| &held.name)));
+        targets.push(text(ids.process, held.map_or("", |held| &held.process)));
+        targets.push(text(ids.state, &state));
+        for (index, cell) in [ids.cpu, ids.resident].into_iter().enumerate() {
+            let figures = held
+                .map(|held| held.figures[index].clone())
+                .unwrap_or_default();
+            targets.push(text(cell.now, &figures.now));
+            targets.push(text(cell.summary, &figures.summary));
+            targets.push(text(cell.top, &figures.top));
+        }
     }
     targets
 }
 
-/// The list's entries in the order the recordings were started, the free
-/// places after them: what [`RECORDED_ENTRIES`]' children are.
-pub fn entry_order(view: Option<&RecordedView>) -> Vec<NodeId> {
-    let held: Vec<usize> = view.map_or_else(Vec::new, |view| {
-        view.entries.iter().map(|entry| entry.slot).collect()
+/// The moves that put the rows of `view` in the order their recordings were
+/// started, `children` being what [`RECORDED_ENTRIES`] holds now: the rows
+/// that stand before an older one go to the end. No other row is touched, so
+/// starting one moves that one alone, and stopping or removing one none: the
+/// rows nothing is in are not shown wherever they stand.
+pub fn row_moves(view: Option<&RecordedView>, children: &[NodeId]) -> Vec<Operation> {
+    let wanted: Vec<usize> = view.map_or_else(Vec::new, |view| {
+        view.entries.iter().map(|held| held.slot).collect()
     });
-    held.iter()
-        .copied()
-        .chain((0..MAX_RECORDINGS).filter(|slot| !held.contains(slot)))
-        .map(|slot| entry(slot).row)
+    let place = |slot: &usize| children.iter().position(|child| *child == entry(*slot).row);
+    let settled = wanted
+        .windows(2)
+        .take_while(|pair| place(&pair[0]) < place(&pair[1]))
+        .count()
+        + 1;
+    wanted
+        .into_iter()
+        .skip(settled)
+        .flat_map(|slot| [entry(slot).rule, entry(slot).row])
+        .map(|node| Operation::move_node(node, Some(RECORDED_ENTRIES), None))
         .collect()
 }

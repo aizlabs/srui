@@ -835,44 +835,96 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             assert_eq!(e.parent(sentence), Some(window::PARKED), "{sentence:?}");
         }
     }
-    // Recorded: the sentence of an empty page, or the recordings beside the
-    // two graphs of them all; and what is kept, where and for how long.
+    // Recorded: the sentence of an empty page, or one line of headings, the
+    // rows, which alone scroll, and one time axis; and what is kept, where and
+    // for how long.
     assert_eq!(
         e.children(window::PAGE_RECORDED),
         [
             recorded::RECORDED_EMPTY,
-            recorded::RECORDED_SPLIT,
+            recorded::RECORDED_FIGURE,
             recorded::RECORDED_NOTE,
         ]
     );
     assert_eq!(
-        e.children(recorded::RECORDED_SPLIT),
-        [recorded::RECORDED_LIST, recorded::RECORDED_GRAPHS]
-    );
-    assert_eq!(
-        e.children(recorded::RECORDED_GRAPHS),
+        e.children(recorded::RECORDED_FIGURE),
         [
-            recorded::RECORDED_CPU_ROW,
-            recorded::RECORDED_CPU_BODY,
-            recorded::RECORDED_RESIDENT_ROW,
-            recorded::RECORDED_RESIDENT_BODY,
+            recorded::RECORDED_HEADINGS,
+            recorded::RECORDED_RULE_ABOVE,
+            recorded::RECORDED_LIST,
+            recorded::RECORDED_RULE_BELOW,
+            recorded::RECORDED_AXIS,
         ]
     );
-    for (body, graph, fallback) in [
-        (
-            recorded::RECORDED_CPU_BODY,
-            recorded::RECORDED_CPU_GRAPH,
-            recorded::RECORDED_CPU_FALLBACK,
-        ),
-        (
-            recorded::RECORDED_RESIDENT_BODY,
-            recorded::RECORDED_RESIDENT_GRAPH,
-            recorded::RECORDED_RESIDENT_FALLBACK,
-        ),
-    ] {
-        assert_eq!(e.children(body), [graph]);
-        assert_eq!(e.children(graph), [fallback]);
-        assert_eq!(e.kind(fallback), TypeRef::TABLE);
+    assert_eq!(
+        [
+            recorded::RECORDED_PROCESS_HEADING,
+            recorded::RECORDED_CPU_HEADING,
+            recorded::RECORDED_RESIDENT_HEADING,
+        ]
+        .map(|heading| e.text(heading)),
+        ["Process", "CPU, % of one CPU", "Resident memory"]
+    );
+    assert_eq!(
+        e.children(recorded::RECORDED_LIST),
+        [recorded::RECORDED_ENTRIES]
+    );
+    let places: Vec<NodeId> = (0..4)
+        .map(recorded::entry)
+        .flat_map(|ids| [ids.rule, ids.row])
+        .collect();
+    assert_eq!(e.children(recorded::RECORDED_ENTRIES), places);
+    // A row: who it is with its one button, then two graphs under their
+    // figures. The three columns of the headings, the rows and the axis are
+    // made alike: one fixed, two that share the rest from one basis.
+    let hints = |node: NodeId| {
+        [
+            PropertyRef::MINIMUM_SIZE,
+            PropertyRef::MAXIMUM_SIZE,
+            PropertyRef::PREFERRED_SIZE,
+            PropertyRef::GROW,
+        ]
+        .map(|property| e.property(node, property))
+    };
+    let columns = [
+        recorded::RECORDED_PROCESS_HEADING,
+        recorded::RECORDED_CPU_HEADING,
+        recorded::RECORDED_RESIDENT_HEADING,
+    ]
+    .map(hints);
+    assert!(columns[0][0].is_some() && columns[1][2].is_some() && columns[1] == columns[2]);
+    assert_eq!(
+        [
+            recorded::RECORDED_AXIS_SPACER,
+            recorded::RECORDED_CPU_AXIS.row,
+            recorded::RECORDED_RESIDENT_AXIS.row,
+        ]
+        .map(hints),
+        columns
+    );
+    for ids in (0..4).map(recorded::entry) {
+        assert_eq!(
+            e.children(ids.row),
+            [ids.side, ids.cpu.column, ids.resident.column]
+        );
+        assert_eq!(
+            [ids.side, ids.cpu.column, ids.resident.column].map(hints),
+            columns
+        );
+        assert_eq!(
+            e.children(ids.side),
+            [ids.above, ids.text, ids.stop, ids.remove, ids.below]
+        );
+        assert_eq!(e.children(ids.text), [ids.name, ids.process, ids.state]);
+        for cell in [ids.cpu, ids.resident] {
+            assert_eq!(e.children(cell.column), [cell.line, cell.graph]);
+            assert_eq!(
+                e.children(cell.line),
+                [cell.now, cell.summary, cell.spacer, cell.top]
+            );
+            assert_eq!(e.children(cell.graph), [cell.fallback]);
+            assert_eq!(e.kind(cell.fallback), TypeRef::TABLE);
+        }
     }
     assert_eq!(e.parent(window::FIND_SPACER), Some(window::PARKED));
     // The status bar: the shown page's rows on the left, the sample on the right.
@@ -907,23 +959,26 @@ fn the_dashboard_adds_exactly_its_node_count() {
     );
     assert_eq!(window::NODE_COUNT, 101);
     // PX-073-G20 took 13 of the Live and History, History Time and Follow
-    // items out, and added 55: the Recorded page (43, its four entries of
-    // seven among them), the recording control with its line (3), its three
-    // menu items with their separators (6), Show Recorded (1) and the two
-    // graphs' titles' line and body (2 of each in the 43).
+    // items out, and added 139: the Recorded page (21 and four rows of 27,
+    // of which each has its two graphs with their tables and figures), the
+    // recording control with its line (3), its three menu items with their
+    // separators (6) and Show Recorded (1).
     assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 135);
-    assert_eq!(recorded::NODE_COUNT, 55);
+    assert_eq!(recorded::NODE_COUNT, 21 + 4 * 27 + 3 + 6 + 1);
     // 36 of the visual pass, and 61 of its second round: 7 meter groups,
     // the Memory card's headline row and caption, the two device pages'
     // summary rows, their inspectors' subtitles and label/value rows (20
     // and 17), the About sheets' titles and button rows (12) and the
     // Terminate sheet's deadline line. And the Swap meter's bar.
     assert_eq!(window::VISUAL_NODE_COUNT, 98);
-    assert_eq!(NODE_COUNT, 430);
+    assert_eq!(NODE_COUNT, 514);
     // Every node of the window's ranges exists: none is reserved and unused.
     for id in (window::FIRST_NODE.get()..=window::LAST_NODE.get())
         .chain(window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get())
-        .chain(recorded::FIRST_NODE.get()..=recorded::LAST_NODE.get())
+        .chain(
+            (recorded::FIRST_NODE.get()..=recorded::LAST_NODE.get())
+                .filter(|id| recorded::is_node(NodeId::new(*id))),
+        )
     {
         assert!(nodes.contains(&NodeId::new(id)), "node {id} exists");
     }

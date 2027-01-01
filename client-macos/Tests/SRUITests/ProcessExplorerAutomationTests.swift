@@ -3235,14 +3235,14 @@ extension ProcessExplorerShellTests {
             try await show(Self.windowProcessesPageID)
             #expect(tableView.selectedRow == selected, "the Processes page kept its selection while another was shown")
 
-            // The Recorded page (PX-073-G20) with the selected process recorded: its list and its
+            // The Recorded page (PX-073-G20) with the selected process recorded: its row with its
             // two graphs, and no text of the page cut.
             let record = try #require(try view(Self.recordButtonID) as? NSButton)
             NativeActivation.click(record)
             try await client.waitForLabel(Self.recordButtonID, "Stop Recording")
             try await show(Self.recordedPageID)
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the Recorded page with one line in each graph") {
-                Self.recordedGraphIDs.allSatisfy {
+                Self.recordedGraphIDs(0).allSatisfy {
                     (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.first?.samples.isEmpty == false
                 }
             }
@@ -3338,7 +3338,8 @@ extension ProcessExplorerShellTests {
                 try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") { tabs.shownPageID == page }
             }
             /// The pointer comes to `fraction` of the plot, rests while samples arrive, and leaves.
-            @MainActor func read(_ id: NodeId, at fraction: CGFloat, _ name: String) async throws {
+            /// A part of a larger figure states no scale: a Text over it does.
+            @MainActor func read(_ id: NodeId, at fraction: CGFloat, _ name: String, isPart: Bool = false) async throws {
                 let view = try graph(id)
                 view.scrollToVisible(view.bounds)
                 window.contentView?.layoutSubtreeIfNeeded()
@@ -3373,7 +3374,7 @@ extension ProcessExplorerShellTests {
                     #expect(stated != nil, "\(name): \(row.name) \(row.value)")
                 }
                 view.display()
-                #expect(view.lastScaleLabels?.primary?.contains(where: \.isNumber) == true, "\(name) states its scale: \(String(describing: view.lastScaleLabels))")
+                #expect((view.lastScaleLabels?.primary?.contains(where: \.isNumber) == true) == !isPart, "\(name) states its scale: \(String(describing: view.lastScaleLabels))")
                 print("PX-073-G19 readout: \(name): \(readout.title); \(readout.rows.map { "\($0.name) \($0.value)" }); scale \(view.lastScaleLabels?.primary ?? "none")")
                 if let note = try Self.captureWindowImage(window, name: "readout-\(name)", variable: Self.readoutCaptureVariable) {
                     print("PX-073-G19 image: \(note)")
@@ -3425,12 +3426,20 @@ extension ProcessExplorerShellTests {
                 }
                 try await read(page.graph, at: 1, "1145-\(page.name.lowercased())-device")
             }
-            // The Recorded page's two graphs (PX-073-G20): a readout names every process it reads.
+            // The Recorded page's graphs (PX-073-G20): each of one process, whose name and PID its
+            // accessible name says, drawn to the scale that stands over it.
             try await show(Self.recordedPageID)
             try await settle(NSSize(width: 1145, height: 875))
-            for (id, name) in zip(Self.recordedGraphIDs, ["cpu", "resident"]) {
-                try await read(id, at: 0.85, "1145-recorded-\(name)")
-                #expect(try graph(id).snapshot?.series.map(\.label) == ["rdash-busy", "rdash-disk"], "\(name): one line per process")
+            for (slot, process) in ["rdash-busy, PID 4410", "rdash-disk, PID 4416"].enumerated() {
+                for (id, name) in zip(Self.recordedGraphIDs(slot), ["CPU", "Resident memory"]) {
+                    try await read(id, at: 0.85, "1145-recorded-\(slot)-\(name)", isPart: true)
+                    let drawn = try graph(id), top = (registry.view(for: NodeId(id.value - 1)) as? NSTextField)?.stringValue
+                    #expect(drawn.isPart && drawn.snapshot?.series.count == 1)
+                    #expect(drawn.accessibilityLabel() == "\(name) of \(process)", "\(drawn.accessibilityLabel() ?? "nil")")
+                    let scale = try #require(drawn.drawnValueRange(for: .primary)).upperBound
+                    let stated = top.flatMap { Double($0.prefix { $0.isNumber || $0 == "." }) }
+                    #expect(stated == (name == "CPU" ? scale : scale / 1_048_576), "\(name): the text over the graph, \(top ?? "nil"), is its scale, \(scale)")
+                }
             }
             // Every Text of the window at the width of its frame needs no more height than it has,
             // with the Recorded page shown and with the Processes page.
@@ -5077,16 +5086,24 @@ extension ProcessExplorerShellTests {
     fileprivate static let recordedPageID = NodeId(264)
     fileprivate static let recordButtonID = NodeId(621)
     fileprivate static let recordedEmptyID = NodeId(577)
-    fileprivate static let recordedGraphIDs = [NodeId(585), NodeId(588)]
+    /// The Scroll of its rows, what stands over and under it, and the time axis's right end.
+    fileprivate static let recordedListID = NodeId(585), recordedHeadingsID = NodeId(579), recordedAxisID = NodeId(587)
+    fileprivate static let recordedAxisEndID = NodeId(592)
+    fileprivate static let recordedHeadingIDs = [NodeId(580), NodeId(581), NodeId(582)]
+    fileprivate static let recordedAxisCellIDs = [NodeId(588), NodeId(589), NodeId(593)]
     fileprivate static let recordMenuItems = (process: NodeId(622), table: NodeId(624), show: NodeId(628))
     /// The symbol a recorded process's row has before its name, and the word over its column.
     fileprivate static let recordedMark = "🔴"
     fileprivate static let recordedMarkHeading = "Rec"
 
-    /// The list's entry in place `slot`: its row, then name, state, figures, Stop and Remove.
-    fileprivate static func recordedEntryID(_ slot: Int, _ part: Int) -> NodeId { NodeId(591 + UInt64(slot) * 7 + UInt64(part)) }
-    fileprivate static func recordedStopID(_ slot: Int) -> NodeId { recordedEntryID(slot, 5) }
-    fileprivate static func recordedRemoveID(_ slot: Int) -> NodeId { recordedEntryID(slot, 6) }
+    /// The nodes of the row in place `slot` (`recorded::entry`): 0 the row, 2 its first column, 5 to
+    /// 7 name, PID and state, 8 Stop, 9 Remove, 11 and 19 the columns of its graphs: each with the
+    /// newest value (+2), average and peak (+3), the scale (+5), the graph (+6) and its table (+7).
+    fileprivate static func recordedEntryID(_ slot: Int, _ part: Int) -> NodeId { NodeId(629 + UInt64(slot) * 27 + UInt64(part)) }
+    fileprivate static func recordedStopID(_ slot: Int) -> NodeId { recordedEntryID(slot, 8) }
+    fileprivate static func recordedRemoveID(_ slot: Int) -> NodeId { recordedEntryID(slot, 9) }
+    /// CPU, then resident memory.
+    fileprivate static func recordedGraphIDs(_ slot: Int) -> [NodeId] { [recordedEntryID(slot, 17), recordedEntryID(slot, 25)] }
 
     /// The Recorded page's shown entries as a user reads them, each with the button it has.
     @MainActor
@@ -5094,8 +5111,9 @@ extension ProcessExplorerShellTests {
         let registry = client.renderer.registry
         @MainActor func shown(_ id: NodeId) -> Bool { registry.view(for: id)?.isHidden == false }
         return (0..<4).filter { shown(recordedEntryID($0, 0)) }.map { slot in
-            let texts = (2...4).filter { shown(recordedEntryID(slot, $0)) }
+            let texts = [5, 6, 7, 13, 14, 21, 22]
                 .compactMap { (registry.view(for: recordedEntryID(slot, $0)) as? NSTextField)?.stringValue }
+                .filter { !$0.isEmpty }
             let buttons = [recordedStopID(slot), recordedRemoveID(slot)].filter(shown)
                 .compactMap { (registry.view(for: $0) as? NSButton)?.title }
             return (texts + buttons).joined(separator: " | ")
@@ -5224,15 +5242,17 @@ extension ProcessExplorerShellTests {
             let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name }, "\(name) is listed")
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
-        /// The name of each line of the Recorded page with its number of items, in both graphs.
+        /// The name in each shown row of the Recorded page with its number of items, in both graphs.
         @MainActor func lines() -> [[String: Int]] {
-            recordedGraphIDs.map { graph in
-                if metrics {
+            [0, 1].map { column in
+                let shown = (0..<4).filter { registry.view(for: recordedEntryID($0, 0))?.isHidden == false }
+                return Dictionary(uniqueKeysWithValues: shown.map { slot in
+                    let graph = recordedGraphIDs(slot)[column]
                     let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
-                    return Dictionary(uniqueKeysWithValues: series.map { ($0.label, $0.samples.count) })
-                }
-                let rows = (try? client.semanticRows(of: NodeId(graph.value + 1))) ?? []
-                return Dictionary(grouping: rows, by: { $0.cells.first ?? "" }).mapValues(\.count)
+                    let count = metrics ? series.first?.samples.count ?? 0
+                        : ((try? client.semanticRows(of: NodeId(graph.value + 1))) ?? []).count
+                    return (text(recordedEntryID(slot, 5)), count)
+                })
             }
         }
         let prepare = NodeId(84)
@@ -5306,28 +5326,36 @@ extension ProcessExplorerShellTests {
                 && lines().allSatisfy { $0.count == 2 && $0.values.allSatisfy { $0 > 2 } }
         }
         let running = recordedEntries(client)
-        #expect(running.allSatisfy { $0.contains(" · running | ") && $0.hasSuffix(" | Stop") }, "\(running)")
-        #expect((registry.view(for: recordedGraphIDs[0]) is MetricsGraphView) == metrics)
-        if metrics {
-            for graph in recordedGraphIDs {
-                let native = try #require(registry.view(for: graph) as? MetricsGraphView)
-                #expect(native.drawnValueRange(for: .primary)?.lowerBound == 0, "a shown scale from 0")
+        #expect(running.allSatisfy { $0.contains(" | \(recordedMark) Recording since ") && $0.contains("UTC | ") && $0.hasSuffix(" | Stop") }, "\(running)")
+        #expect(running.allSatisfy { $0.contains("% | average ") && $0.contains("% · peak ") && $0.contains("iB | peak ") }, "\(running)")
+        #expect((registry.view(for: recordedGraphIDs(0)[0]) is MetricsGraphView) == metrics)
+        #expect((registry.view(for: recordedStopID(0)) as? NSButton)?.accessibilityHelp()?.hasPrefix("Stops recording rdash-busy (PID 4410).") == true)
+        #expect(registry.view(for: recordedEntryID(0, 0))?.accessibilityLabel()?.hasPrefix("rdash-busy, PID 4410, recording since ") == true)
+        for slot in 0..<2 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if metrics {
+                for graph in recordedGraphIDs(slot) {
+                    let native = try #require(registry.view(for: graph) as? MetricsGraphView)
+                    #expect(native.drawnValueRange(for: .primary)?.lowerBound == 0, "a shown scale from 0")
+                    #expect(native.bounds.height >= 62, "\(native.bounds)")
+                }
+            } else {
+                let table = try #require(registry.view(for: NodeId(recordedGraphIDs(slot)[0].value + 1)))
+                #expect(table.frame.height >= 80, "the header and two rows: \(table.frame)")
             }
-            // The two share the height of the page beside the list.
-            let heights = recordedGraphIDs.map { registry.view(for: $0)?.frame.height ?? 0 }
-            #expect(abs(heights[0] - heights[1]) < 30 && heights[0] > 60, "the graphs' heights: \(heights)")
         }
 
         // Stopped on the page: nothing more is added, the entry stays, the mark goes.
         try await clickSettled(recordedStopID(0))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is stopped") {
-            recordedEntries(client).first?.contains(" · stopped ") == true && marked() == ["sshd"]
+            recordedEntries(client).first?.contains(" | Stopped ") == true && marked() == ["sshd"]
         }
         let stopped = lines()[0]
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "only the other goes on") {
             lines()[0]["sshd"] ?? 0 > (stopped["sshd"] ?? 0) + 2
         }
         #expect(lines()[0]["rdash-busy"] == stopped["rdash-busy"], "no value is added after Stop")
+        #expect(text(recordedEntryID(0, 13)).isEmpty && text(recordedEntryID(0, 14)).hasPrefix("average "), "no present value; what it came to stays")
         #expect((registry.view(for: prepare) as? NSButton)?.isEnabled == true, "no page switches a process action off")
         // Nothing on the page is a process action: its buttons are Stop and Remove.
         #expect(recordedEntries(client).compactMap { $0.components(separatedBy: " | ").last } == ["Remove", "Stop"])
@@ -5341,7 +5369,7 @@ extension ProcessExplorerShellTests {
         // Stopped in the Process menu: the command is the selected process's on every page.
         try chooseMenuItem(client, recordMenuItems.process)
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
-            marked().isEmpty && commandSays("Start Recording") && recordedEntries(client).first?.contains(" · stopped ") == true
+            marked().isEmpty && commandSays("Start Recording") && recordedEntries(client).first?.contains(" | Stopped ") == true
         }
         try await clickSettled(recordedRemoveID(1))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the page is empty again") {
@@ -5351,9 +5379,118 @@ extension ProcessExplorerShellTests {
         print("PX-073-G20 \(metrics ? "native graphs" : "fallback tables"): running \(running); at the stop \(stopped)")
     }
 
+    /// The Recorded page over srtop, in its four rows and with fewer (PX-073-G20): at the window's
+    /// least size the rows are at their least height and they alone scroll; in a larger one they
+    /// fill the page, also when there are two and when there is one; the columns stand under their
+    /// headings and over the axis; no text is cut; and a Stop moves no row and no column.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func theRecordedRowsFillThePageAndScrollAloneWhereTheyDoNotFit() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500", "--prefill-history", "300", "--prefill-recordings", "4",
+            ],
+            socketTimeout: .seconds(120)
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.recordedPageID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            try await Self.showPage(client, Self.recordedPageID)
+            let list = try #require(registry.view(for: Self.recordedListID) as? NSScrollView)
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                try await Task.sleep(for: .milliseconds(300))
+                window.contentView?.layoutSubtreeIfNeeded()
+                list.contentView.scroll(to: .zero)
+                list.reflectScrolledClipView(list.contentView)
+            }
+            @MainActor func rect(_ id: NodeId) throws -> NSRect {
+                let view = try #require(registry.view(for: id))
+                return try #require(view.superview).convert(view.alignmentRect(forFrame: view.frame), to: nil)
+            }
+            @MainActor func rows() -> [Int] { (0..<4).filter { registry.view(for: Self.recordedEntryID($0, 0))?.isHidden == false } }
+            @MainActor func check(_ size: NSSize, _ when: String) throws {
+                let lines = [Self.recordedHeadingIDs, Self.recordedAxisCellIDs] + rows().map { slot in [2, 11, 19].map { Self.recordedEntryID(slot, $0) } }
+                let columns = try lines.map { try $0.map(rect) }
+                for line in columns {
+                    for (cell, over) in zip(line, columns[2]) {
+                        #expect(abs(cell.minX - over.minX) <= 1 && abs(cell.maxX - over.maxX) <= 1, "\(when): \(line) and \(columns[2])")
+                    }
+                }
+                for handle in registry.allHandles {
+                    guard let field = handle.view as? NSTextField, !field.isEditable, !field.isHiddenOrHasHiddenAncestor,
+                          field.isDescendant(of: try #require(registry.view(for: Self.recordedPageID))), let cell = field.cell else { continue }
+                    let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
+                    #expect(needed <= field.bounds.height + 0.5, "\(when): #\(handle.nodeID.value) '\(field.stringValue)' is cut")
+                }
+            }
+            let small = NSSize(width: 760, height: 560)
+            try await settle(small)
+            #expect(window.frame.size == small, "the page lets the window be as small as it may: \(window.frame.size)")
+            #expect(rows().count == 4)
+            try check(small, "four at the least size")
+            let document = try #require(list.documentView)
+            #expect(document.frame.height > list.contentView.bounds.height + 50, "the rows scroll")
+            for graph in rows().flatMap(Self.recordedGraphIDs) { #expect(registry.view(for: graph)?.bounds.height == 62) }
+            let fixed = [Self.recordedHeadingsID, Self.recordedAxisID, NodeId(597)]
+            let (before, top) = (try fixed.map(rect), try rect(Self.recordedEntryID(0, 0)))
+            list.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - list.contentView.bounds.height))
+            list.reflectScrolledClipView(list.contentView)
+            #expect(try fixed.map(rect) == before, "the headings, the axis and the note stay")
+            #expect(try rect(Self.recordedEntryID(0, 0)).minY > top.minY + 50)
+            let last = try rect(Self.recordedEntryID(3, 0))
+            #expect(list.convert(list.contentView.frame, to: nil).insetBy(dx: -1, dy: -1).contains(last), "the last row is whole at the end")
+
+            // A Stop, where each row is as high as it has to be: nothing else has moved.
+            try await settle(small)
+            let places = try rows().flatMap { slot in try [0, 2, 11, 19, 17].map { try rect(Self.recordedEntryID(slot, $0)) } }
+            NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(1)) as? NSButton))
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
+                Self.recordedEntries(client)[1].hasSuffix("| Remove")
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(try rows().flatMap { slot in try [0, 2, 11, 19, 17].map { try rect(Self.recordedEntryID(slot, $0)) } } == places, "no row has moved")
+
+            let usual = NSSize(width: 1280, height: 852)
+            @MainActor func fills(_ when: String) async throws {
+                try await settle(usual)
+                try check(usual, when)
+                #expect(document.frame.height <= list.contentView.bounds.height + 1, "\(when): nothing to scroll")
+                let heights = try rows().map { try rect(Self.recordedEntryID($0, 0)).height }
+                #expect(heights.max()! - heights.min()! <= 1.5, "\(when): \(heights)")
+                #expect(heights.reduce(0, +) > list.contentView.bounds.height - 30, "\(when): \(heights) of \(list.contentView.bounds.height)")
+                for slot in rows() {
+                    for graph in Self.recordedGraphIDs(slot) { #expect((registry.view(for: graph)?.bounds.height ?? 0) > heights[0] - 30, "\(when)") }
+                }
+            }
+            try await fills("four")
+            // Every line ends where its recording does, on one axis that ends now.
+            let graphs = rows().flatMap(Self.recordedGraphIDs).compactMap { registry.view(for: $0) as? MetricsGraphView }
+            #expect(graphs.count == 8 && Set(graphs.map { $0.displayedRightOffset }).count == 1)
+            #expect(graphs[4].snapshot?.newestOffset ?? .max < graphs[4].displayedRightOffset ?? 0, "the third ended before")
+            #expect((registry.view(for: Self.recordedAxisEndID) as? NSTextField)?.stringValue == "now")
+            /// Each button waits for a moment where it has come up or moved.
+            @MainActor func press(_ id: NodeId) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "#\(id.value) is enabled") {
+                    (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHidden } == true
+                }
+                NativeActivation.click(try #require(registry.view(for: id) as? NSButton))
+            }
+            for (slot, left) in [(1, 3), (2, 2), (3, 1)] {
+                if registry.view(for: Self.recordedStopID(slot))?.isHidden == false { try await press(Self.recordedStopID(slot)) }
+                try await press(Self.recordedRemoveID(slot))
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(left) left") { rows().count == left }
+                try await fills("\(left) left")
+            }
+        }
+    }
+
     /// Images of the window for a look (PX-073-G20): nothing without `PX073G20_CAPTURE_DIR`. The
     /// fixture pre-fills fifteen minutes with `PX073G20_RECORDINGS` recordings (0 to 4; of three
-    /// and more the third has ended). Window widths 760, 1145 and 1728, and what each size shows:
+    /// and more the third has ended). Window widths 760, 1280 and 1728, and what each size shows:
     /// the Processes page with the selected process's graphs, and the Recorded page.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
@@ -5385,7 +5522,7 @@ extension ProcessExplorerShellTests {
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 try await Task.sleep(for: .seconds(3))
             }
-            for (size, frame) in [("760", NSSize(width: 760, height: 620)), ("1145", NSSize(width: 1145, height: 800)), ("1728", NSSize(width: 1728, height: 1084))] {
+            for (size, frame) in [("760", NSSize(width: 760, height: 560)), ("1280", NSSize(width: 1280, height: 852)), ("1728", NSSize(width: 1728, height: 1084))] {
                 window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: frame), display: true)
                 window.contentView?.layoutSubtreeIfNeeded()
                 for (page, title) in [(Self.windowProcessesPageID, "processes"), (Self.recordedPageID, "page")] {

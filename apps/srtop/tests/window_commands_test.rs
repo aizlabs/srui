@@ -1707,7 +1707,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
         assert!(nodes.contains(&node), "{node:?} exists");
     }
     assert_eq!(chrome::NODE_COUNT, 135);
-    assert_eq!(recorded::NODE_COUNT, 55);
+    assert_eq!(recorded::NODE_COUNT, 139);
     assert_eq!(
         nodes
             .iter()
@@ -1718,7 +1718,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     // With the saved views' 15 nodes and the action controls' 5, which the
     // dashboard does not create, and without the shell's 3 of Follow, which it
     // deletes (PX-073-G20).
-    assert_eq!(NODE_COUNT, 430);
+    assert_eq!(NODE_COUNT, 514);
     assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 - 3);
 }
 

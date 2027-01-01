@@ -67,9 +67,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use srui_sdk::metrics::{
     format_clock, format_value, props, series_cell, AxisSpec, GapReason, GraphIds, GraphSpec,
     MetricsNamespace, MetricsProfile, MetricsTxn, Reading, SampleKind, SeriesAxis, SeriesGraph,
-    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_FALLBACK_SAMPLES, MAX_SAMPLES_PER_SERIES,
-    MAX_SERIES_LABEL_BYTES, MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES,
-    MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
+    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_FALLBACK_SAMPLES, MAX_LABEL_BYTES,
+    MAX_SAMPLES_PER_SERIES, MAX_SERIES_LABEL_BYTES, MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES,
+    MAX_SUMMARY_BYTES, MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
     Column, EnumToken, Icon, ItemId, ModelId, ModelItem, NodeId, Operation, PropertyRef,
@@ -81,7 +81,7 @@ use srui_sessiond::{Session, SessionError};
 
 use crate::chrome::{self, Item, Section, Sheet};
 use crate::disks::DeviceKey;
-use crate::history::{History, ProcessSeries};
+use crate::history::{History, ProcessSeries, RecordedState, MAX_RECORDINGS};
 use crate::network::{Identity, InterfaceKey};
 use crate::panel_layout::{device_slot, PanelAction, PanelLayout};
 use crate::source::{
@@ -165,7 +165,7 @@ pub fn is_dashboard_node(node: NodeId) -> bool {
         || (PANEL_LAYOUT.get()..=PANELS_HIDDEN.get()).contains(&id)
         || (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id)
         || chrome::NODES.contains(&node)
-        || (crate::recorded::FIRST_NODE.get()..=crate::recorded::LAST_NODE.get()).contains(&id)
+        || crate::recorded::is_node(node)
         || (window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get()).contains(&id)
 }
 
@@ -202,17 +202,21 @@ pub const FIRST_MODEL: u64 = 16;
 pub const MODELS_PER_GRAPH: u64 = 20;
 /// Graphs this dashboard creates in a session, of the profile's sixteen:
 /// the four cards, the inspector's CPU and resident-memory history, the
-/// Disks and Network inspectors' activity, and the Recorded page's two
-/// (PX-073-G20). None is ever removed.
-pub const GRAPHS: u64 = 10;
+/// Disks and Network inspectors' activity, and two for each place of the
+/// Recorded page (PX-073-G20): all sixteen. None is ever removed, and a place
+/// keeps its two for every recording that is ever in it.
+pub const GRAPHS: u64 = 16;
 /// The graph slots (each [`MODELS_PER_GRAPH`] models from [`FIRST_MODEL`])
 /// after the four cards'.
 const DRILL_SLOT: u64 = 4;
 const DRILL_RESIDENT_SLOT: u64 = 5;
 const DEVICE_SLOT_BASE: u64 = 6;
-const RECORDED_SLOT: u64 = 8;
-const RECORDED_RESIDENT_SLOT: u64 = 9;
-const _: () = assert!(RECORDED_RESIDENT_SLOT + 1 == GRAPHS);
+/// The first place's CPU graph; its resident-memory graph is the next one.
+const RECORDED_SLOT_BASE: u64 = 8;
+const _: () = assert!(
+    RECORDED_SLOT_BASE + 2 * MAX_RECORDINGS as u64 == GRAPHS
+        && GRAPHS <= srui_sdk::metrics::MAX_GRAPHS_PER_SESSION as u64
+);
 
 /// The most disks or interfaces a saved panel layout may name per panel
 /// (the settings format's bound, PX-073-G03). The window shows one at a
@@ -301,9 +305,9 @@ pub const FALLBACK_TABLE_MIN_ROWS: u32 = 8;
 /// layout hint on the fallback `Table` (§10); a client with the profile
 /// suppresses the fallback and never lays it out.
 pub const FALLBACK_TABLE_MIN_HEIGHT: f64 = 28.0 + FALLBACK_TABLE_MIN_ROWS as f64 * 26.0 + 2.0;
-/// The height the Recorded page's two fallback tables keep, in points: a
-/// header and two rows each. Both and their headings then fit beside the list
-/// in a window whose cards are tables too; they grow with the page.
+/// The height each fallback table of the Recorded page keeps, in points: a
+/// header and two rows. It stands in for the graph of a row, and the rows
+/// scroll.
 const RECORDED_FALLBACK_MIN_HEIGHT: f64 = 28.0 + 2.0 * 26.0 + 2.0;
 /// The time zone of the fallback tables' Time cells and the panels' own
 /// sentences (`last read 08:00:01 UTC`): the server writes every time in
@@ -1055,9 +1059,11 @@ struct Shown {
     /// graph that ends in a gap.
     figures: [Option<Reading>; 2],
     /// The newest item of each of its two series.
-    ends: [Option<Reading>; 2],
-    /// The CPU scale its samples need ([`process_cpu_top`]).
-    cpu_top: f64,
+    ends: [Option<(u64, Reading)>; 2],
+    /// What the samples of each of its two graphs come to.
+    spans: [Option<Span>; 2],
+    /// The scale its samples need in each graph ([`series_top`]).
+    tops: [Option<f64>; 2],
     /// Which closed recording the two series hold whole, by its generation
     /// and its end: nothing of it is read again until either changes.
     settled: Option<(u64, u64)>,
@@ -1072,13 +1078,20 @@ impl Shown {
     }
 }
 
+/// The average and the largest of the samples a graph holds of one series.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    average: f64,
+    peak: f64,
+}
+
 /// Whose histories a pair of graphs shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subjects {
     /// The selected process's, in its inspector: the drill-down.
     Selected,
-    /// Every recording's, on the Recorded page (PX-073-G20).
-    Recorded,
+    /// The recording in this place of the Recorded page (PX-073-G20).
+    Recorded(usize),
 }
 
 /// One series of a process graph to write, and every item it should hold.
@@ -1098,9 +1111,11 @@ struct ProcessGraphs {
     /// graph that the history has not read past yet (at most the shown
     /// series): carried through every sync, and its series not due again.
     marked: Vec<(SeriesId, u64)>,
-    /// The top of the CPU graph's value axis as published, percent of one
-    /// CPU ([`process_cpu_top`]).
-    cpu_top: f64,
+    /// The top of each graph's value axis as published; `None` while the
+    /// client chooses it ([`series_top`]).
+    tops: [Option<f64>; 2],
+    /// Who the two graphs are said to be of, as published: a recording's.
+    who: Option<String>,
     /// How many series were compared with their history so far: what a sample
     /// costs, which a test bounds.
     compared: u64,
@@ -1113,17 +1128,9 @@ struct Wanted<'a> {
     labels: [String; 2],
     series_keys: [String; 2],
     entry: &'a crate::history::ProcessHistory,
-    /// The gap its lines end in once it takes no more samples: nothing is
-    /// read from there on, so no value is, and a graph of such lines alone
-    /// dates its right edge instead of calling it now.
-    closed: Option<Closed>,
-}
-
-/// A recording that takes no more samples.
-struct Closed {
-    generation: u64,
-    at: u64,
-    reason: GapReason,
+    /// The generation and the end of a recording that takes no more samples.
+    /// Its lines end with their last sample.
+    closed: Option<(u64, u64)>,
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -1147,9 +1154,9 @@ pub struct Dashboard {
     interval_ms: u64,
     panels: Vec<PanelState>,
     drill: Option<ProcessGraphs>,
-    /// The Recorded page's two graphs (PX-073-G20), with the process
-    /// history.
-    recorded: Option<ProcessGraphs>,
+    /// The Recorded page's graphs (PX-073-G20), two for each place, with the
+    /// process history.
+    recorded: Vec<ProcessGraphs>,
     /// Set by a pause: the next accepted read of every rate series is a new
     /// baseline, never a mean across the pause (metrics-profile.md §5.2).
     rebaseline: bool,
@@ -1211,7 +1218,7 @@ impl ProcessGraphs {
     ) -> Option<&'h crate::history::ProcessHistory> {
         match self.subjects {
             Subjects::Selected => history.get(key),
-            Subjects::Recorded => history.recorded(key).map(|recorded| recorded.history()),
+            Subjects::Recorded(_) => history.recorded(key).map(|recorded| recorded.history()),
         }
     }
 
@@ -1310,15 +1317,13 @@ impl ProcessGraphs {
                     resident,
                     figures: [None; 2],
                     ends: [None; 2],
-                    cpu_top: ONE_CPU_PERCENT,
+                    spans: [None; 2],
+                    tops: [None; 2],
                     settled: None,
                 });
             }
             let shown = &mut kept[index];
-            let settled = wanted
-                .closed
-                .as_ref()
-                .map(|closed| (closed.generation, closed.at));
+            let settled = wanted.closed;
             if settled.is_some() && settled == shown.settled {
                 continue;
             }
@@ -1354,47 +1359,78 @@ impl ProcessGraphs {
                     }
                 }
                 let graph = self.graph_of(series);
-                // A recording's graph keeps room for the gap its line will end
-                // in, so that Stop or an exit takes no sample away.
-                let room = u64::from(self.subjects == Subjects::Recorded);
-                want.drain(..want.len() - retained(&want, graph.window_ms(), room).len());
-                if let (Some(closed), Some((last, reading))) = (&wanted.closed, want.last()) {
-                    if *reading != Reading::Gap(closed.reason) {
-                        want.push((last + 1, Reading::Gap(closed.reason)));
-                    }
-                }
-                shown.ends[series.index()] = want.last().map(|(_, reading)| *reading);
+                want.drain(..want.len() - retained(&want, graph.window_ms()).len());
+                shown.ends[series.index()] = want.last().copied();
                 shown.figures[series.index()] = newest_reading(&want);
-                if series == ProcessSeries::CpuShare {
-                    shown.cpu_top = process_cpu_top(&want);
-                }
+                shown.spans[series.index()] = span(&want, interval_ms);
+                shown.tops[series.index()] = series_top(series, self.subjects, &want);
                 writes.push((series, id, want));
             }
             shown.settled = settled;
         }
         self.compared += writes.len() as u64;
         self.shown = kept;
-        // The CPU graph's scale is a step that holds every sample it keeps
-        // (the history may still hold one the graph has evicted): raised
-        // before a larger sample is published (a share above its range is
-        // refused), lowered once the larger ones have left the graph.
-        let top = self
-            .shown
-            .iter()
-            .map(|shown| shown.cpu_top)
-            .fold(ONE_CPU_PERCENT, f64::max);
-        if top > self.cpu_top {
-            set_process_cpu_top(m, &self.graph, namespace, top)?;
-            self.cpu_top = top;
-        }
+        // A graph's scale is a step that holds every sample it keeps (the
+        // history may still hold one the graph has evicted): raised before a
+        // larger sample is published (a share above its range is refused),
+        // lowered once the larger ones have left the graph.
+        self.scale(m, namespace, |new, held| new > held)?;
         for (series, id, want) in &writes {
             mirror(m, self.graph_of(*series), *id, want)?;
         }
-        if top < self.cpu_top {
-            set_process_cpu_top(m, &self.graph, namespace, top)?;
-            self.cpu_top = top;
+        self.scale(m, namespace, |new, held| new < held)?;
+        Ok(self
+            .shown
+            .iter()
+            .map(|shown| shown.ends.map(|end| end.map(|(_, reading)| reading)))
+            .collect())
+    }
+
+    /// Publishes the scale the shown samples need of each graph whose one
+    /// differs as `change` says (the new one, the published one).
+    fn scale(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        namespace: MetricsNamespace,
+        change: impl Fn(f64, f64) -> bool,
+    ) -> Result<(), StoreError> {
+        for series in ProcessSeries::ALL {
+            let at = series.index();
+            let needed = self.shown.iter().filter_map(|shown| shown.tops[at]);
+            let Some(top) = needed
+                .reduce(f64::max)
+                .or((series == ProcessSeries::CpuShare).then_some(ONE_CPU_PERCENT))
+            else {
+                continue;
+            };
+            if self.tops[at].is_none_or(|held| change(top, held)) {
+                set_process_top(m, self.graph_of(series), namespace, series.unit(), top)?;
+                self.tops[at] = Some(top);
+            }
         }
-        Ok(self.shown.iter().map(|shown| shown.ends).collect())
+        Ok(())
+    }
+
+    /// Says whose the two graphs of a place of the Recorded page are: a
+    /// process's whole name and PID, in the graphs' and the tables' labels.
+    fn name(&mut self, m: &mut MetricsTxn<'_>, subject: Option<&str>) -> Result<(), StoreError> {
+        if self.who.as_deref() == subject {
+            return Ok(());
+        }
+        for series in ProcessSeries::ALL {
+            let graph = self.graph_of(series);
+            let label = recorded_graph_label(series, subject);
+            let table = recorded_table_label(&label);
+            let (graph, table_node) = (graph.node(), graph.ids().fallback_node);
+            m.apply(Operation::set_property(graph, PropertyRef::LABEL, label))?;
+            m.apply(Operation::set_property(
+                table_node,
+                PropertyRef::LABEL,
+                table,
+            ))?;
+        }
+        self.who = subject.map(str::to_string);
+        Ok(())
     }
 
     /// Publishes the two graphs' summaries where they changed.
@@ -1439,20 +1475,17 @@ impl ProcessGraphs {
                 // Both graphs say the whole sentence: each is complete alone.
                 [summary.clone(), summary]
             }
-            Subjects::Recorded => ProcessSeries::ALL.map(|series| {
-                let figures: Vec<RecordedFigure<'_>> = self
+            Subjects::Recorded(_) => ProcessSeries::ALL.map(|series| {
+                let at = series.index();
+                let line = self
                     .shown
-                    .iter()
-                    .zip(newest)
+                    .first()
+                    .zip(newest.first())
                     .map(|(shown, newest)| {
-                        (
-                            shown.labels[series.index()].as_str(),
-                            newest[series.index()],
-                            history.recorded(&shown.key).map(|entry| entry.state()),
-                        )
-                    })
-                    .collect();
-                recorded_summary(series, &figures, interval_ms, epoch)
+                        let state = history.recorded(&shown.key).map(|entry| entry.state());
+                        (newest[at], shown.spans[at], state)
+                    });
+                recorded_summary(series, line, interval_ms, epoch)
             }),
         }
     }
@@ -1463,7 +1496,9 @@ impl ProcessGraphs {
             .iter()
             .filter_map(|shown| {
                 // A recording the user stopped is not read and never stale.
-                if self.subjects == Subjects::Recorded && !history.is_recording(&shown.key) {
+                if matches!(self.subjects, Subjects::Recorded(_))
+                    && !history.is_recording(&shown.key)
+                {
                     return None;
                 }
                 Some((shown, self.entry(history, &shown.key)?))
@@ -1513,25 +1548,31 @@ impl ProcessGraphs {
                 self.marked.retain(|(series, _)| series != id);
                 self.marked.push((*id, gap));
                 self.shown[index].figures[series.index()] = Some(Reading::Gap(GapReason::Stale));
-                self.shown[index].ends[series.index()] = Some(Reading::Gap(GapReason::Stale));
+                self.shown[index].ends[series.index()] =
+                    Some((gap, Reading::Gap(GapReason::Stale)));
             }
         }
-        // A gap may have evicted the sample the CPU scale was raised for.
-        let mut top = ONE_CPU_PERCENT;
-        for shown in &mut self.shown {
-            if due.iter().any(|(id, _)| *id == shown.cpu) {
-                shown.cpu_top = process_cpu_top(&held(m.store(), &self.graph, shown.cpu)?);
+        // A gap may have evicted the sample a scale was raised for.
+        for index in 0..self.shown.len() {
+            for series in ProcessSeries::ALL {
+                let id = self.shown[index].id(series);
+                if due.iter().any(|(marked, _)| *marked == id) {
+                    let items = held(m.store(), self.graph_of(series), id)?;
+                    self.shown[index].spans[series.index()] = span(&items, interval_ms);
+                    self.shown[index].tops[series.index()] =
+                        series_top(series, self.subjects, &items);
+                }
             }
-            top = top.max(shown.cpu_top);
         }
-        if top != self.cpu_top {
-            set_process_cpu_top(m, &self.graph, namespace, top)?;
-            self.cpu_top = top;
-        }
+        self.scale(m, namespace, |new, held| new != held)?;
         // The summaries follow the stale gaps the graphs now hold, as the
         // host panels' do (Codex review of PR #139).
         if marked > 0 {
-            let newest: Vec<_> = self.shown.iter().map(|shown| shown.ends).collect();
+            let newest: Vec<_> = self
+                .shown
+                .iter()
+                .map(|shown| shown.ends.map(|end| end.map(|(_, reading)| reading)))
+                .collect();
             let summaries = self.summaries(history, &newest, interval_ms);
             self.summarize(m, summaries)?;
         }
@@ -1622,7 +1663,7 @@ impl Dashboard {
             interval_ms: interval_ms(interval),
             panels: Vec::with_capacity(Panel::ALL.len()),
             drill: None,
-            recorded: None,
+            recorded: Vec::new(),
             rebaseline: false,
             freshness: Freshness::default(),
             order: Panel::ALL,
@@ -1701,43 +1742,75 @@ impl Dashboard {
             .map(|shown| &shown.key)
     }
 
-    /// The Recorded page's two graphs, CPU then resident memory, while the
-    /// process history is on.
-    pub fn recorded_graphs(&self) -> Option<[&SeriesGraph; 2]> {
+    /// The two graphs of place `slot` of the Recorded page, CPU then resident
+    /// memory, while the process history is on.
+    pub fn recorded_graphs(&self, slot: usize) -> Option<[&SeriesGraph; 2]> {
         self.recorded
-            .as_ref()
+            .get(slot)
             .map(|recorded| [&recorded.graph, &recorded.resident_graph])
     }
 
     /// How many series of the Recorded page were compared with their history
     /// so far: a closed recording's only when it closes.
     pub fn recorded_series_compared(&self) -> u64 {
-        self.recorded
-            .as_ref()
-            .map_or(0, |recorded| recorded.compared)
+        self.recorded.iter().map(|recorded| recorded.compared).sum()
     }
 
-    /// The newest CPU share and resident memory of a recording as the
-    /// Recorded page's graphs hold them, in words where they are not current.
-    pub fn recorded_figures(&self, key: &ProcessKey) -> [String; 2] {
-        let figures = self
+    /// What stands over the two graphs of place `slot` of the Recorded page:
+    /// the newest value, or a word where it is not current and nothing where
+    /// nothing is recorded any more, what the samples come to, and the value
+    /// of the top line.
+    pub fn recorded_figures(&self, slot: usize) -> [crate::recorded::Figures; 2] {
+        let Some((graphs, shown)) = self
             .recorded
-            .iter()
-            .flat_map(|recorded| &recorded.shown)
-            .find(|shown| &shown.key == key)
-            .map(|shown| shown.figures);
+            .get(slot)
+            .and_then(|graphs| graphs.shown.first().map(|shown| (graphs, shown)))
+        else {
+            return Default::default();
+        };
         ProcessSeries::ALL.map(|series| {
-            let reading = self
-                .freshness
-                .outage
-                .map(Reading::Gap)
-                .or(figures.and_then(|figures| figures[series.index()]));
-            match reading {
+            let at = series.index();
+            let outage = self.freshness.outage.map(Reading::Gap);
+            let now = match outage.or(shown.figures[at]) {
+                _ if shown.settled.is_some() => String::new(),
                 Some(Reading::Sample(value)) => format_value(series.unit(), value),
                 Some(Reading::Gap(reason)) => window::capitalized(reason.word()),
                 None => window::capitalized(window::NOT_SAMPLED),
+            };
+            crate::recorded::Figures {
+                now,
+                summary: shown.spans[at]
+                    .map(|span| span_text(series, span).join(" · "))
+                    .unwrap_or_default(),
+                top: graphs.tops[at]
+                    .filter(|_| shown.tops[at].is_some())
+                    .map(|top| scale_text(series.unit(), top))
+                    .unwrap_or_default(),
             }
         })
+    }
+
+    /// Where the Recorded page's lines end, if that is not now: the offset of
+    /// the newest item on the history's timeline once no recording goes on, or
+    /// while none of them is read.
+    pub fn recorded_until(&self) -> Option<u64> {
+        let idle = [GapReason::Stale, GapReason::Paused, GapReason::Unavailable].map(Reading::Gap);
+        let shown = || self.recorded.iter().flat_map(|graphs| &graphs.shown);
+        let goes_on = shown().any(|shown| {
+            shown.settled.is_none()
+                && shown
+                    .ends
+                    .iter()
+                    .any(|end| end.is_none_or(|(_, reading)| !idle.contains(&reading)))
+        });
+        if goes_on {
+            return None;
+        }
+        shown()
+            .flat_map(|shown| shown.ends)
+            .flatten()
+            .map(|(offset, _)| offset)
+            .max()
     }
 
     fn offset(&self, now: Duration) -> u64 {
@@ -3011,84 +3084,75 @@ impl Dashboard {
             shown: Vec::new(),
             summaries: [summary.clone(), summary],
             marked: Vec::new(),
-            cpu_top: ONE_CPU_PERCENT,
+            tops: [Some(ONE_CPU_PERCENT), None],
+            who: None,
             compared: 0,
         });
         Ok(())
     }
 
-    /// Creates the Recorded page's two graphs (PX-073-G20), each under its
-    /// heading, on the history recording's own timeline and window, and empty:
-    /// every recording is one series of each.
+    /// Creates the two graphs of every place of the Recorded page (PX-073-G20)
+    /// in its row, on the history recording's own timeline and window, and
+    /// empty. They are never removed: what is recorded there next is another
+    /// series of the same two.
     fn create_recorded(
         &mut self,
         m: &mut MetricsTxn<'_>,
         history: &History,
     ) -> Result<(), StoreError> {
-        use crate::recorded as page;
         let Some(epoch_unix_ms) = history.recording().epoch_unix_ms() else {
             return Ok(());
         };
-        let summaries = ProcessSeries::ALL.map(|series| recorded_summary(series, &[], 0, 0));
-        let mut graphs = Vec::with_capacity(2);
-        for (series, label, parent, ids) in [
-            (
-                ProcessSeries::CpuShare,
-                "CPU of the recorded processes",
-                page::RECORDED_CPU_BODY,
-                GraphIds::sequential(
-                    page::RECORDED_CPU_GRAPH,
-                    page::RECORDED_CPU_FALLBACK,
-                    FIRST_MODEL + RECORDED_SLOT * MODELS_PER_GRAPH,
-                ),
-            ),
-            (
-                ProcessSeries::Resident,
-                "Resident memory of the recorded processes",
-                page::RECORDED_RESIDENT_BODY,
-                GraphIds::sequential(
-                    page::RECORDED_RESIDENT_GRAPH,
-                    page::RECORDED_RESIDENT_FALLBACK,
-                    FIRST_MODEL + RECORDED_RESIDENT_SLOT * MODELS_PER_GRAPH,
-                ),
-            ),
-        ] {
-            let fallback = ids.fallback_node;
-            graphs.push(m.create_graph(GraphSpec {
-                parent,
-                child_index: None,
-                ids,
-                label: label.to_string(),
-                value_description: summaries[series.index()].clone(),
-                fallback_label: format!("{label}, samples, {FALLBACK_TIME_ZONE_NOTE}"),
-                epoch_unix_ms,
-                window_ms: history.window_ms(),
-                primary_axis: match series {
-                    ProcessSeries::CpuShare => process_cpu_axis(ONE_CPU_PERCENT),
-                    ProcessSeries::Resident => AxisSpec::zero_based(Unit::Bytes),
-                },
-                secondary_axis: None,
-                utc_offset_seconds: 0,
-            })?);
-            // The fallback tables, which scroll by themselves, keep a few
-            // rows each.
-            m.apply(Column::op_set_minimum_size_for(
-                fallback,
-                srui_sdk::Size::new(0.0, RECORDED_FALLBACK_MIN_HEIGHT),
-            ))?;
+        let summaries = ProcessSeries::ALL.map(|series| recorded_summary(series, None, 0, 0));
+        for slot in 0..MAX_RECORDINGS {
+            let ids = crate::recorded::entry(slot);
+            let mut create = |series: ProcessSeries| {
+                let cell = match series {
+                    ProcessSeries::CpuShare => ids.cpu,
+                    ProcessSeries::Resident => ids.resident,
+                };
+                let label = recorded_graph_label(series, None);
+                let model = RECORDED_SLOT_BASE + (2 * slot + series.index()) as u64;
+                let graph = m.create_graph(GraphSpec {
+                    parent: cell.column,
+                    child_index: None,
+                    ids: GraphIds::sequential(
+                        cell.graph,
+                        cell.fallback,
+                        FIRST_MODEL + model * MODELS_PER_GRAPH,
+                    ),
+                    value_description: summaries[series.index()].clone(),
+                    fallback_label: recorded_table_label(&label),
+                    label,
+                    epoch_unix_ms,
+                    window_ms: history.window_ms(),
+                    primary_axis: match series {
+                        ProcessSeries::CpuShare => process_cpu_axis(ONE_CPU_PERCENT),
+                        ProcessSeries::Resident => AxisSpec::zero_based(Unit::Bytes),
+                    },
+                    secondary_axis: None,
+                    utc_offset_seconds: 0,
+                })?;
+                m.apply(Column::op_set_minimum_size_for(
+                    cell.fallback,
+                    srui_sdk::Size::new(0.0, RECORDED_FALLBACK_MIN_HEIGHT),
+                ))?;
+                Ok::<_, StoreError>(graph)
+            };
+            let graph = create(ProcessSeries::CpuShare)?;
+            let resident_graph = create(ProcessSeries::Resident)?;
+            self.recorded.push(ProcessGraphs {
+                subjects: Subjects::Recorded(slot),
+                graph,
+                resident_graph,
+                shown: Vec::new(),
+                summaries: summaries.clone(),
+                marked: Vec::new(),
+                tops: [Some(ONE_CPU_PERCENT), None],
+                who: None,
+                compared: 0,
+            });
         }
-        let resident_graph = graphs.pop().expect("two graphs");
-        let graph = graphs.pop().expect("two graphs");
-        self.recorded = Some(ProcessGraphs {
-            subjects: Subjects::Recorded,
-            graph,
-            resident_graph,
-            shown: Vec::new(),
-            summaries,
-            marked: Vec::new(),
-            cpu_top: ONE_CPU_PERCENT,
-            compared: 0,
-        });
         Ok(())
     }
 
@@ -3983,36 +4047,32 @@ impl Dashboard {
             let summaries = drill.summaries(history, &newest, interval_ms);
             drill.summarize(m, summaries)?;
         }
-        if let Some(recorded) = &mut self.recorded {
-            use crate::history::RecordedState;
-            let labels = recorded_labels(history.recordings());
-            let wanted: Vec<Wanted<'_>> = history
+        for (slot, graphs) in self.recorded.iter_mut().enumerate() {
+            let entry = history
                 .recordings()
                 .iter()
-                .zip(labels)
-                .map(|(entry, label)| Wanted {
+                .find(|entry| entry.slot() == slot);
+            graphs.name(m, entry.map(|entry| entry.history().subject()))?;
+            let wanted: Vec<Wanted<'_>> = entry
+                .map(|entry| Wanted {
                     key: entry.key(),
                     subject_label: drill_subject(entry.history().subject()),
-                    labels: [label.clone(), label],
+                    labels: ProcessSeries::ALL.map(|series| series.label().to_string()),
                     series_keys: ["cpu", "resident"]
-                        .map(|series| format!("recorded/{}/{series}", entry.slot() + 1)),
+                        .map(|series| format!("recorded/{}/{series}", slot + 1)),
                     entry: entry.history(),
                     closed: match entry.state() {
                         RecordedState::Recording => None,
-                        RecordedState::Stopped(at) => Some((at, GapReason::Paused)),
-                        // There is no process to read any more.
-                        RecordedState::Ended(at, _) => Some((at, GapReason::Unavailable)),
-                    }
-                    .map(|(at, reason)| Closed {
-                        generation: entry.generation(),
-                        at,
-                        reason,
-                    }),
+                        RecordedState::Stopped(at) | RecordedState::Ended(at, _) => {
+                            Some((entry.generation(), at))
+                        }
+                    },
                 })
+                .into_iter()
                 .collect();
-            let newest = recorded.sync(m, &wanted, interval_ms, namespace)?;
-            let summaries = recorded.summaries(history, &newest, interval_ms);
-            recorded.summarize(m, summaries)?;
+            let newest = graphs.sync(m, &wanted, interval_ms, namespace)?;
+            let summaries = graphs.summaries(history, &newest, interval_ms);
+            graphs.summarize(m, summaries)?;
         }
         Ok(())
     }
@@ -4502,7 +4562,7 @@ fn mirror(
     id: SeriesId,
     want: &[(u64, Reading)],
 ) -> Result<(), StoreError> {
-    let want = retained(want, graph.window_ms(), 0);
+    let want = retained(want, graph.window_ms());
     let mut held_now = held(m.store(), graph, id)?;
     if held_now == want {
         return Ok(());
@@ -4546,18 +4606,17 @@ fn mirror(
 /// The newest part of the ascending `items` a series keeps, by the SDK's own
 /// eviction (`MetricsTxn::record`, T6): nothing older than the newest
 /// offset less `window_ms`, and at most [`MAX_SAMPLES_PER_SERIES`], the
-/// oldest dropped first; with `room` for as many more items, each 1 ms after
-/// the one before it. The history and a carried `stale` gap together can
+/// oldest dropped first. The history and a carried `stale` gap together can
 /// exceed the bound by the gap; bounded here, a rebuild equals what the
 /// incremental writes left and is never refused (Codex review of PR #139).
-fn retained(items: &[(u64, Reading)], window_ms: u64, room: u64) -> &[(u64, Reading)] {
+fn retained(items: &[(u64, Reading)], window_ms: u64) -> &[(u64, Reading)] {
     let Some((newest, _)) = items.last() else {
         return items;
     };
-    let mut first = (newest + room).checked_sub(window_ms).map_or(0, |cutoff| {
+    let mut first = newest.checked_sub(window_ms).map_or(0, |cutoff| {
         items.partition_point(|(offset, _)| *offset < cutoff)
     });
-    let cap = usize::try_from(MAX_SAMPLES_PER_SERIES - room).unwrap_or(usize::MAX);
+    let cap = usize::try_from(MAX_SAMPLES_PER_SERIES).unwrap_or(usize::MAX);
     first = first.max(items.len().saturating_sub(cap));
     &items[first..]
 }
@@ -4701,17 +4760,99 @@ fn process_cpu_top(items: &[(u64, Reading)]) -> f64 {
     top.min(MAX_ABS_VALUE)
 }
 
-fn set_process_cpu_top(
+/// The top of a graph of `series` for the items it shows, where this server
+/// chooses it: a process's CPU always, and the resident memory of a recording,
+/// whose scale is a text of its row. `None`: the client's choice.
+fn series_top(series: ProcessSeries, subjects: Subjects, items: &[(u64, Reading)]) -> Option<f64> {
+    match (series, subjects) {
+        (ProcessSeries::CpuShare, _) => Some(process_cpu_top(items)),
+        (ProcessSeries::Resident, Subjects::Selected) => None,
+        (ProcessSeries::Resident, Subjects::Recorded(_)) => items
+            .iter()
+            .filter_map(|(_, reading)| match reading {
+                Reading::Sample(value) => Some(*value),
+                Reading::Gap(_) => None,
+            })
+            .reduce(f64::max)
+            .map(round_bytes_above),
+    }
+}
+
+/// A round number of bytes at least a tenth above `largest`, in the unit it is
+/// stated in: 4 MiB over 3.2 MiB, 100 MiB over 88 MiB.
+fn round_bytes_above(largest: f64) -> f64 {
+    const STEPS: [f64; 10] = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0];
+    let wanted = largest * 1.1;
+    let mut unit = 1024.0;
+    while wanted > unit * 800.0 && unit < MAX_ABS_VALUE / 1024.0 / 1024.0 {
+        unit *= 1024.0;
+    }
+    [1.0, 10.0, 100.0]
+        .into_iter()
+        .flat_map(|tens| STEPS.map(|step| step * tens * unit))
+        .find(|top| *top >= wanted)
+        .unwrap_or(MAX_ABS_VALUE)
+}
+
+fn set_process_top(
     m: &mut MetricsTxn<'_>,
     graph: &SeriesGraph,
     namespace: MetricsNamespace,
+    unit: Unit,
     top: f64,
 ) -> Result<(), StoreError> {
     m.apply(Operation::set_property(
         graph.node(),
         namespace.prop(props::PRIMARY_AXIS),
-        process_cpu_axis(top).to_value(namespace),
+        AxisSpec::share(unit, top).to_value(namespace),
     ))
+}
+
+/// The average of the samples in `items`, each for the time since the item
+/// before it (its interval), and the largest; `None` without a sample.
+fn span(items: &[(u64, Reading)], interval_ms: u64) -> Option<Span> {
+    let mut before: Option<u64> = None;
+    let (mut sum, mut time, mut peak) = (0.0, 0.0, None::<f64>);
+    for (offset, reading) in items {
+        if let Reading::Sample(value) = reading {
+            let length = before.map_or(interval_ms, |before| offset - before) as f64;
+            sum += value * length;
+            time += length;
+            peak = Some(peak.map_or(*value, |peak| peak.max(*value)));
+        }
+        before = Some(*offset);
+    }
+    peak.filter(|_| time > 0.0).map(|peak| Span {
+        average: sum / time,
+        peak,
+    })
+}
+
+/// A scale's value without a decimal that says nothing: `100%`, `4 MiB`.
+fn scale_text(unit: Unit, top: f64) -> String {
+    format_value(unit, top).replacen(".0", "", 1)
+}
+
+/// What the samples of a line come to, in words: `average 97%`, `peak 99%`;
+/// of resident memory the peak alone.
+fn span_text(series: ProcessSeries, span: Span) -> Vec<String> {
+    match series {
+        ProcessSeries::CpuShare => {
+            // Two figures say enough of an average.
+            let percent = |value: f64| {
+                if (9.95..10_000.0).contains(&value) {
+                    format!("{value:.0}%")
+                } else {
+                    format_value(Unit::Percent, value)
+                }
+            };
+            vec![
+                format!("average {}", percent(span.average)),
+                format!("peak {}", percent(span.peak)),
+            ]
+        }
+        ProcessSeries::Resident => vec![format!("peak {}", format_value(Unit::Bytes, span.peak))],
+    }
 }
 
 fn swap_reading(swap: &crate::source::Figure<SwapFigures>) -> Reading {
@@ -5116,134 +5257,64 @@ fn drill_idle_summary() -> String {
     "No process is selected: select one to see its graphs".to_string()
 }
 
-/// The longest summary of a Recorded page graph: four labels with a figure
-/// each, and the words around them.
-pub const MAX_RECORDED_SUMMARY_BYTES: usize = 320;
+/// The longest summary of a graph of the Recorded page.
+pub const MAX_RECORDED_SUMMARY_BYTES: usize = 120;
 
-/// A recording's line: its label, its newest item and whether it goes on.
-type RecordedFigure<'a> = (
-    &'a str,
-    Option<Reading>,
-    Option<crate::history::RecordedState>,
-);
+/// A recording's line: its newest item, what its samples come to, and whether
+/// it goes on.
+type RecordedLine = (Option<Reading>, Option<Span>, Option<RecordedState>);
 
-/// What a Recorded page graph says in words: each line's newest item, or
-/// since when it has none.
+/// What a graph of the Recorded page says in words; whose it is, its label
+/// says.
 fn recorded_summary(
     series: ProcessSeries,
-    figures: &[RecordedFigure<'_>],
+    line: Option<RecordedLine>,
     interval_ms: u64,
     epoch_unix_ms: u64,
 ) -> String {
-    use crate::history::RecordedState;
+    let Some((reading, span, state)) = line else {
+        return "No process is recorded here".to_string();
+    };
+    let at = |offset: u64| format_clock(epoch_unix_ms.saturating_add(offset), 0);
+    let over = match state {
+        Some(RecordedState::Stopped(offset)) => Some(format!("stopped {} UTC", at(offset))),
+        Some(RecordedState::Ended(offset, _)) => Some(format!("ended {} UTC", at(offset))),
+        _ => None,
+    };
+    let mut said = Vec::new();
+    if over.is_none() {
+        said.push(match (series, reading) {
+            (ProcessSeries::CpuShare, Some(Reading::Sample(value))) => {
+                format!("{} of one CPU", format_value(series.unit(), value))
+            }
+            (_, Some(reading)) => reading_text(series.unit(), reading),
+            (_, None) => "not sampled yet".to_string(),
+        });
+    }
+    said.extend(span.into_iter().flat_map(|span| span_text(series, span)));
+    said.push(over.unwrap_or_else(|| format!("every {}", interval_text(interval_ms))));
+    cut(&said.join(", "), MAX_RECORDED_SUMMARY_BYTES)
+}
+
+/// The label of a graph of the Recorded page: what it shows, and of which
+/// process, whose PID is never cut (the profile's 64 bytes).
+fn recorded_graph_label(series: ProcessSeries, subject: Option<&str>) -> String {
     let what = match series {
-        ProcessSeries::CpuShare => "CPU, % of one CPU",
+        ProcessSeries::CpuShare => "CPU",
         ProcessSeries::Resident => "Resident memory",
     };
-    if figures.is_empty() {
-        return format!("{what}: no process is recorded");
-    }
-    let lines: Vec<String> = figures
-        .iter()
-        .map(|(label, reading, state)| {
-            let at = |offset: u64| format_clock(epoch_unix_ms.saturating_add(offset), 0);
-            let said = match (state, reading) {
-                (Some(RecordedState::Stopped(offset)), _) => format!("stopped {} UTC", at(*offset)),
-                (Some(RecordedState::Ended(offset, _)), _) => format!("ended {} UTC", at(*offset)),
-                (_, Some(reading)) => reading_text(series.unit(), *reading),
-                (_, None) => "not sampled yet".to_string(),
-            };
-            format!("{label} {said}")
-        })
-        .collect();
-    cut(
-        &format!(
-            "{what}: {}; every {}",
-            lines.join(", "),
-            interval_text(interval_ms)
-        ),
-        MAX_RECORDED_SUMMARY_BYTES,
-    )
+    let Some(subject) = subject else {
+        return format!("{what} of a recorded process");
+    };
+    let (process, name) = crate::recorded::subject_parts(subject);
+    let process = cut(process, 24);
+    let room = MAX_LABEL_BYTES - what.len() - " of , ".len() - process.len();
+    format!("{what} of {}, {process}", cut(name, room))
 }
 
-/// Whether a client may take two labels for one: it compares text by
-/// canonical equivalence (Swift's `String`), this server by its bytes. Without
-/// the tables of that equivalence, two texts that are not ASCII are told apart
-/// by the ASCII they end in alone: no character but the three below is
-/// equivalent to one that ends in ASCII.
-fn may_read_alike(one: &str, other: &str) -> bool {
-    let plain = |text: &str| -> String {
-        text.chars()
-            .filter(|character| *character != '…')
-            .map(|character| match character {
-                '\u{212a}' => 'K',
-                '\u{37e}' => ';',
-                '\u{1fef}' => '`',
-                other => other,
-            })
-            .collect()
-    };
-    if one == other {
-        return true;
-    }
-    let (one, other) = (plain(one), plain(other));
-    match (one.is_ascii(), other.is_ascii()) {
-        (true, true) => one == other,
-        (false, false) => {
-            let end = |text: &str| {
-                text.rsplit(|character: char| !character.is_ascii())
-                    .next()
-                    .map(str::to_string)
-            };
-            end(&one) == end(&other)
-        }
-        _ => false,
-    }
-}
-
-/// The label of each recording's two lines: its process's name, with the PID
-/// where another recorded process's name may read the same
-/// ([`may_read_alike`]), and a tag where even that may (a reused PID), so no
-/// two read alike (D1).
-fn recorded_labels(recordings: &[crate::history::Recorded]) -> Vec<String> {
-    let parts: Vec<(&str, &str)> = recordings
-        .iter()
-        .map(|recorded| crate::recorded::subject_parts(recorded.history().subject()))
-        .collect();
-    let bounded = |name: &str, tag: &str| {
-        let room = MAX_SERIES_LABEL_BYTES - tag.len();
-        format!("{}{tag}", cut(name, room))
-    };
-    let alike = |one: &str, other: &str| may_read_alike(&series_cell(one), &series_cell(other));
-    let plain: Vec<String> = parts.iter().map(|(_, name)| bounded(name, "")).collect();
-    let mut taken: Vec<String> = Vec::with_capacity(recordings.len());
-    for (index, ((process, name), recorded)) in parts.iter().zip(recordings).enumerate() {
-        let own = &plain[index];
-        let alone = plain
-            .iter()
-            .enumerate()
-            .all(|(other, label)| other == index || !alike(own, label));
-        let named = if alone {
-            own.clone()
-        } else {
-            let number = process.rsplit(' ').next().unwrap_or_default();
-            bounded(name, &format!(" {}", cut(number, 10)))
-        };
-        let free = |label: &String| taken.iter().all(|other| !alike(label, other));
-        let label = if free(&named) {
-            named
-        } else {
-            // At most four recordings, each in a place of its own: one of
-            // these tags is free whatever the processes are called.
-            (0..)
-                .map(|step| recorded.slot() + 1 + step * crate::history::MAX_RECORDINGS)
-                .map(|tag| bounded(name, &format!(" ~{tag}")))
-                .find(free)
-                .unwrap_or(named)
-        };
-        taken.push(label);
-    }
-    taken
+/// The label of the table that stands in for such a graph.
+fn recorded_table_label(graph: &str) -> String {
+    format!("{graph}: samples, {FALLBACK_TIME_ZONE_NOTE}")
 }
 
 /// The drill-down's summary: `figures` are the newest CPU and resident items
@@ -5738,13 +5809,20 @@ impl Dashboard {
         let model = staged.commands(chrome);
         let commands = session
             .with_store(|store| chrome::operations(store, &chrome::targets(store, &model), None));
-        let entries = crate::recorded::entry_order(chrome.recorded.as_ref());
-        let listed = session.with_store(|store| {
-            store
-                .children_of(crate::recorded::RECORDED_ENTRIES)
-                .is_some_and(|children| children == entries.as_slice())
+        let moves = session.with_store(|store| {
+            crate::recorded::row_moves(
+                chrome.recorded.as_ref(),
+                store
+                    .children_of(crate::recorded::RECORDED_ENTRIES)
+                    .unwrap_or_default(),
+            )
         });
-        if operations.is_empty() && ordered && listed && list.is_empty() && commands.is_empty() {
+        if operations.is_empty()
+            && ordered
+            && moves.is_empty()
+            && list.is_empty()
+            && commands.is_empty()
+        {
             // Nothing a client holds changes, but the window's own state
             // may have: the Customize Layout sheet's selected row, when the
             // row chosen looks like the one chosen before (two hidden
@@ -5756,7 +5834,12 @@ impl Dashboard {
         }
         let selected = staged.customizing().1;
         let committed = session.transaction_with_result(|ui, _| {
-            for operation in operations.iter().chain(&list).chain(&commands) {
+            for operation in operations
+                .iter()
+                .chain(&moves)
+                .chain(&list)
+                .chain(&commands)
+            {
                 ui.apply_op(operation)?;
             }
             // The rows were replaced: the selected one is selected again.
@@ -5765,7 +5848,6 @@ impl Dashboard {
                     ui.promote_selection(chrome::CUSTOMIZE_TABLE, item.item())?;
                 }
             }
-            place(ui, crate::recorded::RECORDED_ENTRIES, &entries)?;
             place(ui, window::METER_LINE, &order)
         })?;
         staged.customize = rows;

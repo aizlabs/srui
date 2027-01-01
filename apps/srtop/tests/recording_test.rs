@@ -10,8 +10,7 @@ use srui_process_explorer::chrome::{
 };
 use srui_process_explorer::dashboard::{DRILL_GRAPH, FIRST_MODEL, MODELS_PER_GRAPH};
 use srui_process_explorer::history::{
-    History, HistoryConfig, ProcessSeries, Recording, RecordingId, MAX_RECORDINGS,
-    MAX_RECORDINGS_BYTES,
+    History, HistoryConfig, Recording, RecordingId, MAX_RECORDINGS, MAX_RECORDINGS_BYTES,
 };
 use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::recorded::{self, *};
@@ -72,6 +71,36 @@ impl CommitValidator for Refuse {
     }
 }
 
+/// Every move of a node, and under which parent.
+#[derive(Debug, Default)]
+struct Moves(Mutex<Vec<(NodeId, Option<NodeId>)>>);
+
+impl CommitValidator for Moves {
+    fn check(
+        &self,
+        _: &SemanticStore,
+        ops: &[Operation],
+        _: &SemanticStore,
+    ) -> Result<(), StoreError> {
+        for op in ops {
+            if let Operation::MoveNode {
+                id, new_parent_id, ..
+            } = op
+            {
+                self.0.lock().unwrap().push((*id, *new_parent_id));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every node of the Recorded page.
+fn recorded_nodes() -> impl Iterator<Item = NodeId> {
+    (FIRST_NODE.get()..=LAST_NODE.get())
+        .map(NodeId::new)
+        .filter(|node| recorded::is_node(*node))
+}
+
 /// The processes running now: PID, creation token, name.
 #[derive(Default)]
 struct Host {
@@ -83,6 +112,8 @@ struct Host {
     unreadable: bool,
     /// Whether the scans cannot read which host this is.
     nameless: bool,
+    /// The CPU ticks of a second of these processes, whatever the scan.
+    ticks: BTreeMap<u32, u64>,
 }
 
 impl Host {
@@ -137,7 +168,11 @@ impl ProcessSource for Host {
                     display_name: DisplayName::from(name.as_str()),
                     resident: Observed::Known(u64::from(*pid) << 12),
                     cpu: CpuUsage::Measured(CpuInterval {
-                        ticks: (u64::from(*pid) + scan) % 60,
+                        ticks: self
+                            .ticks
+                            .get(pid)
+                            .copied()
+                            .unwrap_or((u64::from(*pid) + scan) % 60),
                         ticks_per_second: 100,
                         elapsed: Duration::from_secs(1),
                     }),
@@ -202,6 +237,7 @@ struct Explorer {
     host: Host,
     clock: Arc<FakeClock>,
     refuse: Arc<Refuse>,
+    moves: Arc<Moves>,
     seq: BTreeMap<Vec<u8>, u64>,
     at: u64,
 }
@@ -223,6 +259,8 @@ impl Explorer {
         let session = Arc::new(Session::mint());
         let refuse = Arc::new(Refuse::default());
         session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
+        let moves = Arc::new(Moves::default());
+        session.add_commit_validator(Arc::clone(&moves) as Arc<dyn CommitValidator>);
         let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
         let (view, _) = ProcessView::start(&session, &mut host).unwrap();
         let mut view = view.with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
@@ -259,6 +297,7 @@ impl Explorer {
             host,
             clock,
             refuse,
+            moves,
             seq: BTreeMap::new(),
             at: 0,
         }
@@ -485,35 +524,46 @@ impl Explorer {
         })
     }
 
-    /// The Recorded page's list as it is shown: of each entry its place, name,
-    /// state, figures (empty: not shown) and the one button it has.
+    /// The Recorded page's rows as they are shown: of each its place, name,
+    /// state, newest values (empty: not shown) and the one button it has.
     fn entries(&self) -> Vec<(usize, String, String, String, &'static str)> {
-        self.children(RECORDED_ENTRIES)
+        self.slots()
             .into_iter()
-            .filter(|row| self.visible(*row))
-            .map(|row| {
-                let slot = (0..MAX_RECORDINGS)
-                    .find(|slot| recorded::entry(*slot).row == row)
-                    .expect("an entry");
+            .map(|slot| {
                 let ids = recorded::entry(slot);
                 let button = match (self.visible(ids.stop), self.visible(ids.remove)) {
                     (true, false) => "Stop",
                     (false, true) => "Remove",
                     both => panic!("{both:?}"),
                 };
+                let (cpu, resident) = (self.text(ids.cpu.now), self.text(ids.resident.now));
                 (
                     slot,
                     self.text(ids.name),
                     self.text(ids.state),
-                    if self.visible(ids.figures) {
-                        self.text(ids.figures)
+                    if cpu == resident {
+                        cpu
                     } else {
-                        String::new()
+                        format!("{cpu} · {resident}")
                     },
                     button,
                 )
             })
             .collect()
+    }
+
+    /// The places whose rows are shown, from the top.
+    fn slots(&self) -> Vec<usize> {
+        self.children(RECORDED_ENTRIES)
+            .into_iter()
+            .filter(|row| self.visible(*row))
+            .filter_map(|row| (0..MAX_RECORDINGS).find(|slot| recorded::entry(*slot).row == row))
+            .collect()
+    }
+
+    /// The graphs' slots of place `slot`: CPU, resident memory.
+    fn graph_slots(slot: usize) -> [u64; 2] {
+        [8, 9].map(|first| first + 2 * slot as u64)
     }
 
     /// The lines of the graph in `slot` of the dashboard's: each one's label
@@ -560,20 +610,68 @@ impl Explorer {
         })
     }
 
-    /// The Recorded page's CPU lines.
+    /// The CPU line of each row of the Recorded page, by its process's name.
     fn recorded(&self) -> Vec<(String, Vec<(u64, Reading)>)> {
-        let cpu = self.lines(8);
-        let resident = self.lines(9);
-        assert_eq!(cpu.len(), resident.len(), "one line per recording in each");
-        for ((cpu, a), (resident, b)) in cpu.iter().zip(&resident) {
-            assert_eq!(cpu, resident);
-            assert_eq!(
-                a.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-                b.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-                "{cpu}: on one time axis"
-            );
+        self.slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let [mut cpu, mut resident] =
+                    Self::graph_slots(slot).map(|graph| self.lines(graph));
+                assert!(
+                    cpu.len() <= 1 && resident.len() == cpu.len(),
+                    "one line in each graph"
+                );
+                let ((cpu, a), (resident, b)) = (cpu.pop()?, resident.pop()?);
+                assert_eq!([&*cpu, &*resident], ["CPU", "Resident"]);
+                let name = self.text(recorded::entry(slot).name);
+                assert_eq!(
+                    a.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+                    b.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+                    "{name}: on one time axis"
+                );
+                Some((name, a))
+            })
+            .collect()
+    }
+
+    /// The rows of the table that stands in for a graph.
+    fn rows(&self, fallback: NodeId) -> Vec<Vec<String>> {
+        let model = match self.property(fallback, PropertyRef::MODEL_REF) {
+            Some(Value::UnsignedInt(model)) => ModelId::new(model),
+            other => panic!("{other:?}"),
+        };
+        self.session.with_store(|store| {
+            let model = store.get_model(model).unwrap();
+            (0..model.item_count())
+                .map(
+                    |index| match &model.get_item_by_index(index).unwrap().value {
+                        Value::List(cells) => cells
+                            .iter()
+                            .map(|cell| cell.as_string().unwrap().to_string())
+                            .collect(),
+                        other => panic!("{other:?}"),
+                    },
+                )
+                .collect()
+        })
+    }
+
+    /// The top of a graph's `share` axis.
+    fn axis_top(&self, graph: NodeId) -> f64 {
+        use srui_sdk::metrics::props;
+        let ns = lock_view(&self.view).dashboard().unwrap().namespace();
+        match self.property(graph, ns.prop(props::PRIMARY_AXIS)) {
+            Some(Value::Record(axis)) => axis
+                .properties
+                .iter()
+                .find(|held| held.property.local_id == props::RANGE_MAX)
+                .and_then(|held| match held.value {
+                    Value::Float64(top) => Some(top),
+                    _ => None,
+                })
+                .expect("a stated top"),
+            other => panic!("{other:?}"),
         }
-        cpu
     }
 
     /// The selected process's CPU line, if it has one.
@@ -623,7 +721,7 @@ fn a_selected_process_is_shown_live_and_is_not_recorded() {
         "no number at zero"
     );
     assert!(e.visible(window::PAGE_RECORDED) && e.visible(RECORDED_EMPTY));
-    assert!(!e.visible(RECORDED_SPLIT) && e.recorded().is_empty());
+    assert!(!e.visible(RECORDED_FIGURE) && e.recorded().is_empty());
 
     // The graphs' own words say the same.
     let words = |e: &Explorer| e.string(DRILL_GRAPH, PropertyRef::VALUE_DESCRIPTION);
@@ -694,13 +792,13 @@ fn starting_keeps_the_live_graphs_marks_the_row_and_fills_the_page() {
     );
     assert_eq!(e.marked(MODEL), [300]);
     assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 1");
-    assert!(!e.visible(RECORDED_EMPTY) && e.visible(RECORDED_SPLIT));
+    assert!(!e.visible(RECORDED_EMPTY) && e.visible(RECORDED_FIGURE));
     assert_eq!(
         e.entries(),
         [(
             0,
             "worker-300".to_string(),
-            "PID 300 · running".to_string(),
+            "🔴 Recording since 14:00 UTC".to_string(),
             "5.0% · 1.2 MiB".to_string(),
             "Stop"
         )]
@@ -764,7 +862,7 @@ fn a_recording_goes_on_whatever_is_selected_sorted_or_filtered() {
     e.click(srui_process_explorer::OWNER_MINE);
     e.scans(5..=8);
     assert_eq!(sampled(&e.recorded()[0].1), [1, 2, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(e.entries()[0].2, "PID 300 · running");
+    assert_eq!(e.entries()[0].2, "🔴 Recording since 14:00 UTC");
     // A scan that fails is a gap of the recording too, never a value.
     e.host.unreadable = true;
     e.scan(9);
@@ -795,7 +893,7 @@ fn stopping_keeps_what_was_recorded_and_starting_again_continues_it() {
         [(
             0,
             "worker-300".to_string(),
-            "PID 300 · stopped 14:00:03 UTC".to_string(),
+            "Stopped 14:00:03 UTC".to_string(),
             String::new(),
             "Remove"
         )]
@@ -803,11 +901,8 @@ fn stopping_keeps_what_was_recorded_and_starting_again_continues_it() {
     e.scans(4..=6);
     let stopped = e.recorded()[0].1.clone();
     assert_eq!(sampled(&stopped), [1, 2, 3]);
-    // Its line ends in a gap: nothing was read from there on.
-    assert_eq!(
-        stopped.last(),
-        Some(&(3_001, Reading::Gap(GapReason::Paused)))
-    );
+    // Its line ends with its last sample.
+    assert_eq!(stopped.last().map(|(at, _)| *at), Some(3_000));
     assert_eq!(sampled(&e.live().unwrap()), [1, 2, 3, 4, 5, 6], "no break");
     assert_eq!(e.text(window::STATUS_LEFT), "7 processes · 1 selected");
 
@@ -861,18 +956,14 @@ fn an_ended_process_stays_and_its_reused_pid_is_not_recorded() {
         [(
             0,
             "worker-300".to_string(),
-            "PID 300 · ended 14:00:04 UTC".to_string(),
+            "Ended 14:00:04 UTC".to_string(),
             String::new(),
             "Remove"
         )]
     );
     let ended = e.recorded()[0].1.clone();
     assert_eq!(sampled(&ended), [1, 2, 3], "nothing of the newcomer");
-    assert_eq!(
-        ended.last(),
-        Some(&(3_001, Reading::Gap(GapReason::Unavailable))),
-        "nothing was read after its last sample"
-    );
+    assert_eq!(ended.last().map(|(at, _)| *at), Some(3_000));
     assert!(e.marked(MODEL).is_empty(), "the newcomer has no dot");
     // The ended one is still the selection: only a running process can be
     // recorded, and the control says so.
@@ -882,17 +973,12 @@ fn an_ended_process_stays_and_its_reused_pid_is_not_recorded() {
         e.text(window::HISTORY_CAPTION),
         "Recorded until 14:00:04 UTC, when the process ended."
     );
-    // The newcomer is recorded when the user starts it, in its own entry,
-    // and the two lines are told apart.
+    // The newcomer is recorded when the user starts it, in a row of its own.
     e.record(300);
     e.scan(7);
     assert_eq!(e.marked(MODEL), [300]);
     let lines = e.recorded();
     assert_eq!(lines.len(), 2);
-    assert_ne!(lines[0].0, lines[1].0);
-    assert!(lines
-        .iter()
-        .all(|(label, _)| label.starts_with("worker-300 ")));
     assert_eq!(sampled(&lines[0].1), [1, 2, 3]);
     assert_eq!(sampled(&lines[1].1), [7]);
     assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 2");
@@ -975,7 +1061,7 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     assert_eq!(
         names,
         ["worker-300", "worker-302", "worker-303", "worker-304"],
-        "the lines are in the list's order"
+        "each row's line is its own"
     );
 }
 
@@ -1004,8 +1090,8 @@ fn a_recording_leaves_once_its_end_is_older_than_the_window() {
     assert_eq!(sampled(&e.recorded()[0].1), (1..=10).collect::<Vec<_>>());
     assert_eq!(
         sampled(&e.recorded()[2].1).first(),
-        Some(&11),
-        "the one that goes on holds the last minute, less the instant its end will take"
+        Some(&10),
+        "the one that goes on holds the last minute"
     );
     e.scan(71);
     assert_eq!(e.entries().len(), 2, "one second past the window");
@@ -1845,9 +1931,10 @@ fn the_window_refuses_the_history_view() {
         .with_store(|store| store.get_node(history_view::HISTORY_VIEW).is_none()));
 }
 
-/// A client without the metrics profile reads the same in the two graphs'
-/// fallback tables: a row for each of the newest 60 samples of each line,
-/// naming the line, the time and the value or gap; and the graphs' own sentences name every line.
+/// A client without the metrics profile reads the same in each graph's fallback
+/// table: a row for each of the newest 60 samples, with the time and the value,
+/// under a label that says whose they are; and the graphs' own sentences say
+/// what stands over them.
 #[test]
 fn the_page_says_the_same_in_tables_and_sentences() {
     let mut e = Explorer::start();
@@ -1856,75 +1943,63 @@ fn the_page_says_the_same_in_tables_and_sentences() {
     e.scans(1..=100);
     e.click(recorded::entry(0).stop);
     e.scan(101);
-    for (slot, graph, fallback, words) in [
-        (
-            8,
-            RECORDED_CPU_GRAPH,
-            RECORDED_CPU_FALLBACK,
-            "CPU, % of one CPU: worker-300 stopped 14:01:40 UTC, worker-301 ",
-        ),
-        (
-            9,
-            RECORDED_RESIDENT_GRAPH,
-            RECORDED_RESIDENT_FALLBACK,
-            "Resident memory: worker-300 stopped 14:01:40 UTC, worker-301 1.2 MiB",
-        ),
+    for (slot, count, newest, words) in [
+        (0, 100, "14:01:40", ["stopped 14:01:40 UTC", "peak 1.2 MiB"]),
+        (1, 101, "14:01:41", ["every 1 s", "1.2 MiB, peak 1.2 MiB"]),
     ] {
-        let model = match e.property(fallback, PropertyRef::MODEL_REF) {
-            Some(Value::UnsignedInt(model)) => ModelId::new(model),
-            other => panic!("{other:?}"),
-        };
-        let rows: Vec<Vec<String>> = e.session.with_store(|store| {
-            let model = store.get_model(model).unwrap();
-            (0..model.item_count())
-                .map(
-                    |index| match &model.get_item_by_index(index).unwrap().value {
-                        Value::List(cells) => cells
-                            .iter()
-                            .map(|cell| cell.as_string().unwrap().to_string())
-                            .collect(),
-                        other => panic!("{other:?}"),
-                    },
-                )
-                .collect()
-        });
-        let lines = e.lines(slot);
-        // The graph keeps every sample, the table the newest 60 rows of each
-        // line: the stopped one's gap and 59 samples.
-        assert_eq!(
-            lines
-                .iter()
-                .map(|(_, items)| items.len())
-                .collect::<Vec<_>>(),
-            [101, 101]
-        );
-        for name in ["worker-300", "worker-301"] {
-            assert_eq!(rows.iter().filter(|row| row[0] == name).count(), 60);
+        let ids = recorded::entry(slot);
+        let name = e.text(ids.name);
+        for (cell, graph, what) in [
+            (ids.cpu, Explorer::graph_slots(slot)[0], "CPU"),
+            (
+                ids.resident,
+                Explorer::graph_slots(slot)[1],
+                "Resident memory",
+            ),
+        ] {
+            let rows = e.rows(cell.fallback);
+            assert_eq!(
+                e.lines(graph)[0].1.len(),
+                count,
+                "the graph keeps every sample"
+            );
+            assert_eq!(rows.len(), 60, "the table the newest of them");
+            assert_eq!(rows.last().unwrap()[1], newest);
+            assert!(
+                rows.iter().all(|row| !row[2].starts_with("paused")),
+                "no gap at its end"
+            );
+            let label = format!("{what} of {name}, PID 30{slot}");
+            assert_eq!(e.label(cell.graph), label);
+            assert_eq!(
+                e.label(cell.fallback),
+                format!("{label}: samples, times in UTC")
+            );
+            let summary = e.string(cell.graph, PropertyRef::VALUE_DESCRIPTION);
+            assert!(summary.ends_with(words[0]), "{summary}");
+            if what != "CPU" {
+                assert!(summary.starts_with(words[1]), "{summary}");
+            }
         }
-        assert!(!rows
-            .iter()
-            .any(|row| row[0] == "worker-300" && row[1] == "14:00:41"));
-        assert!(rows
-            .iter()
-            .any(|row| row[0] == "worker-300" && row[1] == "14:00:42"));
-        assert!(rows
-            .iter()
-            .any(|row| row[0] == "worker-300" && row[2].starts_with("paused")));
-        assert!(rows
-            .iter()
-            .any(|row| row[0] == "worker-301" && row[1] == "14:01:41"));
-        let summary = e.string(graph, PropertyRef::VALUE_DESCRIPTION);
-        assert!(summary.starts_with(words), "{summary}");
-        assert!(e.label(fallback).ends_with("times in UTC"));
+        let cpu = e.string(ids.cpu.graph, PropertyRef::VALUE_DESCRIPTION);
+        assert!(
+            cpu.contains(&e.text(ids.cpu.summary).replace(" · ", ", ")),
+            "{cpu}"
+        );
+        assert_eq!(
+            cpu.contains("of one CPU"),
+            slot == 1,
+            "a value only while it goes on"
+        );
     }
 }
 
-/// Every name and every state keeps its line: a name is cut, never the PID,
-/// the state or its time, and two processes never share a line's name.
+/// A long name is cut, never the PID; two processes of one name are told apart
+/// by it in every label. What is renamed is called what it is called now.
 #[test]
-fn long_and_equal_names_keep_every_recording_apart() {
+fn every_graph_and_button_says_whose_it_is() {
     let mut e = Explorer::start();
-    let long = "a-very-long-process-name-that-goes-on-and-on";
+    let long = "a-very-long-process-name-that-goes-on-and-on-until-it-is-cut";
     for (pid, name) in [(401, long), (402, long), (403, "sleep"), (404, "sleep")] {
         e.host.start(pid, "first", name);
     }
@@ -1933,32 +2008,253 @@ fn long_and_equal_names_keep_every_recording_apart() {
         e.record(pid);
     }
     e.scan(2);
-    let labels: Vec<String> = e.recorded().into_iter().map(|(label, _)| label).collect();
-    let mut cells: Vec<String> = labels
-        .iter()
-        .map(|label| srui_sdk::metrics::series_cell(label))
-        .collect();
-    cells.sort();
-    cells.dedup();
-    assert_eq!(cells.len(), 4, "{labels:?}");
-    assert!(labels.iter().all(|label| label.len() <= 32), "{labels:?}");
-    assert_eq!(labels[2], "sleep 403");
-    assert_eq!(labels[3], "sleep 404");
-    // One of the two is renamed: both are called by their names alone again.
+    for slot in 0..4 {
+        let (ids, pid) = (recorded::entry(slot), format!("PID {}", 401 + slot));
+        assert_eq!(e.text(ids.process), pid);
+        for cell in [ids.cpu, ids.resident] {
+            let label = e.label(cell.graph);
+            assert!(
+                label.ends_with(&format!(", {pid}")) && label.len() <= 64,
+                "{label}"
+            );
+        }
+        assert!(e.label(ids.row).contains(&pid));
+        assert!(e.help(ids.stop).contains(&pid), "{}", e.help(ids.stop));
+        assert!(e.text(ids.name).chars().count() <= window::MAX_VISIBLE_TEXT_CHARS);
+    }
+    assert_eq!(
+        e.label(recorded::entry(2).row),
+        "sleep, PID 403, recording since 14:00 UTC"
+    );
+    assert_eq!(
+        e.help(recorded::entry(2).stop),
+        "Stops recording sleep (PID 403). What was recorded stays here. The process is not \
+         touched."
+    );
     e.host.start(404, "first", "cat");
     e.scan(3);
-    let labels: Vec<String> = e.recorded().into_iter().map(|(label, _)| label).collect();
-    assert_eq!(labels[2..], ["sleep", "cat"]);
-    assert_eq!(e.entries()[3].1, "cat", "called what it is called now");
-    for (_, name, state, ..) in e.entries() {
-        assert!(name.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS);
-        assert!(state.starts_with("PID 40") && state.ends_with(" · running"));
+    assert_eq!(e.entries()[3].1, "cat");
+    assert_eq!(e.label(recorded::entry(3).cpu.graph), "CPU of cat, PID 404");
+    e.click(recorded::entry(3).stop);
+    assert_eq!(
+        e.label(recorded::entry(3).row),
+        "cat, PID 404, stopped 14:00:03 UTC"
+    );
+    assert_eq!(
+        e.help(recorded::entry(3).remove),
+        "Removes the recording of cat (PID 404). The process is not touched."
+    );
+}
+
+/// What stands over the graphs: the newest value, average and peak, and the
+/// value of the top line, which is what the graph is drawn to; for a process
+/// with no sample yet, over 100% of one CPU, and when its recording is over.
+#[test]
+fn each_graph_states_its_figures_and_its_scale() {
+    let mut e = Explorer::start();
+    e.scan(1);
+    e.host.ticks.insert(300, 40);
+    e.click(SAMPLING_PAUSE);
+    e.record(300);
+    let ids = recorded::entry(0);
+    let over =
+        |e: &Explorer, cell: CellIds| [cell.now, cell.summary, cell.top].map(|node| e.text(node));
+    assert_eq!(
+        over(&e, ids.cpu),
+        ["Not sampled", "", "100%"],
+        "no data yet"
+    );
+    assert_eq!(over(&e, ids.resident), ["Not sampled", "", ""]);
+    e.click(SAMPLING_PAUSE);
+    e.scans(2..=4);
+    assert_eq!(
+        over(&e, ids.cpu),
+        ["40.0%", "average 40% · peak 40%", "100%"]
+    );
+    assert_eq!(
+        over(&e, ids.resident),
+        ["1.2 MiB", "peak 1.2 MiB", "1.5 MiB"]
+    );
+    let top = |e: &Explorer, cell: CellIds| e.axis_top(cell.graph);
+    assert_eq!(top(&e, ids.cpu), 100.0);
+    assert_eq!(top(&e, ids.resident), 1.5 * 1024.0 * 1024.0);
+    // More than one CPU: the scale doubles until it holds it, in one commit.
+    for (ticks, now, scale) in [
+        (250, "250.0%", "400%"),
+        (400, "400.0%", "400%"),
+        (401, "401.0%", "800%"),
+    ] {
+        e.host.ticks.insert(300, ticks);
+        let revision = e.session.current_revision();
+        let before = e.at / SECOND;
+        e.scan(before + 1);
+        assert!(e.session.current_revision() > revision);
+        let [newest, _, stated] = over(&e, ids.cpu);
+        assert_eq!([&*newest, &*stated], [now, scale]);
+        assert_eq!(format!("{}%", top(&e, ids.cpu)), scale);
     }
-    // The series is the history's own.
-    let key = Host::key(403, "first");
-    let view = lock_view(&e.view);
-    let held = view.history().unwrap().recorded(&key).unwrap();
-    assert_eq!(held.history().series(ProcessSeries::CpuShare).len(), 1 + 1);
+    assert_eq!(over(&e, ids.cpu)[1], "average 195% · peak 401%");
+    // A small share keeps its decimal.
+    e.record(301);
+    e.host.ticks.insert(301, 3);
+    e.scans(8..=9);
+    assert_eq!(
+        e.text(recorded::entry(1).cpu.summary),
+        "average 3.0% · peak 3.0%"
+    );
+    // Over: the value goes, what it came to stays.
+    e.select(300);
+    e.click(RECORD_BUTTON);
+    let [now, summary, stated] = over(&e, ids.cpu);
+    assert_eq!([&*now, &*stated], ["", "800%"]);
+    assert!(
+        summary.starts_with("average ") && summary.ends_with(" · peak 401%"),
+        "{summary}"
+    );
+    assert_eq!(over(&e, ids.resident), ["", "peak 1.2 MiB", "1.5 MiB"]);
+}
+
+/// An average is of the time, not of the samples: of a second at 90% and two
+/// at 10% it is 37%.
+#[test]
+fn an_average_weighs_each_sample_by_its_time() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.host.ticks.insert(300, 90);
+    e.scan(1);
+    e.host.ticks.insert(300, 10);
+    e.scan(3);
+    assert_eq!(
+        e.text(recorded::entry(0).cpu.summary),
+        "average 37% · peak 90%"
+    );
+}
+
+/// The time axis ends now while something is read, and where the last line ends
+/// once nothing is recorded any more.
+#[test]
+fn the_time_axis_says_where_it_ends() {
+    let mut e = Explorer::start();
+    let axis = |e: &Explorer| {
+        let [cpu, resident] = [RECORDED_CPU_AXIS, RECORDED_RESIDENT_AXIS]
+            .map(|axis| [e.text(axis.start), e.text(axis.end)]);
+        assert_eq!(cpu, resident);
+        cpu
+    };
+    e.record(300);
+    assert_eq!(axis(&e), ["15 min ago", "now"], "before the first sample");
+    e.record(301);
+    e.scans(1..=5);
+    e.click(recorded::entry(0).stop);
+    e.scan(6);
+    assert_eq!(axis(&e), ["15 min ago", "now"], "one goes on");
+    e.host.end(301);
+    e.scans(7..=9);
+    assert_eq!(axis(&e), ["15 min before", "14:00:06 UTC"]);
+    e.select(302);
+    e.click(RECORD_BUTTON);
+    assert_eq!(axis(&e), ["15 min ago", "now"]);
+    assert_eq!(recorded::axis_words(45_000, None, 0), ["45 s ago", "now"]);
+}
+
+/// Starting, stopping or an exit moves no other row, and neither does a
+/// removal: the one that comes up in a free place is the only one moved.
+#[test]
+fn no_row_moves_but_the_one_that_comes_up() {
+    let mut e = Explorer::start();
+    for pid in 300..304 {
+        e.record(pid);
+    }
+    e.scans(1..=2);
+    let order = |e: &Explorer| e.children(RECORDED_ENTRIES);
+    let before = order(&e);
+    e.click(recorded::entry(2).stop);
+    e.host.end(301);
+    e.scan(3);
+    assert_eq!(order(&e), before, "a stop and an exit");
+    e.settle();
+    e.click(recorded::entry(1).remove);
+    assert_eq!(order(&e), before, "a removal");
+    assert_eq!(e.slots(), [0, 2, 3]);
+    let moved = |e: &Explorer| {
+        e.moves
+            .0
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|(_, parent)| *parent == Some(RECORDED_ENTRIES))
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>()
+    };
+    moved(&e);
+    e.record(304);
+    assert_eq!(e.slots(), [0, 2, 3, 1], "the newest is last");
+    let row = recorded::entry(1);
+    assert_eq!(moved(&e), [row.rule, row.row]);
+    // The first row has no line over it, whichever it is.
+    let ruled = |e: &Explorer| {
+        e.slots()
+            .into_iter()
+            .map(|slot| e.visible(recorded::entry(slot).rule))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ruled(&e), [false, true, true, true]);
+    e.click(recorded::entry(0).stop);
+    e.settle();
+    e.click(recorded::entry(0).remove);
+    assert_eq!(ruled(&e), [false, true, true]);
+}
+
+/// Every place has its two graphs from the start, and never another: recording
+/// again and again, to the last, uses the same sixteen graphs of the session.
+#[test]
+fn a_place_keeps_its_two_graphs_for_every_recording() {
+    let graphs = |e: &Explorer| {
+        let view = lock_view(&e.view);
+        let ty = view
+            .dashboard()
+            .unwrap()
+            .namespace()
+            .ty(srui_sdk::metrics::types::SERIES_GRAPH);
+        e.session.with_store(|store| {
+            (1..1_000)
+                .map(NodeId::new)
+                .filter(|node| {
+                    store
+                        .get_node(*node)
+                        .is_some_and(|node| node.node_type == ty)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut e = Explorer::start();
+    let installed = graphs(&e);
+    assert_eq!(installed.len(), 16);
+    for slot in 0..MAX_RECORDINGS {
+        let ids = recorded::entry(slot);
+        assert!(installed.contains(&ids.cpu.graph) && installed.contains(&ids.resident.graph));
+    }
+    let mut second = 0;
+    for round in 0..6 {
+        for pid in 300..304 {
+            e.record(pid);
+        }
+        second += 1;
+        e.scan(second);
+        assert_eq!(e.recorded().len(), 4, "round {round}");
+        for pid in 300..304 {
+            e.select(pid);
+            e.click(RECORD_BUTTON);
+        }
+        e.settle();
+        for slot in 0..MAX_RECORDINGS {
+            assert_eq!(e.recorded().len(), 4 - slot);
+            e.click(recorded::entry(slot).remove);
+            e.settle();
+        }
+        second += 4;
+    }
+    assert_eq!(graphs(&e), installed);
 }
 
 /// The store's own rules, whatever a control offers: one that still records is
@@ -2083,7 +2379,7 @@ fn an_exit_among_many_ends_the_recording() {
         .last_seen()
         .get(&Host::key(358, "first"))
         .is_none());
-    assert_eq!(e.entries()[0].2, "PID 358 · ended 14:00:02 UTC");
+    assert_eq!(e.entries()[0].2, "Ended 14:00:02 UTC");
     assert_eq!(e.entries()[0].4, "Remove");
 }
 
@@ -2162,7 +2458,7 @@ fn a_recorded_thread_is_read_while_threads_are_hidden() {
     e.host.threads.remove(0);
     e.scan(6);
     assert!(
-        e.entries()[0].2.contains("ended 14:00:06 UTC"),
+        e.entries()[0].2.contains("Ended 14:00:06 UTC"),
         "{:?}",
         e.entries()
     );
@@ -2187,7 +2483,7 @@ fn a_scan_without_the_host_s_name_is_recorded() {
     assert_eq!(e.entries()[0].4, "Stop");
     e.host.nameless = false;
     e.scan(6);
-    assert_eq!(e.entries()[0].2, "PID 300 · ended 14:00:06 UTC");
+    assert_eq!(e.entries()[0].2, "Ended 14:00:06 UTC");
 }
 
 /// A recording that is as long as one can be loses nothing of what its graph
@@ -2210,7 +2506,7 @@ fn closing_a_full_recording_drops_no_sample() {
         lock_view(&e.view).refresh(&e.session, &mut e.host).unwrap();
         for ((_, before), (_, after)) in shown.iter().zip(e.recorded()) {
             assert!(before.len() >= 450, "{interval}: {}", before.len());
-            assert_eq!(after[..after.len() - 1], before[..], "every {interval} ms");
+            assert_eq!(after, *before, "every {interval} ms");
         }
     }
 }
@@ -2296,55 +2592,12 @@ fn a_closed_recording_costs_no_work_per_sample() {
     assert_eq!(e.recorded()[..3], closed[..3]);
 }
 
-/// Two names a client may read as the same text, which is another spelling of
-/// it to this server, get lines that are told apart by their PIDs, and by more
-/// where even that is the same.
-#[test]
-fn names_that_read_alike_get_different_lines() {
-    let mut host = Host::default();
-    host.start(1, "i", "init");
-    for (pid, name) in [
-        (401, "caf\u{e9}"),
-        (402, "cafe\u{301}"),
-        (403, "K"),
-        (404, "\u{212a}"),
-    ] {
-        host.start(pid, "first", name);
-    }
-    let mut e = Explorer::on(host, 900);
-    let labels = |e: &Explorer| -> Vec<String> {
-        e.recorded().into_iter().map(|(label, _)| label).collect()
-    };
-    e.record(401);
-    e.record(403);
-    assert_eq!(labels(&e), ["caf\u{e9}", "K"], "nothing to tell apart");
-    e.record(402);
-    e.record(404);
-    assert_eq!(
-        labels(&e),
-        ["caf\u{e9} 401", "K 403", "cafe\u{301} 402", "\u{212a} 404"]
-    );
-    // The same name, spelled otherwise, under a reused PID.
-    for slot in [1, 3] {
-        e.settle();
-        e.click(recorded::entry(slot).stop);
-        e.settle();
-        e.click(recorded::entry(slot).remove);
-    }
-    e.host.start(401, "second", "cafe\u{301}");
-    e.scan(10);
-    e.record(401);
-    let labels = labels(&e);
-    assert_eq!(labels[..2], ["caf\u{e9} 401", "cafe\u{301} 402"]);
-    assert!(labels[2].starts_with("cafe\u{301} ~"), "{labels:?}");
-}
-
 /// A change whose rows, graphs or texts a commit refused is not lost: it is
 /// tried again, also while no sample comes.
 #[test]
 fn a_refused_publication_of_a_recording_is_tried_again_while_paused() {
     let model = |slot: u64| FIRST_MODEL + slot * MODELS_PER_GRAPH;
-    for refused in [model(8), MODEL.get(), RECORDED_SPLIT.get()] {
+    for refused in [model(8), MODEL.get(), RECORDED_FIGURE.get()] {
         let mut e = Explorer::start();
         e.scans(1..=2);
         e.click(SAMPLING_PAUSE);
@@ -2353,7 +2606,7 @@ fn a_refused_publication_of_a_recording_is_tried_again_while_paused() {
         e.click(RECORD_BUTTON);
         let shown = |e: &Explorer| {
             let marked = e.marked(MODEL) == [300];
-            marked && e.recorded().len() == 1 && e.visible(RECORDED_SPLIT)
+            marked && e.recorded().len() == 1 && e.visible(RECORDED_FIGURE)
         };
         assert!(!shown(&e), "{refused}: refused");
         e.tick(3 * SECOND);
@@ -2384,13 +2637,19 @@ fn a_removed_recording_leaves_nothing_in_the_tree() {
     e.settle();
     e.click(recorded::entry(0).remove);
     let ids = recorded::entry(0);
-    for node in [ids.name, ids.state, ids.figures] {
+    for node in [ids.name, ids.process, ids.state] {
         assert_eq!(e.text(node), "", "{node:?}");
     }
-    assert_eq!(e.label(ids.row), "");
-    for graph in [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH] {
-        let said = e.string(graph, PropertyRef::VALUE_DESCRIPTION);
-        assert!(!said.contains("secretive"), "{said}");
+    let left = e.session.with_store(|store| {
+        recorded_nodes()
+            .filter_map(|node| store.get_node(node))
+            .map(|node| format!("{node:?}"))
+            .filter(|node| node.contains("secretive") || node.contains("PID 301"))
+            .collect::<Vec<_>>()
+    });
+    assert!(left.is_empty(), "{left:?}");
+    for graph in Explorer::graph_slots(0) {
+        assert!(e.lines(graph).is_empty());
     }
 }
 

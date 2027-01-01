@@ -6423,11 +6423,10 @@ impl ProcessView {
                 recorded::EntryView {
                     slot: entry.slot(),
                     name: name.to_string(),
-                    state: recorded::state_line(process, entry.state(), epoch),
-                    figures: entry.is_recording().then(|| {
-                        let [cpu, resident] = dashboard.recorded_figures(entry.key());
-                        recorded::figures(&cpu, &resident)
-                    }),
+                    process: process.to_string(),
+                    state: recorded::state_line(entry.state(), entry.history().since_ms(), epoch),
+                    recording: entry.is_recording(),
+                    figures: dashboard.recorded_figures(entry.slot()),
                     ready: offers[entry.slot()].ready,
                 }
             })
@@ -6438,6 +6437,7 @@ impl ProcessView {
             title: recorded::graphs_title(history.window_ms()),
             help: self.history_line(),
             note: recorded::note(history.window_ms()),
+            axis: recorded::axis_words(history.window_ms(), dashboard.recorded_until(), epoch),
             entries,
         })
     }

@@ -38,9 +38,7 @@ use srui_process_explorer::history::{
 use srui_process_explorer::network::{Identity, InterfaceKey, NETWORK_MODEL, NETWORK_TABLE};
 use srui_process_explorer::panel_layout::PanelAction;
 use srui_process_explorer::procfs::MonotonicClock;
-use srui_process_explorer::recorded::{
-    RECORDED_CPU_FALLBACK, RECORDED_CPU_GRAPH, RECORDED_RESIDENT_FALLBACK, RECORDED_RESIDENT_GRAPH,
-};
+use srui_process_explorer::recorded::{entry as recorded_entry, CellIds};
 use srui_process_explorer::refresh::ProcessView;
 use srui_process_explorer::source::{
     BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken, DiskActivity,
@@ -420,9 +418,17 @@ fn device_graph(panel: Panel) -> (NodeId, NodeId) {
     (page.graph, page.fallback)
 }
 
+/// The two graphs of each place of the Recorded page, in their order.
+fn recorded_cells() -> Vec<CellIds> {
+    (0..4)
+        .map(recorded_entry)
+        .flat_map(|ids| [ids.cpu, ids.resident])
+        .collect()
+}
+
 /// The first model (the `SeriesSet`) of the graph whose node is `graph`:
-/// the four cards', the two history graphs', then the two device
-/// inspectors' (dashboard.rs's graph slots).
+/// the four cards', the two history graphs', the two device inspectors',
+/// then the Recorded page's (dashboard.rs's graph slots).
 fn first_model(graph: NodeId) -> u64 {
     let card = Panel::ALL
         .iter()
@@ -432,9 +438,9 @@ fn first_model(graph: NodeId) -> u64 {
         .iter()
         .position(|node| *node == graph)
         .map(|slot| 4 + slot as u64);
-    let recorded = [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH]
+    let recorded = recorded_cells()
         .iter()
-        .position(|node| *node == graph)
+        .position(|cell| cell.graph == graph)
         .map(|slot| 8 + slot as u64);
     let device = [Panel::Disk, Panel::Network]
         .iter()
@@ -2725,16 +2731,13 @@ fn four_recordings_stay_within_every_bound(what: &str, step: fn(u64) -> Step) {
     assert_eq!(transactions, 2 * measured as usize);
     let per_second = bytes / measured as usize;
     let mut series = h.drill();
-    for graph in [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH] {
-        let recorded = h.series(graph);
-        assert_eq!(recorded.len(), 4);
+    for cell in recorded_cells() {
+        let recorded = h.series(cell.graph);
+        assert_eq!(recorded.len(), 1);
         series.extend(recorded);
     }
-    assert_eq!(series.len(), 10);
-    // A recording's line keeps the last of its places for the gap it ends in.
     let lengths: Vec<usize> = series.iter().map(|(_, items)| items.len()).collect();
-    assert_eq!(lengths[..2], [900; 2]);
-    assert_eq!(lengths[2..], [899; 8]);
+    assert_eq!(lengths, [900; 10]);
     let graphs = dashboard_snapshot_bytes(&h.session, true);
     let rest = dashboard_snapshot_bytes(&h.session, false);
     let held = h.view.history().unwrap().bytes();
@@ -2835,24 +2838,23 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
         .expect("a fresh client attaches")
         .snapshot
         .expect("a catch-up snapshot");
-    // The processes' four graphs' models and nodes: the selected one's
+    // The processes' graphs' models and nodes: the selected one's
     // (PX-073-G16) and the recordings' (PX-073-G20).
-    let slots = |from: u64| {
-        FIRST_MODEL + from * MODELS_PER_GRAPH..FIRST_MODEL + (from + 2) * MODELS_PER_GRAPH
+    let slots = |from: u64, to: u64| {
+        FIRST_MODEL + from * MODELS_PER_GRAPH..FIRST_MODEL + to * MODELS_PER_GRAPH
     };
-    let is_drill_model = |id: &u64| slots(4).contains(id) || slots(8).contains(id);
+    let is_drill_model = |id: &u64| slots(4, 6).contains(id) || slots(8, 16).contains(id);
     let is_drill_node = |id: NodeId| {
         [
             DRILL_GRAPH,
             DRILL_FALLBACK,
             DRILL_RESIDENT_GRAPH,
             DRILL_RESIDENT_FALLBACK,
-            RECORDED_CPU_GRAPH,
-            RECORDED_CPU_FALLBACK,
-            RECORDED_RESIDENT_GRAPH,
-            RECORDED_RESIDENT_FALLBACK,
         ]
         .contains(&id)
+            || recorded_cells()
+                .iter()
+                .any(|cell| [cell.graph, cell.fallback].contains(&id))
     };
     let framed = |operations| {
         srui_protocol::framed_payload_len(&srui_protocol::SruiMessage {
@@ -2927,9 +2929,9 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
             device_graph(Panel::Network),
         ])
         .collect();
-    // And the Recorded page's two, whose tables share the page and grow with
-    // it (`recording_test.rs`).
-    assert_eq!(graphs.len() as u64 + 2, GRAPHS);
+    // And two for each place of the Recorded page, whose tables are two rows
+    // high in a page that scrolls (`recording_test.rs`).
+    assert_eq!(graphs.len() + recorded_cells().len(), GRAPHS as usize);
     let property = |node: NodeId, property: PropertyRef| {
         h.session.with_store(|store| {
             store

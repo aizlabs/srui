@@ -52,7 +52,7 @@ extension LayoutRenderer {
     private func lacksWhatAMountRestores(_ handle: RenderHandle, store: SemanticStore) -> Bool {
         guard let node = store.getNode(handle.nodeID) else { return true }
         if let editor = handle.textAdapter {
-            return !editor.showsTextAfterRemount(ControlFactory.displayedEditorText(for: node))
+            return !editor.isAsRemounted(for: ControlFactory.displayedEditorText(for: node))
         }
         if let terminal = handle.view as? TerminalView {
             // A reorder that took the view out of its parent ended it.

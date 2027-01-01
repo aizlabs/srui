@@ -727,8 +727,15 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
         if let previous, let model, !indexes.isEmpty, !columnIndexes.isEmpty {
-            func cells(_ row: Int, in model: Model) -> [String]? {
-                model.getItemByIndex(UInt64(row)).map { CollectionCells.cells(from: $0.value) }
+            // As `tableView(_:viewFor:row:)` fills them: a value no column shows changes no cell.
+            // In declared order, which for a comparison is as good as the one the user dragged.
+            let shown = 0..<tableView.numberOfColumns
+            func cells(_ row: Int, in model: Model) -> [String] {
+                guard let item = model.getItemByIndex(UInt64(row)) else {
+                    return shown.map { _ in CollectionCells.loadingPlaceholder }
+                }
+                let cells = CollectionCells.cells(from: item.value)
+                return shown.map { $0 < cells.count ? cells[$0] : "" }
             }
             indexes = indexes.filteredIndexSet { cells($0, in: previous) != cells($0, in: model) }
             guard !indexes.isEmpty else { return .none }

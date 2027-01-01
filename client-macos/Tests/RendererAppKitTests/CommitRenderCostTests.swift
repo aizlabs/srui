@@ -300,6 +300,25 @@ struct CommitRenderCostTests {
         }
     }
 
+    @Test("a value no cell shows, or an empty one where none was, reloads nothing")
+    func whatNoColumnShowsIsNotReloaded() throws {
+        let applier = try applier()
+        let shown = try Shown(applier.store)
+        defer { shown.renderer.layoutRenderer.closeForTesting() }
+        func update(_ values: [Value]) throws -> TableRowUpdate? {
+            try commit(applier, shown, [.modelUpdate(id: Self.model, index: nil, items: [ModelItem(itemID: ItemId(1), value: .list(values))])])
+            return shown.adapter?.lastRowUpdate
+        }
+        #expect(try update([.string("name")]) == .contentReload([0]))
+        #expect(try update([.string("name"), .null]) == TableRowUpdate.none)
+        #expect(try update([.string("name"), .null, .string("a third, of two columns")]) == TableRowUpdate.none)
+        #expect(try update([.string("name"), .string("key")]) == .contentReload([0]))
+        // The one column left shows the second value, in the first place.
+        try commit(applier, shown, [.setProperty(id: Self.table, property: .columns, value: .list([.string("Key")]))])
+        #expect(try update([.string("other"), .string("key")]) == .contentReload([0]))
+        #expect(try update([.string("other"), .string("again")]) == TableRowUpdate.none)
+    }
+
     @Test("a row whose item a distant page evicted says so")
     func anEvictedRowIsReloaded() throws {
         let applier = try applier(limits: StoreLimits(maxCachedItemsPerModel: 100))

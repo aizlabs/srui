@@ -256,6 +256,129 @@ struct MountedTreeAdoptionTests {
         #expect(try adapter().currentString == "published")
     }
 
+    @Test("what an ordinary reconnect finds is kept: a selected row, and a focused filter at any point of an edit")
+    func anOrdinaryResumeIsKept() throws {
+        let filter = NodeId(40)
+        let applier = try committed([
+            .createNode(id: filter, nodeType: .textInput, parentID: Self.column, properties: [(.value, .string(""))])])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        let session = renderer.textEditingSession
+        let field = try #require(renderer.registry.view(for: filter) as? NSTextField)
+        let window = try #require(field.window)
+        let table = try nativeTable(renderer)
+        func isKept(_ text: String, _ comment: Comment) throws {
+            #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner), comment)
+            #expect(renderer.registry.view(for: filter) === field && field.stringValue == text, comment)
+            #expect(window.firstResponder === field.currentEditor() && field.currentEditor() != nil, comment)
+            #expect(table.selectedRowIndexes == [4], comment)
+        }
+        func render(_ operations: [Op]) throws {
+            let transaction = Transaction(baseRevision: applier.store.revision, operations: operations)
+            let next = try applier.applyDelivered(record: transaction).get()
+            try renderer.apply(transaction: transaction, newStore: next.store)
+        }
+        table.selectRowIndexes([4], byExtendingSelection: false)
+        window.makeFirstResponder(field)
+        try isKept("", "a filter nobody typed in")
+        try #require(field.currentEditor() as? NSTextView).insertText("cpu", replacementRange: NSRange(location: 0, length: 0))
+        try isKept("cpu", "typed, not sent")
+        session.flushPending(nodeID: filter)
+        try isKept("cpu", "sent by no connection")
+        let edit = Event.textEdit(
+            eventSeq: 1, eventId: EventId(string: "e1"), observedRevision: applier.store.revision,
+            nodeId: filter, text: "cpu", editSeq: try #require(EditSeq(1)))
+        session.noteAssigned(edit)
+        try isKept("cpu", "sent, not answered")
+        try render([.setProperty(id: filter, property: .value, value: .string("cpu"))])
+        try isKept("cpu", "published, not acknowledged")
+        session.noteAcknowledged(edit)
+        try isKept("cpu", "settled")
+        try render([.setProperty(id: filter, property: .value, value: .string("CPU"))])
+        try isKept("CPU", "corrected by the server")
+        // The server answers a selection with the same row as its promotion.
+        try render([.setProperty(id: Self.table, property: .value, value: .itemID(ItemId(5)))])
+        try isKept("CPU", "the promoted row")
+    }
+
+    @Test("an editor whose canceled edit would hold back the same text typed again is mounted")
+    func aCanceledEditWithoutATraceIsMounted() throws {
+        let id = NodeId(40)
+        let applier = try committed([
+            .createNode(id: id, nodeType: .textInput, parentID: Self.column, properties: [(.value, .string(""))])])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        let session = renderer.textEditingSession
+        var sent: [String] = []
+        renderer.onInteraction = { if case .textEdit(_, let text, _, _) = $0 { sent.append(text) } }
+        func type(_ text: String) throws {
+            try #require(renderer.registry.view(for: id) as? NSTextField).stringValue = text
+            try #require(renderer.registry.handle(for: id)?.textAdapter).notifyTextDidChangeForTests()
+        }
+        try type("x")
+        session.flushPending(nodeID: id)
+        let edit = Event.textEdit(
+            eventSeq: 1, eventId: EventId(string: "e1"), observedRevision: applier.store.revision,
+            nodeId: id, text: "x", editSeq: try #require(EditSeq(1)))
+        session.noteAssigned(edit)
+        try type("")
+        session.noteCanceled(nodeID: id, eventId: edit.eventId)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        try type("x")
+        session.flushPending(nodeID: id)
+        #expect(sent == ["x", "x"])
+    }
+
+    @Test("an editor whose published value is no string is mounted, without the user's text")
+    func anInvalidPublicationIsMounted() throws {
+        let id = NodeId(40)
+        let applier = try committed([
+            .createNode(id: id, nodeType: .textInput, parentID: Self.column, properties: [(.value, .null)])])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        let field = try #require(renderer.registry.view(for: id) as? NSTextField)
+        field.stringValue = "draft"
+        try #require(renderer.registry.handle(for: id)?.textAdapter).notifyTextDidChangeForTests()
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try renderer.layoutRenderer.mount(store: applier.store, preserveLocalText: true, owner: Self.owner)
+        #expect((renderer.registry.view(for: id) as? NSTextField)?.stringValue == "")
+        #expect(!renderer.textEditingSession.hasUnsentSuccessorDraft(for: id))
+    }
+
+    @Test("a promotion still to be revealed is mounted: its item opens no parent the user collapsed")
+    func aPromotionToBeRevealedIsMounted() throws {
+        let tree = NodeId(50), model = ModelId(5), parent = ItemId(1), child = ItemId(2)
+        func item(_ id: ItemId, _ depth: UInt64, _ descendants: UInt64) -> ModelItem {
+            ModelItem(itemID: id, value: .string("item"), properties: [
+                .treeDepth: .unsignedInt(depth), .descendantCount: .unsignedInt(descendants)])
+        }
+        let applier = try committed([
+            .createModel(id: model, modelType: .tree, itemCount: 0),
+            .modelResetRange(id: model, startIndex: 0, items: [item(parent, 0, 1)], totalCount: 2),
+            .createNode(id: tree, nodeType: .tree, parentID: Self.column, properties: [
+                (.modelRef, .unsignedInt(model.value)), (.selectionMode, .enumToken(.selectionModeSingle))]),
+        ])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        func outline() throws -> OutlineCollectionAdapter {
+            try #require(renderer.registry.handle(for: tree)?.modelAdapter as? OutlineCollectionAdapter)
+        }
+        func render(_ operations: [Op]) throws {
+            let transaction = Transaction(baseRevision: applier.store.revision, operations: operations)
+            let next = try applier.applyDelivered(record: transaction).get()
+            try renderer.apply(transaction: transaction, newStore: next.store)
+        }
+        try render([.setProperty(id: tree, property: .value, value: .itemID(child))])
+        #expect(try outline().pendingPromotion == CollectionPromotion(itemID: child, reveal: true))
+        let native = try #require(renderer.registry.handle(for: tree).flatMap(renderer.controlFactory.outlineView(in:)))
+        try outline().setExpanded(false, itemID: parent, outlineView: native)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        try render([.modelResetRange(id: model, startIndex: 1, items: [item(child, 1, 0)], totalCount: 2)])
+        #expect(try !outline().isExpanded(parent))
+    }
+
     @Test("a Terminal that a reorder took off its output is mounted")
     func aTerminalWithoutOutputIsMounted() throws {
         let type = TypeRef(namespaceID: 7, localID: 1), id = NodeId(30)

@@ -28,12 +28,16 @@
 // from the committed tree at mount and whenever an ancestor's role changes, in place). Plain
 // means no value axis, no tick or grid labels and no background of its own: at most two faint
 // guide lines, the line with a soft area fill under it for one series and lines only for
-// several. A guide line is the system separator colour as it is, barely there on a card in
+// several. The one figure it states is its scale (PX-073-G19): the value of its top line, with
+// its unit, small, on that line at the left (at the right for a secondary axis), in a band of its
+// own so that no trace crosses it. A scale that is not stated makes a nearly idle subject look
+// busy; a low graph gives up its time axis before it gives up its scale. A guide line is the system separator colour as it is, barely there on a card in
 // either appearance; so are the full chart's grid lines. An axis that declares its bounds (a
 // `share` axis) is drawn between exactly those; an auto-scaled one (`zero_based`, `signed`) is
 // drawn in a plain graph up to a nice number at least a tenth above its largest shown value, so
 // a trace never lies on the plot's top edge (`plainValueRange`; the full chart's range and tick
-// labels are the layout's own, unchanged). One series has no legend (the server states the figure in a Text beside the
+// labels are the layout's own, unchanged). The nice number is nice in the unit it is stated in
+// (`5 MiB/s`, not 5,000,000 bytes), and never below what its unit can state. One series has no legend (the server states the figure in a Text beside the
 // graph); several have one headline row above the plot, an entry per series: colour key, the
 // series' short label in the secondary colour, its newest value emphasised. The compact text
 // mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
@@ -179,6 +183,13 @@ public struct MetricsTimeAxisLabels: Equatable, Sendable {
     public let right: String
 }
 
+/// The stated scale of a plain graph: the value of its top line on each value axis, or `nil`
+/// where it is not stated (PX-073-G19).
+public struct MetricsScaleLabels: Equatable, Sendable {
+    public var primary: String?
+    public var secondary: String?
+}
+
 /// The wording of a graph's time axis (PX-073-G15): never a local clock without its zone.
 public enum MetricsTimeAxis {
     /// A window length in the largest unit that states it exactly: `45 s ago`, `15 min ago`,
@@ -275,6 +286,8 @@ public final class MetricsGraphView: NSView {
     static let plainLegendKeyWidth: CGFloat = 10
     static let plainLegendSpacing: CGFloat = 16
     static let plainTimeAxisHeight: CGFloat = 14
+    /// The band over a plain plot's top line that states its value.
+    static let plainScaleHeight: CGFloat = 13
     /// The least room between the words at the two ends of the time axis.
     static let timeAxisLeastGap: CGFloat = 8
     static let timeAxisAttributes: [NSAttributedString.Key: Any] = [
@@ -328,6 +341,8 @@ public final class MetricsGraphView: NSView {
     /// What the last draw put at the ends of the time axis (an empty left end where only the
     /// right one had room), or `nil` when it drew none.
     public private(set) var lastTimeAxisLabels: MetricsTimeAxisLabels?
+    /// The scale the last plain draw stated over its top line, or `nil` when it drew none.
+    public private(set) var lastScaleLabels: MetricsScaleLabels?
     /// The headline row, the guide lines and the area fills of the last plain draw.
     public private(set) var lastPlainLegend: MetricsPlainLegendLayout?
     public private(set) var lastGuideCount = 0
@@ -509,10 +524,12 @@ public final class MetricsGraphView: NSView {
     /// a secondary axis's tick labels to its right.
     public var plotRect: NSRect {
         if presentation == .plain {
-            // Edge to edge: under the headline row, over the time axis when there is room.
+            // Edge to edge: under the headline row and the scale, over the time axis when there
+            // is room.
             let legend = plainLegendLayout().height
             let axis = plainShowsTimeAxis ? Self.plainTimeAxisHeight : 0
-            return NSRect(x: 0, y: axis, width: bounds.width, height: Swift.max(0, bounds.height - axis - legend - 1))
+            let scale = plainShowsScale ? Self.plainScaleHeight : 1
+            return NSRect(x: 0, y: axis, width: bounds.width, height: Swift.max(0, bounds.height - axis - legend - scale))
         }
         let right = snapshot?.secondaryAxis == nil ? Self.rightMargin : Self.secondaryAxisMargin
         return NSRect(
@@ -595,9 +612,38 @@ public final class MetricsGraphView: NSView {
         return layout
     }
 
-    /// Whether a plain graph has room for its time axis under a plot of a useful height.
+    /// Whether a plain graph has room for its time axis under a plot of a useful height (and its
+    /// scale over it, which has the first claim).
     private var plainShowsTimeAxis: Bool {
         bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + 2 * Self.plainTimeAxisHeight
+    }
+
+    /// Whether a plain graph has room to state its scale over a plot of a useful height.
+    private var plainShowsScale: Bool {
+        bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + Self.plainScaleHeight
+    }
+
+    /// What a plain graph states over its top line: the value drawn there on each axis. An
+    /// auto-scaled axis that shows no value yet has no scale to state.
+    func scaleLabels(_ layout: MetricsPlotLayout) -> MetricsScaleLabels {
+        func text(_ axis: MetricsSeriesAxis, _ spec: MetricsAxis?, _ range: MetricsAxisRange?) -> String? {
+            guard let spec, let range else { return nil }
+            let drawn = layout.series.contains { $0.axis == axis && !$0.segments.isEmpty }
+            guard spec.intent == .share || drawn else { return nil }
+            return Self.scaleText(Self.plainValueRange(range, axis: spec).upperBound, unit: spec.unit)
+        }
+        return MetricsScaleLabels(
+            primary: text(.primary, snapshot?.primaryAxis, layout.primaryRange),
+            secondary: text(.secondary, snapshot?.secondaryAxis, layout.secondaryRange)
+        )
+    }
+
+    /// A scale's figure in the words of `MetricsFormat`, without a decimal that says nothing:
+    /// `100%`, `5 MiB/s`, `7.4 GiB`.
+    static func scaleText(_ value: Double, unit: MetricsUnit) -> String {
+        let text = MetricsFormat.value(value, unit: unit)
+        guard let decimal = text.range(of: ".0") else { return text }
+        return text.replacingCharacters(in: decimal, with: "")
     }
 
     /// The headline row of a plain graph with several series, for the current size: the entries
@@ -717,18 +763,36 @@ public final class MetricsGraphView: NSView {
         return step * magnitude
     }
 
+    /// The smallest bound of an auto-scaled axis that is at least `value`, nice in the unit it is
+    /// stated in and stated exactly by `MetricsFormat`: bytes in binary steps and no smaller than
+    /// 1 KiB, a count in whole numbers, every other unit in tenths.
+    static func niceBound(atLeast value: Double, unit: MetricsUnit) -> Double {
+        guard value > 0, value.isFinite else { return value }
+        switch unit {
+        case .bytes, .bytesPerSecond:
+            guard value > 1024 else { return 1024 }
+            let scale = pow(1024, floor(log2(value) / 10))
+            let bound = niceBound(atLeast: value / scale)
+            return (bound >= 1000 ? 1024 : bound) * scale
+        case .count:
+            return ceil(niceBound(atLeast: value) - 1e-9)
+        default:
+            return ceil(niceBound(atLeast: value) * 10 - 1e-6) / 10
+        }
+    }
+
     /// The values a plain graph draws between its plot's bottom and top edge for an axis whose
     /// layout range is `range` (PX-073-G15). A `share` axis declares its bounds and keeps them
     /// exactly. An auto-scaled axis (`zero_based`, `signed`), whose layout range ends at its
     /// largest shown value, gets headroom: a nice number at least `plainHeadroom` times that
     /// value, and the same below zero for a `signed` axis that shows negative values. The bound
-    /// is nice so that it holds still while samples arrive under it.
+    /// is nice so that it holds still while samples arrive under it, and can be stated.
     public static func plainValueRange(_ range: MetricsAxisRange, axis: MetricsAxis) -> ClosedRange<Double> {
         guard axis.intent != .share, range.upper > range.lower else {
             return range.lower...Swift.max(range.lower, range.upper)
         }
-        let upper = range.upper > 0 ? niceBound(atLeast: range.upper * plainHeadroom) : range.upper
-        let lower = range.lower < 0 ? -niceBound(atLeast: -range.lower * plainHeadroom) : range.lower
+        let upper = range.upper > 0 ? niceBound(atLeast: range.upper * plainHeadroom, unit: axis.unit) : range.upper
+        let lower = range.lower < 0 ? -niceBound(atLeast: -range.lower * plainHeadroom, unit: axis.unit) : range.lower
         return lower...upper
     }
 
@@ -772,6 +836,7 @@ public final class MetricsGraphView: NSView {
         drawCount += 1
         lastTimeAxisLabels = nil
         lastPlainLegend = nil
+        lastScaleLabels = nil
         lastGuideCount = 0
         lastAreaFillCount = 0
         // The full chart has a background of its own; a plain graph shows what it sits on.
@@ -793,7 +858,7 @@ public final class MetricsGraphView: NSView {
             drawAxes(layout, snapshot: snapshot, in: rect)
             drawLegend()
         case .plain:
-            drawPlainChrome(snapshot: snapshot, in: rect)
+            drawPlainChrome(layout, snapshot: snapshot, in: rect)
         }
         // One series in a plain graph: a soft fill under its line.
         let fillsArea = presentation == .plain && layout.series.count == 1
@@ -882,9 +947,9 @@ public final class MetricsGraphView: NSView {
     }
 
     /// What a plain graph draws around its lines: at most two faint guide lines, the headline
-    /// row of several series, and the time axis's ends when there is room. No value axis, no
-    /// tick labels, no frame.
-    private func drawPlainChrome(snapshot: MetricsGraphSnapshot, in rect: NSRect) {
+    /// row of several series, the scale on the top line, and the time axis's ends when there is
+    /// room. No value axis, no tick labels, no frame.
+    private func drawPlainChrome(_ layout: MetricsPlotLayout, snapshot: MetricsGraphSnapshot, in rect: NSRect) {
         lastLegend = MetricsLegendLayout()
         lastTickLabels = ([], [])
         let guides: [CGFloat] = rect.height >= 40 ? [0.5, 1] : [1]
@@ -914,9 +979,30 @@ public final class MetricsGraphView: NSView {
                 withAttributes: Self.plainValueAttributes
             )
         }
+        if plainShowsScale { drawScale(scaleLabels(layout), over: rect) }
         if plainShowsTimeAxis {
             drawTimeAxis(snapshot: snapshot, in: rect, baseline: 1)
         }
+    }
+
+    /// The value of the top line, on that line: the primary axis's at the left, away from the
+    /// headline figure a server puts at the right over a small graph, the secondary's at the
+    /// right. A figure the graph is too narrow for is left out, never cut.
+    private func drawScale(_ labels: MetricsScaleLabels, over rect: NSRect) {
+        var labels = labels
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: Self.timeAxisAttributes).width }
+        let primaryWidth = labels.primary.map(width) ?? 0
+        if primaryWidth > rect.width { labels.primary = nil }
+        if let secondary = labels.secondary, primaryWidth + Self.timeAxisLeastGap + width(secondary) > rect.width {
+            labels.secondary = nil
+        }
+        if let text = labels.primary {
+            (text as NSString).draw(at: NSPoint(x: rect.minX, y: rect.maxY), withAttributes: Self.timeAxisAttributes)
+        }
+        if let text = labels.secondary {
+            (text as NSString).draw(at: NSPoint(x: rect.maxX - width(text), y: rect.maxY), withAttributes: Self.timeAxisAttributes)
+        }
+        lastScaleLabels = labels
     }
 
     /// The two ends of the time axis under the plot: the window's length, and `now` or a UTC

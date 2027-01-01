@@ -31,7 +31,7 @@
   },
   {
    "feature_id": "SRUI-PX073G20-002",
-   "feature": "The one command that applies to the selected process is above its graphs, in the context menus of the list and the tree and in the Process menu; a recorded process has a mark with a word before its name in both",
+   "feature": "The one command that applies to the selected process is above its graphs, in the context menus of the list and the tree and in the Process menu; a recorded process has a red dot before its name in both, in a column headed Rec",
    "scope": "apps/srtop/src/recorded.rs Offer, RECORD_CONTROLS; apps/srtop/src/projection.rs mark_cell",
    "source_refs": [
     "D1",

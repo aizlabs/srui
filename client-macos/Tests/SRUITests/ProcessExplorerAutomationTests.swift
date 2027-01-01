@@ -1647,6 +1647,8 @@ extension ProcessExplorerShellTests {
             try await client.waitForLabel(Self.recordButtonID, "Stop Recording")
             try await Self.showPage(client, Self.recordedPageID)
             try expectStops(beforePages + [Self.recordedStopID(0).value], "Recorded")
+            // A button of this page is answered once it has stood there for 0.6 s.
+            try await Task.sleep(for: .milliseconds(700))
             NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(0)) as? NSButton))
             try await client.waitForLabel(Self.recordButtonID, "Start Recording")
             try expectStops(beforePages + [Self.recordedRemoveID(0).value], "Recorded, stopped")
@@ -5184,6 +5186,20 @@ extension ProcessExplorerShellTests {
                 && (registry.view(for: prepare) as? NSButton)?.isEnabled == true
         }
         #expect(marked().isEmpty && recordedEntries(client).isEmpty)
+        // Tag and Terminate… are whole in the pane without scrolling, in a low window too.
+        for size in [NSSize(width: 760, height: 560), NSSize(width: 1145, height: 800), NSSize(width: 1145, height: 875)] {
+            window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: false)
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+            window.contentView?.layoutSubtreeIfNeeded()
+            // A Scroll keeps its largest leaf in view through a resize: back to its top.
+            let pane = try #require(try button(NodeId(79)).enclosingScrollView?.documentView)
+            pane.scroll(pane.isFlipped ? .zero : NSPoint(x: 0, y: pane.bounds.maxY))
+            for id in [NodeId(79), NodeId(328)] {
+                let button = try button(id)
+                #expect(!button.isHiddenOrHasHiddenAncestor && button.visibleRect.contains(button.bounds), "\(size): #\(id.value) \(button.visibleRect) of \(button.bounds)")
+            }
+        }
 
         // Started in its row's context menu.
         let context = try #require(table.menu, "the process table has a context menu")

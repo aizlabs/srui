@@ -440,13 +440,13 @@ With `--process-history SECONDS` (PX-090) srtop keeps a short, explicitly sample
 In the window of `--dashboard` with `--process-history` a process is recorded when you start it, and only then.
 
 - **Live.** Selecting a process shows its CPU and resident memory in the inspector from then on: `Live: not recorded.` Selecting another ends it.
-- **Start and stop.** **Start Recording** is above those graphs, in the row's context menu and in the Process menu; for a process being recorded the same command is **Stop Recording**. A recording begins with what the live graphs already show. It goes on whatever you select, sort, filter or look at, and while no client is connected. Stop adds no more values; starting the same process again continues its recording, with a gap for the time between.
-- **The mark.** A process being recorded has `🔴 Rec` before its name in the list and the tree. It has nothing to do with tags.
+- **Start and stop.** **Start Recording** is above those graphs, in the row's context menu and in the Process menu; for a process being recorded the same command is **Stop Recording**. A recording begins with what the live graphs already show. It goes on whatever you select, sort, filter or look at, and while no client is connected. Stop adds no more values; starting the same process again continues its recording, with a gap for the time between. The command is for the process your window showed when you chose it: where somebody else has selected another one meanwhile, it does nothing. In the graphs' key an ended process is `unavailable` and a stopped one `paused`.
+- **The mark.** A process being recorded has a red dot before its name in the list and the tree, in a column headed **Rec** that is there while something is recorded. It has nothing to do with tags.
 - **Recorded.** The page beside Network; its tab has the number of recordings held. Left, one entry per recording: the name, the PID, `running`, `stopped … UTC` or `ended … UTC`, the present figures while it runs, and **Stop** or **Remove**. Right, two graphs with one line per recording on one time axis: CPU, % of one CPU, and resident memory; their key has each line's colour. Nothing there acts on a process.
 - **At most four**, stopped and ended ones included. At four, Start Recording is disabled and says that one has to be removed first; nothing is ever dropped to make room. What goes by itself is what has grown too old: a running recording keeps the last 15 minutes (SECONDS), a stopped or ended one is kept whole until its end is that old.
 - **The instance, not the PID.** A process that exits keeps its recording, marked ended. A new process under its PID is not recorded.
 - **In memory.** Nothing is written to disk. Every client of one srtop sees and controls the same recordings, a reconnect finds them again, and a restarted srtop has none. The store holds the live process and the four recordings within 320 KiB.
-- **Without the metrics profile** the graphs are tables with a row per kept sample: process, time in UTC, value or gap.
+- **Without the metrics profile** the graphs are tables of the process, the time in UTC and the value or gap: the newest 60 samples of each line, however many the recording keeps.
 
 ### Live and History (PX-091)
 

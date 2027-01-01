@@ -169,17 +169,29 @@ OUT=$(PATH="$ROOT/bin:$PATH" SRUI_RDASH_INSTALLER=srui-r1-install.sh FAKE_CALLS=
 STATUS=$?
 expect "SRUI_RDASH_ANSWER_CLIENT=maybe is refused, nothing installed" sh -c '[ "$1" = 2 ] && [ -z "$2" ]' _ "$STATUS" "$(calls)"
 
-# PX-073-G21: the package launcher's arguments, with /bin/echo standing in for srtop so the exact
-# command line is read back: real Terminate by default, --read-only without it, --no-dashboard the
-# R1 window.
+# PX-073-G21: the package launcher's arguments, with a stand-in for srtop that writes down each one
+# it was given, in brackets and on its own line: real Terminate by default, --read-only without it,
+# --no-dashboard the R1 window. One argument that holds a space is not two.
 echo "== srtop-dashboard-launch.sh"
 LAUNCH=$RDASH_DIR/srtop-dashboard-launch.sh
-launch() { OUT=$(SRTOP_BIN=/bin/echo bash "$LAUNCH" "$@" 2>&1); STATUS=$?; }
-launched() { # description expected-output args...
-  local description=$1 expected=$2
-  shift 2
+cat > "$ROOT/bin/fake srtop" <<'EOF'
+#!/usr/bin/env bash
+printf '[%s]\n' "$@"
+EOF
+chmod +x "$ROOT/bin/fake srtop"
+launch() { OUT=$(SRTOP_BIN="$ROOT/bin/fake srtop" bash "$LAUNCH" "$@" 2>&1); STATUS=$?; }
+# launched DESCRIPTION EXPECTED-ARGUMENT... -- LAUNCHER-ARGUMENT...
+launched() {
+  local description=$1 expected=()
+  shift
+  while [ "$1" != -- ]; do expected+=("$1"); shift; done
+  shift
   launch "$@"
-  if [ "$STATUS" = 0 ] && [ "$OUT" = "$expected" ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
+  if [ "$STATUS" = 0 ] && [ "$OUT" = "$(printf '[%s]\n' "${expected[@]}")" ]; then
+    pass "$description"
+  else
+    fail "$description (status $STATUS, arguments: $OUT)"
+  fi
 }
 refused() { # description args...
   local description=$1
@@ -187,21 +199,23 @@ refused() { # description args...
   launch "$@"
   if [ "$STATUS" = 2 ]; then pass "$description"; else fail "$description (status $STATUS, output: $OUT)"; fi
 }
-launched "the default is the dashboard with Terminate" \
-  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --actions terminate" /s/srtop.sock
+SOCKET=/s/srtop.sock
+SHELL_WINDOW=(--socket "$SOCKET" --live-source)
+DASHBOARD=("${SHELL_WINDOW[@]}" --dashboard --process-history 900)
+launched "the default is the dashboard with Terminate" "${DASHBOARD[@]}" --actions terminate -- "$SOCKET"
 launched "the dashboard at an interval" \
-  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --actions terminate --refresh-interval-ms 2000" \
-  /s/srtop.sock --refresh-interval-ms 2000
-launched "--read-only is the dashboard without any action" \
-  "--socket /s/srtop.sock --live-source --dashboard --process-history 900" /s/srtop.sock --read-only
+  "${DASHBOARD[@]}" --actions terminate --refresh-interval-ms 2000 -- "$SOCKET" --refresh-interval-ms 2000
+launched "--read-only is the dashboard without any action" "${DASHBOARD[@]}" -- "$SOCKET" --read-only
 launched "--read-only at an interval, either order" \
-  "--socket /s/srtop.sock --live-source --dashboard --process-history 900 --refresh-interval-ms 2000" \
-  /s/srtop.sock --refresh-interval-ms 2000 --read-only
-launched "--no-dashboard is the R1 window, read-only" "--socket /s/srtop.sock --live-source" /s/srtop.sock --no-dashboard
-launched "--no-dashboard at an interval, either order" "--socket /s/srtop.sock --live-source --refresh-interval-ms 2000" \
-  /s/srtop.sock --refresh-interval-ms 2000 --no-dashboard
-launched "--read-only changes nothing of the R1 window" "--socket /s/srtop.sock --live-source" \
-  /s/srtop.sock --no-dashboard --read-only
+  "${DASHBOARD[@]}" --refresh-interval-ms 2000 -- "$SOCKET" --refresh-interval-ms 2000 --read-only
+launched "--no-dashboard is the R1 window, read-only" "${SHELL_WINDOW[@]}" -- "$SOCKET" --no-dashboard
+launched "--no-dashboard at an interval, either order" \
+  "${SHELL_WINDOW[@]}" --refresh-interval-ms 2000 -- "$SOCKET" --refresh-interval-ms 2000 --no-dashboard
+launched "--read-only changes nothing of the R1 window" "${SHELL_WINDOW[@]}" -- "$SOCKET" --no-dashboard --read-only
+ODD="/s/my files; echo \$HOME * 'q' \"d\"/srtop.sock"
+launched "a socket path with spaces and shell characters is one argument, as it is" \
+  --socket "$ODD" --live-source --dashboard --process-history 900 --actions terminate -- "$ODD"
+launched "and in the R1 window" --socket "$ODD" --live-source -- "$ODD" --no-dashboard
 refused "no socket is refused"
 refused "an option where the socket belongs is refused" --read-only
 refused "another option is refused" /s/srtop.sock --actions dry-run

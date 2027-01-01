@@ -3507,7 +3507,13 @@ extension ProcessExplorerShellTests {
         if modifiers.contains(.control) { flags.insert(.maskControl) }
         if let made = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true) {
             made.flags = flags
-            if let event = NSEvent(cgEvent: made), event.charactersIgnoringModifiers?.lowercased() == key {
+            // With Shift, a layout of another script (a Ukrainian or a Greek one) names the key by
+            // its own letter, and by the Latin one with Command held, which is the one AppKit's menus
+            // match there too.
+            if let event = NSEvent(cgEvent: made),
+               event.charactersIgnoringModifiers?.lowercased() == key
+                   || (modifiers.isSuperset(of: [.command, .shift])
+                       && event.characters(byApplyingModifiers: .command)?.lowercased() == key) {
                 return event
             }
         }
@@ -3772,12 +3778,22 @@ extension ProcessExplorerShellTests {
             #expect(shownNote() == "You did not answer within 30 seconds, so nothing was sent.")
             #expect(controller.isPresented && first.window == nil)
             try await capture("expired")
+            // Where the pointer is during a double-click on Ask Again, on the screen.
+            let pressed = again.convert(again.bounds, to: nil)
+            let pressedOnScreen = sheet.convertToScreen(pressed)
             NativeActivation.click(again)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "asked again") {
                 ProcessExplorerShellTests.panelConfirm(registry, 1)?.isEnabled == true && again.isHiddenOrHasHiddenAncestor
             }
             #expect(shownNote().isEmpty)
-            NativeActivation.click(try #require(ProcessExplorerShellTests.panelConfirm(registry, 1)))
+            // Its second click is over no part of the Terminate that came: the two are at the two
+            // ends of the row.
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            let confirm = try #require(ProcessExplorerShellTests.panelConfirm(registry, 1))
+            let confirmOnScreen = sheet.convertToScreen(confirm.convert(confirm.bounds, to: nil))
+            #expect(pressedOnScreen.maxX < confirmOnScreen.minX, "Ask Again \(pressedOnScreen), Terminate \(confirmOnScreen)")
+            print("PX-073-G21 native: Ask Again was at \(pressedOnScreen), Terminate is at \(confirmOnScreen)")
+            NativeActivation.click(confirm)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "answered") { !controller.isPresented }
             let outcome = try #require(registry.view(for: NodeId(88)) as? NSTextField)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
@@ -4204,34 +4220,47 @@ extension ProcessExplorerShellTests {
         }
         router.isWindowKey = { $0 === window }
 
-        // The context menu's Terminate… on a row that was not the selected one: the menu selects it
-        // as it opens, and the command that follows at once asks about that row. Terminate closes
-        // the sheet, and the inspector says what came of it.
-        let other = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == "4410" })
-        let clicked = other == 0 ? 1 : 0
-        let clickedPID = try #require(try client.semanticRows(of: NodeId(5))[clicked].cells.first)
-        tableView.selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
+        // The context menu's Terminate… on a row that was not the selected one: the menu, opened by
+        // a right-click as AppKit opens it, selects that row, and the command that follows at once
+        // asks about it. Terminate closes the sheet, and the inspector says what came of it.
+        @MainActor func openContextMenu(on pid: String) throws {
+            let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == pid }, "PID \(pid) is listed")
+            #expect(!tableView.selectedRowIndexes.contains(row), "PID \(pid) is not the selected row")
+            tableView.scrollRowToVisible(row)
+            let rect = tableView.rect(ofRow: row)
+            let click = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: tableView.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: 1))
+            // AppKit names the clicked row, then asks the menu's delegate before it shows the menu.
+            #expect(tableView.menu(for: click) === context && tableView.clickedRow == row)
+            context.delegate?.menuNeedsUpdate?(context)
+            #expect(tableView.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
+        }
+        try openContextMenu(on: "4401")
         try Self.chooseMenuItem(client, NodeId(441))
         sheet = try await presented("Terminate, another row", NodeId(459))
-        let asked = inspector.snapshot().node(NodeId(460))?.text ?? ""
-        #expect(asked.contains("(PID \(clickedPID))"), "asked about the clicked row \(clickedPID): \(asked)")
-        if let answer = ProcessExplorerShellTests.panelConfirm(registry, 1) {
-            NativeActivation.click(answer)
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the answered sheet is dismissed") {
-                (try? controller(NodeId(459)).isPresented) == false && window.attachedSheet == nil
-            }
-            let outcome = try #require(try view(NodeId(88)) as? NSTextField)
-            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
-                outcome.stringValue.hasSuffix("would have been asked to quit. Nothing was sent.")
-                    && !outcome.isHiddenOrHasHiddenAncestor && outcome.window === window
-            }
-            note("Terminate, answered: \"\(outcome.stringValue)\"")
-        } else {
-            // The clicked row cannot be terminated: the reason, and only the way out.
-            #expect(asked.hasPrefix("Cannot terminate ") && cancel.title == "Close" && !sheetTexts()[514, default: ""].isEmpty)
-            try capture(sheet, "sheet-terminate-refused")
-            try await dismiss("Terminate, refused", NodeId(459), by: NodeId(464))
+        #expect(inspector.snapshot().node(NodeId(460))?.text == "Terminate bash (PID 4401)?")
+        NativeActivation.click(try #require(ProcessExplorerShellTests.panelConfirm(registry, 1), "a question about the clicked row"))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the answered sheet is dismissed") {
+            (try? controller(NodeId(459)).isPresented) == false && window.attachedSheet == nil
         }
+        let outcome = try #require(try view(NodeId(88)) as? NSTextField)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
+            outcome.stringValue == "Test: bash (PID 4401) would have been asked to quit. Nothing was sent."
+                && !outcome.isHiddenOrHasHiddenAncestor && outcome.window === window
+        }
+        note("Terminate, answered: \"\(outcome.stringValue)\"")
+        // A row that cannot be terminated: the reason, and only the way out.
+        try openContextMenu(on: "1")
+        try Self.chooseMenuItem(client, NodeId(441))
+        sheet = try await presented("Terminate, refused", NodeId(459))
+        let refusedTitle = inspector.snapshot().node(NodeId(460))?.text ?? ""
+        #expect(refusedTitle.hasPrefix("Cannot terminate ") && refusedTitle.hasSuffix("(PID 1)"), "\(refusedTitle)")
+        #expect(cancel.title == "Close" && !sheetTexts()[514, default: ""].isEmpty)
+        #expect(ProcessExplorerShellTests.panelConfirm(registry, 2) == nil && askAgain.isHiddenOrHasHiddenAncestor)
+        try capture(sheet, "sheet-terminate-refused")
+        try await dismiss("Terminate, refused", NodeId(459), by: NodeId(464))
         tableView.selectRowIndexes(
             IndexSet(integer: try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == "4410" })),
             byExtendingSelection: false)

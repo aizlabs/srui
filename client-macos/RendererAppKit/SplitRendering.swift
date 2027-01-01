@@ -394,7 +394,9 @@ public final class SemanticSplitView: NSSplitView, NSSplitViewDelegate {
         var position: CGFloat = 0
         for index in 0..<(visible.count - 1) {
             position += available * CGFloat(fractions[index])
-            setPosition(position, ofDividerAt: index)
+            // A whole point (PX-073-G19): half a point went to one pane or the other depending on
+            // how the window came to its size, on a display of one pixel per point.
+            setPosition(position.rounded(.down), ofDividerAt: index)
             position += dividerThickness
         }
         super.layout()

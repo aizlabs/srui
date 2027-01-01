@@ -204,7 +204,7 @@ public final class ControlFactory {
             surfaceView.edgeInsets = NSEdgeInsets(
                 top: surfacePadding, left: surfacePadding, bottom: surfacePadding, right: surfacePadding
             )
-            let window = NSWindow(
+            let window = KeyViewLoopWindow(
                 contentRect: initialFrame,
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,

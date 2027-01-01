@@ -1621,8 +1621,9 @@ extension ProcessExplorerShellTests {
                 }?.nodeID.value
             }
             @MainActor func keyViews() throws -> [NSView] {
-                // As the user has it: AppKit keeps the loop, nothing is recalculated here.
+                // As Tab finds it: the window rebuilds the loop first (`KeyViewLoopWindow`, PX-073-G18).
                 window.contentView?.superview?.layoutSubtreeIfNeeded()
+                window.recalculateKeyViewLoop()
                 let start = try #require(registry.view(for: Self.windowGraphsToggleID))
                 var views: [NSView] = [start]
                 var visited: Set<ObjectIdentifier> = [ObjectIdentifier(start)]
@@ -1732,10 +1733,6 @@ extension ProcessExplorerShellTests {
                 try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "\(page.shortcut) shows the \(page.name) page") {
                     tabs.shownPageID == page.page
                         && client.applier.currentSnapshot.store.getNode(Self.windowPagesID)?.properties[.value] == .itemID(ItemId(page.page.value))
-                }
-                // AppKit joins the page put in place to the loop at the window's next update, not at once.
-                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "AppKit's key-view loop reaches the \(page.name) page") {
-                    ((try? keyViews()) ?? []).contains { nodeID(of: $0) == page.table.value }
                 }
                 try expectOrder([[Self.windowPagesID.value], [page.table.value]], in: try keyViewLoop(page.name), page.name)
                 // A device's inspector holds values and a graph: nothing to stop at, selected or not.

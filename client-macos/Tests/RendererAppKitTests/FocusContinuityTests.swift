@@ -572,6 +572,38 @@ struct FocusContinuityTests {
         for style in [NSScroller.Style.overlay, .legacy] { try expectStops(in: harness, style) }
     }
 
+    /// PX-073-G18: a cell that leaves a table cuts the loop there, and macOS 15 does not mend it. The
+    /// cut is made by hand, with AppKit's own rebuilding off, so the test is the same on every version.
+    @Test
+    func tabGoesOnWhereTheKeyViewLoopWasCut() throws {
+        let harness = try Harness()
+        defer { harness.close() }
+        let window = harness.window()
+        window.autorecalculatesKeyViewLoop = false
+        // Text fields, editors and lists: what Tab stops at whatever the keyboard navigation setting is.
+        func stop(_ id: NodeId) -> NSView { LayoutRenderer.focusView(of: harness.handle(id)) ?? harness.handle(id).view }
+        func focused() -> NSView? {
+            ((window.firstResponder as? NSTextView)?.isFieldEditor == true
+                ? (window.firstResponder as? NSTextView)?.delegate as? NSView : window.firstResponder as? NSView)
+        }
+        func cut() {
+            for handle in harness.renderer.registry.allHandles where handle.window == nil { stop(handle.nodeID).nextKeyView = nil }
+        }
+        let note = stop(Self.note), overview = stop(Self.overview)
+        for (way, forward, back) in [
+            ("selectNextKeyView", { window.selectNextKeyView(nil) }, { window.selectPreviousKeyView(nil) }),
+            ("selectKeyView(following:)", { window.selectKeyView(following: note) }, { window.selectKeyView(preceding: overview) }),
+        ] as [(String, () -> Void, () -> Void)] {
+            #expect(window.makeFirstResponder(note))
+            cut()
+            forward()
+            #expect(focused() === overview, "\(way) from the editor: \(String(describing: window.firstResponder))")
+            cut()
+            back()
+            #expect(focused() === note, "\(way), back: \(String(describing: window.firstResponder))")
+        }
+    }
+
     private func expectStops(in harness: Harness, _ style: NSScroller.Style) throws {
         harness.window().setContentSize(NSSize(width: 360, height: 420))
         for id in [Self.table, Self.overview, Self.note] {

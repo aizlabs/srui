@@ -360,7 +360,9 @@ struct MetricsReadoutTests {
                         if visible.width >= size.width, visible.height >= size.height {
                             #expect(visible.contains(frame), "\(frame) at \(point) in \(window)")
                         }
-                        if visible.width >= 2 * size.width + 60 { #expect(!frame.contains(point), "\(frame) over \(point)") }
+                        if visible.width >= 2 * size.width + 60 {
+                            #expect(frame.minX > x || frame.maxX < x, "\(frame) is not beside \(point)")
+                        }
                     }
                 }
             }

@@ -291,8 +291,9 @@ pub const FALLBACK_TABLE_MIN_ROWS: u32 = 8;
 /// suppresses the fallback and never lays it out.
 pub const FALLBACK_TABLE_MIN_HEIGHT: f64 = 28.0 + FALLBACK_TABLE_MIN_ROWS as f64 * 26.0 + 2.0;
 /// The height the Recorded page's two fallback tables keep, in points: a
-/// header and three rows each, since the two share one page and grow with it.
-const RECORDED_FALLBACK_MIN_HEIGHT: f64 = 28.0 + 3.0 * 26.0 + 2.0;
+/// header and two rows each. Both and their headings then fit beside the list
+/// in a window whose cards are tables too; they grow with the page.
+const RECORDED_FALLBACK_MIN_HEIGHT: f64 = 28.0 + 2.0 * 26.0 + 2.0;
 /// The time zone of the fallback tables' Time cells and the panels' own
 /// sentences (`last read 08:00:01 UTC`): the server writes every time in
 /// UTC, and the fallback's label says so, since its 8-byte Time cell cannot

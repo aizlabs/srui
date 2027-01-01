@@ -3412,18 +3412,20 @@ extension ProcessExplorerShellTests {
                 try await read(id, at: 0.85, "1145-recorded-\(name)")
                 #expect(try graph(id).snapshot?.series.map(\.label) == ["rdash-busy", "rdash-disk"], "\(name): one line per process")
             }
-            try await show(Self.windowProcessesPageID)
-
-            // Every Text of the window at the width of its frame needs no more height than it has.
+            // Every Text of the window at the width of its frame needs no more height than it has,
+            // with the Recorded page shown and with the Processes page.
             var cut: [String] = []
-            for width in stride(from: CGFloat(760), through: 2560, by: 20) {
-                window.setFrame(NSRect(x: 40, y: 40, width: width, height: 900), display: false)
-                window.contentView?.layoutSubtreeIfNeeded()
-                for handle in registry.allHandles {
-                    guard let field = handle.view as? NSTextField, !field.isEditable, field.window === window,
-                          !field.isHiddenOrHasHiddenAncestor, !field.stringValue.isEmpty, let cell = field.cell else { continue }
-                    let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
-                    if needed > field.bounds.height + 0.5 { cut.append("\(Int(width)) wide: #\(handle.nodeID.value) '\(field.stringValue)'") }
+            for page in [Self.recordedPageID, Self.windowProcessesPageID] {
+                try await show(page)
+                for width in stride(from: CGFloat(760), through: 2560, by: 20) {
+                    window.setFrame(NSRect(x: 40, y: 40, width: width, height: 900), display: false)
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    for handle in registry.allHandles {
+                        guard let field = handle.view as? NSTextField, !field.isEditable, field.window === window,
+                              !field.isHiddenOrHasHiddenAncestor, !field.stringValue.isEmpty, let cell = field.cell else { continue }
+                        let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
+                        if needed > field.bounds.height + 0.5 { cut.append("\(Int(width)) wide: #\(handle.nodeID.value) '\(field.stringValue)'") }
+                    }
                 }
             }
             #expect(cut.isEmpty, "\(cut.count) cut, such as \(cut.prefix(5))")
@@ -5087,6 +5089,11 @@ extension ProcessExplorerShellTests {
                     try await Self.showPage(client, page)
                     try await Task.sleep(for: .milliseconds(900))
                     window.contentView?.layoutSubtreeIfNeeded()
+                    // A Scroll keeps its largest leaf in view through a resize: back to its top.
+                    for handle in registry.allHandles where handle.nodeType == .scroll {
+                        guard let document = (handle.view as? NSScrollView)?.documentView else { continue }
+                        document.scroll(document.isFlipped ? .zero : NSPoint(x: 0, y: document.bounds.maxY))
+                    }
                     print(try Self.captureWindowImage(window, name: "\(name)-\(title)-\(size)", variable: "PX073G20_CAPTURE_DIR") ?? "")
                 }
             }

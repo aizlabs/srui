@@ -157,7 +157,10 @@ public final class MetricsReadoutPanel: NSPanel {
     /// Whether the arrow keys were used since the pointer last moved, and where it was then.
     private var keysLead = false
     private var pointerAtKeys: NSPoint?
-    private var shown: (place: Place, version: Int, window: NSRect)?
+    private var shown: (place: Place, version: Int, window: NSRect, screen: NSRect?)?
+    /// How often the reading shown was made anew: nothing between two frames of a graph's motion,
+    /// two events or two commits is a reason to.
+    private(set) var showCount = 0
 
     public init() {
         super.init(
@@ -279,16 +282,18 @@ public final class MetricsReadoutPanel: NSPanel {
             return true
         }
         let version = place.graph.snapshotVersion
-        if let shown, shown.place == place, shown.version == version, shown.window == window.frame,
+        // The Dock and a change of displays move the usable part, whatever the graph does.
+        let screen = Self.visibleFrame(at: place.screen, screens: surroundings.screens(), otherwise: window.screen?.visibleFrame)
+        if let shown, shown.place == place, shown.version == version, shown.window == window.frame, shown.screen == screen,
            parent === window || !window.isVisible { return false }
-        shown = (place, version, window.frame)
+        shown = (place, version, window.frame, screen)
+        showCount += 1
         if graph !== place.graph { graph?.show(nil, nil) }
         graph = place.graph
         let readout = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: place.graph.utcOffsetSeconds)
         place.graph.show(place, readout)
         appearance = place.graph.effectiveAppearance
-        let screen = Self.visibleFrame(at: place.screen, screens: surroundings.screens(), otherwise: window.screen?.visibleFrame)
-        content.greatestWidth = (screen ?? window.frame).width
+        content.greatestSize = (screen ?? window.frame).size
         content.readout = readout
         let frame = Self.frame(size: content.fittingSize, point: place.screen, window: window.frame, screen: screen)
         if frame != self.frame { setFrame(frame, display: false) }
@@ -355,10 +360,12 @@ final class MetricsReadoutView: NSView {
             needsDisplay = true
         }
     }
-    /// The width of the screen it is for. Where the columns are wider, the names give way first,
-    /// cut with `…`; then the values go on in further lines.
-    var greatestWidth: CGFloat = .greatestFiniteMagnitude {
-        didSet { if greatestWidth != oldValue { measured = nil } }
+    /// The size of the screen it is for. Where the columns are wider, the names give way first,
+    /// cut with `…`; then the values go on in further lines. Where those make it higher than the
+    /// screen, every value keeps to one line and is cut at its end: the figure and its unit come
+    /// first, what it is a share of and when it was taken after them, and no series is left out.
+    var greatestSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude) {
+        didSet { if greatestSize != oldValue { measured = nil } }
     }
     static let leastNameWidth: CGFloat = 80
     private struct Measures {
@@ -382,12 +389,12 @@ final class MetricsReadoutView: NSView {
         var names = min(Self.maxNameWidth, rows.map { Self.width($0.name, Self.nameFont) }.max() ?? 0)
         var values = rows.map { Self.width($0.value, Self.valueFont) }.max() ?? 0
         let fixed = 2 * Self.padding + Self.swatchWidth + 6 + Self.columnGap
-        let room = max(0, greatestWidth - fixed)
+        let room = max(0, greatestSize.width - fixed)
         if names + values > room {
             names = min(names, max(Self.leastNameWidth, room - values))
             values = min(values, max(0, room - names))
         }
-        let heights = rows.map { row -> CGFloat in
+        var heights = rows.map { row -> CGFloat in
             let needed = (row.value as NSString).boundingRect(
                 with: NSSize(width: values, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],
                 attributes: [.font: Self.valueFont]
@@ -395,10 +402,14 @@ final class MetricsReadoutView: NSView {
             return max(Self.rowHeight, ceil(needed) + 2)
         }
         let title = Self.width(readout?.title ?? "", Self.titleFont) + 2 * Self.padding
+        let around = Self.rowHeight + 2 * Self.padding - 2
+        if around + heights.reduce(0, +) > greatestSize.height {
+            heights = rows.map { _ in Self.rowHeight }
+        }
         let measures = Measures(
             size: NSSize(
                 width: max(title, rows.isEmpty ? 0 : fixed + names + values),
-                height: Self.rowHeight + heights.reduce(0, +) + 2 * Self.padding - 2
+                height: around + heights.reduce(0, +)
             ),
             nameWidth: names, valueWidth: values, rowHeights: heights
         )
@@ -428,6 +439,9 @@ final class MetricsReadoutView: NSView {
         cut.lineBreakMode = .byTruncatingTail
         let right = NSMutableParagraphStyle()
         right.alignment = .right
+        let rightCut = NSMutableParagraphStyle()
+        rightCut.alignment = .right
+        rightCut.lineBreakMode = .byTruncatingTail
         var y = Self.padding + Self.rowHeight
         for (row, height) in zip(readout.rows, measures.rowHeights) {
             defer { y += height }
@@ -442,7 +456,10 @@ final class MetricsReadoutView: NSView {
             (row.value as NSString).draw(
                 // A point of room over what was measured, so that rounding breaks no line.
                 in: NSRect(x: bounds.maxX - Self.padding - measures.valueWidth - 1, y: y, width: measures.valueWidth + 1, height: height),
-                withAttributes: [.font: Self.valueFont, .paragraphStyle: right, .foregroundColor: NSColor.labelColor]
+                withAttributes: [
+                    .font: Self.valueFont, .paragraphStyle: height > Self.rowHeight ? right : rightCut,
+                    .foregroundColor: NSColor.labelColor,
+                ]
             )
         }
     }

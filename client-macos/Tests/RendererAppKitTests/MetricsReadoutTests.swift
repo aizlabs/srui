@@ -132,6 +132,7 @@ struct MetricsReadoutTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         let x = graph.plotRect.maxX
         try Self.enter(graph, Self.rightEnd(graph))
         let (place, offset) = (panel.frame.origin, try #require(graph.crosshairOffset))
@@ -485,12 +486,18 @@ struct MetricsReadoutTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         let layout = try #require(graph.currentLayout())
-        let count = graph.plotLayoutCount
+        graph.display()
+        let (count, draws) = (graph.plotLayoutCount, graph.drawCount)
         for x in stride(from: graph.plotRect.minX, to: graph.plotRect.maxX, by: 7) {
             try Self.move(graph, NSPoint(x: x, y: graph.plotRect.midY))
             #expect(graph.crosshairOffset == layout.offset(atX: Double((x >= graph.plotRect.maxX - 1 ? graph.plotRect.maxX : x) - graph.plotRect.minX)), "the place the plot draws there")
+            #expect(!graph.needsDisplay, "only the line moves")
+            harness.window.displayIfNeeded()
+            graph.displayIfNeeded()
         }
+        #expect(graph.plotLayoutCount == count && graph.drawCount == draws, "nor does displaying it, pointer move by pointer move")
         for read in 5...9 {
             now += 1
             _ = try harness.commit(Self.append(Double(read), at: UInt64(read) * 1000))
@@ -508,8 +515,71 @@ struct MetricsReadoutTests {
         #expect(graph.plotLayoutCount == count)
     }
 
-    /// A display that comes later than the last frame of motion: the axis moved on since the
-    /// reading, and the line is where the plot of that very drawing has the sample.
+    /// A pointer that rests on a graph in motion is read again with each frame of the motion, and no
+    /// reading asks for the next one: the run loop is left to sleep between two frames.
+    @Test
+    func aGraphInMotionIsReadOnceAFrame() async throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
+        // Long between two frames, and far to go: the place read would change every millisecond.
+        graph.displayCadenceHz = 1
+        graph.scrollAnimationDuration = 1_000
+        try Self.enter(graph, Self.middle(graph))
+        try await Self.turn()
+        let (shows, frames) = (panel.showCount, graph.animationFrameCount)
+        _ = try harness.commit(Self.append(5, at: 500_000).map { _ in
+            .modelInsert(id: ModelId(101), index: 5, items: [ModelItem(itemID: ItemId(500_000), value: .float64(5))])
+        })
+        try #require(graph.isAnimating)
+        for _ in 0..<10 { try await Self.turn() }
+        let drawn = graph.animationFrameCount - frames
+        #expect(panel.graph === graph && panel.showCount - shows <= drawn + 2, "\(panel.showCount - shows) readings in \(drawn) frames")
+    }
+
+    /// A graph that became too small for its plot states its newest values, and the arrow keys'
+    /// reading has no place on it until the plot is back.
+    @Test
+    func aKeyboardReadingIsNotShownOverACompactGraph() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        graph.presentation = .full
+        harness.place(NSSize(width: 400, height: 300))
+        graph.moveCrosshair(by: -1)
+        let offset = try #require(graph.crosshairOffset)
+        #expect(panel.graph === graph && graph.lastCrosshairX != nil)
+        harness.place(NSSize(width: 150, height: 300))
+        try #require(graph.isCompact && !graph.plotRect.isEmpty)
+        panel.reconcile()
+        #expect(panel.graph == nil && graph.lastCrosshairX == nil)
+        harness.place(NSSize(width: 400, height: 300))
+        panel.reconcile()
+        #expect(panel.graph === graph && graph.crosshairOffset == offset, "at the same sample again")
+    }
+
+    /// The Dock moves, or a display is changed, while nothing else does: the readout stays whole.
+    @Test
+    func theReadoutFollowsAChangeOfTheScreenAlone() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        let whole = harness.window.frame.insetBy(dx: -300, dy: -300)
+        panel.surroundings.screens = { [(whole, whole)] }
+        try Self.enter(graph, Self.middle(graph))
+        let before = panel.frame
+        #expect(!panel.reconcile())
+        // What the readout covers is not usable any more.
+        let left = NSRect(x: whole.minX, y: whole.minY, width: before.maxX - 20 - whole.minX, height: whole.height)
+        panel.surroundings.screens = { [(whole, left)] }
+        #expect(panel.reconcile())
+        #expect(left.contains(panel.frame) && panel.frame != before, "\(panel.frame) in \(left)")
+        #expect(!panel.reconcile())
+    }
+
+    /// The axis moved on since the reading, and the line is where the plot drawn has the sample.
     @Test
     func aSamplesLineIsDrawnWhereThePlotHasTheSample() throws {
         let harness = try make(Self.cpu)
@@ -518,6 +588,7 @@ struct MetricsReadoutTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         graph.moveCrosshair(by: -1)
         graph.display()
         #expect(graph.lastCrosshairX == graph.plotRect.maxX, "the newest sample, at the right end")
@@ -527,6 +598,8 @@ struct MetricsReadoutTests {
         })
         try #require(graph.isAnimating)
         now += 0.125
+        graph.animationTick()
+        now += 0.05
         graph.display()
         let layout = try #require(graph.lastLayout)
         let expected = Double(graph.plotRect.minX) + Double(4000 - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset) * layout.width
@@ -593,6 +666,7 @@ struct MetricsReadoutTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         let attached = panel.attachCount
         for read in 5...9 {
             now += 1
@@ -753,10 +827,33 @@ struct MetricsReadoutTests {
         let free = view.fittingSize
         #expect(free.width > 640, "wider than the display below: \(free)")
         for width in [CGFloat(640), 480, 320] {
-            view.greatestWidth = width
+            view.greatestSize = NSSize(width: width, height: 800)
             let size = view.fittingSize
             #expect(size.width <= width && (width > 600 || size.height > free.height), "\(size) for \(width)")
             #expect(size.height < 220, "and not a column of letters: \(size)")
+        }
+        // The most series the profile permits, each with a time of its own: higher than the
+        // display in further lines, so each keeps to one, and every series has its row.
+        view.readout = MetricsReadout(title: "10:00:02 local (08:00:02 UTC)", rows: Array(repeating: row, count: 18))
+        view.greatestSize = NSSize(width: 480, height: 1_000)
+        #expect(view.fittingSize.height > 500)
+        view.greatestSize = NSSize(width: 480, height: 500)
+        let size = view.fittingSize
+        #expect(size.width <= 480 && size.height < 340, "\(size)")
+        view.appearance = NSAppearance(named: .aqua)
+        view.setFrameSize(size)
+        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = bitmap.pixelsWide / Int(view.bounds.width)
+        for index in 0..<18 {
+            // Ink of the name and of the value, in the row's own height.
+            let y = Int(MetricsReadoutView.padding + MetricsReadoutView.rowHeight * CGFloat(index + 1))
+            for columns in [26..<100, 240..<470] {
+                let dark = columns.contains { x in
+                    (y..<(y + 14)).contains { (bitmap.colorAt(x: x * scale, y: $0 * scale)?.usingColorSpace(.sRGB)?.brightnessComponent ?? 1) < 0.5 }
+                }
+                #expect(dark, "row \(index) at \(columns)")
+            }
         }
         // The panel takes the display it stands on.
         let harness = try make(Self.cpu)

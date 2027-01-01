@@ -306,6 +306,7 @@ struct MetricsRenderingTests {
             graph.clock = { now }
             graph.displayCadenceHz = cadence
             graph.reduceMotionProvider = { reduceMotion }
+            graph.leastScrollDistance = 0
             let classifications = try harness.commit(appendCPU(offset: 5000, value: 42.0, row: 6, time: "08:00:05"))
             let structural = classifications.contains { $0.isStructureAffecting }
             #expect(!structural)
@@ -604,10 +605,12 @@ struct MetricsRenderingTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         graph.scrollAnimationDuration = 0.25
         _ = try harness.commit(appendCPU(offset: 5000, value: 42.0, row: 6, time: "08:00:05"))
         #expect(graph.isAnimating && graph.displayedRightOffset == 4000)
         now += 0.125
+        graph.animationTick()
         graph.display()
         let layout = try #require(graph.lastLayout)
         #expect(layout.rightOffset == 4500, "halfway through the animation")

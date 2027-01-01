@@ -29,7 +29,8 @@
 // as the time axis moves on under a pointer that rests, the line stays under the pointer and the
 // readout follows what has come there. A crosshair placed with the arrow keys stays at its sample,
 // with the same readout beside it, until Escape, until the focus goes or until the sample is
-// evicted; while the graph cannot be seen there is no readout. No reading is ever in the
+// evicted; while the graph cannot be seen there is no readout. The line is a view of its own over
+// the plot (`MetricsCrosshairView`), so moving it draws no sample again. No reading is ever in the
 // system tooltip. Like every hover effect of macOS it works in each window of the active
 // application, the key window or not, and not while another application is active.
 //
@@ -356,6 +357,7 @@ public final class MetricsGraphView: NSView {
             leastHeightConstraint.constant = presentation == .plain ? Self.plainLeastHeight : Self.fullLeastHeight
             refreshIntrinsicLegendHeight()
             rebuildAccessibilityElements()
+            placeCrosshair()
             needsDisplay = true
         }
     }
@@ -383,13 +385,14 @@ public final class MetricsGraphView: NSView {
     public private(set) var drawCount = 0
     public private(set) var animationFrameCount = 0
     public private(set) var lastLayout: MetricsPlotLayout?
-    /// How often the whole plot was laid out; a reading never is a reason to.
+    /// How often the whole plot was laid out; a reading never is a reason to, shown or not.
     public private(set) var plotLayoutCount = 0
     public private(set) var crosshairOffset: Int64?
     /// What the readout beside the crosshair says; `nil` without a crosshair.
     public private(set) var readout: MetricsReadout?
-    /// Where the last draw put the crosshair's line, or `nil` when it drew none.
+    /// Where the crosshair's line stands over the plot, or `nil` when there is none.
     public private(set) var lastCrosshairX: CGFloat?
+    private let crosshair = MetricsCrosshairView()
     /// What shows the graph's reading and decides when it has one; `nil`: the application's own.
     public var readoutPanel: MetricsReadoutPanel? {
         didSet { if let window { panel.follow(window) } }
@@ -412,11 +415,16 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastPlainLegend: MetricsPlainLegendLayout?
     public private(set) var lastGuideCount = 0
     public private(set) var lastAreaFillCount = 0
-    private var animation: (from: UInt64, to: UInt64, start: TimeInterval)?
+    /// `shown`: the right edge of the last frame.
+    private var animation: (from: UInt64, to: UInt64, start: TimeInterval, shown: UInt64)?
     /// Newer samples that follow the last ones sooner than this jump to their place. A reconnect's
     /// replay brings seconds of history in milliseconds: scrolling each in would redraw the whole
     /// graph in every frame for states nobody can follow (PX-073-G18; §12.2).
     static let leastScrollInterval: TimeInterval = 0.1
+    /// Newer samples that move the plot by less than this many points jump to their place too: a
+    /// second of a quarter of an hour is a third of a point in a small graph, a movement nobody
+    /// sees, and every frame of it draws the whole plot again (PX-073-G20).
+    public var leastScrollDistance: CGFloat = 2
     private var lastAdvance: TimeInterval = -.infinity
     private var timer: Timer?
     private var elements: [MetricsAccessibilityElement] = []
@@ -434,6 +442,8 @@ public final class MetricsGraphView: NSView {
         // its height to what must keep its own (a table's rows) down to the mount's least
         // height, where it draws its compact form.
         setContentCompressionResistancePriority(Self.heightCompressionPriority, for: .vertical)
+        crosshair.isHidden = true
+        addSubview(crosshair)
         // `.inVisibleRect`: AppKit keeps the area at what is seen of the graph.
         addTrackingArea(NSTrackingArea(
             rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
@@ -520,15 +530,13 @@ public final class MetricsGraphView: NSView {
         snapshot.map(MetricsTimeAxis.labels(for:))
     }
 
-    /// The right edge currently drawn: the newest offset, or trailing it during a scroll animation.
+    /// The right edge currently drawn: the newest offset, or trailing it during a scroll
+    /// animation. It moves on with each frame of the animation (`animationTick`) and not between
+    /// two, whatever reads it: a reading that changed by itself would ask for the next turn of the
+    /// run loop, and so for the next reading, without end.
     public var displayedRightOffset: UInt64? {
         guard let newest = snapshot?.newestOffset else { return nil }
-        guard let animation else { return newest }
-        let progress = scrollAnimationDuration > 0
-            ? Swift.min(1, Swift.max(0, (clock() - animation.start) / scrollAnimationDuration))
-            : 1
-        let shown = animation.from + UInt64(Double(animation.to - animation.from) * progress)
-        return Swift.min(newest, shown)
+        return Swift.min(newest, animation?.shown ?? newest)
     }
 
     public var isAnimating: Bool { animation != nil }
@@ -548,8 +556,8 @@ public final class MetricsGraphView: NSView {
         fullLegend = nil
         refreshIntrinsicLegendHeight()
         if let from = shownRight, let to = snapshot?.newestOffset, to > from,
-           !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp {
-            animation = (from: from, to: to, start: now)
+           !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp, scrollDistance(to - from) >= leastScrollDistance {
+            animation = (from: from, to: to, start: now, shown: from)
             startTimer()
         } else {
             animation = nil
@@ -558,7 +566,14 @@ public final class MetricsGraphView: NSView {
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
         rebuildAccessibilityElements()
+        placeCrosshair()
         needsDisplay = true
+    }
+
+    /// How far the plot moves when its right edge moves on by `milliseconds`.
+    private func scrollDistance(_ milliseconds: UInt64) -> CGFloat {
+        guard let snapshot, snapshot.windowMs > 0 else { return 0 }
+        return CGFloat(Double(milliseconds) / Double(snapshot.windowMs)) * plotRect.width
     }
 
     private func startTimer() {
@@ -581,10 +596,14 @@ public final class MetricsGraphView: NSView {
             return
         }
         animationFrameCount += 1
-        if clock() - animation.start >= scrollAnimationDuration {
+        let progress = (clock() - animation.start) / scrollAnimationDuration
+        if progress >= 1 {
             self.animation = nil
             stopTimer()
+        } else {
+            self.animation?.shown = animation.from + UInt64(Double(animation.to - animation.from) * Swift.max(0, progress))
         }
+        placeCrosshair()
         needsDisplay = true
     }
 
@@ -985,6 +1004,7 @@ public final class MetricsGraphView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
+        placeCrosshair()
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -1087,16 +1107,6 @@ public final class MetricsGraphView: NSView {
                 }
                 path.stroke()
             }
-        }
-        // A sample's line where this very layout has the sample: the axis may have moved on since
-        // it was read.
-        lastCrosshairX = crosshairOffset.flatMap { pointerX ?? plotX(of: $0, edges: (layout.leftOffset, layout.rightOffset), in: rect) }
-        if let x = lastCrosshairX {
-            let line = NSBezierPath()
-            line.move(to: NSPoint(x: x, y: rect.minY))
-            line.line(to: NSPoint(x: x, y: rect.maxY))
-            SemanticPalette.secondaryText.setStroke()
-            line.stroke()
         }
         lastTraceStyles = traceStyles
         NSGraphicsContext.restoreGraphicsState()
@@ -1303,16 +1313,33 @@ public final class MetricsGraphView: NSView {
         return (MetricsPlotLayout.offset(atX: Double(x - plot.minX), width: Double(plot.width), edges: edges), x)
     }
 
-    /// The line at the sample at `offset`, as far as the plot can be seen there.
+    /// The line at the sample at `offset`, as far as the plot can be seen there; none where the
+    /// graph states its newest values in place of a plot.
     func line(at offset: Int64) -> (x: CGFloat, line: NSRect)? {
-        guard let snapshot else { return nil }
+        guard let snapshot, !isCompact else { return nil }
         let plot = plotRect
         let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
         guard let x = plotX(of: offset, edges: edges, in: plot) else { return nil }
-        // A point wide, inside the plot at either of its ends.
-        let line = NSRect(x: Swift.min(Swift.max(x - 0.5, plot.minX), plot.maxX - 1), y: plot.minY, width: 1, height: plot.height)
-            .intersection(visibleRect)
+        let line = Self.lineRect(atX: x, in: plot).intersection(visibleRect)
         return line.width > 0 && line.height >= 1 ? (x, line) : nil
+    }
+
+    /// The crosshair's line at `x`: a point wide, inside the plot at either of its ends.
+    private static func lineRect(atX x: CGFloat, in plot: NSRect) -> NSRect {
+        NSRect(x: Swift.min(Swift.max(x - 0.5, plot.minX), plot.maxX - 1), y: plot.minY, width: 1, height: plot.height)
+    }
+
+    /// Puts the line where the reading is: under the pointer, or where the plot, whose axis may
+    /// have moved on since, has the sample. The plot is not drawn for it.
+    private func placeCrosshair() {
+        lastCrosshairX = nil
+        defer { crosshair.isHidden = lastCrosshairX == nil }
+        guard let crosshairOffset, let snapshot, !isCompact else { return }
+        let plot = plotRect
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        guard plot.width >= 1, let x = pointerX ?? plotX(of: crosshairOffset, edges: edges, in: plot) else { return }
+        lastCrosshairX = x
+        crosshair.frame = Self.lineRect(atX: x, in: plot)
     }
 
     /// Where a plot at `plot` whose time axis ends at `edges` has `offset`: at its right end while
@@ -1346,9 +1373,9 @@ public final class MetricsGraphView: NSView {
 
     /// The panel reads the graph at `place`, or no longer does.
     func show(_ place: MetricsReadoutPanel.Place?, _ readout: MetricsReadout?) {
-        let x = place.flatMap { $0.isSample ? nil : $0.x }
-        if crosshairOffset != place?.offset || pointerX != x { needsDisplay = true }
-        (crosshairOffset, pointerX, self.readout) = (place?.offset, x, readout)
+        (crosshairOffset, self.readout) = (place?.offset, readout)
+        pointerX = place.flatMap { $0.isSample ? nil : $0.x }
+        placeCrosshair()
     }
 
     public override func mouseEntered(with event: NSEvent) { panel.reconcile() }
@@ -1417,6 +1444,18 @@ public final class MetricsGraphView: NSView {
         case 53: panel.leaveSample(of: self) // escape
         default: super.keyDown(with: event)
         }
+    }
+}
+
+/// The crosshair's line over a graph's plot. It takes no click and is no accessibility element.
+@MainActor
+private final class MetricsCrosshairView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        SemanticPalette.secondaryText.setFill()
+        bounds.fill()
     }
 }
 

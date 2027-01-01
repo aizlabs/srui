@@ -49,3 +49,47 @@ The copy of the harness on `main` has the same flow and is out of date with this
 - `CHECKLIST.md` items 15 and 17d, `rdash/README.md` ("Every Terminate… and Prepare control"), and every quote of "Prepare Dry Run", "Confirm Dry Run", "Record a dry-run request …" and "Confirm within 30 s".
 - `srtop-dashboard-launch.sh` and its cases in `selftest.sh`: both branches add `--no-dashboard`; keep this one's text, with `--actions terminate` and `--read-only`. `gate.sh`'s `GATE_ARGS` stay `--actions dry-run`, so no run can signal anything; say in R-Dashboard.md that this differs from the launcher's default.
 - Terminate… while the page Recorded is shown asks about the selected process, as on every page. Its recording goes on until a scan no longer lists it, and is then marked ended.
+
+## The page Recorded drawn anew (PX-073-G20, 2027-01-02)
+
+Read at `codex/PX-073-G06-dashboard-gate-close` `1402a51f`, which follows the page's first form; nothing there was changed. This section goes before the items above where they name the page's nodes, its entries' texts, `unavailable` or `paused`. Unchanged: the page (264), its tab's titles, the empty page's text (577), the recording command (621, 622, 624, 626, 628), its captions, the mark, 0.6 s before a button of the page is enabled, and what Start, Stop and Remove do.
+
+**Nodes** (`apps/srtop/src/recorded.rs`).
+
+| | First form | Now |
+| --- | --- | --- |
+| The module's nodes | 577 to 631 | 577 to 597 (the page), 619 to 628 (the command, as before), 629 to 736 (the rows); 598 to 618 do not exist. `FIRST_NODE` is 577, `LAST_NODE` 736 (written as an expression), `is_node` says which are its own |
+| `RECORDED_SPLIT`, `RECORDED_GRAPHS`, `RECORDED_CPU_ROW`, `RECORDED_CPU_BODY` and the like | there | gone. `RECORDED_FIGURE` (578) holds the headings (579), the rows' Scroll `RECORDED_LIST` (585) with `RECORDED_ENTRIES` (586), and the time axis (587) |
+| The note | 590 | 597 |
+| An entry | `ENTRY_BASE` 591, `NODES_PER_ENTRY` 7: row, text, name, state, figures, Stop, Remove | `ENTRY_BASE` 629, `NODES_PER_ENTRY` 27: +0 row, +5 name, +6 `PID 4410`, +7 state, +8 Stop, +9 Remove |
+| The graphs | 585 and 588 for all, tables 586 and 589 | two for each place: CPU at +17, its table +18; resident memory at +25, its table +26. Place 0: 646, 647, 654, 655; place 1: 673, 674, 681, 682; place 2: 700, 701, 708, 709; place 3: 727, 728, 735, 736 |
+| Over a graph | its key | newest value +13 and +21, `average … · peak …` +14 and `peak …` +22, the scale +16 and +24 |
+| `RECORDED_CPU_GRAPH`, `RECORDED_CPU_FALLBACK`, `RECORDED_RESIDENT_GRAPH`, `RECORDED_RESIDENT_FALLBACK` | constants | `recorded::entry(slot).cpu.graph`, `.cpu.fallback`, `.resident.graph`, `.resident.fallback` |
+| The dashboard's models | 16 to 215 | 16 to 335: sixteen graphs of twenty models, place `s`'s from slot `8 + 2s` |
+
+**Texts.** The name, the PID and the state are three texts. The state is `🔴 Recording since 14:36 UTC` (hours and minutes), `Stopped 14:49:30 UTC` or `Ended 14:46:12 UTC`. The row's accessible name has all three: `rdash-t-1, PID 41, ended 14:02:07 UTC`. A line is labelled `CPU` or `Resident`, not with the process's name; whose it is, is in the graph's label, `CPU of rdash-t-1, PID 41`, and its table's, `CPU of rdash-t-1, PID 41: samples, times in UTC`. The graph's sentence is `97.8% of one CPU, average 97%, peak 99%, every 1 s`, or for one that is over `average 58%, peak 92%, ended 14:46:12 UTC`. No item follows the last sample of a recording that is over: neither `unavailable` nor `paused` in a graph, a readout or a table. A gap inside one is as before.
+
+**`client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift`** (lines of `1402a51f`)
+
+1. Lines 574 and 706: `recordedNodes` is the three ranges 577...597, 619...628 and 629...736. Line 711: `dashboardModels` 16...335. Without them most of the page's traffic is not counted.
+2. Lines 609 to 614: compare with `RECORDED_NOTE`, `HISTORY_HEADER`, `MV_RECORDED`, `ENTRY_BASE` and `NODES_PER_ENTRY`; `LAST_NODE` is no number in the source. In line 614 take 646, 654, 621 and 622.
+3. Lines 635 to 641: the four graph constants are gone: compare the offsets 17, 18, 25 and 26 in a row with `recorded::entry` and `cell_ids`. `ENTRY_BASE` is 629, `NODES_PER_ENTRY` 27.
+4. Lines 1111 and 1123 to 1127: `entryBase` 629, `nodesPerEntry` 27; the words of an entry are +5, +6 and +7, its buttons +8 and +9. `Entry.state` has to be joined from +6 and +7, or the type gets the PID by itself.
+5. Lines 1214 to 1216 and every use of `recordedCPUGraph` and `recordedResidentGraph` (1176 to 1183, 1541, 1981, 1999, 2013, 2408, 2442, 2517): the graphs of the place the worker's row is in. Find the place by name and PID first; a worker recorded first is in place 0. For E2(e) require the two of that place; for E4(f) all eight have to be without a line.
+6. Lines 2408, 2409 and 2442 to 2451: the series is `CPU` in that graph, not the worker's name; pass `CPU` as `recorded`. That no other process's line is in the graph is now a property of the graph: compare its label with the name and PID instead.
+
+**`DashboardGatePredicates.swift`, `DashboardGatePredicatesTests.swift`**
+
+7. Line 294 on, `isRecording`, `hasEnded`, `goOn`: `· running` becomes `🔴 Recording since HH:MM UTC`, `· ended HH:MM:SS UTC` becomes `Ended HH:MM:SS UTC`, `· stopped …` becomes `Stopped …`; the PID is `PID 41` by itself. The entries of lines 397 to 440 of the tests likewise, and 585 and 588 in lines 389 to 391 become 646 and 654.
+
+**`apps/srtop/rdash/CHECKLIST.md`**
+
+8. A13, expected: "One row: the worker's name, its PID and `Ended … UTC`, with one button, Remove. Beside them two graphs, CPU and resident memory, whose lines stop where the worker ended, with nothing after them; over each its average and peak (of memory the peak), and no present value. Under the rows one time axis. Nothing on the page acts on a process."
+9. A14 stands. Add: "Open Recorded: four rows, the newest last; all four share the page's height, and only the rows scroll if the window is low."
+10. A15 stands.
+11. A16, expected: "After Stop the row says `Stopped … UTC`, its present values are gone, its button is Remove (dimmed for a moment), and no other row has moved. After Remove the row with its graphs is gone, the rows below come up, and the tab says `Recorded 3`. The other recordings go on."
+12. A25: "its lines have no break" stands; they are the worker's own two graphs. A28: at 760 points and the least height the headings and the time axis stay while the rows scroll.
+13. B4: "The row says that it ended and when." Each graph is announced with the process's name and PID. After Stop or Remove by the keyboard the focus is on that row's Remove, or on the next row's button, once it is enabled.
+14. C5: "The row says `Ended … UTC`. Its two tables still have the worker's rows, at most the newest 60; the last is its last sample." No row reads `unavailable` at the end. C10 stands; the tables are in the worker's row.
+
+**`apps/srtop/rdash/README.md`**, E2(d) and E4(e): "its line in both of the page's graphs" becomes "its line in both graphs of its row"; "both graphs keep the worker's line" stands.

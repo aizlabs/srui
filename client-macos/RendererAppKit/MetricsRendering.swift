@@ -55,6 +55,15 @@
 // mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
 // more, and its least height is 37 pt (that plot and its scale; the full chart's is 48).
 //
+// A plain graph is a *part* of a larger figure (PX-073-G20) when its de-emphasized group is itself
+// in a de-emphasized group (`LayoutRenderer.metricsFigure(for:in:)`): rows of small graphs under
+// one line of headings and over one time axis, all of which the server's own widgets state. A part
+// draws its lines, and three guide lines (top, middle and floor), edge to edge, and states neither
+// its scale nor a time axis; every part of one figure with the same timeline (`epoch_unix_ms` and
+// `window_ms`) ends at the newest item of any of them, so that one instant is at one place in all
+// (`axisEnd`, still a sample's time and never a client clock). A series that is over therefore
+// simply ends: no band is drawn for a gap nothing follows, and a readout there says `no sample`.
+//
 // The time-axis ends never show this Mac's local clock unlabelled, in either presentation. The
 // left end is the window's length (`15 min ago`). The right end is `now` while the graph is
 // current, and otherwise (every series ends in a `stale` or `paused` gap, the graph's own words
@@ -362,6 +371,32 @@ public final class MetricsGraphView: NSView {
         }
     }
 
+    /// Whether the graph is a part of a larger figure, which states its scale and its time axis
+    /// (see the file header). Set by `LayoutRenderer` with `presentation`.
+    public var isPart = false {
+        didSet {
+            guard isPart != oldValue else { return }
+            if !isPart { axisEnd = nil }
+            placeCrosshair()
+            needsDisplay = true
+        }
+    }
+    /// The newest offset of the figure the graph is a part of: where its time axis ends, where that
+    /// is newer than its own newest item. Set by `LayoutRenderer` after every commit.
+    public var axisEnd: UInt64? {
+        didSet {
+            guard axisEnd != oldValue else { return }
+            let before = [snapshot?.newestOffset, oldValue].compactMap { $0 }.max()
+            guard before != newestOffset else { return }
+            // A graph that has just come into the figure is where the others are at once.
+            advance(from: oldValue == nil ? nil : animation?.shown ?? before)
+            placeCrosshair()
+            needsDisplay = true
+        }
+    }
+    /// Where the time axis ends.
+    private var newestOffset: UInt64? { [snapshot?.newestOffset, axisEnd].compactMap { $0 }.max() }
+
     /// The graph's least height for its presentation; `ControlFactory` activates it at mount.
     public private(set) lazy var leastHeightConstraint: NSLayoutConstraint =
         heightAnchor.constraint(greaterThanOrEqualToConstant: Self.fullLeastHeight)
@@ -487,6 +522,8 @@ public final class MetricsGraphView: NSView {
     public static let fullHeight: CGFloat = 140
     public static let emphasizedPlainHeight: CGFloat = 110
     public static let deEmphasizedPlainHeight: CGFloat = 77
+    /// Of a part of a larger figure: several of them stand over one another.
+    public static let partHeight: CGFloat = 62
     /// The height the graph takes when nothing gives it another; set by `LayoutRenderer` with
     /// `presentation`.
     public var naturalHeight: CGFloat = MetricsGraphView.fullHeight {
@@ -535,7 +572,7 @@ public final class MetricsGraphView: NSView {
     /// two, whatever reads it: a reading that changed by itself would ask for the next turn of the
     /// run loop, and so for the next reading, without end.
     public var displayedRightOffset: UInt64? {
-        guard let newest = snapshot?.newestOffset else { return nil }
+        guard let newest = newestOffset else { return nil }
         return Swift.min(newest, animation?.shown ?? newest)
     }
 
@@ -544,18 +581,27 @@ public final class MetricsGraphView: NSView {
     /// Shows a new replica state. Called after every commit that touches the graph's node or models.
     public func update(snapshot: MetricsGraphSnapshot?) {
         let shownRight = displayedRightOffset
-        let now = clock()
         // The first sample of an empty graph counts too; what a graph is mounted with does not.
-        let advances = self.snapshot != nil && snapshot?.newestOffset != nil
-            && snapshot?.newestOffset != self.snapshot?.newestOffset
-        let catchesUp = advances && now - lastAdvance < Self.leastScrollInterval
-        if advances { lastAdvance = now }
+        let (wasShown, before) = (self.snapshot != nil, newestOffset)
         self.snapshot = snapshot
         snapshotVersion += 1
         plainLegend = nil
         fullLegend = nil
         refreshIntrinsicLegendHeight()
-        if let from = shownRight, let to = snapshot?.newestOffset, to > from,
+        advance(from: shownRight, isNewer: wasShown && newestOffset != nil && newestOffset != before)
+        setAccessibilityLabel(snapshot?.label)
+        setAccessibilityValue(snapshot?.summary)
+        rebuildAccessibilityElements()
+        placeCrosshair()
+        needsDisplay = true
+    }
+
+    /// Moves the right edge on from `shownRight` to the newest offset: in a scroll, or at once.
+    private func advance(from shownRight: UInt64?, isNewer: Bool = true) {
+        let now = clock()
+        let catchesUp = isNewer && now - lastAdvance < Self.leastScrollInterval
+        if isNewer { lastAdvance = now }
+        if let from = shownRight, let to = newestOffset, to > from,
            !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp, scrollDistance(to - from) >= leastScrollDistance {
             animation = (from: from, to: to, start: now, shown: from)
             startTimer()
@@ -563,11 +609,6 @@ public final class MetricsGraphView: NSView {
             animation = nil
             stopTimer()
         }
-        setAccessibilityLabel(snapshot?.label)
-        setAccessibilityValue(snapshot?.summary)
-        rebuildAccessibilityElements()
-        placeCrosshair()
-        needsDisplay = true
     }
 
     /// How far the plot moves when its right edge moves on by `milliseconds`.
@@ -721,12 +762,12 @@ public final class MetricsGraphView: NSView {
     /// Whether a plain graph has room for its time axis under a plot of a useful height (and its
     /// scale over it, which has the first claim).
     private var plainShowsTimeAxis: Bool {
-        bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + 2 * Self.plainTimeAxisHeight
+        !isPart && bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + 2 * Self.plainTimeAxisHeight
     }
 
     /// Whether a plain graph has room to state its scale over a plot of a useful height.
     private var plainShowsScale: Bool {
-        bounds.height - plainLegendLayout().height >= Self.plainLeastHeight
+        !isPart && bounds.height - plainLegendLayout().height >= Self.plainLeastHeight
     }
 
     /// What a plain graph states over its top line: the value drawn there on each axis. An
@@ -915,7 +956,8 @@ public final class MetricsGraphView: NSView {
             graph: snapshot,
             width: Double(rect.width),
             height: Double(rect.height),
-            rightOffset: displayedRightOffset
+            rightOffset: displayedRightOffset,
+            axisEnd: axisEnd
         )
     }
 
@@ -1062,7 +1104,7 @@ public final class MetricsGraphView: NSView {
             let color = style.color
             let map = series.axis == .secondary ? secondaryMap : primaryMap
             func drawnY(_ y: Double) -> CGFloat { map.offset + map.scale * CGFloat(y) }
-            for gap in series.gaps {
+            for gap in series.gaps where !(isPart && gap.isOngoing) {
                 let span = NSRect(x: rect.minX + gap.startX, y: rect.minY, width: Swift.max(1, gap.endX - gap.startX), height: rect.height)
                 color.withAlphaComponent(0.08).setFill()
                 span.fill()
@@ -1118,12 +1160,12 @@ public final class MetricsGraphView: NSView {
     private func drawPlainChrome(_ layout: MetricsPlotLayout, snapshot: MetricsGraphSnapshot, in rect: NSRect) {
         lastLegend = MetricsLegendLayout()
         lastTickLabels = ([], [])
-        let guides: [CGFloat] = rect.height >= 40 ? [0.5, 1] : [1]
+        let guides: [CGFloat] = (isPart ? [0] : []) + (rect.height >= 40 ? [0.5, 1] : [1])
         // The system colour as it is: a guide is barely there (PX-073-G15).
         NSColor.separatorColor.setStroke()
         for fraction in guides {
             // Inside the plot, so the upper line is not clipped away.
-            let y = (rect.minY + fraction * rect.height - 0.5).rounded(.down) + 0.5
+            let y = Swift.max(rect.minY, (rect.minY + fraction * rect.height - 0.5).rounded(.down)) + 0.5
             let guide = NSBezierPath()
             guide.lineWidth = 1
             guide.move(to: NSPoint(x: rect.minX, y: y))
@@ -1305,7 +1347,7 @@ public final class MetricsGraphView: NSView {
     func reading(under point: NSPoint) -> (offset: Int64, x: CGFloat)? {
         guard let snapshot, !isCompact else { return nil }
         let plot = plotRect
-        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset, axisEnd: axisEnd)
         guard plot.width > 0, edges.right > edges.left else { return nil }
         // The plot's right end, the newest sample, is no place of the graph any more but of what is
         // beside it: the last point of the plot reads it.
@@ -1318,7 +1360,7 @@ public final class MetricsGraphView: NSView {
     func line(at offset: Int64) -> (x: CGFloat, line: NSRect)? {
         guard let snapshot, !isCompact else { return nil }
         let plot = plotRect
-        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset, axisEnd: axisEnd)
         guard let x = plotX(of: offset, edges: edges, in: plot) else { return nil }
         let line = Self.lineRect(atX: x, in: plot).intersection(visibleRect)
         return line.width > 0 && line.height >= 1 ? (x, line) : nil
@@ -1336,7 +1378,7 @@ public final class MetricsGraphView: NSView {
         defer { crosshair.isHidden = lastCrosshairX == nil }
         guard let crosshairOffset, let snapshot, !isCompact else { return }
         let plot = plotRect
-        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset, axisEnd: axisEnd)
         guard plot.width >= 1, let x = pointerX ?? plotX(of: crosshairOffset, edges: edges, in: plot) else { return }
         lastCrosshairX = x
         crosshair.frame = Self.lineRect(atX: x, in: plot)
@@ -1398,7 +1440,7 @@ public final class MetricsGraphView: NSView {
             epochUnixMs: snapshot.epochUnixMs, offset: offset, utcOffsetSeconds: utcOffsetSeconds
         ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
-            guard let index = series.sampleIndex(covering: offset) else {
+            guard let index = series.sampleIndex(readAt: offset) else {
                 return "\(MetricsAccessibility.seriesLabel(series)): no sample"
             }
             let text = MetricsAccessibility.itemText(series, at: index, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: utcOffsetSeconds)

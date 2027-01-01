@@ -377,6 +377,9 @@ public final class ControlFactory {
             let scrollView = SemanticScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.hasHorizontalScroller = false
+            // A scroll bar that takes room (the system's setting) does so only where there is
+            // something to scroll (PX-073-G20).
+            scrollView.autohidesScrollers = true
             scrollView.drawsBackground = false
             // An NSScrollView holds exactly one documentView, so children are attached to an
             // implicit stack; otherwise every child but the last would be evicted silently.
@@ -1034,7 +1037,11 @@ public final class ControlFactory {
         tableView.dataSource = adapter
         tableView.delegate = adapter
         scrollView.documentView = tableView
-        scrollView.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
+        // Just under what places a child on its Row's line (999; PX-073-G20): in a narrower column a
+        // table scrolls sideways, where it would reach over the column beside it.
+        let leastWidth = scrollView.widthAnchor.constraint(greaterThanOrEqualToConstant: 320)
+        leastWidth.priority = .init(998)
+        leastWidth.isActive = true
         let minHeight = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 100)
         minHeight.isActive = true
         adapter.minHeightConstraint = minHeight
@@ -1259,9 +1266,17 @@ public final class ControlFactory {
             }
         }
 
+        // An Importance on a Text is the emphasis of body text (PX-073-G20; §7.5): a name or a
+        // figure among captions. Its digits are all as wide, so that what follows a figure on its
+        // line stays where it is.
+        let importance = handle.nodeType == .text ? token.flatMap(StandardImportance.init(enumToken:)) : nil
         // A cleared role must restore defaults, otherwise the previous role's styling sticks.
-        if textRole != nil || token == nil {
+        if textRole != nil || importance != nil || token == nil {
             let style: (font: NSFont, color: NSColor) = switch textRole ?? .body {
+            case .body where importance == .emphasized:
+                (NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold), .labelColor)
+            case .body where importance == .deEmphasized:
+                (NSFont.systemFont(ofSize: 13), SemanticPalette.secondaryText)
             case .title:
                 (NSFont.systemFont(ofSize: 24, weight: .bold), .labelColor)
             case .heading:

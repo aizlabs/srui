@@ -57,7 +57,7 @@ public struct MetricsReadout: Equatable, Sendable {
     /// were not (each series keeps its own), or nothing but gaps is there, the title is the time
     /// under the crosshair and each value says its own.
     init(_ snapshot: MetricsGraphSnapshot, at offset: Int64, utcOffsetSeconds: Int32) {
-        let indices = snapshot.series.map { $0.sampleIndex(covering: offset) }
+        let indices = snapshot.series.map { $0.sampleIndex(readAt: offset) }
         let taken = Set(zip(snapshot.series, indices).compactMap { series, index -> UInt64? in
             guard let index, case .value(let at, _) = series.samples[index] else { return nil }
             return at

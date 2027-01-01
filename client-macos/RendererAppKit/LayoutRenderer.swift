@@ -51,7 +51,9 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// A metrics graph is drawn plain inside an emphasized or de-emphasized group
 /// (`metricsGraphPresentation(for:in:)`, `MetricsRendering.swift`): read from the committed tree
 /// when the graph is mounted and whenever a Row's or Column's `role` changes, in place. The same
-/// role gives the graph its natural height (`applyMetricsGraphContext`). No child of a Column is
+/// role gives the graph its natural height (`applyMetricsGraphContext`). Graphs in a de-emphasized
+/// group of a de-emphasized group are parts of that figure and share its time axis
+/// (`metricsFigure(for:in:)`, `alignMetricsFigures`; PX-073-G20). No child of a Column is
 /// wider than the Column less its padding (`reconcileFillConstraints`). The Texts of a one-line
 /// Row (the stack a Row is in a Grid, a Row or a Split pane) share a first baseline
 /// (`reconcileRowBaseline`), as the Texts of a wrapping Row's line do.
@@ -261,6 +263,7 @@ public final class LayoutRenderer {
         Task {
             await controlFactory.terminalSession.syncPresentNodes(present)
         }
+        alignMetricsFigures(in: store)
         mountedTree = MountedTree(
             store: store, extensionKinds: controlFactory.extensionMountResolver.extensionKinds, owner: owner
         )
@@ -283,6 +286,7 @@ public final class LayoutRenderer {
         // A commit that takes a view out of the window moves the focus; the user did not.
         isMovingFocus = true
         defer { isMovingFocus = false }
+        let focused = Self.mayTakeFocus(transaction) ? focusedViews(in: registry.allHandles) : []
         // PX-073-G11: what each Scroll shows, before this commit changes a view under it.
         captureScrollAnchors()
         let structural = classifications.contains(where: \.isStructureAffecting)
@@ -448,6 +452,7 @@ public final class LayoutRenderer {
         if structural {
             reconcileMenuBar()
         }
+        keepFocus(of: focused, in: newStore)
         if var shown {
             shown.store = newStore
             mountedTree = shown
@@ -916,6 +921,29 @@ public final class LayoutRenderer {
                 controlFactory.refreshMetrics(in: handle, for: node, store: store)
             }
         }
+        alignMetricsFigures(in: store)
+    }
+
+    /// Gives every graph that is a part of a larger figure the end of that figure's time axis
+    /// (PX-073-G20): the newest item of any part with the same timeline. After every commit and
+    /// mount, when each graph has read its own models.
+    /// lc-debt: one more scan of every mounted handle per commit with the profile active, as in
+    /// `refreshMetricsViews`; upgrade path: the same set of metrics handles.
+    private func alignMetricsFigures(in store: SemanticStore) {
+        struct Timeline: Hashable {
+            let figure: NodeId
+            let epoch, window: UInt64
+        }
+        var parts: [Timeline: [MetricsGraphView]] = [:]
+        for handle in registry.allHandles {
+            guard let graph = handle.view as? MetricsGraphView, graph.isPart, let snapshot = graph.snapshot,
+                  let figure = Self.metricsFigure(for: handle.nodeID, in: store) else { continue }
+            parts[Timeline(figure: figure, epoch: snapshot.epochUnixMs, window: snapshot.windowMs), default: []].append(graph)
+        }
+        for graphs in parts.values {
+            let end = graphs.compactMap { $0.snapshot?.newestOffset }.max()
+            for graph in graphs { graph.axisEnd = end }
+        }
     }
 
     /// Collections whose `keep_visible` an operation of `transaction` sets or clears (§6.3).
@@ -1217,6 +1245,7 @@ public final class LayoutRenderer {
         if parent.nodeType == .scroll,
            let documentStack = (parent.view as? NSScrollView)?.documentView as? NSStackView {
             documentStack.addArrangedSubview(child)
+            reconcileScrollFill(of: parent)
             // A container in a Scroll takes the visible width (PX-070-G04): its width never
             // follows its widest line, so its Text and Rows wrap at the Scroll's width, and
             // content that cannot narrow still widens the document (a required minimum wins).
@@ -1364,7 +1393,24 @@ public final class LayoutRenderer {
     /// Below the hugging of a child that grows (249).
     private static let growSharePriority = NSLayoutConstraint.Priority(rawValue: 248)
 
+    /// A Scroll whose shown child has `grow > 0` gives it the height its content leaves over
+    /// (PX-073-G20; §10), as a Column does: the document is at least as high as what is seen of it.
+    /// Content that needs more keeps its height and scrolls; without such a child a short document
+    /// keeps its own height at the top.
+    private func reconcileScrollFill(of handle: RenderHandle) {
+        guard let scroll = handle.view as? NSScrollView, let document = scroll.documentView as? NSStackView else { return }
+        let fills = document.arrangedSubviews.contains { child in
+            !child.isHidden && (WrappingRowView.growWeights.object(forKey: child)?.doubleValue ?? 0) > 0
+        }
+        guard fills != (handle.scrollHeightConstraint != nil) else { return }
+        handle.scrollHeightConstraint?.isActive = false
+        handle.scrollHeightConstraint = fills
+            ? document.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor) : nil
+        handle.scrollHeightConstraint?.isActive = true
+    }
+
     private func reconcileFillConstraints(for handle: RenderHandle) {
+        if handle.nodeType == .scroll { reconcileScrollFill(of: handle) }
         guard let stack = handle.view as? NSStackView else { return }
         reconcileRowBaseline(for: handle, stack: stack)
         let property: PropertyRef
@@ -1406,13 +1452,24 @@ public final class LayoutRenderer {
             for case let row as WrappingRowView in stack.arrangedSubviews {
                 row.lineAlignment = lineAlignment
             }
+            // A Row beside a Scroll is as wide as what the Scroll shows (PX-073-G20): a line of
+            // headings stays over the columns of the rows that scroll under it also where the
+            // system's scroll bar takes room from those.
+            let scrolled = stack.arrangedSubviews.first { $0 is SemanticScrollView && !$0.isHidden } as? NSScrollView
             // A child without a width of its own (a graph, a table, a Column holding one) takes
             // the Column's width rather than an ambiguous one.
             for child in stack.arrangedSubviews where !(child is SemanticSplitView || child is SemanticTabsView)
                 && (child is WrappingRowView || WrappingRowView.takesAvailableWidth(child)) {
-                let fill = child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
+                let fill = if child is WrappingRowView, let scrolled {
+                    child.widthAnchor.constraint(equalTo: scrolled.contentView.widthAnchor)
+                } else {
+                    child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset)
+                }
                 fill.priority = .init(999)
                 rowFills.append(fill)
+                if child is WrappingRowView, scrolled != nil {
+                    rowFills.append(child.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: stack.edgeInsets.left))
+                }
             }
             // No child is wider than the Column less its padding (PX-073-G15). A stack view
             // holds a child inside its bounds, not inside its insets: a Text too long for the
@@ -1436,7 +1493,9 @@ public final class LayoutRenderer {
             return
         }
 
-        let constraints = stack.arrangedSubviews.map { child in
+        let besideScroll = stack.orientation == .vertical
+            && stack.arrangedSubviews.contains { $0 is SemanticScrollView && !$0.isHidden }
+        let constraints = stack.arrangedSubviews.filter { !(besideScroll && $0 is WrappingRowView) }.map { child in
             let constraint: NSLayoutConstraint
             if stack.orientation == .vertical {
                 constraint = child.widthAnchor.constraint(
@@ -1641,12 +1700,27 @@ public final class LayoutRenderer {
 
     /// The Importance of the nearest Row or Column above `nodeID` that holds one as its `role`.
     static func metricsGraphGroupImportance(for nodeID: NodeId, in store: SemanticStore) -> StandardImportance? {
+        importanceGroup(above: nodeID, in: store)?.importance
+    }
+
+    /// The figure the graph `nodeID` is a part of (PX-073-G20): the de-emphasized group that the
+    /// graph's own de-emphasized group is in, where no group with another Importance is between.
+    static func metricsFigure(for nodeID: NodeId, in store: SemanticStore) -> NodeId? {
+        guard let own = importanceGroup(above: nodeID, in: store), own.importance == .deEmphasized,
+              let outer = importanceGroup(above: own.nodeID, in: store), outer.importance == .deEmphasized else { return nil }
+        return outer.nodeID
+    }
+
+    /// The nearest Row or Column above `nodeID` that holds an Importance as its `role`.
+    private static func importanceGroup(
+        above nodeID: NodeId, in store: SemanticStore
+    ) -> (nodeID: NodeId, importance: StandardImportance)? {
         var parentID = store.getNode(nodeID)?.parentID
         var depth = 0
         while let id = parentID, let node = store.getNode(id), depth < 4096 {
             if node.nodeType == .row || node.nodeType == .column,
                let importance = node.getProperty(.role)?.asEnumToken.flatMap(StandardImportance.init(enumToken:)) {
-                return importance
+                return (id, importance)
             }
             parentID = node.parentID
             depth += 1
@@ -1670,8 +1744,10 @@ public final class LayoutRenderer {
     private func applyMetricsGraphContext(to graph: MetricsGraphView, nodeID: NodeId, in store: SemanticStore) {
         let importance = Self.metricsGraphGroupImportance(for: nodeID, in: store)
         graph.presentation = Self.metricsGraphPresentation(for: nodeID, in: store)
+        graph.isPart = Self.metricsFigure(for: nodeID, in: store) != nil
         graph.naturalHeight = switch importance {
         case .emphasized: MetricsGraphView.emphasizedPlainHeight
+        case .deEmphasized where graph.isPart: MetricsGraphView.partHeight
         case .deEmphasized: MetricsGraphView.deEmphasizedPlainHeight
         default: MetricsGraphView.fullHeight
         }

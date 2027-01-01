@@ -26,6 +26,15 @@
 // A toolbar's search field is, in a new window, the button AppKit collapses it to, until the
 // title bar has settled. AppKit is asked to open it, and it has the focus when it is open.
 //
+// A third thing is a commit that disables or collapses the Button or Toggle that has the focus
+// (PX-073-G20): one that another replaces in its place, or that waits a moment before it can be
+// pressed again. AppKit's choice is then the next view that takes the focus wherever in the window
+// that is, a text field included. Here the focus stays in its place: with the control, which has it
+// again once it is enabled; for one that is not shown any more, with the shown control of its type
+// nearest to its place, in its own container first and then in those around it up to what scrolls,
+// the following ones before the preceding ones. Until that one is enabled nothing has the focus,
+// and the user's own choice meanwhile ends the wait.
+//
 // A window that opens for the first time has no predecessor, and AppKit's own choice stands.
 // A structural commit applied in place keeps the focus itself (`LayoutRenderer.applyStructure`).
 //
@@ -139,6 +148,67 @@ extension LayoutRenderer {
                 self.forgetFocus(of: owner)
             }
         }
+    }
+
+    /// Whether `transaction` may take the focus from a control that stays mounted.
+    static func mayTakeFocus(_ transaction: Transaction) -> Bool {
+        transaction.operations.contains { operation in
+            switch operation {
+            case .setProperty(_, let property, _), .clearProperty(_, let property):
+                property == .enabled || property == .visibility
+            case .batchPropertySet(_, let properties):
+                properties.contains { $0.property == .enabled || $0.property == .visibility }
+            default: false
+            }
+        }
+    }
+
+    /// Keeps the focus where it was before a commit that disabled or collapsed the control that had
+    /// it, `focused`, or gives it to the control that waited for it (see the file header).
+    func keepFocus(of focused: [Focus], in store: SemanticStore) {
+        for (owner, window) in ownedWindows {
+            var wanted = focusWaits[owner] == nil ? nil : focusMemory[owner]?.nodeID
+            if let before = focused.first(where: { $0.window === window }), window.firstResponder !== before.responder,
+               let held = registry.handle(for: before.nodeID), held.nodeType == .button || held.nodeType == .toggle {
+                wanted = shownControl(nearestTo: before.nodeID, in: store)
+                if wanted == nil { window.makeFirstResponder(nil) }
+            }
+            guard let wanted, let handle = registry.handle(for: wanted) else { continue }
+            if focus(handle, in: window, selection: focusMemory[owner]?.selection) {
+                forgetFocus(of: owner)
+            } else if focusWaits[owner] == nil {
+                window.makeFirstResponder(nil)
+                focusMemory[owner] = RememberedFocus(nodeID: wanted, nodeType: handle.nodeType)
+                awaitFocus(of: owner, in: window)
+            }
+        }
+    }
+
+    /// `nodeID` while it is shown, else the shown control of its type nearest to its place.
+    private func shownControl(nearestTo nodeID: NodeId, in store: SemanticStore) -> NodeId? {
+        guard let type = store.getNode(nodeID)?.nodeType else { return nil }
+        func isShown(_ id: NodeId) -> Bool { registry.view(for: id)?.isHiddenOrHasHiddenAncestor == false }
+        if isShown(nodeID) { return nodeID }
+        func first(in nodes: some Sequence<NodeId>, forward: Bool) -> NodeId? {
+            for id in nodes where isShown(id) {
+                guard let node = store.getNode(id) else { continue }
+                if node.nodeType == type { return id }
+                let children = node.orderedChildren
+                let found = forward ? first(in: children, forward: true) : first(in: children.reversed(), forward: false)
+                if let found { return found }
+            }
+            return nil
+        }
+        var place = nodeID
+        while let parentID = store.getNode(place)?.parentID, let parent = store.getNode(parentID) {
+            if let at = parent.orderedChildren.firstIndex(of: place) {
+                if let next = first(in: parent.orderedChildren[(at + 1)...], forward: true)
+                    ?? first(in: parent.orderedChildren[..<at].reversed(), forward: false) { return next }
+            }
+            guard parent.nodeType != .scroll, parent.nodeType != .tabs, parent.nodeType != .surface else { return nil }
+            place = parentID
+        }
+        return nil
     }
 
     /// Forgets the focus of windows this tree does not have; of a Dialog's sheet that is not up,

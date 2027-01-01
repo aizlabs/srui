@@ -596,14 +596,14 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
     };
     for node in RECORD_CONTROLS {
         targets.push((node, PropertyRef::LABEL, Value::from(view.offer.label())));
-        // A context menu opens before srtop knows its row: what its first
-        // look says is of the row selected before, so it is never off for
-        // that one's sake, and a choice that cannot be is refused in words.
-        let of_its_row = [CT_RECORD, CR_RECORD].contains(&node);
+        // A menu's item is never off for the selected process's sake, and a
+        // choice that cannot be is refused in words, as the other commands of
+        // the menus that act on one process.
+        let in_a_menu = node != RECORD_BUTTON;
         targets.push((
             node,
             PropertyRef::ENABLED,
-            Value::Bool(of_its_row || view.offer.refusal.is_none()),
+            Value::Bool(in_a_menu || view.offer.refusal.is_none()),
         ));
         targets.push((
             node,

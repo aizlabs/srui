@@ -1451,6 +1451,11 @@ impl History {
         self.own_bytes() + held <= self.byte_limit()
     }
 
+    /// The [`Recorded::generation`] of the newest start there was.
+    pub fn newest_start(&self) -> u64 {
+        self.generation
+    }
+
     /// Starts recording `key` at `now`. What its live history already holds
     /// is the recording's beginning; a stopped recording of the same instance
     /// goes on. Nothing is dropped to make room. `subject` names it when it

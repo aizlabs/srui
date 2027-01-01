@@ -766,7 +766,13 @@ fn the_followed_process_is_recorded_when_nothing_is_selected() {
     };
     let (init, item) = (tree_item(&h, 1), tree_item(&h, 300));
     h.view
-        .select_item_in(&h.session, CLIENT, TREE, Some(item))
+        .select_item_in(
+            &h.session,
+            CLIENT,
+            h.session.current_revision(),
+            TREE,
+            Some(item),
+        )
         .unwrap();
     h.view.set_follow(&h.session, Some(true)).unwrap();
     h.view

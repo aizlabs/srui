@@ -51,6 +51,8 @@ const ITEMS: [NodeId; 5] = [
     CR_TERMINATE,
     INSPECTOR_TERMINATE,
 ];
+/// Those of a menu.
+const IN_A_MENU: [NodeId; 3] = [MP_TERMINATE, CT_TERMINATE, CR_TERMINATE];
 
 fn record(pid: u32, start: u64, name: &str, owner: u32) -> ProcessRecord {
     ProcessRecord {
@@ -918,12 +920,13 @@ fn a_process_that_cannot_be_terminated_says_why_and_offers_only_close() {
 /// same, and a click on it is refused.
 #[test]
 fn a_disabled_terminate_says_why() {
-    // A row's context menu opens before srtop knows its row, so what its
-    // Terminate… says first is of the one before: it is off only where no
-    // process at all can be terminated, and the sheet says why otherwise.
+    // A menu opens before srtop knows its row, or stands open while another
+    // client selects, so what its Terminate… says first is of the one before:
+    // it is off only where no process at all can be terminated, and the sheet
+    // says why otherwise.
     let says_of = |w: &mut Window, of_the_process: bool, why: &str| {
         for item in ITEMS {
-            if of_the_process && [CT_TERMINATE, CR_TERMINATE].contains(&item) {
+            if of_the_process && IN_A_MENU.contains(&item) {
                 assert!(w.enabled(item), "{item:?}: {why}");
                 assert_eq!(w.help(item), why, "{item:?}");
                 w.click(item);
@@ -1198,13 +1201,14 @@ fn a_stale_view_holds_the_question_until_the_next_sample() {
     assert_eq!(w.note(), why);
 }
 
-/// Terminate… asks about the process the client that chose it shows as
-/// selected, or about none: after another client's selection this one still
-/// shows its own row, and a right-click on that row reports nothing.
+/// After another client's selection this one still shows its own row, and the
+/// inspector names the other. A context menu's Terminate… asks about the row it
+/// stands on, though the right-click on it reported nothing, the inspector's
+/// about the process the inspector names, and one of the Process menu or the
+/// toolbar, which could mean either, about none.
 #[test]
-fn a_command_after_another_clients_selection_asks_about_no_process() {
-    let why =
-        "The selected process was changed elsewhere: click another row, then the one you mean.";
+fn a_command_after_another_clients_selection_asks_about_no_other_process() {
+    let why = srui_process_explorer::refresh::CHANGED_MEANWHILE;
     for item in ITEMS {
         let mut w = window();
         w.select(4101);
@@ -1212,8 +1216,14 @@ fn a_command_after_another_clients_selection_asks_about_no_process() {
         w.select(4103);
         w.client = CLIENT;
         w.click(item);
-        assert!(w.panel().is_none(), "{item:?}");
-        w.says_only("Cannot terminate spare (PID 4103)", why);
+        match item {
+            CT_TERMINATE | CR_TERMINATE => assert_eq!(w.title(), "Terminate worker (PID 4101)?"),
+            INSPECTOR_TERMINATE => assert_eq!(w.title(), "Terminate spare (PID 4103)?"),
+            _ => {
+                assert!(w.panel().is_none(), "{item:?}");
+                w.says_only("Cannot terminate spare (PID 4103)", why);
+            }
+        }
         // What the sentence says to do works.
         w.click(TERMINATE_CANCEL);
         w.select(4103);
@@ -1230,11 +1240,11 @@ fn a_command_after_another_clients_selection_asks_about_no_process() {
     lock_view(&w.view)
         .set_search_from(&w.session, OTHER_CLIENT, "spare")
         .unwrap();
-    let click = w.click_seen_at(CLIENT, CT_TERMINATE, early);
+    let click = w.click_seen_at(CLIENT, MP_TERMINATE, early);
     w.deliver(&click);
     w.says_only("Cannot terminate spare (PID 4103)", why);
     w.click(TERMINATE_CANCEL);
-    w.click(CT_TERMINATE);
+    w.click(MP_TERMINATE);
     assert_eq!(w.title(), "Terminate spare (PID 4103)?");
 }
 
@@ -1326,15 +1336,24 @@ fn only_so_many_clients_selections_are_remembered() {
         select(&mut w, format!("other-{other}").as_bytes(), spare);
     }
     w.click(CT_TERMINATE);
-    assert!(w.panel().is_none(), "still remembered");
+    assert_eq!(
+        w.title(),
+        "Terminate worker (PID 4101)?",
+        "still remembered"
+    );
     w.click(TERMINATE_CANCEL);
     select(&mut w, b"one more", spare);
     for item in ITEMS {
         w.click(item);
-        w.says_only(
-            "Cannot terminate spare (PID 4103)",
-            "The selected process was changed elsewhere: click another row, then the one you mean.",
-        );
+        if item == INSPECTOR_TERMINATE {
+            // That one is about the process the inspector names to everybody.
+            assert_eq!(w.title(), "Terminate spare (PID 4103)?");
+        } else {
+            w.says_only(
+                "Cannot terminate spare (PID 4103)",
+                srui_process_explorer::refresh::CHANGED_MEANWHILE,
+            );
+        }
         w.click(TERMINATE_CANCEL);
     }
     w.select(4101);
@@ -1353,27 +1372,34 @@ fn only_so_many_clients_selections_are_remembered() {
 
 /// A client that never selected a row itself shows the match of a search. A
 /// Terminate… it gave over one match is not about the next, other one that had
-/// come up on the server meanwhile, nor about what another client selected
-/// before this one could read it.
+/// come up on the server meanwhile: the context menu's is about the match it
+/// stood on, and any other about none. Nor is it about what another client
+/// selected before this one could read it.
 #[test]
-fn a_command_overtaken_by_another_match_asks_about_no_process() {
-    let why =
-        "The selected process was changed elsewhere: click another row, then the one you mean.";
-    let mut w = window();
-    for text in ["worker", "spare"] {
+fn a_command_overtaken_by_another_match_asks_about_no_other_process() {
+    let why = srui_process_explorer::refresh::CHANGED_MEANWHILE;
+    for item in ITEMS {
+        let mut w = window();
+        let search = |w: &Window, text: &str| {
+            lock_view(&w.view)
+                .set_search_from(&w.session, CLIENT, text)
+                .unwrap();
+        };
+        search(&w, "worker");
         let seen = w.session.current_revision();
-        lock_view(&w.view)
-            .set_search_from(&w.session, CLIENT, text)
-            .unwrap();
-        if text == "spare" {
-            let click = w.click_seen_at(CLIENT, CT_TERMINATE, seen);
-            w.deliver(&click);
+        search(&w, "spare");
+        let click = w.click_seen_at(CLIENT, item, seen);
+        w.deliver(&click);
+        if [CT_TERMINATE, CR_TERMINATE].contains(&item) {
+            assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+        } else {
             w.says_only("Cannot terminate spare (PID 4103)", why);
-            w.click(TERMINATE_CANCEL);
         }
+        w.click(TERMINATE_CANCEL);
+        search(&w, "spare");
+        w.click(item);
+        assert_eq!(w.title(), "Terminate spare (PID 4103)?");
     }
-    w.click(CT_TERMINATE);
-    assert_eq!(w.title(), "Terminate spare (PID 4103)?");
 
     let mut w = window();
     w.client = OTHER_CLIENT;
@@ -1749,8 +1775,7 @@ fn a_recording_shows_the_end_of_the_process_terminated() {
         .ends_with("when the process ended."));
     // Neither command is offered for it again.
     for item in ITEMS {
-        let in_a_row = [CT_TERMINATE, CR_TERMINATE].contains(&item);
-        assert_eq!(w.enabled(item), in_a_row, "{item:?}");
+        assert_eq!(w.enabled(item), IN_A_MENU.contains(&item), "{item:?}");
     }
     assert!(!w.enabled(recorded::RECORD_BUTTON));
     assert_eq!(w.sent().len(), 1);

@@ -61,6 +61,7 @@ pub mod saved_views;
 pub mod search;
 pub mod settings;
 pub mod settings_file;
+pub mod shown;
 pub mod sort;
 pub mod source;
 pub mod summary;
@@ -71,7 +72,6 @@ pub mod threads;
 pub mod tree;
 pub mod window;
 
-use refresh::CommandOf;
 use srui_sdk::*;
 use srui_sessiond::{Session, SessionError};
 
@@ -1078,10 +1078,10 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     // the Recorded page's buttons (PX-073-G20). Each click names only its
     // control, fixed here; of the event only its client and the revision it
     // was made at are read, and no process is touched.
-    session.on(RECORD_BUTTON, ACTIVATE, command(record_requested));
-    session.on(MP_RECORD, ACTIVATE, command(record_chosen));
-    session.on(CT_RECORD, ACTIVATE, command(record_chosen));
-    session.on(CR_RECORD, ACTIVATE, command(record_chosen));
+    session.on(RECORD_BUTTON, ACTIVATE, command(request_recording));
+    session.on(MP_RECORD, ACTIVATE, command(request_recording));
+    session.on(CT_RECORD, ACTIVATE, command(request_recording));
+    session.on(CR_RECORD, ACTIVATE, command(request_recording));
     session.on(
         RECORDED_STOP_1,
         ACTIVATE,
@@ -1626,27 +1626,12 @@ fn selected_tags(
     event: &srui_protocol::Event,
     request: refresh::TagRequest,
 ) {
-    refresh::tag_requested(view, session, event, request, CommandOf::Row);
+    refresh::tag_requested(view, session, event, request);
 }
 
-/// One activation of the recording control on the button above the selected
-/// process's graphs.
-fn record_requested(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
-    request_recording(view, session, event, CommandOf::Inspector);
-}
-
-/// The same in the Process menu or in a row's context menu, which are about
-/// the row their client shows selected.
-fn record_chosen(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
-    request_recording(view, session, event, CommandOf::Row);
-}
-
-fn request_recording(
-    view: &refresh::SharedView,
-    session: &Session,
-    event: &srui_protocol::Event,
-    of: CommandOf,
-) {
+/// One activation of the recording control, in whichever place.
+fn request_recording(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
+    let of = refresh::CommandOf::node(NodeId::new(event.node_id));
     let (client, observed) = (&event.client_instance_id, event.observed_revision);
     let changed = refresh::lock_view(view).request_recording(session, client, observed, of);
     if let Err(error) = changed {
@@ -1954,17 +1939,17 @@ pub fn install_tag_handlers(session: &Session, view: &refresh::SharedView) {
     let toggle = std::sync::Arc::clone(view);
     session.on(TAG_TOGGLE, ACTIVATE, move |session, event| {
         let request = refresh::TagRequest::Toggle;
-        refresh::tag_requested(&toggle, session, event, request, CommandOf::Inspector);
+        refresh::tag_requested(&toggle, session, event, request);
     });
     let descendants = std::sync::Arc::clone(view);
     session.on(TAG_DESCENDANTS, ACTIVATE, move |session, event| {
         let request = refresh::TagRequest::Descendants;
-        refresh::tag_requested(&descendants, session, event, request, CommandOf::Inspector);
+        refresh::tag_requested(&descendants, session, event, request);
     });
     let clear = std::sync::Arc::clone(view);
     session.on(TAGS_CLEAR, ACTIVATE, move |session, event| {
         let request = refresh::TagRequest::Clear;
-        refresh::tag_requested(&clear, session, event, request, CommandOf::Inspector);
+        refresh::tag_requested(&clear, session, event, request);
     });
 }
 

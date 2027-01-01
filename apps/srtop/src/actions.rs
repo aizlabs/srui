@@ -109,10 +109,9 @@
 //! that intent's own Terminate button answers. The question, its reasons and
 //! the line that later says what became of the process are
 //! [`crate::question`]'s, published by this gate in the transaction that
-//! creates or deletes the button. The process is the server's resolved
-//! selection when the click arrives, which a context menu's row has become
-//! by then; where the requesting client shows another one, nothing is asked
-//! ([`ProcessView::selection_shown_to`]). Every event of the sheet counts for
+//! creates or deletes the button. The process is the one the command is about
+//! for the client that gave it, or none where that is not certain
+//! ([`ProcessView::aim`]). Every event of the sheet counts for
 //! the question it was made on: it is accepted only while that question's
 //! sheet is presented and only when observed at or after the commit that
 //! presented it ([`of_presented_question`]), and the question is withdrawn
@@ -178,7 +177,7 @@ use crate::chrome::{self, Sheet};
 use crate::dashboard::WindowChange;
 use crate::on_demand::{MonotonicClock, SuspendAwareClock};
 use crate::question::{self, Aftermath, SheetView, Subject};
-use crate::refresh::{lock_view, ProcessView};
+use crate::refresh::{lock_view, CommandOf, ProcessView};
 use crate::source::{Observed, ProcessKey};
 use crate::window;
 use crate::{
@@ -2951,13 +2950,11 @@ pub fn cancel_requested(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, ses
 }
 
 /// Dispatches one `ACTIVATE` on a Terminate… of the dashboard's window
-/// (PX-073-G21): prepares the intent for the process the server resolved as
-/// selected, publishes its question, or why there is none, and presents the
-/// Terminate sheet. Nothing while a sheet is presented: a second client's
-/// click never replaces the question another one is reading. A client that
-/// shows another process selected than the one this would ask about is
-/// refused ([`ProcessView::selection_shown_to`]). Only the event's
-/// `client_instance_id` and `observed_revision` are read.
+/// (PX-073-G21): prepares the intent for the process the command is about
+/// ([`ProcessView::aim`]), publishes its question, or why there is none, and
+/// presents the Terminate sheet. Nothing while a sheet is presented: a second
+/// client's click never replaces the question another one is reading. Only the
+/// event's node, `client_instance_id` and `observed_revision` are read.
 pub fn question_requested(
     view: &Mutex<ProcessView>,
     session: &Session,
@@ -2974,7 +2971,13 @@ pub fn question_requested(
     {
         return;
     }
-    let elsewhere = !view.selection_shown_to(&event.client_instance_id, event.observed_revision);
+    let of = CommandOf::node(NodeId::new(event.node_id));
+    let (client, observed) = (&event.client_instance_id, event.observed_revision);
+    let aimed = view.aim(session, client, observed, of);
+    if let Err(error) = &aimed {
+        eprintln!("srtop: inspector not published: {error}");
+    }
+    let elsewhere = !matches!(aimed, Ok(Ok(())));
     {
         let mut gate = lock_actions(&gate);
         // A refusal is what the sheet then says.

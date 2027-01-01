@@ -1458,13 +1458,8 @@ pub const SAVED_FOLLOWERS: [(NodeId, NodeId); 4] = [
     (MV_SAVED_RESTORE, crate::SAVED_VIEWS_RESTORE),
 ];
 
-/// The commands of a row's context menu that act on the row's process. The
-/// menu opens, and selects its row, before
-/// srtop knows of it, so what its first look says is still of the row selected
-/// before. They are therefore never disabled for the sake of the selected
-/// process: a choice that cannot be is refused in words. (So is recording's,
-/// [`crate::recorded::targets`].)
-const ROW_ITEMS: [NodeId; 6] = [
+/// The commands of a row's context menu that act on the row's process.
+pub(crate) const ROW_ITEMS: [NodeId; 6] = [
     CT_TAG,
     CR_TAG,
     CT_TAG_DESCENDANTS,
@@ -1474,6 +1469,19 @@ const ROW_ITEMS: [NodeId; 6] = [
 ];
 
 /// The other items that open the Terminate sheet: each follows Prepare.
+/// Those of the Process menu.
+const PROCESS_ITEMS: [NodeId; 3] = [MP_TAG, MP_TAG_DESCENDANTS, MP_TERMINATE];
+
+/// Whether `item` is a command of a menu that acts on one process. A context
+/// menu opens, and selects its row, before srtop knows of it, and any menu may
+/// stand open while another client selects: what it says first is of the
+/// process selected before. Its commands are therefore never disabled for the
+/// sake of the selected process, and a choice that cannot be is refused in
+/// words. (So are recording's, [`crate::recorded::targets`].)
+fn is_menu_command(item: NodeId) -> bool {
+    ROW_ITEMS.contains(&item) || PROCESS_ITEMS.contains(&item)
+}
+
 pub const TERMINATE_ITEMS: [NodeId; 4] = [TB_TERMINATE, MP_TERMINATE, CT_TERMINATE, CR_TERMINATE];
 
 /// What [`targets`] cannot read from the store: the view's own state.
@@ -1638,10 +1646,9 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         follow(&mut targets, item, crate::ACTION_PREPARE);
     }
     for (item, property, value) in &mut targets {
-        let terminates = [CT_TERMINATE, CR_TERMINATE].contains(item);
         if *property == PropertyRef::ENABLED
-            && ROW_ITEMS.contains(item)
-            && !(terminates && model.terminates_none)
+            && is_menu_command(*item)
+            && !(TERMINATE_ITEMS.contains(item) && model.terminates_none)
         {
             *value = Some(Value::Bool(true));
         }

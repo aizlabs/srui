@@ -1410,7 +1410,7 @@ fn every_row_of_6_1_and_6_2_resolves_to_its_item_with_todays_rule_and_effect() {
             ]
             .contains(&place.item)
                 // Never off for the sake of the row selected before.
-                || IN_A_ROW.contains(&place.item);
+                || IN_A_MENU.contains(&place.item);
             if !arranged && !one_of_many {
                 assert_eq!(
                     new.enabled(place.item),
@@ -2768,8 +2768,11 @@ impl Explorer {
     }
 }
 
-/// The commands of a row's context menu that are about its process.
-const IN_A_ROW: [NodeId; 6] = [
+/// The commands of the menus that are about one process.
+const IN_A_MENU: [NodeId; 9] = [
+    MP_TAG,
+    MP_TAG_DESCENDANTS,
+    MP_TERMINATE,
     CT_TAG,
     CR_TAG,
     CT_TAG_DESCENDANTS,
@@ -2820,12 +2823,13 @@ fn nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_proce
                 "{node:?}"
             );
         }
-        // A row's context menu is the exception: it opens before srtop knows
-        // its row, so it is never off for the sake of the one before.
+        // The menus are the exception: one opens before srtop knows its row,
+        // or stands open while another client selects, so its commands are
+        // never off for the sake of the process selected before.
         for item in acts {
             assert_eq!(
                 e.enabled(item),
-                IN_A_ROW.contains(&item),
+                IN_A_MENU.contains(&item),
                 "{item:?} ({})",
                 e.label(item)
             );
@@ -3381,18 +3385,18 @@ fn is_number(text: &str) -> bool {
 
 /// Before any scan but the one srtop starts with, nothing is selected, and
 /// nothing that acts on a process is enabled: not Prepare, not one of the
-/// commands that open the Terminate sheet, not Tag.
+/// buttons that open the Terminate sheet, not Tag. (A menu's commands say in
+/// words that nothing is selected.)
 #[test]
 fn the_first_publication_enables_no_command_that_needs_a_process() {
     let e = Explorer::build(true, None);
     for node in [
         ACTION_PREPARE,
         TB_TERMINATE,
-        MP_TERMINATE,
         window::INSPECTOR_TERMINATE,
         TAG_TOGGLE,
         TB_TAG,
-        MP_TAG_DESCENDANTS,
+        TAG_DESCENDANTS,
     ] {
         assert!(!e.enabled(node), "{node:?}");
     }
@@ -3842,7 +3846,7 @@ fn the_window_follows_what_a_partly_failed_sample_committed() {
     assert!(e.shown(INSPECTOR_STATUS));
     assert_eq!(e.text(window::STATUS_LEFT), "35 processes · none selected");
     // Its record is no target: neither tag command applies to it.
-    for node in [TAG_TOGGLE, TB_TAG, MP_TAG_DESCENDANTS, ACTION_PREPARE] {
+    for node in [TAG_TOGGLE, TB_TAG, TAG_DESCENDANTS, ACTION_PREPARE] {
         assert!(!e.enabled(node), "{node:?}");
     }
 }

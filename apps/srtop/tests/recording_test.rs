@@ -377,8 +377,57 @@ impl Explorer {
     }
 
     fn select(&mut self, pid: u32) {
-        let item = self.row(MODEL, pid).expect("the process is listed").0;
-        self.select_in(TABLE, item);
+        self.select_by(ALICE, pid);
+    }
+
+    /// `client`, whose window shows everything there is, selects `pid`.
+    fn select_by(&mut self, client: &[u8], pid: u32) {
+        let (table, tree) = (self.row(MODEL, pid), self.row(TREE_MODEL, pid));
+        let (collection, row) = match (table, tree) {
+            (Some(row), _) => (TABLE, row),
+            (None, Some(row)) => (TREE, row),
+            (None, None) => panic!("PID {pid} is listed"),
+        };
+        let observed = self.session.current_revision();
+        self.select_as(client, observed, collection, row.0);
+    }
+
+    /// Alice has the list show only what matches `text`, in the next words she
+    /// types.
+    fn filter(&mut self, text: &str) {
+        let observed = self.session.current_revision();
+        let seq = self.seq.entry(ALICE.to_vec()).or_default();
+        *seq += 1;
+        let edit = DomainEvent::text_edit(
+            *seq,
+            format!("px073g20-filter-{seq}"),
+            observed,
+            FILTER_INPUT.get(),
+            text,
+            EditSeq::new(*seq).unwrap(),
+        )
+        .with_client_instance_id(ALICE.to_vec())
+        .to_wire();
+        self.session.process_event(&edit).unwrap();
+    }
+
+    /// `client` collapses or expands `pid` in the tree.
+    fn disclose(&mut self, client: &[u8], pid: u32, expanded: bool) {
+        let item = self.row(TREE_MODEL, pid).expect("it is in the tree").0;
+        lock_view(&self.view)
+            .expansion_changed(&self.session, client, TREE, item, expanded)
+            .unwrap();
+    }
+
+    fn headings(&self, node: NodeId) -> Vec<Value> {
+        match self.property(node, PropertyRef::COLUMNS) {
+            Some(Value::List(headings)) => headings,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn said(&self) -> String {
+        self.text(window::STATUS_LEFT)
     }
 
     /// Selects `pid` and starts recording it above its graphs.
@@ -707,11 +756,7 @@ fn starting_keeps_the_live_graphs_marks_the_row_and_fills_the_page() {
     );
     // The mark column is named while something is in it, like the tag column:
     // the cell is a symbol, and its heading is the word for it.
-    let headings = |e: &Explorer, node| match e.property(node, PropertyRef::COLUMNS) {
-        Some(Value::List(headings)) => headings,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(headings(&e, TABLE)[1], Value::from(MARK_HEADING));
+    assert_eq!(e.headings(TABLE)[1], Value::from(MARK_HEADING));
     assert!(!MARK_CELL.chars().any(char::is_alphanumeric));
     assert!(MARK_HEADING.chars().all(char::is_alphabetic));
     // The tree shows the same.
@@ -725,12 +770,12 @@ fn starting_keeps_the_live_graphs_marks_the_row_and_fills_the_page() {
     )
     .unwrap();
     assert_eq!(e.marked(TREE_MODEL), [300]);
-    assert_eq!(headings(&e, TREE)[1], Value::from(MARK_HEADING));
+    assert_eq!(e.headings(TREE)[1], Value::from(MARK_HEADING));
     // Stopped, from the Process menu: the heading and the mark go together.
     e.click(MP_RECORD);
     assert!(e.marked(TREE_MODEL).is_empty());
-    assert_eq!(headings(&e, TREE)[1], Value::from(""));
-    assert_eq!(headings(&e, TABLE)[1], Value::from(""));
+    assert_eq!(e.headings(TREE)[1], Value::from(""));
+    assert_eq!(e.headings(TABLE)[1], Value::from(""));
 }
 
 /// Rule 4: a recording goes on whatever is selected, sorted, filtered or shown,
@@ -745,20 +790,7 @@ fn a_recording_goes_on_whatever_is_selected_sorted_or_filtered() {
     e.click(SORT_NAME);
     e.scan(3);
     // Filtered out of the list altogether.
-    let observed = e.session.current_revision();
-    let seq = e.seq.entry(ALICE.to_vec()).or_default();
-    *seq += 1;
-    let edit = DomainEvent::text_edit(
-        *seq,
-        "px073g20-filter".to_string(),
-        observed,
-        FILTER_INPUT.get(),
-        "worker-30[1]",
-        EditSeq::new(1).unwrap(),
-    )
-    .with_client_instance_id(ALICE.to_vec())
-    .to_wire();
-    e.session.process_event(&edit).unwrap();
+    e.filter("worker-30[1]");
     e.scan(4);
     assert!(e.row(MODEL, 300).is_none(), "filtered out");
     e.click(srui_process_explorer::OWNER_MINE);
@@ -929,8 +961,8 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 4");
     for control in RECORD_CONTROLS {
         assert_eq!(e.label(control), "Start Recording");
-        if [CT_RECORD, CR_RECORD].contains(&control) {
-            // What a context menu says first is of the row selected before.
+        if control != RECORD_BUTTON {
+            // What a menu says first may be of the process selected before.
             assert!(e.enabled(control), "{control:?}");
             e.click(control);
             assert_eq!(e.text(window::STATUS_LEFT), all_held(), "{control:?}");
@@ -1159,12 +1191,11 @@ fn a_command_chosen_at_once_on_another_row_is_for_that_row() {
         assert_eq!(e.marked(MODEL), [300], "{control:?}");
         assert_eq!(said(&e), "worker-300 (PID 300) is being recorded already.");
     }
-    // With nothing selected before, the context menu offers it too.
+    // With nothing selected before, the menus offer it too.
     let mut e = Explorer::start();
     let seen = e.session.current_revision();
     for control in RECORD_CONTROLS {
-        let in_a_row = [CT_RECORD, CR_RECORD].contains(&control);
-        assert_eq!(e.enabled(control), in_a_row, "{control:?}");
+        assert_eq!(e.enabled(control), control != RECORD_BUTTON, "{control:?}");
     }
     let first = e.row(MODEL, 300).unwrap().0;
     e.select_as(ALICE, seen, TABLE, first);
@@ -1226,7 +1257,7 @@ fn a_tag_chosen_at_once_on_another_row_is_for_that_row() {
     assert_eq!(tagged(&e), [300]);
     assert_eq!(
         e.text(window::STATUS_LEFT),
-        srui_process_explorer::refresh::CHANGED_MEANWHILE
+        "worker-302 (PID 302) is not tagged."
     );
     // A thread has no tag.
     e.host.threads.push((303, 3031, "helper".into()));
@@ -1261,10 +1292,10 @@ fn a_tag_chosen_at_once_on_another_row_is_for_that_row() {
 #[test]
 fn what_a_control_says_counts_from_its_own_commit() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    /// The revisions that last changed the control's label, the inspector's
-    /// title and the enabled state of the first entry's Stop.
+    /// The revisions that last changed the control's label and the inspector's
+    /// title, and that last enabled the first entry's Stop and its Remove.
     #[derive(Debug, Default)]
-    struct Told([AtomicU64; 3]);
+    struct Told([AtomicU64; 4]);
     impl CommitValidator for Told {
         fn check(
             &self,
@@ -1275,14 +1306,20 @@ fn what_a_control_says_counts_from_its_own_commit() {
             let watched = [
                 (RECORD_BUTTON, PropertyRef::LABEL),
                 (window::INSPECTOR_TITLE, TEXT),
-                (recorded::entry(0).stop, PropertyRef::VISIBILITY),
+                (recorded::entry(0).stop, PropertyRef::ENABLED),
+                (recorded::entry(0).remove, PropertyRef::ENABLED),
             ];
             for op in ops {
-                let Operation::SetProperty { id, property, .. } = op else {
+                let Operation::SetProperty {
+                    id,
+                    property,
+                    value,
+                } = op
+                else {
                     continue;
                 };
                 for (told, control) in self.0.iter().zip(watched) {
-                    if (*id, *property) == control {
+                    if (*id, *property) == control && *value != Value::Bool(false) {
                         told.store(before.revision().get() + 1, Ordering::SeqCst);
                     }
                 }
@@ -1323,7 +1360,7 @@ fn what_a_control_says_counts_from_its_own_commit() {
             e.press(at(2), stop);
             assert!(e.marked(MODEL).is_empty(), "{round}: the entry's Stop");
             e.settle();
-            e.press(at(2), remove);
+            e.press(at(3), remove);
             assert!(e.entries().is_empty(), "{round}: the entry's Remove");
         }
     }));
@@ -2394,14 +2431,14 @@ fn a_removed_recording_leaves_nothing_in_the_tree() {
     }
 }
 
-/// A command of a menu is about the row its window shows selected: where
-/// another client has selected another process since, it brings the inspector
-/// back to that row first, as a right-click on a row not selected does. The
-/// button stands over the graphs of the process it is for, which every window
-/// shows.
+/// A command of a context menu is about the row its window shows selected:
+/// where another client has selected another process since, it brings the
+/// inspector back to that row first, as a right-click on a row not selected
+/// does. The button stands over the graphs of the process it is for, which
+/// every window shows.
 #[test]
-fn a_menu_s_command_is_about_the_row_its_window_shows() {
-    for menu in [MP_RECORD, CT_RECORD, CR_RECORD] {
+fn a_context_menu_s_command_is_about_the_row_its_window_shows() {
+    for menu in [CT_RECORD, CR_RECORD] {
         let mut e = Explorer::start();
         let others = e.row(MODEL, 301).unwrap().0;
         e.select(300);
@@ -2461,4 +2498,316 @@ fn a_selection_a_search_has_replaced_records_nothing() {
     // Once her window shows the match, the command is about it.
     e.click(CT_RECORD);
     assert!(e.marked(MODEL).is_empty());
+}
+
+const MENUS: [NodeId; 3] = [MP_RECORD, CT_RECORD, CR_RECORD];
+
+/// The inspector's commands are about the process it named to the client that
+/// gave them. An older selection of that client's own says nothing else, also
+/// where the inspector has come back to it.
+#[test]
+fn a_command_in_the_inspector_is_about_the_process_it_named() {
+    for control in [RECORD_BUTTON, TAG_TOGGLE, MP_RECORD] {
+        let mut e = Explorer::start();
+        e.select(300);
+        e.select_by(BOB, 301);
+        // Alice reads of 301 and presses the button; 300 is there again before
+        // that arrives.
+        let seen = e.session.current_revision();
+        e.select_by(BOB, 300);
+        let (marked, tags) = (e.marked(MODEL), e.label(TAG_TOGGLE));
+        e.press(seen, control);
+        assert_eq!(
+            (e.marked(MODEL), e.label(TAG_TOGGLE)),
+            (marked, tags),
+            "{control:?}"
+        );
+        assert_eq!(e.said(), refresh::CHANGED_MEANWHILE, "{control:?}");
+        // One she gives when it names 300 to her is about 300, and a row she
+        // selects herself is meant at once, before the inspector names it.
+        let seen = e.session.current_revision();
+        e.press(seen, control);
+        let seen = e.session.current_revision();
+        let next = e.row(MODEL, 302).unwrap().0;
+        e.select_as(ALICE, seen, TABLE, next);
+        if control == TAG_TOGGLE {
+            assert_eq!(e.label(control), "Tag", "302 is not tagged");
+        } else {
+            assert_eq!(e.marked(MODEL), [300]);
+            e.press(seen, control);
+            // (It said Stop, of 300.)
+            assert_eq!(
+                e.said(),
+                "Nothing stopped: worker-302 (PID 302) is not being recorded."
+            );
+        }
+    }
+}
+
+/// A row selected before the match of a search came is replaced by it in that
+/// window. A command given on that row is not for the match, also where the
+/// letters typed before had the same one.
+#[test]
+fn a_command_on_a_row_a_match_replaced_is_for_no_process() {
+    let mut e = Explorer::start();
+    let search = |e: &Explorer, text: &str| {
+        lock_view(&e.view)
+            .set_search_from(&e.session, ALICE, text)
+            .unwrap();
+    };
+    search(&e, "r-302");
+    let first = e.session.current_revision();
+    search(&e, "worker-302");
+    let other = e.row(MODEL, 303).unwrap().0;
+    e.select_as(ALICE, first, TABLE, other);
+    for control in RECORD_CONTROLS {
+        if control != RECORD_BUTTON {
+            e.press(first, control);
+            assert!(e.marked(MODEL).is_empty(), "{control:?}");
+            assert_eq!(e.said(), refresh::CHANGED_MEANWHILE, "{control:?}");
+        }
+    }
+    // Her window shows the match now.
+    e.click(CT_RECORD);
+    assert_eq!(e.marked(MODEL), [302]);
+}
+
+/// A row that leaves the list, or a branch its window has collapsed, is not
+/// selected there any more, and comes back without being selected. A command
+/// that no selection precedes is then not for it where another client has
+/// selected another one.
+#[test]
+fn a_selection_its_window_has_dropped_is_not_acted_on() {
+    for tree in [false, true] {
+        for menu in MENUS {
+            let mut e = Explorer::start();
+            lock_view(&e.view).set_view(&e.session, Some(tree)).unwrap();
+            e.select(300);
+            e.select_by(BOB, 301);
+            if tree {
+                e.disclose(ALICE, 1, false);
+                e.disclose(ALICE, 1, true);
+            } else {
+                e.filter("worker-301");
+                e.filter("");
+            }
+            e.click(menu);
+            let model = if tree { TREE_MODEL } else { MODEL };
+            assert!(e.marked(model).is_empty(), "{menu:?}, tree {tree}");
+            assert_eq!(e.said(), refresh::CHANGED_MEANWHILE);
+            // A right-click on the row reports it again, and then it is meant.
+            e.select(300);
+            e.click(menu);
+            assert_eq!(e.marked(model), [300], "{menu:?}, tree {tree}");
+        }
+    }
+}
+
+/// With one user no command is ever refused for what another could have done:
+/// each ordinary way to a process, and the command at once, in every place.
+#[test]
+fn one_user_s_command_is_always_carried_out() {
+    type Way = (&'static str, fn(&mut Explorer) -> u64);
+    let ways: [Way; 7] = [
+        ("a click on another row, and at once", |e| {
+            e.select(301);
+            let seen = e.session.current_revision();
+            let row = e.row(MODEL, 300).unwrap().0;
+            e.select_as(ALICE, seen, TABLE, row);
+            seen
+        }),
+        ("the same over samples and exits", |e| {
+            e.select(301);
+            let seen = e.session.current_revision();
+            e.host.end(305);
+            e.scan(1);
+            let row = e.row(MODEL, 300).unwrap().0;
+            e.select_as(ALICE, seen, TABLE, row);
+            e.host.end(304);
+            e.scan(2);
+            seen
+        }),
+        ("a search, letter by letter", |e| {
+            e.select(301);
+            let mut seen = 0;
+            for text in ["r-300", "er-300", "worker-300"] {
+                seen = e.session.current_revision();
+                lock_view(&e.view)
+                    .set_search_from(&e.session, ALICE, text)
+                    .unwrap();
+            }
+            // The match of the first letters, which is that of the last.
+            seen
+        }),
+        ("a row selected after a search", |e| {
+            lock_view(&e.view)
+                .set_search_from(&e.session, ALICE, "301")
+                .unwrap();
+            e.select(300);
+            e.session.current_revision()
+        }),
+        ("a filter that hides its row, and shows it", |e| {
+            e.select(300);
+            e.filter("worker-301");
+            e.filter("");
+            e.session.current_revision()
+        }),
+        ("the tree and back", |e| {
+            e.select(300);
+            for tree in [true, false] {
+                lock_view(&e.view).set_view(&e.session, Some(tree)).unwrap();
+            }
+            e.session.current_revision()
+        }),
+        ("a reconnect", |e| {
+            e.select(300);
+            let seen = e.session.current_revision();
+            e.scans(1..=40);
+            seen
+        }),
+    ];
+    for (way, go) in ways {
+        for control in RECORD_CONTROLS {
+            let mut e = Explorer::start();
+            let seen = go(&mut e);
+            e.press(seen, control);
+            assert_eq!(e.marked(MODEL), [300], "{way}: {control:?}");
+        }
+    }
+    // A window opened anew shows nothing selected, and the inspector's process.
+    for searched in [false, true] {
+        for control in RECORD_CONTROLS {
+            let mut e = Explorer::start();
+            if searched {
+                lock_view(&e.view)
+                    .set_search_from(&e.session, BOB, "301")
+                    .unwrap();
+            }
+            e.select_by(BOB, 300);
+            e.click(control);
+            assert_eq!(e.marked(MODEL), [300], "{control:?}");
+            let promoted = e.property(TABLE, PropertyRef::VALUE);
+            assert_eq!(promoted, None, "the match is not selected in a new window");
+        }
+    }
+    // A branch collapsed over the selected row: nothing is selected, as the
+    // window shows, and each menu says so.
+    let mut e = Explorer::start();
+    lock_view(&e.view).set_view(&e.session, Some(true)).unwrap();
+    e.select(300);
+    e.disclose(ALICE, 1, false);
+    e.disclose(ALICE, 1, true);
+    for menu in MENUS {
+        e.click(menu);
+        assert_eq!(e.said(), NOTHING_SELECTED, "{menu:?}");
+    }
+    e.select(300);
+    e.click(MP_RECORD);
+    assert_eq!(e.marked(TREE_MODEL), [300]);
+}
+
+/// Stop is for the recording that was there when it was chosen: not for a new
+/// one of the same process, begun before it arrives.
+#[test]
+fn a_stop_is_not_for_a_recording_begun_since() {
+    for control in RECORD_CONTROLS {
+        let mut e = Explorer::start();
+        e.record(300);
+        let seen = e.session.current_revision();
+        e.click_as(BOB, recorded::RECORD_BUTTON);
+        e.settle();
+        e.click_as(BOB, recorded::entry(0).remove);
+        e.click_as(BOB, recorded::RECORD_BUTTON);
+        assert_eq!(e.marked(MODEL), [300]);
+        e.press(seen, control);
+        assert_eq!(e.marked(MODEL), [300], "{control:?}");
+        assert_eq!(
+            e.said(),
+            "Nothing stopped: the recording of worker-300 (PID 300) was started again meanwhile."
+        );
+        e.click(control);
+        assert!(e.marked(MODEL).is_empty(), "{control:?}");
+    }
+}
+
+/// A command of a menu is never lost for what another client selected while it
+/// was on its way: it is carried out on its own row, or refused in words.
+#[test]
+fn a_menu_s_command_never_goes_unanswered() {
+    for menu in MENUS {
+        let mut e = Explorer::start();
+        for pid in 300..304 {
+            e.record(pid);
+        }
+        e.select(300);
+        let seen = e.session.current_revision();
+        // At four recordings held, none can be started of this one.
+        e.select_by(BOB, 304);
+        assert!(!e.enabled(RECORD_BUTTON));
+        let outcome = e.event(ALICE, seen, menu, ACTIVATE, Vec::new());
+        assert!(
+            matches!(outcome, Ok(EventOutcome::Processed { .. })),
+            "{menu:?}: {outcome:?}"
+        );
+        if menu == MP_RECORD {
+            assert_eq!(e.marked(MODEL), [300, 301, 302, 303]);
+            assert_eq!(e.said(), refresh::CHANGED_MEANWHILE);
+        } else {
+            assert_eq!(e.marked(MODEL), [301, 302, 303], "{menu:?}");
+        }
+    }
+}
+
+/// A tag whose commit was refused was put back, and the status bar says that:
+/// not what an earlier request was refused for, and not nothing.
+#[test]
+fn a_tag_that_could_not_be_published_is_said() {
+    use srui_process_explorer::chrome::CT_TAG;
+    for paused in [false, true] {
+        for refused_before in [false, true] {
+            let mut e = Explorer::start();
+            if refused_before {
+                lock_view(&e.view)
+                    .request_tags(&e.session, refresh::TagRequest::Toggle)
+                    .unwrap();
+            }
+            e.select(300);
+            if paused {
+                e.click(SAMPLING_PAUSE);
+            }
+            *e.refuse.0.lock().unwrap() = vec![MODEL.get()];
+            e.press(e.session.current_revision(), CT_TAG);
+            assert_eq!(e.label(TAG_TOGGLE), "Tag");
+            assert_eq!(e.said(), refresh::TAGS_NOT_PUBLISHED);
+            e.refuse.0.lock().unwrap().clear();
+            e.click(CT_TAG);
+            assert_eq!(e.label(TAG_TOGGLE), "Untag");
+            assert_ne!(e.said(), refresh::TAGS_NOT_PUBLISHED);
+        }
+    }
+}
+
+/// What the status bar says for ten seconds goes also where the commit that
+/// takes it back is refused: that is tried again, once a second, with no sample
+/// and nothing else due.
+#[test]
+fn a_notice_that_could_not_be_taken_back_is_tried_again() {
+    let mut e = Explorer::start();
+    e.click(SAMPLING_PAUSE);
+    e.click(CT_RECORD);
+    assert_eq!(e.said(), NOTHING_SELECTED);
+    *e.refuse.0.lock().unwrap() = vec![window::STATUS_LEFT.get()];
+    for second in 10..13 {
+        e.tick(second * SECOND);
+        assert_eq!(e.said(), NOTHING_SELECTED, "refused");
+        assert_eq!(
+            lock_view(&e.view).dashboard_stale_due(),
+            Some(refresh::OBSERVATION_RECHECK),
+            "due again, and not at once"
+        );
+    }
+    e.refuse.0.lock().unwrap().clear();
+    e.tick(13 * SECOND);
+    assert_eq!(e.said(), "7 processes · none selected");
+    assert!(lock_view(&e.view).dashboard_stale_due().is_none());
 }

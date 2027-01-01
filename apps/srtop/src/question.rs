@@ -94,10 +94,7 @@ pub fn reason(refusal: &Refusal, lifetime: Duration) -> String {
         Refusal::Stale => {
             "No update has arrived for a while: wait for the next one to terminate a process.".into()
         }
-        Refusal::SelectedElsewhere => {
-            "The selected process was changed elsewhere: click another row, then the one you mean."
-                .into()
-        }
+        Refusal::SelectedElsewhere => crate::refresh::CHANGED_MEANWHILE.into(),
         Refusal::NothingSelected => "Select a process to terminate it.".into(),
         Refusal::NotAProcess => "This is a thread: select its process to terminate it.".into(),
         Refusal::PidUnknown => "The PID of this process could not be read.".into(),

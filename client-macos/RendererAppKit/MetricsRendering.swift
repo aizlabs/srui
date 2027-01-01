@@ -6,7 +6,7 @@
 // PX-071 `metrics-profile.md` sections 4-6, 8.3, 9; D1 §11, §12.2, §22, §22.8). A fixed, trusted
 // renderer: the server sends sampled values and their meaning, never geometry or drawing code.
 // Everything drawn here is local presentation recomputed from the replica at the view's own size
-// and cadence, so resizing, density, axis ticks, the crosshair, tooltips and motion send nothing
+// and cadence, so resizing, density, axis ticks, the crosshair, its readout and motion send nothing
 // (§12.2: commits are not frames). Gaps are drawn as gaps, never as zero and never bridged; the
 // right edge is the newest sample, never a client clock (spec 5.7). Reduced motion turns the one
 // animation (the time axis scrolling to a new sample) into a jump.
@@ -21,6 +21,15 @@
 // do VoiceOver and Full Keyboard Access through the accessibility focus API (AppKit maps a
 // view's accessibility focus to first responder). Once focused, the arrow keys step a local
 // crosshair through the samples and each reading is announced, and Escape removes it.
+//
+// Reading a graph with the pointer (PX-073-G19): while the pointer is over the graph, the
+// crosshair is the vertical line under it and a readout beside it says what the samples there are
+// (`MetricsReadoutRendering.swift`). The crosshair stays at the pointer's place, not at a sample:
+// as the time axis moves on under a pointer that rests, the line stays under the pointer and the
+// readout follows what has come there. A crosshair placed with the arrow keys stays at its sample,
+// with the same readout beside it, until Escape or until the focus goes. No reading is ever in the
+// system tooltip. Like every hover effect of macOS it works in each window of the active
+// application, the key window or not, and not while another application is active.
 //
 // Presentation by context (PX-073-G15): a graph is drawn *plain* when the nearest ancestor
 // group (Row or Column) that holds an Importance `role` holds `emphasized` or `de_emphasized`
@@ -60,7 +69,7 @@ import AppKit
 import Metrics
 import SemanticModel
 
-/// The presentation time zone for sample times read aloud and in tooltips: the client's current
+/// The presentation time zone for sample times read aloud and in readouts: the client's current
 /// offset from UTC, as fixed for the view's lifetime (tests pin it).
 enum MetricsPresentationClock {
     static func currentUTCOffsetSeconds() -> Int32 {
@@ -85,8 +94,8 @@ public final class MetricsAccessibilityElement: NSAccessibilityElement {
 }
 
 /// How one series is drawn: a palette colour, solid for the first twelve series and dashed after,
-/// so colour is never the only channel. The trace, its legend swatch and its crosshair-readout
-/// swatch all use the same style (local presentation; spec 5.4 leaves colour to the client).
+/// so colour is never the only channel. The trace, its legend swatch and its readout swatch all
+/// use the same style (local presentation; spec 5.4 leaves colour to the client).
 public struct MetricsSeriesStyle: Equatable, Sendable {
     public let colorIndex: Int
     public let dashed: Bool
@@ -105,8 +114,6 @@ public struct MetricsSeriesStyle: Equatable, Sendable {
 
     @MainActor public var color: NSColor { MetricsGraphView.palette[colorIndex] }
     public var dashPattern: [CGFloat]? { dashed ? [4, 2] : nil }
-    /// The style in words, for the plain-text system tooltip.
-    public var name: String { "\(Self.colorNames[colorIndex]) \(dashed ? "dashed" : "solid")" }
 
     /// Strokes a short sample of the trace style ending at `rect`'s right edge.
     @MainActor func drawSwatch(in rect: NSRect) {
@@ -233,12 +240,6 @@ public enum MetricsTimeAxis {
     }
 }
 
-/// One row of the drawn crosshair readout: the series' style swatch and its reading.
-public struct MetricsCrosshairRow: Equatable, Sendable {
-    public let style: MetricsSeriesStyle
-    public let text: String
-}
-
 /// The native `SeriesGraph`.
 @MainActor
 public final class MetricsGraphView: NSView {
@@ -267,11 +268,6 @@ public final class MetricsGraphView: NSView {
     static let legendAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 10),
         .foregroundColor: SemanticPalette.secondaryText,
-    ]
-    /// The crosshair readout is content, not a label: primary colour.
-    static let readoutAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 10),
-        .foregroundColor: NSColor.labelColor,
     ]
     /// A plain graph's headline row: the label small and secondary, the value emphasised.
     static let plainLabelAttributes: [NSAttributedString.Key: Any] = [
@@ -332,8 +328,17 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastLayout: MetricsPlotLayout?
     public private(set) var crosshairOffset: Int64?
     public private(set) var crosshairDescription: String?
-    /// The drawn crosshair readout: one row per series with its style swatch.
-    public private(set) var crosshairRows: [MetricsCrosshairRow] = []
+    /// What the readout beside the crosshair says; `nil` without a crosshair.
+    public private(set) var readout: MetricsReadout?
+    /// Where the last draw put the crosshair's line, or `nil` when it drew none.
+    public private(set) var lastCrosshairX: CGFloat?
+    /// What the crosshair stands at: the pointer's place (in window coordinates, so that it stays
+    /// where the pointer is whatever the graph does), or a sample of the timeline.
+    private enum CrosshairAnchor {
+        case pointer(NSPoint)
+        case sample(Int64)
+    }
+    private var crosshairAnchor: CrosshairAnchor?
     /// The legend, tick labels and trace styles of the last full draw (local presentation).
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
@@ -367,6 +372,11 @@ public final class MetricsGraphView: NSView {
         // its height to what must keep its own (a table's rows) down to the mount's least
         // height, where it draws its compact form.
         setContentCompressionResistancePriority(Self.heightCompressionPriority, for: .vertical)
+        // `.inVisibleRect`: AppKit keeps the area at what is seen of the graph.
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self, userInfo: nil
+        ))
     }
 
     /// Vertical compression resistance of a graph: below `windowSizeStayPut`.
@@ -484,7 +494,7 @@ public final class MetricsGraphView: NSView {
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
         rebuildAccessibilityElements()
-        if let crosshairOffset { setCrosshair(offset: crosshairOffset) }
+        refreshCrosshair()
         needsDisplay = true
     }
 
@@ -512,12 +522,25 @@ public final class MetricsGraphView: NSView {
             self.animation = nil
             stopTimer()
         }
+        // The axis moved under a pointer that rests: another sample is there now.
+        refreshCrosshair()
         needsDisplay = true
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow !== window { setCrosshair(offset: nil) }
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { stopTimer() }
+    }
+
+    /// The graph or a container of it was collapsed.
+    public override func viewDidHide() {
+        super.viewDidHide()
+        setCrosshair(offset: nil)
     }
 
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
@@ -830,6 +853,7 @@ public final class MetricsGraphView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
+        refreshCrosshair()
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -933,14 +957,13 @@ public final class MetricsGraphView: NSView {
                 path.stroke()
             }
         }
-        if let crosshairOffset, layout.rightOffset > layout.leftOffset {
-            let x = rect.minX + CGFloat(Double(crosshairOffset - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset)) * rect.width
+        lastCrosshairX = crosshairX(layout, in: rect)
+        if let x = lastCrosshairX {
             let line = NSBezierPath()
             line.move(to: NSPoint(x: x, y: rect.minY))
             line.line(to: NSPoint(x: x, y: rect.maxY))
             SemanticPalette.secondaryText.setStroke()
             line.stroke()
-            drawCrosshairReadout(in: rect)
         }
         lastTraceStyles = traceStyles
         NSGraphicsContext.restoreGraphicsState()
@@ -1032,27 +1055,6 @@ public final class MetricsGraphView: NSView {
         }
         if let more = legend.moreRect {
             ("+\(legend.hiddenCount) more" as NSString).draw(at: NSPoint(x: more.minX, y: more.minY + 1), withAttributes: Self.legendAttributes)
-        }
-    }
-
-    /// The crosshair readout drawn inside the plot: each series' swatch and reading, as many rows
-    /// as fit (the system tooltip and the announcement carry every row).
-    private func drawCrosshairReadout(in rect: NSRect) {
-        guard !crosshairRows.isEmpty else { return }
-        let rowHeight = Self.legendRowHeight
-        let fitting = Swift.min(crosshairRows.count, Swift.max(0, Int((rect.height - 4) / rowHeight)))
-        guard fitting > 0 else { return }
-        let width = Swift.min(rect.width - 4, 260)
-        let panel = NSRect(x: rect.minX + 2, y: rect.maxY - 2 - CGFloat(fitting) * rowHeight, width: width, height: CGFloat(fitting) * rowHeight)
-        NSColor.windowBackgroundColor.withAlphaComponent(0.85).setFill()
-        panel.fill()
-        for (index, row) in crosshairRows.prefix(fitting).enumerated() {
-            let y = panel.maxY - CGFloat(index + 1) * rowHeight
-            row.style.drawSwatch(in: NSRect(x: panel.minX + 2, y: y, width: Self.legendSwatchWidth, height: rowHeight))
-            (row.text as NSString).draw(
-                in: NSRect(x: panel.minX + Self.legendSwatchWidth + 6, y: y + 1, width: panel.width - Self.legendSwatchWidth - 8, height: rowHeight),
-                withAttributes: Self.readoutAttributes
-            )
         }
     }
 
@@ -1152,18 +1154,73 @@ public final class MetricsGraphView: NSView {
     /// The A2 elements, axes first, then series in legend order.
     public var accessibilityElements: [MetricsAccessibilityElement] { elements }
 
-    // MARK: Crosshair, tooltip and keyboard (local only)
+    // MARK: Crosshair, readout and keyboard (local only)
 
-    /// Places the crosshair at an offset of the graph's timeline and words what it covers.
+    /// Places the crosshair at an offset of the graph's timeline, where it stays; `nil` takes the
+    /// crosshair and its readout away.
     public func setCrosshair(offset: Int64?) {
-        crosshairOffset = offset
-        guard let offset, let snapshot else {
-            crosshairDescription = nil
-            crosshairRows = []
-            toolTip = nil
-            needsDisplay = true
-            return
+        guard offset != nil || crosshairAnchor != nil else { return }
+        crosshairAnchor = offset.map(CrosshairAnchor.sample)
+        refreshCrosshair(claimsReadout: true)
+    }
+
+    /// Places the crosshair where a pointer at `x` of the view would (at the nearest edge of the
+    /// plot when it is beside it).
+    public func setCrosshair(atViewX x: CGFloat) {
+        let plot = plotRect
+        trackPointer(at: convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil))
+    }
+
+    /// The pointer is at `point` of the window.
+    private func trackPointer(at point: NSPoint) {
+        // Under a sheet nothing of the window can be used.
+        guard window?.attachedSheet == nil else { return }
+        crosshairAnchor = .pointer(point)
+        refreshCrosshair(claimsReadout: true)
+    }
+
+    /// Ends a reading the pointer made; one made with the arrow keys stays.
+    func endPointerReading() {
+        if case .pointer = crosshairAnchor { setCrosshair(offset: nil) }
+    }
+
+    /// Where the crosshair's line is drawn in a plot at `rect`.
+    private func crosshairX(_ layout: MetricsPlotLayout, in rect: NSRect) -> CGFloat? {
+        guard let crosshairOffset else { return nil }
+        if case .pointer(let point) = crosshairAnchor { return convert(point, from: nil).x }
+        guard layout.rightOffset > layout.leftOffset else { return nil }
+        let fraction = Double(crosshairOffset - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset)
+        return rect.minX + CGFloat(fraction) * rect.width
+    }
+
+    /// Reads the replica again at the crosshair's place and brings the line, the words and the
+    /// readout up to date. A pointer's place that the graph no longer shows (it was scrolled or
+    /// resized under a pointer that rests) has no reading until it does again.
+    /// `claimsReadout`: somebody just asked for this reading (`MetricsReadoutPanel.show`).
+    func refreshCrosshair(claimsReadout: Bool = false) {
+        guard let anchor = crosshairAnchor else {
+            guard crosshairOffset != nil || readout != nil else { return }
+            return clearReading()
         }
+        guard let snapshot, let layout = currentLayout() else { return clearReading() }
+        let plot = plotRect
+        let point: NSPoint
+        let offset: Int64
+        switch anchor {
+        case .pointer(let pointer):
+            // Over the plot, its headline row or its time axis, as far as the graph is seen.
+            let place = convert(pointer, from: nil)
+            guard !isCompact, plot.width > 0, place.x >= plot.minX, place.x <= plot.maxX,
+                  visibleRect.intersection(bounds).insetBy(dx: -0.5, dy: -0.5).contains(place) else { return clearReading() }
+            offset = layout.offset(atX: Double(place.x - plot.minX))
+            point = pointer
+        case .sample(let sample):
+            offset = sample
+            crosshairOffset = sample
+            let x = crosshairX(layout, in: plot) ?? plot.maxX
+            point = convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil)
+        }
+        crosshairOffset = offset
         let time = MetricsFormat.sampleClock(
             epochUnixMs: snapshot.epochUnixMs,
             offset: offset,
@@ -1177,35 +1234,41 @@ public final class MetricsGraphView: NSView {
             return "\(MetricsAccessibility.seriesLabel(series)): \(text)"
         }
         crosshairDescription = ([time] + lines).joined(separator: "\n")
-        crosshairRows = lines.enumerated().map { MetricsCrosshairRow(style: .forSeries(at: $0.offset), text: $0.element) }
-        // The plain-text system tooltip names each row's trace style; the announcement does not.
-        toolTip = ([time] + crosshairRows.map { "[\($0.style.name)] \($0.text)" }).joined(separator: "\n")
+        let reading = MetricsReadout(snapshot, at: offset, utcOffsetSeconds: utcOffsetSeconds)
+        readout = reading
+        MetricsReadoutPanel.shared.show(reading, at: point, for: self, claims: claimsReadout)
         needsDisplay = true
     }
 
-    /// Places the crosshair under a point in view coordinates.
-    public func setCrosshair(atViewX x: CGFloat) {
-        guard let layout = currentLayout() else { return }
-        setCrosshair(offset: layout.offset(atX: Double(x - plotRect.minX)))
+    private func clearReading() {
+        crosshairOffset = nil
+        crosshairDescription = nil
+        readout = nil
+        MetricsReadoutPanel.shared.dismiss(self)
+        needsDisplay = true
     }
 
-    public override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(
-            rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
+    public override func mouseEntered(with event: NSEvent) {
+        trackPointer(at: event.locationInWindow)
     }
 
     public override func mouseMoved(with event: NSEvent) {
-        setCrosshair(atViewX: convert(event.locationInWindow, from: nil).x)
+        trackPointer(at: event.locationInWindow)
+    }
+
+    /// A press that began on the graph: the pointer may leave it before the button is released.
+    public override func mouseDragged(with event: NSEvent) {
+        trackPointer(at: event.locationInWindow)
     }
 
     public override func mouseExited(with event: NSEvent) {
-        setCrosshair(offset: nil)
+        endPointerReading()
+    }
+
+    /// A reading made with the arrow keys goes with the keyboard focus.
+    public override func resignFirstResponder() -> Bool {
+        if case .sample = crosshairAnchor { setCrosshair(offset: nil) }
+        return super.resignFirstResponder()
     }
 
     /// Every item offset of every series, ascending (the stops of keyboard navigation).

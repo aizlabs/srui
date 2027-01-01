@@ -1099,6 +1099,8 @@ pub struct Dashboard {
     page: Page,
     /// The sheet presented, if any: a window presents one at a time.
     sheet: Option<Sheet>,
+    /// The revision of the commit that presented it (PX-073-G21).
+    sheet_from: Option<u64>,
     /// The Customize Layout sheet's list and its selected row.
     section: Section,
     selected: Option<Item>,
@@ -1230,6 +1232,7 @@ impl Dashboard {
             filter_bar_shown: false,
             page: Page::Processes,
             sheet: None,
+            sheet_from: None,
             section: Section::default(),
             selected: None,
             customize: Vec::new(),
@@ -4970,6 +4973,12 @@ impl Dashboard {
         self.sheet
     }
 
+    /// The revision of the commit that presented that sheet: what a client
+    /// shows from there on.
+    pub fn sheet_from(&self) -> Option<u64> {
+        self.sheet_from
+    }
+
     /// The card whose About dialog is presented, if any.
     pub fn about(&self) -> Option<Panel> {
         match self.sheet {
@@ -5059,7 +5068,7 @@ impl Dashboard {
             return Ok(false);
         }
         let selected = staged.customizing().1;
-        session.transaction(|ui| {
+        let committed = session.transaction_with_result(|ui, _| {
             for operation in operations.iter().chain(&list).chain(&commands) {
                 ui.apply_op(operation)?;
             }
@@ -5072,6 +5081,9 @@ impl Dashboard {
             place(ui, window::METER_LINE, &order)
         })?;
         staged.customize = rows;
+        if staged.sheet != self.sheet {
+            staged.sheet_from = staged.sheet.map(|_| committed.transaction.new_revision);
+        }
         *self = staged;
         Ok(true)
     }

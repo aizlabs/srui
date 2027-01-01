@@ -148,25 +148,47 @@ impl srui_process_explorer::procfs::MonotonicClock for ScanClock {
     }
 }
 
-/// Refuses the next commits that dismiss the Terminate sheet: how many.
+/// Refuses the next commits that dismiss the Terminate sheet, and notes which
+/// revisions presented it and promoted a row.
 #[derive(Debug, Default)]
-struct KeepSheet(AtomicU64);
+struct KeepSheet {
+    /// How many it still refuses.
+    refuse: AtomicU64,
+    presented: AtomicU64,
+    promoted: AtomicU64,
+}
 
 impl CommitValidator for KeepSheet {
     fn check(
         &self,
-        _: &SemanticStore,
+        before: &SemanticStore,
         ops: &[Operation],
         _: &SemanticStore,
     ) -> Result<(), StoreError> {
         let shown = Value::from(EnumToken::from(Visibility::Visible));
+        for op in ops {
+            if let Operation::SetProperty {
+                id,
+                property,
+                value,
+            } = op
+            {
+                let revision = before.revision().get() + 1;
+                if *id == TERMINATE && *property == PropertyRef::VISIBILITY && *value == shown {
+                    self.presented.store(revision, Ordering::SeqCst);
+                }
+                if *id == TABLE && *property == PropertyRef::VALUE {
+                    self.promoted.store(revision, Ordering::SeqCst);
+                }
+            }
+        }
         let dismisses = ops.iter().any(|op| {
             matches!(op, Operation::SetProperty { id, property, value }
                 if *id == TERMINATE && *property == PropertyRef::VISIBILITY && *value != shown)
         });
         let refused = dismisses
             && self
-                .0
+                .refuse
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
@@ -370,6 +392,20 @@ impl Window {
         revision: u64,
     ) -> srui_protocol::Event {
         let mut event = self.event(node, ACTIVATE, Vec::new());
+        event.client_instance_id = client.to_vec();
+        event.observed_revision = revision;
+        event
+    }
+
+    /// `client` selected `item` while it showed `revision`.
+    fn selected_at(
+        &mut self,
+        client: &'static [u8],
+        item: ItemId,
+        revision: u64,
+    ) -> srui_protocol::Event {
+        let value = vec![(PropertyRef::VALUE, Value::ItemId(item))];
+        let mut event = self.event(TABLE, TypeRef::EVENT_SELECTION_CHANGED, value);
         event.client_instance_id = client.to_vec();
         event.observed_revision = revision;
         event
@@ -1188,23 +1224,151 @@ fn a_command_after_another_clients_selection_asks_about_no_process() {
     w.click(TERMINATE_CANCEL);
     w.click(CT_TERMINATE);
     assert_eq!(w.title(), "Terminate spare (PID 4103)?");
-    // And a selection sent before the match arrived is replaced by it in the
-    // window it was made in, whatever the server then inspects.
-    w.click(TERMINATE_CANCEL);
-    let early = w.session.current_revision();
-    lock_view(&w.view)
-        .set_search_from(&w.session, OTHER_CLIENT, "server")
-        .unwrap();
+}
+
+/// What a client shows selected is what it chose last or what was promoted
+/// since, and a Terminate… about that process is asked, whoever else chose
+/// what: the ordinary ways to a process are never refused.
+#[test]
+fn a_command_about_the_process_its_window_shows_is_always_asked() {
+    let asks = |w: &mut Window, title: &str| {
+        w.click(CT_TERMINATE);
+        assert_eq!(w.title(), title);
+        assert!(w.panel().is_some());
+        w.click(TERMINATE_CANCEL);
+    };
+    let worker = "Terminate worker (PID 4101)?";
+    let spare = "Terminate spare (PID 4103)?";
+    let search = |w: &Window, client: &[u8], text: &str| {
+        let before = w.session.current_revision();
+        lock_view(&w.view)
+            .set_search_from(&w.session, client, text)
+            .unwrap();
+        before
+    };
+
+    // Two clients chose the same process, one after the other.
+    let mut w = window();
+    w.select(4101);
+    w.client = OTHER_CLIENT;
+    w.select(4101);
+    asks(&mut w, worker);
+    w.client = CLIENT;
+    asks(&mut w, worker);
+    // A client that has chosen nothing, as after a restart of it, means the
+    // one process it is shown.
+    w.client = b"px073g21-just-attached";
+    asks(&mut w, worker);
+
+    // One user types a search and selects another row before its match is
+    // there. The match replaces that selection in the window, so the late
+    // report of it changes nothing and both go on with the match.
+    let mut w = window();
     let item = w.item(4101);
-    let mut selected = w.event(
-        TABLE,
-        TypeRef::EVENT_SELECTION_CHANGED,
-        vec![(PropertyRef::VALUE, Value::ItemId(item))],
-    );
-    selected.observed_revision = early;
-    w.deliver(&selected);
+    let before = search(&w, CLIENT, "spare");
+    let late = w.selected_at(CLIENT, item, before);
+    w.deliver(&late);
+    assert!(w.string(INSPECTOR_STATUS, TEXT).contains("PID 4103"));
+    asks(&mut w, spare);
+    // A click that saw the match of the first letters, before the one of the
+    // last ones, which is the same, had come back.
+    w.select(4101);
+    search(&w, CLIENT, "spa");
+    let seen = w.session.current_revision();
+    search(&w, CLIENT, "spar");
+    let click = w.click_seen_at(CLIENT, CT_TERMINATE, seen);
+    w.deliver(&click);
+    assert_eq!(w.title(), spare);
+    w.click(TERMINATE_CANCEL);
+    // And what is selected after the match counts again.
+    w.select(4101);
+    asks(&mut w, worker);
+
+    // Another client's late report, from before the match, does not bring
+    // the match back over what this one has chosen since.
+    let mut w = window();
+    let item = w.item(4103);
+    let before = search(&w, CLIENT, "spare");
+    w.select(4101);
+    let late = w.selected_at(OTHER_CLIENT, item, before);
+    w.deliver(&late);
+    asks(&mut w, worker);
+}
+
+/// What the server remembers of its clients' selections is bounded: the one
+/// that reported longest ago is forgotten, and is then asked about the
+/// process it is shown, never refused for what it once chose.
+#[test]
+fn only_so_many_clients_selections_are_remembered() {
+    use srui_process_explorer::refresh::MAX_DISCLOSURE_CLIENTS;
+    let mut w = window();
+    let (worker, spare) = (w.item(4101), w.item(4103));
+    let select = |w: &mut Window, client: &[u8], item| {
+        lock_view(&w.view)
+            .select_item(&w.session, client, Some(item))
+            .unwrap();
+    };
+    select(&mut w, CLIENT, worker);
+    for other in 1..MAX_DISCLOSURE_CLIENTS {
+        select(&mut w, format!("other-{other}").as_bytes(), spare);
+    }
     w.click(CT_TERMINATE);
-    w.says_only("Cannot terminate worker (PID 4101)", why);
+    assert!(w.panel().is_none(), "still remembered");
+    w.click(TERMINATE_CANCEL);
+    select(&mut w, b"one more", spare);
+    w.click(CT_TERMINATE);
+    assert_eq!(w.title(), "Terminate spare (PID 4103)?");
+}
+
+/// The revisions a click is compared with are those of the very commits that
+/// presented the question and promoted the match: another thread commits
+/// without pause, so one read after the fact would often be a later one.
+#[test]
+fn a_question_and_a_match_count_from_their_own_commits() {
+    use std::sync::atomic::AtomicBool;
+    let mut w = window_with(Kernel::new(true), |gate| gate.with_panel_slots(160));
+    let item = w.item(4101);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (session, stopped) = (Arc::clone(&w.session), Arc::clone(&stop));
+    let busy = std::thread::spawn(move || {
+        let mut title = 0_u64;
+        while !stopped.load(Ordering::SeqCst) {
+            title += 1;
+            session
+                .transaction(|ui| ui.set(HEADING, TEXT, format!("{title}").as_str()))
+                .unwrap();
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for round in 0..150 {
+            lock_view(&w.view)
+                .set_search_from(
+                    &w.session,
+                    CLIENT,
+                    if round % 2 == 0 { "spare" } else { "server" },
+                )
+                .unwrap();
+            let matched = w.keep_sheet.promoted.load(Ordering::SeqCst);
+            let chosen = w.selected_at(CLIENT, item, matched);
+            w.deliver(&chosen);
+            assert!(
+                w.string(INSPECTOR_STATUS, TEXT).contains("PID 4101"),
+                "{round}: a selection made on the match counts"
+            );
+            w.click(TB_TERMINATE);
+            let presented = w.keep_sheet.presented.load(Ordering::SeqCst);
+            assert_eq!(lock_actions(&w.gate).confirmable_from(), Some(presented));
+            let cancel = w.click_seen_at(CLIENT, TERMINATE_CANCEL, presented);
+            w.deliver(&cancel);
+            assert!(!w.presented(), "{round}: Cancel seen with the question");
+        }
+    }));
+    stop.store(true, Ordering::SeqCst);
+    busy.join().unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// Ask Again is at the other end of the button row than Terminate, which the
@@ -1315,7 +1479,7 @@ fn a_sheet_that_could_not_close_says_what_was_done_and_closes_later() {
     let mut w = window();
     w.sample(host());
     let panel = w.ask(4101);
-    w.keep_sheet.0.store(u64::MAX, Ordering::SeqCst);
+    w.keep_sheet.refuse.store(u64::MAX, Ordering::SeqCst);
     w.click(panel.confirm);
     assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
     w.says_only(
@@ -1324,7 +1488,7 @@ fn a_sheet_that_could_not_close_says_what_was_done_and_closes_later() {
     );
     w.click(TERMINATE_CANCEL);
     assert!(w.presented(), "still refused");
-    w.keep_sheet.0.store(0, Ordering::SeqCst);
+    w.keep_sheet.refuse.store(0, Ordering::SeqCst);
     w.sample(host());
     assert!(!w.presented());
     assert_eq!(w.sent().len(), 1);
@@ -1332,7 +1496,7 @@ fn a_sheet_that_could_not_close_says_what_was_done_and_closes_later() {
     // Refused once: the same click closes it.
     let mut w = window();
     let panel = w.ask(4101);
-    w.keep_sheet.0.store(1, Ordering::SeqCst);
+    w.keep_sheet.refuse.store(1, Ordering::SeqCst);
     w.click(panel.confirm);
     assert!(!w.presented());
     assert_eq!(w.sent().len(), 1);
@@ -1341,16 +1505,58 @@ fn a_sheet_that_could_not_close_says_what_was_done_and_closes_later() {
     let mut w = window();
     w.sample(host());
     w.ask(4101);
-    w.keep_sheet.0.store(u64::MAX, Ordering::SeqCst);
+    w.keep_sheet.refuse.store(u64::MAX, Ordering::SeqCst);
     w.click(TERMINATE_CANCEL);
     w.says_only(
         "Terminate worker (PID 4101)?",
         "This question is no longer open, so nothing was sent.",
     );
-    w.keep_sheet.0.store(0, Ordering::SeqCst);
+    w.keep_sheet.refuse.store(0, Ordering::SeqCst);
     w.sample(host());
     assert!(!w.presented());
     assert_eq!((w.opens(), w.sent()), (0, vec![]));
+}
+
+/// Cancel under an expired question is the end of it, also while the commit
+/// that closes the sheet is refused: an Ask Again clicked before brings no
+/// question into a sheet that is about to go.
+#[test]
+fn nothing_is_asked_again_in_a_sheet_that_is_due_to_close() {
+    let mut w = window();
+    w.sample(host());
+    w.ask(4101);
+    w.clock.advance(Duration::from_secs(30));
+    w.timer();
+    assert!(w.asks_again());
+    let queued = w.event(ACTION_PREPARE, ACTIVATE, Vec::new());
+    w.keep_sheet.refuse.store(u64::MAX, Ordering::SeqCst);
+    w.click(TERMINATE_CANCEL);
+    w.deliver(&queued);
+    w.says_only(
+        "Terminate worker (PID 4101)?",
+        "This question is no longer open, so nothing was sent.",
+    );
+    w.keep_sheet.refuse.store(0, Ordering::SeqCst);
+    w.sample(host());
+    assert!(!w.presented() && w.panel().is_none());
+}
+
+/// Ask Again that is refused shows a new statement, which is its own: a late
+/// Cancel of the expired question does not close it unread.
+#[test]
+fn a_late_cancel_does_not_close_the_refusal_ask_again_brought() {
+    let mut w = window_with(Kernel::new(true), |gate| gate.with_panel_slots(1));
+    w.ask(4101);
+    w.clock.advance(Duration::from_secs(30));
+    w.timer();
+    let late = w.event(TERMINATE_CANCEL, ACTIVATE, Vec::new());
+    w.click(ACTION_PREPARE);
+    let why = "srtop has asked too many times since it started; restart it to ask again.";
+    w.says_only("Cannot terminate worker (PID 4101)", why);
+    w.deliver(&late);
+    w.says_only("Cannot terminate worker (PID 4101)", why);
+    w.click(TERMINATE_CANCEL);
+    assert!(!w.presented());
 }
 
 /// The refresh loop withdraws an expired question by its own timer: with one

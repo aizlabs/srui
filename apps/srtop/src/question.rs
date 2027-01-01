@@ -202,12 +202,12 @@ impl Aftermath {
     ) -> bool {
         let waiting = !self.dry_run && matches!(outcome, None | Some(ObservedOutcome::Watching));
         // The line names a name and a PID: never beside another instance that
-        // has both, which it would seem to be about. A thread has its
-        // process's PID, and may be the watched process's own.
+        // has both, which it would seem to be about, or a thread of one. A
+        // thread of the watched process itself is no other.
         if selected.as_ref().is_some_and(|selected| {
             *selected != self.subject.key
                 && selected.pid == self.subject.key.pid
-                && !(waiting && selected.is_thread())
+                && !(waiting && selected.is_thread_of(&self.subject.key))
         }) {
             return false;
         }
@@ -321,6 +321,39 @@ mod tests {
                 assert!(!text.to_lowercase().contains(word), "{word}: {text}");
             }
         }
+    }
+
+    /// The line stays beside a thread of the process that was asked, while it
+    /// is awaited, and never beside a thread of another one with its PID.
+    #[test]
+    fn a_line_is_not_kept_beside_a_thread_of_another_process_with_the_pid() {
+        use crate::source::{
+            BootId, CreationToken, HostId, PidNamespaceId, SourceId, ThreadIdentity,
+        };
+        let key = |start, thread| ProcessKey {
+            source: SourceId("question-unit".into()),
+            host: Observed::Known(HostId("host".into())),
+            boot: Observed::Known(BootId("boot".into())),
+            pid_namespace: Observed::Known(PidNamespaceId(1)),
+            pid: Observed::Known(4101),
+            creation: CreationToken::LinuxBootTicks(start),
+            thread,
+        };
+        let thread = || {
+            Some(ThreadIdentity {
+                tid: 4102,
+                creation: CreationToken::LinuxBootTicks(600),
+            })
+        };
+        let keeps = |selected| {
+            let subject = Subject {
+                key: key(500, None),
+                named: "worker (PID 4101)".into(),
+            };
+            Aftermath::new(subject, false).keeps(Some(&ObservedOutcome::Watching), Some(selected))
+        };
+        assert!(keeps(key(500, None)) && keeps(key(500, thread())));
+        assert!(!keeps(key(9_999, None)) && !keeps(key(9_999, thread())));
     }
 
     #[test]

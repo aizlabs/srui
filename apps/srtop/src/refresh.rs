@@ -819,12 +819,12 @@ pub struct ProcessView {
     stated: Stated,
     /// The process row the fixture's pre-fill promoted, while it stands.
     prefilled: Option<ItemId>,
-    /// The latest promotion committed in the shown collection: its revision,
-    /// from which every client shows that item selected (PX-073-G21).
-    promotion: Option<(u64, ItemId)>,
-    /// The revision the latest report of a selection was observed at: one
-    /// observed before a promotion is replaced by it on its client.
-    reported_at: u64,
+    /// The latest promotion committed in the shown collection (PX-073-G21).
+    promotion: Option<Promotion>,
+    /// What each client reported selected last, and the revision the report
+    /// was taken at ([`Self::selection_shown_to`]). Bounded
+    /// ([`Self::record_choice`]), and gone with this view.
+    chosen: HashMap<Vec<u8>, (u64, Option<ProcessKey>)>,
     /// Whether the Terminate sheet is to be dismissed and the commit that
     /// dismisses it was refused: the next publication tries again.
     question_leaving: bool,
@@ -1186,7 +1186,7 @@ impl ProcessView {
                 stated,
                 prefilled: None,
                 promotion: None,
-                reported_at: 0,
+                chosen: HashMap::new(),
                 question_leaving: false,
                 device_stated: [None, None],
                 window_due: false,
@@ -3581,7 +3581,6 @@ impl ProcessView {
         // client's, decides whether the inspector's and follow's process is
         // hidden (PX-018).
         self.holder = Holder::Client(client.to_vec());
-        self.reported_at = session.current_revision();
         // A row hidden under a parent the client keeps collapsed cannot be
         // selected there: a report naming one was sent before a commit moved
         // the row under that parent, and the client has since dropped the
@@ -3593,6 +3592,7 @@ impl ProcessView {
         let hidden = row
             .as_ref()
             .is_some_and(|row| self.hidden_under(&self.rows, row.item_id).is_some());
+        self.record_choice(session, client, row.as_ref().filter(|_| !hidden));
         if hidden {
             self.inspector.clear_hidden();
         } else {
@@ -3631,27 +3631,76 @@ impl ProcessView {
             return Ok(Refreshed::default());
         }
         self.holder = Holder::Client(client.to_vec());
+        self.record_choice(session, client, None);
         self.inspector.clear();
         self.follow.cleared();
         self.publish_selection(session)
     }
 
-    /// Whether `client`, in what it had seen at revision `observed`, shows the
-    /// inspector's process selected, so that a command it sent then means
-    /// that process (PX-073-G21). A selection is client-local (§22.5) and the
-    /// inspector is shared: after another client's selection this one still
-    /// shows its own row, and a right-click on that row reports nothing,
-    /// because it is selected already. So it is the client that reported the
-    /// selection last; or, for a promotion (a search, a switch of the view),
-    /// which replaces every client's selection, any client that had it. A
-    /// report observed before the newest promotion lost to it on its client.
+    /// Whether the inspector's process is the one `client` showed selected
+    /// when it had seen revision `observed`, as far as the server knows
+    /// (PX-073-G21), so that a command it sent then means that process. A
+    /// selection is client-local (§22.5) and the inspector is shared: after
+    /// another client's selection this one still shows its own row, and a
+    /// right-click on that row reports nothing, because it is selected
+    /// already. What it shows is what it reported last, or what was promoted
+    /// after that; compared by the whole [`ProcessKey`]. A client that shows
+    /// nothing selected, one that has just attached for instance, means the
+    /// process the inspector names.
     pub fn selection_shown_to(&self, client: &[u8], observed: u64) -> bool {
-        match self.promotion {
-            Some((at, item)) if self.reported_at < at => {
-                observed >= at && self.inspector.selected() == Some(item)
+        let reported = self.chosen.get(client);
+        let promoted = self.promotion.as_ref().filter(|last| {
+            // A search promotes its match again with every letter typed: a
+            // client that had an earlier one of these shows the same row.
+            let from = if observed >= last.revision {
+                last.revision
+            } else {
+                last.since
+            };
+            observed >= from && reported.is_none_or(|(reported, _)| *reported < from)
+        });
+        let shown = match promoted {
+            // Withdrawn, its row is deselected again.
+            Some(last) => (self.promoted == Some(last.item)).then_some(&last.key),
+            None => reported.and_then(|(_, key)| key.as_ref()),
+        };
+        shown.is_none_or(|key| {
+            self.inspector
+                .selected_row()
+                .is_some_and(|row| row.key == *key)
+        })
+    }
+
+    /// Records what `client` reported selected: the process of `row`, or
+    /// nothing. At most [`MAX_DISCLOSURE_CLIENTS`] clients are remembered;
+    /// the one that reported longest ago is forgotten for another, and is
+    /// then one that shows nothing selected.
+    fn record_choice(&mut self, session: &Session, client: &[u8], row: Option<&Row>) {
+        if self.chosen.len() >= MAX_DISCLOSURE_CLIENTS && !self.chosen.contains_key(client) {
+            // lc-debt: as `Disclosure::record`; drop a client's entry on its
+            // detach once the SDK reports one.
+            let oldest = self.chosen.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(oldest) = oldest.map(|(client, _)| client.clone()) {
+                self.chosen.remove(&oldest);
             }
-            _ => self.holder == Holder::Client(client.to_vec()),
         }
+        if let Some(last) = &mut self.promotion {
+            last.followed = true;
+        }
+        let choice = (session.current_revision(), row.map(|row| row.key.clone()));
+        self.chosen.insert(client.to_vec(), choice);
+    }
+
+    /// Whether a report observed at `observed` was sent before its client had
+    /// the newest promotion, which then replaced that selection there without
+    /// a further report (§7.6). Only the window asks (PX-073-G21): the shell
+    /// takes such a report as it always did.
+    fn replaced_by_promotion(&self, observed: u64) -> bool {
+        self.dashboard.is_some()
+            && self
+                .promotion
+                .as_ref()
+                .is_some_and(|last| observed < last.revision)
     }
 
     /// Publishes the inspector and follow after a selection or a clear.
@@ -6630,6 +6679,9 @@ pub fn selection_changed(
         .ok()
         .and_then(|event| event.selection_change());
     let mut view = lock_view(view);
+    if node == view.mode.node() && view.replaced_by_promotion(event.observed_revision) {
+        return;
+    }
     let published = match change {
         Some(srui_sdk::SelectionChange::Cleared) => view.clear_selection_in(session, client, node),
         Some(srui_sdk::SelectionChange::Item(item)) => {
@@ -6637,9 +6689,6 @@ pub fn selection_changed(
         }
         None => view.select_item_in(session, client, node, None),
     };
-    if node == view.mode.node() {
-        view.reported_at = event.observed_revision;
-    }
     if let Err(error) = published {
         eprintln!("srtop: inspector not published: {error}");
     }
@@ -7057,6 +7106,20 @@ fn subtree_holds(rows: &[Row], ancestor: ItemId, item: ItemId) -> bool {
         .iter()
         .enumerate()
         .any(|(index, row)| row.item_id == ancestor && holds(row, index, at))
+}
+
+/// A promotion as committed (PX-073-G21): from `revision` on every client
+/// shows `item` selected, whatever it selected before.
+#[derive(Debug, Clone)]
+struct Promotion {
+    revision: u64,
+    /// The first of the promotions of this same process that led up to it,
+    /// with no other promotion and no report of a selection between.
+    since: u64,
+    /// Whether a client has reported a selection after it.
+    followed: bool,
+    item: ItemId,
+    key: ProcessKey,
 }
 
 /// Whose selection the inspector and follow describe (PX-018).
@@ -7542,7 +7605,7 @@ fn commit_reaching(
         // planning and its commit, outside the session's transaction.
         #[cfg(test)]
         commit_fault::before_commit();
-        match session.transaction(|ui| {
+        match session.transaction_with_result(|ui, _| {
             // Test-only: a failed session commit, injected here so tests can
             // exercise what a plan that stops partway leaves behind. A
             // property of a node that cannot exist is refused and the whole
@@ -7571,7 +7634,7 @@ fn commit_reaching(
             }
             Ok(())
         }) {
-            Ok(()) => {
+            Ok(result) => {
                 record_committed(chunk, published);
                 // Settlement may have cleared the promotion or the hint in this
                 // commit, when its row left the model: the store is the record
@@ -7584,8 +7647,21 @@ fn commit_reaching(
                 });
                 *published.promoted = promoted;
                 *published.keep_visible = keep_visible;
-                if let Some(item) = promotion_in(chunk) {
-                    *published.promotion = Some((session.current_revision(), item));
+                for planned in chunk {
+                    if let Effect::Promote(_, row) = &planned.effect {
+                        let revision = result.transaction.new_revision;
+                        let again = published
+                            .promotion
+                            .take()
+                            .filter(|last| !last.followed && last.key == row.key);
+                        *published.promotion = Some(Promotion {
+                            revision,
+                            since: again.map_or(revision, |last| last.since),
+                            item: row.item_id,
+                            followed: false,
+                            key: row.key.clone(),
+                        });
+                    }
                 }
                 committed += 1;
             }
@@ -8160,7 +8236,7 @@ struct Published<'a> {
     /// The table's promoted selection as the store holds it (PX-011).
     promoted: &'a mut Option<ItemId>,
     /// The latest promotion committed, with its revision (PX-073-G21).
-    promotion: &'a mut Option<(u64, ItemId)>,
+    promotion: &'a mut Option<Promotion>,
     /// The table's `keep_visible` hint as the store holds it (PX-017).
     keep_visible: &'a mut Option<ItemId>,
     /// The user-filter controls as announced (PX-012).

@@ -224,7 +224,7 @@ A moved row adds 7.7 B: it is deleted and inserted under its own item ID, with t
 ## 8. Authority and safety
 
 - Collection, interpretation, aggregation rules, freshness and history retention are server-side; the client renders strings, bar fractions and series it is given (the `summary.rs` rule). No process-name, PID or device-specific client code path.
-- The dashboard has no process-changing control. The existing action panel keeps PX-028–PX-031's rules: actions bind to an immutable server-validated `ProcessKey` target, never to a panel, a graph point or a history sample. Paused, historical, stale or replaced contexts cannot authorize an action; a history row is never a target.
+- The dashboard adds no process-changing path of its own: the one there is, is the action gate's, which its window offers as Terminate… where srtop runs with `--actions`, and the package's launcher starts it so unless it is given `--read-only` (decision A16). It keeps PX-028–PX-031's rules: actions bind to an immutable server-validated `ProcessKey` target, never to a panel, a graph point or a history sample. Paused, historical, stale or replaced contexts cannot authorize an action, stale by the rule that marks the figures (section 5: three intervals without a sample); a history row is never a target.
 - Panel sampling does not use the transaction journal as history and history does not use the journal (PX-090).
 
 ## 9. Relationship to the existing plan tickets

@@ -256,6 +256,55 @@ struct TableColumnPresentationTests {
         #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
     }
 
+    /// Two columns without a heading side by side, as where the names are not shown: the first is
+    /// named and unnamed again. Each keeps its native column and the width the user gave it.
+    @Test(arguments: [TypeRef.table, .tree])
+    func adjacentUnnamedColumnsKeepTheirPlaces(nodeType: TypeRef) throws {
+        func item(_ i: UInt64, mark: String, tag: String) -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([.string("process-\(i)"), .unsignedInt(4400 + i), .string(mark), .string(tag)]))
+        }
+        var store = try Self.store(nodeType, columns: ["Command", "PID", "Rec", "Tag"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<20).map { item($0, mark: "\u{1F534}", tag: "Tagged") })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        let native = harness.tableView.tableColumns
+        Self.resizeByHand(harness, column: 2, by: 23)
+        Self.resizeByHand(harness, column: 3, by: 71)
+        let widths = harness.widths
+        try #require(harness.columnLayout.userSized && widths[2] != widths[3])
+        func headings(_ titles: [String]) -> SemanticModel.Operation {
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))
+        }
+        for titles in [["Rec", ""], ["", ""], ["", "Tag"], ["", ""], ["Rec", ""], ["Rec", "Tag"]] {
+            try harness.commit([headings(["Command", "PID"] + titles)])
+            #expect(harness.tableView.tableColumns == native, "\(titles)")
+            #expect(harness.widths == widths, "\(titles): \(harness.widths) for \(widths)")
+        }
+    }
+
+    /// The pairing by itself: by name, then by place between the same neighbours, with the work of
+    /// one walk. The widest table would otherwise hold the main thread for minutes.
+    @Test
+    func columnsArePairedByNameAndThenByPlace() {
+        func paired(_ new: [String], with old: [String]) -> [Int?] {
+            func names(_ titles: [String]) -> [NSUserInterfaceItemIdentifier?] {
+                titles.map { $0.isEmpty ? nil : NSUserInterfaceItemIdentifier($0) }
+            }
+            return TableCollectionAdapter.pairedColumns(names(new), with: names(old))
+        }
+        #expect(paired(["PID", "", ""], with: ["PID", "Rec", ""]) == [0, 1, 2])
+        #expect(paired(["PID", "Rec", ""], with: ["PID", "", ""]) == [0, 1, 2])
+        #expect(paired(["PID", "CPU \u{2193}"], with: ["PID", "CPU"]) == [0, 1], "a heading that changed")
+        #expect(paired(["PID", "Resident", "", "Name"], with: ["PID", "", "Name"]) == [0, nil, 1, 2], "one that came")
+        #expect(paired(["PID", "", "Name"], with: ["PID", "Resident", "", "Name"]) == [0, 2, 3], "one that went")
+        #expect(paired(["PID", "CPU", "", "Name"], with: ["PID", "", "Name", "CPU"]) == [0, 3, 1, 2], "one that moved with its neighbour")
+        #expect(paired(["", "", "A"], with: []) == [nil, nil, nil])
+        let many = [String](repeating: "", count: 20_000)
+        let clock = ContinuousClock()
+        let taken = clock.measure { #expect(paired(["B"] + many, with: ["A"] + many) == Array(0...20_000)) }
+        #expect(taken < .seconds(20), "\(taken)")
+    }
+
     /// A column of marks that is named when its first mark comes, beside another column without a
     /// name: no native column changes places, the flexible column gives exactly what the marks
     /// take and has it back with the last one, and the column that still has nothing in it is

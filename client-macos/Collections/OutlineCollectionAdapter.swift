@@ -272,17 +272,7 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
             outlineView.headerView = nil
         }
 
-        for leftover in others {
-            outlineView.removeTableColumn(leftover)
-        }
-        for column in ordered where outlineView.tableColumns.contains(column) == false {
-            outlineView.addTableColumn(column)
-        }
-        for (target, column) in ordered.enumerated() {
-            if let current = outlineView.tableColumns.firstIndex(of: column), current != target {
-                outlineView.moveColumn(current, toColumn: target)
-            }
-        }
+        TableCollectionAdapter.arrangeColumns(ordered, removing: others, in: outlineView)
     }
 
     /// Applies `columns` to the view and to the cell projection, then repaints. Unchanged

@@ -22,6 +22,7 @@
 
 import Accessibility
 import AppKit
+import Collections
 import Darwin
 import Foundation
 import Metrics
@@ -5149,24 +5150,38 @@ extension ProcessExplorerShellTests {
                 menu.delegate?.menuNeedsUpdate?(menu)
                 #expect(table.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
             }
+            // What AppKit shows, not what the replica holds: a commit is published, then rendered.
             @MainActor func marked() -> [String] {
-                ((try? client.semanticRows(of: NodeId(5))) ?? []).filter { $0.cells.count > 2 && $0.cells[1] == Self.recordedMark }.map { $0.cells[2] }
+                (0..<table.numberOfRows).compactMap { row in
+                    let cells = (table.dataSource as? TableCollectionAdapter)?.rowContent(at: row)?.cells ?? []
+                    return cells.count > 2 && cells[1] == Self.recordedMark ? cells[2] : nil
+                }
+            }
+            @MainActor func shownColumns() -> [String] {
+                Array(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3))
+            }
+            /// The window says of `name`, the selected process, that `word` applies to it.
+            @MainActor func says(_ word: String, of name: String) -> Bool {
+                (registry.view(for: NodeId(487)) as? NSTextField)?.stringValue == name
+                    && registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == word
+                    && (registry.view(for: Self.recordButtonID) as? NSButton)?.title == word
             }
             // Nothing is selected yet, and then a row that is not recorded.
             for name in ["rdash-busy", "sshd"] {
                 try rightClick(name)
                 try Self.chooseMenuItem(client, Self.recordMenuItems.table)
-                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") { marked().contains(name) }
-                #expect(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3) == ["PID", "Rec", "Name"])
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") {
+                    marked().contains(name) && shownColumns() == ["PID", "Rec", "Name"] && says("Stop Recording", of: name)
+                }
                 // The next one is chosen over Start Recording again.
                 try rightClick("systemd")
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a row that is not recorded") {
-                    registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Start Recording"
+                    says("Start Recording", of: "systemd")
                 }
             }
             try rightClick("sshd")
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a recorded one") {
-                registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Stop Recording"
+                says("Stop Recording", of: "sshd")
             }
             try rightClick("rdash-net")
             try Self.chooseMenuItem(client, Self.recordMenuItems.table)

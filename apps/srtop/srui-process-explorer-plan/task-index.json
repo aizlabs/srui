@@ -4110,6 +4110,27 @@
       ]
     },
     {
+      "id": "PX-073-G20",
+      "key": "recording",
+      "title": "Record the processes the user chooses, on a Recorded page",
+      "depends_on": [
+        "PX-073-G19"
+      ],
+      "gate": "none",
+      "build": "The owner examined the redesigned window on 2027-01-01, found History and Follow confusing and approved the design in window-chrome.md section 12 (drawing `wireframe-recording`). In the dashboard's window a process is recorded only if the user started it. Selecting a process shows its CPU and memory graphs live from the selection on; **Start Recording** / **Stop Recording** above them, in the row's context menu (list and tree) and in the Process menu records it, beginning with what the graphs already show, and the caption says plainly which it is. A recorded process has a mark and a word before its name in the list and the tree. Recording goes on whatever is selected, sorted or filtered and while no client is attached. The page **Recorded**, always beside Network and numbered with the recordings held, replaces History: one entry per recording with its state, its figures and Stop or Remove, and two graphs, CPU and resident memory, with one line per recording on one time axis. At most four recordings are held, stopped and ended ones included; at four, Start is disabled and says why and what to do, and nothing is ever dropped to make room. Identity is the process instance. The Live | History switch, the History menu items, the stepping buttons, the recorded-sample and comparison tables and Follow Selected Process leave this window; no mode switches the process actions off any more. srtop without `--dashboard` keeps its History and Follow. Standard widgets and generic client means only.",
+      "verify": "In deterministic tests through a client's events: a selected process is live and not recorded; starting keeps the live samples, marks the row in list and tree and fills the page; recording goes on through selection, sort, filter, pause, a failed scan and without a client; stop adds no value, removes the mark and keeps the recording, and starting again continues it after a gap; an ended process stays with the time it ended, and a new process under its PID is not recorded; a fifth start is refused with the reason and nothing is dropped; a stopped or ended recording leaves once its end is older than the window; a second click where Stop became Remove, and an activation from before the control offered something else, change nothing; a second client and a fresh one see the same; a restarted srtop has none; nothing in the window turns follow on, and the History view is refused; no page and no recording changes what actions are offered. The traffic, snapshot, memory and node bounds of dashboard.md section 7 hold with four recordings and a fifth process selected. Over srtop in the unchanged client, with and without the metrics profile, the commands are used natively, the texts fit from 760 to 2560 points, the readout names every process, and images of the page (empty, one, four with one ended) and of the details pane in both states were compared with the drawing in both appearances. Each rule's test fails with the rule broken.",
+      "out": "No protocol, registry or metrics-profile change, no writing to disk, no recording of more than CPU and resident memory shown, no comparison table. R1's window (without `--dashboard`) is not changed. The gate's harness and checklist follow in PX-073-G06. Graph readout and scales are PX-073-G19's.",
+      "phase": "G",
+      "size": "M",
+      "status": "planned",
+      "refs": "D1 §4 invariants 3 and 13, §§7.2, 10, 11.1, 12.2, 18, 22.4, 22.5, 23; metrics-profile.md §§5.2, 6, 8.3, 9; dashboard.md §§6.5, 7, 8, 11.3; window-chrome.md §§4, 5, 7, 12; PX-017, PX-090, PX-091, PX-092, PX-073-G14, PX-073-G16 and PX-073-G19 completion notes",
+      "sources": "",
+      "file": "tickets/PX-073-G20-recording.md",
+      "deps": [
+        "owner-review"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -4134,7 +4155,8 @@
         "PX-073-G16",
         "PX-073-G17",
         "PX-073-G18",
-        "PX-073-G19"
+        "PX-073-G19",
+        "PX-073-G20"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -4167,7 +4189,8 @@
         "window-layout",
         "open-by-cpu",
         "reconnect-cost",
-        "owner-review"
+        "owner-review",
+        "recording"
       ]
     },
     {
@@ -4278,6 +4301,7 @@
     "PX-073-G17",
     "PX-073-G18",
     "PX-073-G19",
+    "PX-073-G20",
     "PX-073-G06",
     "PX-091",
     "PX-092",

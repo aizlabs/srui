@@ -3140,10 +3140,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G20 — Record the processes the user chooses, on a Recorded page
+
+**Phase:** G · **Scope size:** M · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G19
+**Read:** D1 §4 invariants 3 and 13, §§7.2, 10, 11.1, 12.2, 18, 22.4, 22.5, 23; metrics-profile.md §§5.2, 6, 8.3, 9; dashboard.md §§6.5, 7, 8, 11.3; window-chrome.md §§4, 5, 7, 12; PX-017, PX-090, PX-091, PX-092, PX-073-G14, PX-073-G16 and PX-073-G19 completion notes
+
+##### Build
+
+The owner examined the redesigned window on 2027-01-01, found History and Follow confusing and approved the design in window-chrome.md section 12 (drawing `wireframe-recording`). In the dashboard's window a process is recorded only if the user started it. Selecting a process shows its CPU and memory graphs live from the selection on; **Start Recording** / **Stop Recording** above them, in the row's context menu (list and tree) and in the Process menu records it, beginning with what the graphs already show, and the caption says plainly which it is. A recorded process has a mark and a word before its name in the list and the tree. Recording goes on whatever is selected, sorted or filtered and while no client is attached. The page **Recorded**, always beside Network and numbered with the recordings held, replaces History: one entry per recording with its state, its figures and Stop or Remove, and two graphs, CPU and resident memory, with one line per recording on one time axis. At most four recordings are held, stopped and ended ones included; at four, Start is disabled and says why and what to do, and nothing is ever dropped to make room. Identity is the process instance. The Live | History switch, the History menu items, the stepping buttons, the recorded-sample and comparison tables and Follow Selected Process leave this window; no mode switches the process actions off any more. srtop without `--dashboard` keeps its History and Follow. Standard widgets and generic client means only.
+
+##### Out of scope
+
+No protocol, registry or metrics-profile change, no writing to disk, no recording of more than CPU and resident memory shown, no comparison table. R1's window (without `--dashboard`) is not changed. The gate's harness and checklist follow in PX-073-G06. Graph readout and scales are PX-073-G19's.
+
+##### Verification / acceptance criteria
+
+In deterministic tests through a client's events: a selected process is live and not recorded; starting keeps the live samples, marks the row in list and tree and fills the page; recording goes on through selection, sort, filter, pause, a failed scan and without a client; stop adds no value, removes the mark and keeps the recording, and starting again continues it after a gap; an ended process stays with the time it ended, and a new process under its PID is not recorded; a fifth start is refused with the reason and nothing is dropped; a stopped or ended recording leaves once its end is older than the window; a second click where Stop became Remove, and an activation from before the control offered something else, change nothing; a second client and a fresh one see the same; a restarted srtop has none; nothing in the window turns follow on, and the History view is refused; no page and no recording changes what actions are offered. The traffic, snapshot, memory and node bounds of dashboard.md section 7 hold with four recordings and a fifth process selected. Over srtop in the unchanged client, with and without the metrics profile, the commands are used natively, the texts fit from 760 to 2560 points, the readout names every process, and images of the page (empty, one, four with one ended) and of the details pane in both states were compared with the drawing in both appearances. Each rule's test fails with the rule broken.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G20.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18, PX-073-G19
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18, PX-073-G19, PX-073-G20
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

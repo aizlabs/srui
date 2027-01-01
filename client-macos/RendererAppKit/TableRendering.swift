@@ -513,7 +513,8 @@ public final class TableColumnLayout: NSObject {
     /// its place, after the same column that is still declared. A heading that changes (a sort
     /// arrow) keeps its column's width; a column inserted elsewhere is a new one. Those in
     /// `unnamed` have no heading: they are never the same by their identifier, which only numbers
-    /// them, and of several in one place they are each other's first.
+    /// them. Of several in one place they are each other's first, and one that stands where none
+    /// was is the first that is left: a column without a heading that moved.
     // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts as
     // a new one and is sized afresh: nothing but the wording ties the two headings together;
     // upgrade path: column identities declared by the server, apart from the headings.
@@ -536,6 +537,10 @@ public final class TableColumnLayout: NSObject {
                 let alike = places.firstIndex { unnamed.contains(old[$0]) == unnamed.contains(identifier) }
                 renamed[identifier] = gone[before]?.remove(at: alike ?? 0)
             }
+        }
+        var left = gone.values.joined().filter { unnamed.contains(old[$0]) }.sorted()
+        for identifier in new where unnamed.contains(identifier) && renamed[identifier] == nil && !left.isEmpty {
+            renamed[identifier] = left.removeFirst()
         }
         return renamed
     }

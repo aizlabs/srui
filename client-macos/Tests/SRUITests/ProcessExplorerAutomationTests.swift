@@ -1646,11 +1646,17 @@ extension ProcessExplorerShellTests {
             NativeActivation.click(try #require(registry.view(for: Self.recordButtonID) as? NSButton))
             try await client.waitForLabel(Self.recordButtonID, "Stop Recording")
             try await Self.showPage(client, Self.recordedPageID)
+            // A button of this page is enabled once it has stood there for 0.6 s.
+            @MainActor func enabled(_ id: NodeId) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "#\(id.value) is shown and enabled") {
+                    (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor } == true
+                }
+            }
+            try await enabled(Self.recordedStopID(0))
             try expectStops(beforePages + [Self.recordedStopID(0).value], "Recorded")
-            // A button of this page is answered once it has stood there for 0.6 s.
-            try await Task.sleep(for: .milliseconds(700))
             NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(0)) as? NSButton))
             try await client.waitForLabel(Self.recordButtonID, "Start Recording")
+            try await enabled(Self.recordedRemoveID(0))
             try expectStops(beforePages + [Self.recordedRemoveID(0).value], "Recorded, stopped")
             try await Self.showPage(client, Self.windowProcessesPageID)
 
@@ -5115,6 +5121,62 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// The ordinary way: a right-click on a row that is not selected, and the command at once,
+    /// before srtop has answered the selection. It is for that row; where what the menu said was
+    /// of the row before and does not apply to this one, the status bar says so.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func aCommandChosenAtOnceIsForTheRowRightClicked() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run"]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.recordButtonID, Self.recordMenuItems.show)
+            let inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "process rows") { table.numberOfRows > 1 }
+            @MainActor func rightClick(_ name: String) throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name }, "\(name) is listed")
+                table.scrollRowToVisible(row)
+                let rect = table.rect(ofRow: row)
+                let click = try #require(NSEvent.mouseEvent(
+                    with: .rightMouseDown, location: table.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: 1))
+                let menu = try #require(table.menu(for: click))
+                menu.delegate?.menuNeedsUpdate?(menu)
+                #expect(table.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
+            }
+            @MainActor func marked() -> [String] {
+                ((try? client.semanticRows(of: NodeId(5))) ?? []).filter { $0.cells.count > 2 && $0.cells[1] == Self.recordedMark }.map { $0.cells[2] }
+            }
+            // Nothing is selected yet, and then a row that is not recorded.
+            for name in ["rdash-busy", "sshd"] {
+                try rightClick(name)
+                try Self.chooseMenuItem(client, Self.recordMenuItems.table)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") { marked().contains(name) }
+                #expect(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3) == ["PID", "Rec", "Name"])
+                // The next one is chosen over Start Recording again.
+                try rightClick("systemd")
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a row that is not recorded") {
+                    registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Start Recording"
+                }
+            }
+            try rightClick("sshd")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a recorded one") {
+                registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == "Stop Recording"
+            }
+            try rightClick("rdash-net")
+            try Self.chooseMenuItem(client, Self.recordMenuItems.table)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the reason in the status bar") {
+                inspector.snapshot().node(NodeId(312))?.text == "Nothing stopped: rdash-net (PID 4421) is not being recorded."
+            }
+            #expect(marked().sorted() == ["rdash-busy", "sshd"])
+        }
+    }
+
     /// The same for a client without the metrics profile: the graphs are their fallback tables,
     /// with a row for every kept sample of every recording, and everything else is the same.
     @Test(.timeLimit(.minutes(3)))
@@ -5143,6 +5205,13 @@ extension ProcessExplorerShellTests {
         let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
         @MainActor func text(_ id: NodeId) -> String { inspector.snapshot().node(id)?.text ?? "" }
         @MainActor func button(_ id: NodeId) throws -> NSButton { try #require(registry.view(for: id) as? NSButton, "#\(id.value)") }
+        /// Clicks a button of the page once it is shown and enabled: it is not for the first 0.6 s.
+        @MainActor func clickSettled(_ id: NodeId) async throws {
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "#\(id.value) is enabled") {
+                (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor } == true
+            }
+            NativeActivation.click(try button(id))
+        }
         /// The command in its four places: the button, the Process menu and the context menu agree.
         @MainActor func commandSays(_ title: String) -> Bool {
             (registry.view(for: recordButtonID) as? NSButton)?.title == title
@@ -5250,7 +5319,7 @@ extension ProcessExplorerShellTests {
         }
 
         // Stopped on the page: nothing more is added, the entry stays, the mark goes.
-        NativeActivation.click(try button(recordedStopID(0)))
+        try await clickSettled(recordedStopID(0))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is stopped") {
             recordedEntries(client).first?.contains(" · stopped ") == true && marked() == ["sshd"]
         }
@@ -5264,8 +5333,7 @@ extension ProcessExplorerShellTests {
         #expect(recordedEntries(client).compactMap { $0.components(separatedBy: " | ").last } == ["Remove", "Stop"])
 
         // Removed, past the moment in which a double click's second press would reach it.
-        try await Task.sleep(for: .milliseconds(700))
-        NativeActivation.click(try button(recordedRemoveID(0)))
+        try await clickSettled(recordedRemoveID(0))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is gone") {
             recordedEntries(client).count == 1 && lines().allSatisfy { Array($0.keys) == ["sshd"] }
                 && inspector.snapshot().node(recordedPageID)?.label == "Recorded 1"
@@ -5275,8 +5343,7 @@ extension ProcessExplorerShellTests {
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
             marked().isEmpty && commandSays("Start Recording") && recordedEntries(client).first?.contains(" · stopped ") == true
         }
-        try await Task.sleep(for: .milliseconds(700))
-        NativeActivation.click(try button(recordedRemoveID(1)))
+        try await clickSettled(recordedRemoveID(1))
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the page is empty again") {
             registry.view(for: recordedEmptyID)?.isHiddenOrHasHiddenAncestor == false
                 && inspector.snapshot().node(recordedPageID)?.label == "Recorded"

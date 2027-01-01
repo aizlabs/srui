@@ -210,7 +210,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
             if let column = beside.first(where: { $0.title.isEmpty == titles[index].isEmpty }) ?? beside.first { claim(column, for: index) }
         }
         for index in titles.indices where claimed[index] == nil {
-            if let column = free.first { claim(column, for: index) }
+            if let column = free.first(where: { $0.title.isEmpty == titles[index].isEmpty }) ?? free.first { claim(column, for: index) }
         }
         return (claimed, free)
     }

@@ -10270,7 +10270,9 @@ fn ticker_every(interval: Duration) -> tokio::time::Interval {
 /// request (PX-031) wakes the loop, to settle that request's observed
 /// outcome on time, paused or not; it takes no sample. The start of a watch
 /// wakes it through a notify of its own to arm that timer, also while a scan
-/// is in flight; nothing arms it while nothing is watched. A
+/// is in flight; nothing arms it while nothing is watched. The dashboard's own
+/// deadlines ([`ProcessView::dashboard_stale_due`]) have a timer like it, and
+/// every command that makes one wakes the loop through the same notify. A
 /// Refresh now press, a Resume view or a change of "Show user threads"
 /// (PX-019) wakes it through the view's one
 /// [`tokio::sync::Notify`] for one sample through this same path. A sample is

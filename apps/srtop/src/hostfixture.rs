@@ -117,13 +117,28 @@ pub const PREFILL_RECORDINGS: [(u32, u32); 4] = [(4410, 0), (4416, 20), (4332, 3
 pub const PREFILL_ENDS: (u32, u32) = (4332, 85);
 
 /// The recordings a pre-fill of `scans` scans starts when asked for `count`:
-/// each PID and the scan it is started at.
-pub fn prefill_recordings(count: usize, scans: u32) -> Vec<(u32, u32)> {
-    PREFILL_RECORDINGS
+/// each PID and the scan it is started at. Refused where the scans are too few
+/// for the process that ends to be listed when it is started (the source's
+/// scan 0 comes before the pre-fill's first).
+pub fn prefill_recordings(count: usize, scans: u32) -> Result<Vec<(u32, u32)>, &'static str> {
+    let at = |percent: u32| scans * percent / 100;
+    let (ending, end) = PREFILL_ENDS;
+    let starts: Vec<(u32, u32)> = PREFILL_RECORDINGS
         .into_iter()
         .take(count)
-        .map(|(pid, percent)| (pid, scans * percent / 100))
-        .collect()
+        .map(|(pid, percent)| (pid, at(percent)))
+        .collect();
+    let room = starts
+        .iter()
+        .all(|(pid, start)| *pid != ending || start + 1 < at(end));
+    if room {
+        Ok(starts)
+    } else {
+        Err(
+            "--prefill-recordings needs a longer --prefill-history: too few samples to record a \
+             process that ends",
+        )
+    }
 }
 
 /// The seconds `text` names for [`PREFILL_OPTION`]: whole seconds from 1 to

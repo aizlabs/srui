@@ -12,10 +12,11 @@
 //! * **One control in four places.** [`RECORD_BUTTON`], [`MP_RECORD`],
 //!   [`CT_RECORD`] and [`CR_RECORD`] show the same [`Offer`]: what applies to
 //!   the selected process now, or why nothing does.
-//! * **The mark.** A recorded process's row says [`MARK_CELL`] in a column of
-//!   its own before the name: a standard text cell, since a `Table` cell has
-//!   no colour and no description of its own. The character is red by itself,
-//!   and the word beside it says what it means wherever colour does not.
+//! * **The mark.** A recorded process's row has [`MARK_CELL`] in a narrow
+//!   column of its own before the name: a standard text cell, since a `Table`
+//!   cell has no colour and no description of its own. The character is red by
+//!   itself; its column's heading, [`MARK_HEADING`], says what it means, to
+//!   the eye and to VoiceOver.
 //! * **The page** is created once. Each recording has one of
 //!   [`MAX_RECORDINGS`] entries while it is held; starting, stopping or
 //!   removing one sets properties and moves that entry, and creates and
@@ -32,11 +33,11 @@ use srui_sdk::{
     TextRole, TypeRef, Value, Visibility,
 };
 
-/// The cell of a recorded process's row, and of every other row: nothing.
-pub const MARK_CELL: &str = "🔴 Rec";
+/// The cell of a recorded process's row; every other row's is empty.
+pub const MARK_CELL: &str = "🔴";
 /// The mark column's heading while a process is being recorded; unnamed and
 /// empty otherwise, so a client gives it no width.
-pub const MARK_HEADING: &str = "●";
+pub const MARK_HEADING: &str = "Rec";
 
 /// The sentence of an empty page, in the place of its list and graphs.
 pub const RECORDED_EMPTY: NodeId = NodeId::new(577);
@@ -165,6 +166,8 @@ const STOP_HELP: &str = "Stops recording the selected process. What was recorded
      Recorded page. The process is not touched.";
 pub const NOTHING_SELECTED: &str = "Select a process to record it.";
 pub const PROCESS_ENDED: &str = "The process has ended: only a running process can be recorded.";
+pub const TOO_LARGE: &str = "What identifies this process takes more memory than srtop keeps for \
+     a recording.";
 pub const MEMORY_FULL: &str = "The memory for recordings is full: remove one on the Recorded page \
      to start another.";
 
@@ -616,9 +619,14 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
         let held = view.entries.iter().find(|entry| entry.slot == slot);
         targets.push(shown(ids.row, held.is_some()));
         let Some(held) = held else {
-            // A place nothing is in offers nothing.
+            // A place nothing is in offers nothing, and keeps nothing of
+            // the recording that was there.
             targets.push(shown(ids.stop, false));
             targets.push(shown(ids.remove, false));
+            targets.push((ids.row, PropertyRef::LABEL, Value::from("")));
+            for node in [ids.name, ids.state, ids.figures] {
+                targets.push(text(node, ""));
+            }
             continue;
         };
         targets.push((

@@ -204,11 +204,12 @@ const TRANSACTION_ENVELOPE_BYTES: usize = 64;
 /// so the first real selection takes it over.
 const PREFILL_CLIENT: &[u8] = b"srtop-prefill";
 
-/// How long after a recording stopped, ended, started or left the Recorded
-/// page a Remove is not applied (PX-073-G20): a Remove button comes up where
-/// Stop was, and the next entry where a removed one was, so the second click
-/// of a double click would throw away what nobody asked to.
-pub const REMOVE_GUARD: Duration = Duration::from_millis(600);
+/// How long a button of the Recorded page has stood where it is, for what it
+/// is, before it is answered (PX-073-G20): Remove comes up where Stop was, and
+/// the next entry where a removed one was, so the second click of a double
+/// click would do what nobody asked to, and it can have seen the button it
+/// falls on.
+pub const MOVED_GUARD: Duration = Duration::from_millis(600);
 /// The meter that shows or hides the status bar's leading process count in
 /// the dashboard's window.
 const PROCESS_COUNT_METER: crate::meters::Meter = crate::meters::Meter::Processes;
@@ -845,13 +846,19 @@ pub struct ProcessView {
     /// view applied last asked, while no dashboard is installed
     /// (PX-073-G16): kept so a view saved next keeps it.
     carried_window: (bool, bool),
-    /// What the recording control offered when a client was last told, and
-    /// the revision that told it (PX-073-G20): an activation from before it
-    /// answered another offer.
-    record_offered: Option<(bool, u64)>,
-    /// When an entry of the Recorded page last changed what its button does
-    /// or moved ([`REMOVE_GUARD`]).
-    recordings_moved: Option<Duration>,
+    /// What each recording button was last published to do (PX-073-G20): the
+    /// selected process's control, then the button of each place of the
+    /// Recorded page.
+    recording_offers: [Offered; 1 + crate::history::MAX_RECORDINGS],
+    /// Whether a change to the recordings is not published in full yet: a
+    /// refused commit, tried again without waiting for a sample.
+    recordings_due: bool,
+    /// The watched process instances ([`Self::watching`]) whose exit was
+    /// established, by the evidence of a scan or by a detail read, and when:
+    /// the one place that says so to the history, the recording control and
+    /// its caption. Independent of the tombstones, which are bounded in
+    /// number and age; kept while the instance is watched.
+    exits: Vec<(ProcessKey, Departure, Duration)>,
     /// The Live/History view (PX-091), once installed: its mode, chosen
     /// time and published controls and rows, bounded by
     /// [`crate::history_view::MAX_ROWS`].
@@ -865,6 +872,34 @@ pub struct ProcessView {
     /// The explanations view (PX-096), when srtop was started with
     /// `--explanations` or `--guided-demo`: summaries of the history above.
     explain_view: Option<crate::explain_view::ExplainView>,
+}
+
+/// What a recording button does (PX-073-G20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordingAct {
+    Start,
+    Stop,
+    Remove,
+}
+
+/// What a recording button offers, and for what: the process instance, which
+/// of its recordings ([`crate::history::Recorded::generation`]), and where
+/// the button stands in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordingOffer {
+    act: RecordingAct,
+    key: ProcessKey,
+    generation: u64,
+    place: usize,
+}
+
+/// An offer as it was published: the revision a client has to have applied to
+/// have read it, and when that was.
+#[derive(Debug, Default)]
+struct Offered {
+    offer: Option<RecordingOffer>,
+    revision: u64,
+    at: Duration,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -1200,8 +1235,9 @@ impl ProcessView {
                 devices_due: false,
                 carried_panels: crate::panel_layout::PanelLayout::default(),
                 carried_window: (true, true),
-                record_offered: None,
-                recordings_moved: None,
+                recording_offers: std::array::from_fn(|_| Offered::default()),
+                recordings_due: false,
+                exits: Vec::new(),
                 history_view: None,
                 alerts: None,
                 alerts_view: None,
@@ -1347,6 +1383,39 @@ impl ProcessView {
             .chain(self.history_retained().into_iter().cloned())
             .collect();
         Watching { keys }
+    }
+
+    /// Notes the watched instances this scan establishes to have exited:
+    /// those not among `listed`, the collection it leaves. Asked again at
+    /// every scan that cannot tell yet.
+    fn establish_exits(&mut self, listed: &[Row], evidence: &Evidence<'_>) {
+        let watched = self.watching().keys;
+        self.exits.retain(|(key, ..)| watched.contains(key));
+        for key in &watched {
+            if listed.iter().any(|row| &row.key == key) {
+                continue;
+            }
+            let departure = evidence.departure(key);
+            if departure.exited() {
+                self.note_exit(key, departure);
+            }
+        }
+    }
+
+    fn note_exit(&mut self, key: &ProcessKey, departure: Departure) {
+        if self.exited(key).is_none() {
+            let now = self.clock.now();
+            self.exits.push((key.clone(), departure, now));
+        }
+    }
+
+    /// How a watched instance exited and when that was established, if it
+    /// was.
+    fn exited(&self, key: &ProcessKey) -> Option<(Departure, Duration)> {
+        self.exits
+            .iter()
+            .find(|(exited, ..)| exited == key)
+            .map(|(_, departure, at)| (*departure, *at))
     }
 
     /// The histories kept whether or not anything else watches their
@@ -1548,6 +1617,9 @@ impl ProcessView {
         // transaction, and only when what they say changed (PX-073-G16).
         // After a failure too: what did commit (the rows, the inspector) is
         // what the window has to say, and the rest waits for the next sample.
+        if self.recordings_due {
+            self.retry_recordings(session);
+        }
         let synced = self.sync_window(session);
         let applied = applied.map(|mut refreshed| {
             refreshed.transactions += synced;
@@ -1909,6 +1981,7 @@ impl ProcessView {
             // tracked instance it does not list ends only on an established
             // exit.
             self.record_alerts(Some((snapshot, &evidence)));
+            self.establish_exits(&unfiltered_target, &evidence);
             recorded
         };
         // A tagged process this generation no longer holds keeps a
@@ -4028,9 +4101,17 @@ impl ProcessView {
     }
 
     /// Whether the next sample should read user threads (PX-019): while they
-    /// are shown. The refresh loop asks the source before every sample.
+    /// are shown, or one is being recorded (PX-073-G20), whose rows stay
+    /// hidden all the same. The refresh loop asks the source before every
+    /// sample.
     pub fn threads_requested(&self) -> bool {
         self.threads.user
+            || self.history.as_ref().is_some_and(|history| {
+                history
+                    .recordings()
+                    .iter()
+                    .any(|recorded| recorded.is_recording() && recorded.key().is_thread())
+            })
     }
 
     /// How many rows the thread controls let the collection hold (PX-019).
@@ -4495,6 +4576,9 @@ impl ProcessView {
         // instance and generation, and the tags status names the record too.
         let exited = self.inspector.read_exit(&request.key)
             && self.last_seen.establish_detail_exit(&request.key);
+        if self.inspector.read_exit(&request.key) {
+            self.note_exit(&request.key, Departure::Exited(Exit::DetailRead));
+        }
         let mut plan = self.inspector_effects(&self.rows, &self.unfiltered_rows, &self.unconfirmed);
         if exited {
             plan.extend(self.current_tags_effects());
@@ -5209,10 +5293,28 @@ impl ProcessView {
         }
     }
 
-    /// How long until a dashboard series' `stale` deadline, on this view's
-    /// monotonic clock (PX-073-G01): what the refresh loop's own deadline
-    /// timer waits for. `None` while nothing can go stale.
+    /// How long until the dashboard has something to do without a sample, on
+    /// this view's monotonic clock: a series' `stale` deadline (PX-073-G01),
+    /// or the end of a recording's time (PX-073-G20). What the refresh loop's
+    /// own deadline timer waits for; `None` while there is nothing.
     pub fn dashboard_stale_due(&self) -> Option<Duration> {
+        [self.series_stale_due(), self.recordings_due_in()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// How long until a recording's end is older than the window, or until a
+    /// change to the recordings that was not published is tried again.
+    fn recordings_due_in(&self) -> Option<Duration> {
+        if self.recordings_due {
+            return Some(OBSERVATION_RECHECK);
+        }
+        let due = self.history.as_ref()?.next_expiry()?;
+        Some(due.saturating_sub(self.clock.now()))
+    }
+
+    fn series_stale_due(&self) -> Option<Duration> {
         let dashboard = self.dashboard.as_ref()?;
         let due = dashboard.stale_due_at(self.history.as_ref())?;
         if self.dashboard_quiet == Some(due) {
@@ -5229,7 +5331,19 @@ impl ProcessView {
     /// timer, for that deadline alone: any other deadline (a sample, a
     /// selection, an interval change) arms it again, so it can never spin
     /// and never stays disarmed while another deadline is pending.
+    ///
+    /// The recordings whose time is over go here too (PX-073-G20), by the
+    /// clock alone: the list, the graphs and what Start Recording offers
+    /// follow while the view is paused or a scan hangs.
     pub fn dashboard_timer_fired(&mut self, session: &Session) {
+        let now = self.clock.now();
+        let expired = self
+            .history
+            .as_mut()
+            .is_some_and(|history| history.expire_ended(now));
+        if expired || self.recordings_due {
+            self.retry_recordings(session);
+        }
         let Some(due) = self
             .dashboard
             .as_ref()
@@ -5357,8 +5471,9 @@ impl ProcessView {
     }
 
     /// Brings the drill-down to the inspector's target (PX-073-G01). A
-    /// failure is logged; the next sample tries again.
-    fn publish_drill(&mut self, session: &Session) {
+    /// failure is logged; the next sample tries again. Returns whether it
+    /// committed.
+    fn publish_drill(&mut self, session: &Session) -> bool {
         let target = self.drill_subject();
         let interval = self.sampling.interval();
         if let Some(dashboard) = &mut self.dashboard {
@@ -5372,8 +5487,10 @@ impl ProcessView {
             );
             if let Err(error) = published {
                 eprintln!("srtop: drill-down not published: {error}");
+                return false;
             }
         }
+        true
     }
 
     /// What this view states for the window's regions (PX-073-G16): the
@@ -5891,12 +6008,67 @@ impl ProcessView {
             None => false,
         };
         self.window_due = false;
-        // What the control offers, from the revision that said so.
-        let offered = chrome.recorded.as_ref().map(|view| view.offer.stop);
-        if offered != self.record_offered.map(|(stop, _)| stop) {
-            self.record_offered = offered.map(|stop| (stop, session.current_revision()));
+        // What the recording buttons offer, from the revision that said so.
+        let (revision, at) = (session.current_revision(), self.clock.now());
+        let offers = self.recording_offers_now();
+        for (offered, offer) in self.recording_offers.iter_mut().zip(offers) {
+            if offered.offer != offer {
+                *offered = Offered {
+                    offer,
+                    revision,
+                    at,
+                };
+            }
         }
         Ok(committed || selection)
+    }
+
+    /// What each recording button offers as this view is now, in the order of
+    /// [`Self::recording_offers`]; `None` where it is disabled or not shown.
+    fn recording_offers_now(&self) -> [Option<RecordingOffer>; 1 + crate::history::MAX_RECORDINGS] {
+        let mut offers = std::array::from_fn(|_| None);
+        let Some(history) = self.history.as_ref().filter(|history| history.is_by_hand()) else {
+            return offers;
+        };
+        if let Some(row) = self.inspector.selected_row() {
+            let offer = self.recording_offer(history);
+            if offer.refusal.is_none() {
+                offers[0] = Some(RecordingOffer {
+                    act: if offer.stop {
+                        RecordingAct::Stop
+                    } else {
+                        RecordingAct::Start
+                    },
+                    key: row.key.clone(),
+                    generation: history
+                        .recorded(&row.key)
+                        .map_or(0, crate::history::Recorded::generation),
+                    place: 0,
+                });
+            }
+        }
+        for (place, recorded) in history.recordings().iter().enumerate() {
+            offers[1 + recorded.slot()] = Some(RecordingOffer {
+                act: if recorded.is_recording() {
+                    RecordingAct::Stop
+                } else {
+                    RecordingAct::Remove
+                },
+                key: recorded.key().clone(),
+                generation: recorded.generation(),
+                place,
+            });
+        }
+        offers
+    }
+
+    /// What `button` was pressed for by a client that had applied `observed`:
+    /// its offer, if that client had been told it and it still holds.
+    fn answered(&self, button: usize, observed: u64) -> Option<RecordingOffer> {
+        let offered = &self.recording_offers[button];
+        let offer = offered.offer.clone()?;
+        let holds = self.recording_offers_now()[button].as_ref() == Some(&offer);
+        (observed >= offered.revision && holds).then_some(offer)
     }
 
     /// What the window says of the recordings (PX-073-G20), or `None` while
@@ -5917,9 +6089,8 @@ impl ProcessView {
                 .and_then(|key| history.recorded(key))
                 .map(crate::history::Recorded::state),
             selected
-                .and_then(|key| history.get(key))
-                .and_then(|entry| entry.ended())
-                .map(|(offset, _)| offset),
+                .and_then(|key| self.exited(key))
+                .map(|(_, at)| history.recording().offset_ms(at)),
             selected
                 .and_then(|key| history.get(key))
                 .map_or(0, |entry| entry.since_ms()),
@@ -5971,15 +6142,14 @@ impl ProcessView {
                 refusal: None,
             };
         }
-        let ended = self.inspector.read_exit(&row.key)
-            || self
-                .last_seen
-                .get(&row.key)
-                .is_some_and(|tombstone| tombstone.departure().exited());
+        let ended = self.exited(&row.key).is_some();
         let refusal = match history.start_refusal(&row.key) {
             _ if ended => Some(recorded::PROCESS_ENDED.to_string()),
             Some(StartRefusal::Ended) => Some(recorded::PROCESS_ENDED.to_string()),
             Some(StartRefusal::Full) => Some(recorded::all_held()),
+            Some(StartRefusal::Memory) if history.recordings().is_empty() => {
+                Some(recorded::TOO_LARGE.to_string())
+            }
             Some(StartRefusal::Memory) => Some(recorded::MEMORY_FULL.to_string()),
             Some(StartRefusal::Recording) | None => None,
         };
@@ -5990,9 +6160,9 @@ impl ProcessView {
     }
 
     /// One activation of the recording control (PX-073-G20), made by a
-    /// client that had applied `observed`: what the control offered then, on
-    /// the process selected now. Where the offer has changed since, the user
-    /// saw another label, and nothing is done. Reads nothing else of the
+    /// client that had applied `observed`: what the control offered it, for
+    /// the process it offered it for. Where that has changed since, the user
+    /// saw another control, and nothing is done. Reads nothing else of the
     /// event, and touches no process. Returns whether a recording started or
     /// stopped.
     pub fn request_recording(
@@ -6000,96 +6170,95 @@ impl ProcessView {
         session: &Session,
         observed: u64,
     ) -> Result<bool, SessionError> {
-        let Some((stop, since)) = self.record_offered else {
-            return Ok(false);
-        };
-        let Some((key, subject)) = self.drill_subject() else {
-            return Ok(false);
-        };
-        let now = self.clock.now();
-        let refused = match &mut self.history {
-            Some(history) if history.is_by_hand() && observed >= since => {
-                // What is older than the window holds no place.
-                history.expire_ended(now);
-                let offer = self
-                    .history
-                    .as_ref()
-                    .map(|history| self.recording_offer(history));
-                offer.is_none_or(|offer| offer.stop != stop || offer.refusal.is_some())
-            }
-            _ => true,
-        };
-        let changed = !refused
-            && self.history.as_mut().is_some_and(|history| {
-                if stop {
-                    history.stop(now, &key, true)
-                } else {
-                    history.start(now, &key, &subject).is_ok()
-                }
-            });
-        if changed {
-            self.recordings_moved = Some(now);
-            self.publish_recordings(session)?;
-        } else {
-            self.sync_window(session);
-        }
-        Ok(changed)
+        let offer = self.answered(0, observed);
+        self.change_recordings(session, offer)
     }
 
-    /// Stops the recording in place `slot` of the Recorded page
-    /// (PX-073-G20). Returns whether there was one.
-    pub fn stop_recording(&mut self, session: &Session, slot: usize) -> Result<bool, SessionError> {
-        let now = self.clock.now();
-        let selected = self.inspector.selected_row().map(|row| row.key.clone());
-        let stopped = self.history.as_mut().is_some_and(|history| {
-            let key = history
-                .recordings()
-                .iter()
-                .find(|entry| entry.slot() == slot)
-                .map(|entry| entry.key().clone());
-            key.is_some_and(|key| history.stop(now, &key, selected.as_ref() == Some(&key)))
-        });
-        if stopped {
-            self.recordings_moved = Some(now);
-            self.publish_recordings(session)?;
-        }
-        Ok(stopped)
+    /// Stops the recording in place `slot` of the Recorded page (PX-073-G20),
+    /// by [`Self::answered`]'s rule and once the button has stood for
+    /// [`MOVED_GUARD`]. Returns whether it stopped.
+    pub fn stop_recording(
+        &mut self,
+        session: &Session,
+        slot: usize,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        self.press_entry(session, slot, RecordingAct::Stop, observed)
     }
 
-    /// Removes the stopped or ended recording in place `slot` of the
-    /// Recorded page (PX-073-G20), unless its button has only just come up
-    /// there ([`REMOVE_GUARD`]). Returns whether one went.
+    /// Removes the stopped or ended recording in place `slot` of the Recorded
+    /// page, by the same rules. Returns whether it went.
     pub fn remove_recording(
         &mut self,
         session: &Session,
         slot: usize,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        self.press_entry(session, slot, RecordingAct::Remove, observed)
+    }
+
+    fn press_entry(
+        &mut self,
+        session: &Session,
+        slot: usize,
+        act: RecordingAct,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        let stood = self
+            .clock
+            .now()
+            .saturating_sub(self.recording_offers[1 + slot].at);
+        let offer = self
+            .answered(1 + slot, observed)
+            .filter(|offer| offer.act == act && stood >= MOVED_GUARD);
+        self.change_recordings(session, offer)
+    }
+
+    fn change_recordings(
+        &mut self,
+        session: &Session,
+        offer: Option<RecordingOffer>,
     ) -> Result<bool, SessionError> {
         let now = self.clock.now();
-        if self
-            .recordings_moved
-            .is_some_and(|moved| now.saturating_sub(moved) < REMOVE_GUARD)
-        {
-            return Ok(false);
-        }
-        let removed = self
-            .history
-            .as_mut()
-            .is_some_and(|history| history.remove(slot));
-        if removed {
-            self.recordings_moved = Some(now);
+        let selected = self.drill_subject();
+        let changed = match (offer, &mut self.history) {
+            (Some(RecordingOffer { act, key, .. }), Some(history)) => match act {
+                RecordingAct::Start => {
+                    selected.is_some_and(|(_, subject)| history.start(now, &key, &subject).is_ok())
+                }
+                RecordingAct::Stop => {
+                    history.stop(now, &key, selected.is_some_and(|(held, _)| held == key))
+                }
+                RecordingAct::Remove => history
+                    .recorded(&key)
+                    .map(crate::history::Recorded::slot)
+                    .is_some_and(|slot| history.remove(slot)),
+            },
+            _ => false,
+        };
+        if changed {
             self.publish_recordings(session)?;
         }
-        Ok(removed)
+        Ok(changed)
     }
 
     /// Publishes what a change to the recordings changes: the marks in the
-    /// process list, the process graphs, and the window's texts and
-    /// controls. What fails here the next sample brings.
+    /// process list, the process graphs, and the window's texts and controls.
+    /// What fails stays due ([`Self::recordings_due_in`]).
     fn publish_recordings(&mut self, session: &Session) -> Result<(), SessionError> {
+        self.recordings_due = true;
         let marked = self.republish_rows(session, Vec::new(), None);
-        self.publish_drill(session);
+        let drawn = self.publish_drill(session);
         self.sync_republished(session);
+        self.recordings_due = marked.is_err() || !drawn || self.window_due;
         marked.map(|_| ())
+    }
+
+    /// [`Self::publish_recordings`] with nobody waiting for its outcome.
+    fn retry_recordings(&mut self, session: &Session) {
+        if let Err(error) = self.publish_recordings(session) {
+            eprintln!("srtop: recordings not published: {error}");
+        }
     }
 
     /// In the dashboard's window the shell's Tag and Tag-with-descendants
@@ -6155,6 +6324,9 @@ impl ProcessView {
     /// commit), and nothing while none is due: what every window command
     /// ends with, since a paused view has no next sample to bring it.
     pub fn retry_window(&mut self, session: &Session) {
+        if self.recordings_due {
+            self.retry_recordings(session);
+        }
         if self.window_due() {
             self.sync_window(session);
         }
@@ -6649,21 +6821,13 @@ impl ProcessView {
         let now = self.clock.now();
         let interval = self.sampling.interval();
         if let Some(history) = &mut self.history {
-            let shape = |history: &History| {
-                let recordings = history.recordings();
-                let active = recordings.iter().filter(|entry| entry.is_recording());
-                (recordings.len(), active.count())
-            };
-            let before = shape(history);
             history.record(now, interval, host, &watched);
-            if shape(history) != before {
-                // An entry's button is another one now, or has moved.
-                self.recordings_moved = Some(now);
-            }
         }
     }
 
-    /// The record of exactly `key` in `snapshot`, a thread's included.
+    /// The record of exactly `key` in `snapshot`, a thread's included: under
+    /// the identity its row has, so a scan that could not read the host, boot
+    /// or PID namespace still finds it ([`SessionItemIds::anchored`]).
     fn sample_record<'a>(
         &self,
         snapshot: Option<&'a ProcessSnapshot>,
@@ -6674,7 +6838,7 @@ impl ProcessView {
             .records
             .iter()
             .chain(snapshot.threads.records())
-            .find(|record| &record.key == key)
+            .find(|record| self.ids.anchored(&record.key).as_ref() == key)
     }
 
     /// The watched processes as this sample saw them, in watch priority:
@@ -6691,11 +6855,9 @@ impl ProcessView {
                     // From the same scan's `stat` read (PX-092-G01).
                     state: crate::history::RunState::of(&record.state),
                 },
-                None => match self.last_seen.get(key) {
-                    Some(tombstone) if tombstone.departure().exited() => {
-                        Observation::Left(tombstone.departure())
-                    }
-                    _ => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
+                None => match self.exited(key) {
+                    Some((departure, _)) => Observation::Left(departure),
+                    None => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
                 },
             },
         };
@@ -8817,7 +8979,9 @@ impl Effect {
                         // The tag cell is in the value; the flag says so (PX-020),
                         // for a later re-layout of this row. `adopt_sample` leaves it:
                         // it describes the published value, not the sample.
+                        // So is the recording mark (PX-073-G20).
                         row.tagged = update.tagged;
+                        row.recorded = update.recorded;
                     }
                 }
             }

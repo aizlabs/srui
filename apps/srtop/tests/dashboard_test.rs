@@ -2648,6 +2648,15 @@ fn steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded
     }
 }
 
+/// [`crowded`], and every process renames itself every second.
+fn crowded_and_renamed(n: u64) -> Step {
+    let mut step = crowded(n);
+    for (index, record) in step.records.iter_mut().enumerate() {
+        record.display_name = DisplayName::from(format!("renamed-{index}-{n}").as_str());
+    }
+    step
+}
+
 /// Seven processes whose shares and memory change every second.
 fn crowded(n: u64) -> Step {
     let mut step = wide(n);
@@ -2673,8 +2682,17 @@ fn crowded(n: u64) -> Step {
 /// their reserve, and the store within its memory bound.
 #[test]
 fn four_recordings_and_a_selected_process_stay_within_every_bound() {
+    for (what, step) in [
+        ("with names that stay", crowded as fn(u64) -> Step),
+        ("each with a new name every second", crowded_and_renamed),
+    ] {
+        four_recordings_stay_within_every_bound(what, step);
+    }
+}
+
+fn four_recordings_stay_within_every_bound(what: &str, step: fn(u64) -> Step) {
     use srui_process_explorer::history::{MAX_HISTORY_BYTES, MAX_RECORDINGS_BYTES};
-    let mut h = Harness::new(vec![crowded(0)], crowded, true);
+    let mut h = Harness::new(vec![step(0)], step, true);
     h.select_device(DISK_TABLE, DISK_MODEL, "sda");
     h.select_device(NETWORK_TABLE, NETWORK_MODEL, "eth0");
     for pid in 300..304 {
@@ -2702,12 +2720,15 @@ fn four_recordings_and_a_selected_process_stay_within_every_bound() {
         series.extend(recorded);
     }
     assert_eq!(series.len(), 10);
-    assert!(series.iter().all(|(_, items)| items.len() == 900));
+    // A recording's line keeps the last of its places for the gap it ends in.
+    let lengths: Vec<usize> = series.iter().map(|(_, items)| items.len()).collect();
+    assert_eq!(lengths[..2], [900; 2]);
+    assert_eq!(lengths[2..], [899; 8]);
     let graphs = dashboard_snapshot_bytes(&h.session, true);
     let rest = dashboard_snapshot_bytes(&h.session, false);
     let held = h.view.history().unwrap().bytes();
     println!(
-        "PX-073-G20 four recordings and a selected process: {per_second} B/s (bound \
+        "PX-073-G20 four recordings and a selected process, {what}: {per_second} B/s (bound \
          {STEADY_STATE_BOUND}); process graphs {graphs} (reserve {HISTORY_RESERVE_BYTES}), \
          the rest {rest} (reserve {DASHBOARD_RESERVE_BYTES}); store {held} (bound \
          {MAX_RECORDINGS_BYTES}, R1's {MAX_HISTORY_BYTES})"
@@ -2720,7 +2741,8 @@ fn four_recordings_and_a_selected_process_stay_within_every_bound() {
     // sends is what the others changed.
     h.at((warm + measured) * SECOND + 1);
     for slot in 0..4 {
-        assert!(h.view.stop_recording(&h.session, slot).unwrap());
+        let revision = h.session.current_revision();
+        assert!(h.view.stop_recording(&h.session, slot, revision).unwrap());
     }
     let revision = h.session.current_revision();
     for second in warm + measured + 1..=warm + 2 * measured {

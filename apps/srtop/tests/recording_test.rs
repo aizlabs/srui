@@ -4,14 +4,17 @@
 //! does: an event of a control, admitted by the session.
 
 use srui_process_explorer::actions::{ActionGate, ActionMode, DryRunExecutor, ProcessActions};
-use srui_process_explorer::chrome::{CM_TABLE, CM_TREE, MENU_PROCESS, TERMINATE_ITEMS};
+use srui_process_explorer::chrome::{
+    CM_TABLE, CM_TREE, MENU_PROCESS, MV_COLUMN_CPU, MV_COLUMN_PID, MV_USER_THREADS, TERMINATE_ITEMS,
+};
 use srui_process_explorer::dashboard::{DRILL_GRAPH, FIRST_MODEL, MODELS_PER_GRAPH};
 use srui_process_explorer::history::{
     History, HistoryConfig, ProcessSeries, Recording, RecordingId, MAX_RECORDINGS,
+    MAX_RECORDINGS_BYTES,
 };
 use srui_process_explorer::procfs::MonotonicClock;
 use srui_process_explorer::recorded::{self, *};
-use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView, REMOVE_GUARD};
+use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView, MOVED_GUARD};
 use srui_process_explorer::saved_views::{SavedViews, SharedSavedViews};
 use srui_process_explorer::settings_file::SettingsStore;
 use srui_process_explorer::source::*;
@@ -19,10 +22,10 @@ use srui_process_explorer::window::{self, Page};
 use srui_process_explorer::*;
 use srui_sdk::metrics::{GapReason, Reading};
 use srui_sdk::{
-    EnumToken, ItemId, ModelId, NodeId, PropertyRef, TypeRef, Value, Visibility, ACTIVATE, TEXT,
-    VALUE_CHANGED,
+    CommitValidator, EnumToken, ItemId, ModelId, NodeId, Operation, PropertyRef, TypeRef, Value,
+    Visibility, ACTIVATE, TEXT, VALUE_CHANGED,
 };
-use srui_semantic_tree::{EditSeq, Event as DomainEvent};
+use srui_semantic_tree::{EditSeq, Event as DomainEvent, SemanticStore, StoreError};
 use srui_sessiond::{EventOutcome, Session};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -44,12 +47,41 @@ impl MonotonicClock for FakeClock {
     }
 }
 
+/// Refuses every commit with an operation on one of these nodes or models.
+#[derive(Debug, Default)]
+struct Refuse(Mutex<Vec<u64>>);
+
+impl CommitValidator for Refuse {
+    fn check(
+        &self,
+        _: &SemanticStore,
+        ops: &[Operation],
+        _: &SemanticStore,
+    ) -> Result<(), StoreError> {
+        let refused = self.0.lock().unwrap();
+        let named = |op: &Operation| match op {
+            Operation::SetProperty { id, .. } => Some(id.get()),
+            Operation::ModelInsert { id, .. } | Operation::ModelUpdate { id, .. } => Some(id.get()),
+            _ => None,
+        };
+        if ops.iter().filter_map(named).any(|id| refused.contains(&id)) {
+            return Err(StoreError::OperationError("refused by the test".into()));
+        }
+        Ok(())
+    }
+}
+
 /// The processes running now: PID, creation token, name.
 #[derive(Default)]
 struct Host {
     running: BTreeMap<u32, (String, String)>,
+    /// Threads: the PID of each one's process, its TID and its name.
+    threads: Vec<(u32, u32, String)>,
+    collect: bool,
     scans: u64,
     unreadable: bool,
+    /// Whether the scans cannot read which host this is.
+    nameless: bool,
 }
 
 impl Host {
@@ -83,10 +115,14 @@ impl ProcessSource for Host {
         srui_process_explorer::owner::Accounts::fixed(1001, &[(0, "root"), (1001, "alice")])
     }
 
+    fn collect_threads(&mut self, on: bool) {
+        self.collect = on;
+    }
+
     fn snapshot(&mut self) -> ProcessSnapshot {
         let scan = self.scans;
         self.scans += 1;
-        let records = if self.unreadable {
+        let mut records: Vec<ProcessRecord> = if self.unreadable {
             Vec::new()
         } else {
             self.running
@@ -107,12 +143,40 @@ impl ProcessSource for Host {
                 })
                 .collect()
         };
+        let mut read = ThreadRecords::with_limit(16);
+        for (pid, tid, name) in &self.threads {
+            let Some(process) = records
+                .iter()
+                .find(|record| record.key.pid == Observed::Known(*pid))
+            else {
+                continue;
+            };
+            let mut thread = process.clone();
+            thread.key.thread = Some(ThreadIdentity {
+                tid: *tid,
+                creation: CreationToken::Opaque(format!("t{tid}")),
+            });
+            thread.kind = Observed::Known(TaskKind::Thread);
+            thread.display_name = DisplayName::from(name.as_str());
+            read.records.push(thread);
+        }
+        if self.nameless {
+            for record in records.iter_mut().chain(&mut read.records) {
+                record.key.host = Observed::Missing(MissingReason::Unavailable);
+            }
+        }
         ProcessSnapshot {
             source: SourceId(SOURCE.into()),
             sampled_at: SnapshotTime(UNIX_EPOCH + Duration::from_secs(EPOCH + scan)),
             records,
             vanished: 0,
-            threads: ThreadScan::NotProvided,
+            threads: if self.threads.is_empty() {
+                ThreadScan::NotProvided
+            } else if self.collect {
+                ThreadScan::Read(read)
+            } else {
+                ThreadScan::NotRequested
+            },
             capped: CappedRecords::none(),
             completeness: if self.unreadable {
                 Completeness::from_scan(
@@ -136,6 +200,7 @@ struct Explorer {
     view: SharedView,
     host: Host,
     clock: Arc<FakeClock>,
+    refuse: Arc<Refuse>,
     seq: BTreeMap<Vec<u8>, u64>,
     at: u64,
 }
@@ -144,12 +209,19 @@ impl Explorer {
     /// The window with the processes 1 (init) and 300 to 305 (`worker-300` …)
     /// and a history window of `seconds`.
     fn with_window(seconds: u64) -> Self {
-        let session = Arc::new(Session::mint());
         let mut host = Host::default();
         host.start(1, "i", "init");
         for pid in 300..306 {
             host.start(pid, "first", &format!("worker-{pid}"));
         }
+        Self::on(host, seconds)
+    }
+
+    /// The window on `host`.
+    fn on(mut host: Host, seconds: u64) -> Self {
+        let session = Arc::new(Session::mint());
+        let refuse = Arc::new(Refuse::default());
+        session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
         let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
         let (view, _) = ProcessView::start(&session, &mut host).unwrap();
         let mut view = view.with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
@@ -172,6 +244,8 @@ impl Explorer {
         install_sampling_handlers(&session, &view);
         install_view_handlers(&session, &view);
         install_owner_handlers(&session, &view);
+        install_thread_handlers(&session, &view);
+        install_tag_handlers(&session, &view);
         install_inspector(&session, &view, None);
         let gate = ActionGate::new(
             ActionMode::DryRun,
@@ -183,6 +257,7 @@ impl Explorer {
             view,
             host,
             clock,
+            refuse,
             seq: BTreeMap::new(),
             at: 0,
         }
@@ -203,6 +278,26 @@ impl Explorer {
         lock_view(&self.view)
             .refresh(&self.session, &mut self.host)
             .unwrap();
+    }
+
+    /// The time is `ms` and no sample comes: the refresh loop's deadline timer
+    /// fires, as it does where [`ProcessView::dashboard_stale_due`] is over.
+    fn tick(&mut self, ms: u64) {
+        self.set_clock(ms);
+        let mut view = lock_view(&self.view);
+        assert!(view.dashboard_stale_due().is_some(), "the timer is armed");
+        view.dashboard_timer_fired(&self.session);
+    }
+
+    /// Long enough for a button that came up or moved to be answered.
+    fn settle(&mut self) {
+        self.set_clock(self.at + u64::try_from(MOVED_GUARD.as_millis()).unwrap());
+    }
+
+    /// An activation by a client that had applied `observed`.
+    fn press(&mut self, observed: u64, node: NodeId) {
+        self.event(ALICE, observed, node, ACTIVATE, Vec::new())
+            .expect("admitted");
     }
 
     fn scans(&mut self, seconds: std::ops::RangeInclusive<u64>) {
@@ -603,14 +698,15 @@ fn starting_keeps_the_live_graphs_marks_the_row_and_fills_the_page() {
             "Stop"
         )]
     );
-    // The mark column is named while something is in it, like the tag column,
-    // and is a word beside its symbol.
+    // The mark column is named while something is in it, like the tag column:
+    // the cell is a symbol, and its heading is the word for it.
     let headings = |e: &Explorer, node| match e.property(node, PropertyRef::COLUMNS) {
         Some(Value::List(headings)) => headings,
         other => panic!("{other:?}"),
     };
     assert_eq!(headings(&e, TABLE)[1], Value::from(MARK_HEADING));
-    assert!(MARK_CELL.chars().any(char::is_alphabetic));
+    assert!(!MARK_CELL.chars().any(char::is_alphanumeric));
+    assert!(MARK_HEADING.chars().all(char::is_alphabetic));
     // The tree shows the same.
     let observed = e.session.current_revision();
     e.event(
@@ -765,7 +861,11 @@ fn an_ended_process_stays_and_its_reused_pid_is_not_recorded() {
     );
     let ended = e.recorded()[0].1.clone();
     assert_eq!(sampled(&ended), [1, 2, 3], "nothing of the newcomer");
-    assert_eq!(ended.last(), Some(&(4_000, Reading::Gap(GapReason::Stale))));
+    assert_eq!(
+        ended.last(),
+        Some(&(3_001, Reading::Gap(GapReason::Unavailable))),
+        "nothing was read after its last sample"
+    );
     assert!(e.marked(MODEL).is_empty(), "the newcomer has no dot");
     // The ended one is still the selection: only a running process can be
     // recorded, and the control says so.
@@ -889,8 +989,8 @@ fn a_recording_leaves_once_its_end_is_older_than_the_window() {
     assert_eq!(sampled(&e.recorded()[0].1), (1..=10).collect::<Vec<_>>());
     assert_eq!(
         sampled(&e.recorded()[2].1).first(),
-        Some(&10),
-        "the one that goes on holds the last minute"
+        Some(&11),
+        "the one that goes on holds the last minute, less the instant its end will take"
     );
     e.scan(71);
     assert_eq!(e.entries().len(), 2, "one second past the window");
@@ -928,13 +1028,19 @@ fn recording_can_be_started_and_stopped_while_paused() {
     e.click(RECORD_BUTTON);
     e.select(304);
     assert!(!e.enabled(RECORD_BUTTON));
-    // Two minutes later, still paused: no sample has dropped 300, whose end is
-    // past the window by now; asked directly, its place is found free.
-    e.set_clock(123 * SECOND);
-    let revision = e.session.current_revision();
-    assert!(lock_view(&e.view)
-        .request_recording(&e.session, revision)
-        .unwrap());
+    // Stopped at 3 s. Exactly a window later it is still there, and past it
+    // the clock alone takes it from the list and the graphs and has Start
+    // Recording offered again, with no sample.
+    e.tick(63 * SECOND);
+    assert_eq!(e.entries().len(), 4);
+    assert!(!e.enabled(RECORD_BUTTON));
+    e.tick(63 * SECOND + 1);
+    let names: Vec<String> = e.entries().into_iter().map(|entry| entry.1).collect();
+    assert_eq!(names, ["worker-301", "worker-302", "worker-303"]);
+    assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 3");
+    assert_eq!(e.recorded().len(), 3);
+    assert!(e.enabled(RECORD_BUTTON));
+    e.click(RECORD_BUTTON);
     assert_eq!(e.marked(MODEL), [301, 302, 303, 304]);
     e.click(SAMPLING_PAUSE);
     e.scan(124);
@@ -952,7 +1058,7 @@ fn a_remove_that_has_only_just_come_up_is_not_applied() {
     e.click(recorded::entry(0).stop);
     e.click(recorded::entry(0).remove);
     assert_eq!(e.entries().len(), 2, "the recording is still there");
-    let guard = u64::try_from(REMOVE_GUARD.as_millis()).unwrap();
+    let guard = u64::try_from(MOVED_GUARD.as_millis()).unwrap();
     let stopped = e.at;
     e.set_clock(stopped + guard - 1);
     e.click(recorded::entry(0).remove);
@@ -971,6 +1077,25 @@ fn a_remove_that_has_only_just_come_up_is_not_applied() {
     assert!(e.visible(RECORDED_EMPTY));
 }
 
+/// And where a removed entry was, the next one's Stop comes up: the second
+/// click of a double click on Remove does not stop it, whatever the client had
+/// applied by then.
+#[test]
+fn a_stop_that_has_only_just_moved_is_not_applied() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.record(301);
+    e.scans(1..=2);
+    e.click(recorded::entry(0).stop);
+    e.scan(3);
+    e.click(recorded::entry(0).remove);
+    e.click(recorded::entry(1).stop);
+    assert_eq!(e.entries()[0].4, "Stop", "worker-301 is still recorded");
+    e.settle();
+    e.click(recorded::entry(1).stop);
+    assert_eq!(e.entries()[0].4, "Remove");
+}
+
 /// A button does what its label said to the user who pressed it: an activation
 /// from before the control offered something else is not applied.
 #[test]
@@ -984,12 +1109,57 @@ fn an_activation_of_the_control_as_it_was_does_nothing() {
     e.event(ALICE, before, CT_RECORD, ACTIVATE, Vec::new())
         .expect("admitted");
     assert_eq!(e.marked(MODEL), [300], "301 was not started by a Stop");
-    // The same offer for another process is the same label: applied.
+    // The same label for another process is another offer: not applied.
     let before = e.session.current_revision();
     e.select(302);
-    e.event(ALICE, before, CT_RECORD, ACTIVATE, Vec::new())
-        .expect("admitted");
+    e.press(before, CT_RECORD);
+    assert_eq!(e.marked(MODEL), [300], "302 was not chosen by that user");
+    // Likewise Stop, where both are recorded.
+    e.click(RECORD_BUTTON);
+    let before = e.session.current_revision();
+    e.select(300);
+    assert_eq!(e.label(RECORD_BUTTON), "Stop Recording");
+    e.press(before, RECORD_BUTTON);
     assert_eq!(e.marked(MODEL), [300, 302]);
+    let now = e.session.current_revision();
+    e.press(now, RECORD_BUTTON);
+    assert_eq!(e.marked(MODEL), [302]);
+}
+
+/// A button of the Recorded page acts on the recording its user saw in that
+/// place: not on another one that took the place since, nor on the same one
+/// started again.
+#[test]
+fn an_entry_s_button_is_for_the_recording_that_was_there() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.settle();
+    let (stop, remove) = (recorded::entry(0).stop, recorded::entry(0).remove);
+    let running = e.session.current_revision();
+    e.click_as(BOB, stop);
+    let stopped = e.session.current_revision();
+    e.settle();
+    e.click_as(BOB, remove);
+    e.record(301);
+    e.settle();
+    assert_eq!(e.entries()[0].0, 0, "301 is in the place 300 had");
+    e.press(running, stop);
+    assert_eq!(e.marked(MODEL), [301], "Alice's Stop was for 300");
+    e.click_as(BOB, stop);
+    e.settle();
+    e.press(stopped, remove);
+    assert_eq!(e.entries().len(), 1, "Alice's Remove was for 300");
+    // The same process started again is another recording of it.
+    let stopped = e.session.current_revision();
+    e.click(RECORD_BUTTON);
+    e.settle();
+    e.click_as(BOB, stop);
+    e.settle();
+    e.press(stopped, remove);
+    assert_eq!(e.entries().len(), 1);
+    let now = e.session.current_revision();
+    e.press(now, remove);
+    assert!(e.entries().is_empty());
 }
 
 /// A second client sees and controls the same recordings, and one that
@@ -1049,6 +1219,7 @@ fn recording_changes_no_process_action() {
     offered(&e);
     e.select_in(window::PAGES, ItemId::new(Page::Recorded.node().get()));
     offered(&e);
+    e.settle();
     e.click(recorded::entry(0).stop);
     offered(&e);
     e.scan(3);
@@ -1150,28 +1321,28 @@ fn the_window_refuses_the_history_view() {
 }
 
 /// A client without the metrics profile reads the same in the two graphs'
-/// fallback tables: a row per kept sample naming its line, its time and its
-/// value or gap; and the graphs' own sentences name every line.
+/// fallback tables: a row for each of the newest 60 samples of each line,
+/// naming the line, the time and the value or gap; and the graphs' own sentences name every line.
 #[test]
 fn the_page_says_the_same_in_tables_and_sentences() {
     let mut e = Explorer::start();
     e.record(300);
     e.record(301);
-    e.scans(1..=3);
+    e.scans(1..=100);
     e.click(recorded::entry(0).stop);
-    e.scan(4);
+    e.scan(101);
     for (slot, graph, fallback, words) in [
         (
             8,
             RECORDED_CPU_GRAPH,
             RECORDED_CPU_FALLBACK,
-            "CPU, % of one CPU: worker-300 stopped 14:00:03 UTC, worker-301 ",
+            "CPU, % of one CPU: worker-300 stopped 14:01:40 UTC, worker-301 ",
         ),
         (
             9,
             RECORDED_RESIDENT_GRAPH,
             RECORDED_RESIDENT_FALLBACK,
-            "Resident memory: worker-300 stopped 14:00:03 UTC, worker-301 1.2 MiB",
+            "Resident memory: worker-300 stopped 14:01:40 UTC, worker-301 1.2 MiB",
         ),
     ] {
         let model = match e.property(fallback, PropertyRef::MODEL_REF) {
@@ -1193,17 +1364,30 @@ fn the_page_says_the_same_in_tables_and_sentences() {
                 .collect()
         });
         let lines = e.lines(slot);
-        let items: usize = lines.iter().map(|(_, items)| items.len()).sum();
-        assert_eq!(rows.len(), items, "{graph:?}");
+        // The graph keeps every sample, the table the newest 60 rows of each
+        // line: the stopped one's gap and 59 samples.
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(_, items)| items.len())
+                .collect::<Vec<_>>(),
+            [101, 101]
+        );
+        for name in ["worker-300", "worker-301"] {
+            assert_eq!(rows.iter().filter(|row| row[0] == name).count(), 60);
+        }
+        assert!(!rows
+            .iter()
+            .any(|row| row[0] == "worker-300" && row[1] == "14:00:41"));
         assert!(rows
             .iter()
-            .any(|row| row[0] == "worker-300" && row[1] == "14:00:02"));
+            .any(|row| row[0] == "worker-300" && row[1] == "14:00:42"));
         assert!(rows
             .iter()
             .any(|row| row[0] == "worker-300" && row[2].starts_with("paused")));
         assert!(rows
             .iter()
-            .any(|row| row[0] == "worker-301" && row[1] == "14:00:04"));
+            .any(|row| row[0] == "worker-301" && row[1] == "14:01:41"));
         let summary = e.string(graph, PropertyRef::VALUE_DESCRIPTION);
         assert!(summary.starts_with(words), "{summary}");
         assert!(e.label(fallback).ends_with("times in UTC"));
@@ -1261,7 +1445,9 @@ fn the_store_refuses_what_no_control_offers() {
     let mut e = Explorer::start();
     e.record(300);
     e.scans(1..=2);
-    assert!(!lock_view(&e.view).remove_recording(&e.session, 0).unwrap());
+    assert!(!lock_view(&e.view)
+        .remove_recording(&e.session, 0, u64::MAX)
+        .unwrap());
     assert_eq!(e.entries()[0].4, "Stop");
     let key = Host::key(300, "first");
     let refusal =
@@ -1275,4 +1461,408 @@ fn the_store_refuses_what_no_control_offers() {
     let view = lock_view(&e.view);
     let held = view.history().unwrap().recorded(&key).unwrap();
     assert!(matches!(held.state(), RecordedState::Ended(3_000, _)));
+}
+
+/// A mark follows its row whatever is republished: started and stopped while
+/// paused, then the columns changed.
+#[test]
+fn a_mark_survives_another_column_layout() {
+    let mut e = Explorer::start();
+    e.scan(1);
+    e.click(SAMPLING_PAUSE);
+    e.record(300);
+    let toggle = |e: &mut Explorer, node: NodeId, on: bool| {
+        let observed = e.session.current_revision();
+        e.event(
+            ALICE,
+            observed,
+            node,
+            VALUE_CHANGED,
+            vec![(PropertyRef::VALUE, Value::Bool(on))],
+        )
+        .unwrap();
+    };
+    toggle(&mut e, MV_COLUMN_CPU, false);
+    assert_eq!(e.marked(MODEL), [300]);
+    e.click(RECORD_BUTTON);
+    toggle(&mut e, MV_COLUMN_CPU, true);
+    assert!(e.marked(MODEL).is_empty());
+    // Every row has a cell for every heading.
+    toggle(&mut e, MV_COLUMN_PID, false);
+    let cells: Vec<usize> = e.session.with_store(|store| {
+        let model = store.get_model(MODEL).unwrap();
+        let count = |value: &Value| match value {
+            Value::List(cells) => cells.len(),
+            other => panic!("{other:?}"),
+        };
+        model
+            .items
+            .values()
+            .map(|item| count(&item.value))
+            .collect()
+    });
+    let headings = match e.property(TABLE, PropertyRef::COLUMNS) {
+        Some(Value::List(headings)) => headings.len(),
+        other => panic!("{other:?}"),
+    };
+    assert!(cells.iter().all(|count| *count == headings), "{cells:?}");
+}
+
+/// Rule 4: what the live graphs read while a recording was stopped is not part
+/// of it, also where its process stayed selected all along.
+#[test]
+fn the_time_a_recording_was_stopped_is_a_gap_of_it() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.scans(1..=3);
+    e.click(RECORD_BUTTON);
+    e.scans(4..=6);
+    assert_eq!(sampled(&e.live().unwrap()), [1, 2, 3, 4, 5, 6]);
+    e.click(RECORD_BUTTON);
+    e.scans(7..=8);
+    let line = e.recorded().remove(0).1;
+    assert_eq!(sampled(&line), [1, 2, 3, 7, 8]);
+    assert_eq!(line[3], (3_001, Reading::Gap(GapReason::Paused)));
+    let view = lock_view(&e.view);
+    let held = view.history().unwrap();
+    let states: Vec<u64> = held.recordings()[0]
+        .history()
+        .run_state()
+        .iter()
+        .map(|(at, _)| at)
+        .collect();
+    assert!(states.contains(&3_001), "the run state too: {states:?}");
+}
+
+/// Rule 4: an exit ends a recording however many other processes left with it,
+/// though srtop remembers only so many that did.
+#[test]
+fn an_exit_among_many_ends_the_recording() {
+    let mut host = Host::default();
+    host.start(1, "i", "init");
+    for pid in 300..400 {
+        host.start(pid, "first", &format!("worker-{pid}"));
+    }
+    let mut e = Explorer::on(host, 900);
+    // The busiest: the first of the list, and the first record to go.
+    e.record(358);
+    // Every process is tagged, so srtop keeps a record of each that leaves.
+    e.select(1);
+    e.click(TAG_DESCENDANTS);
+    e.scan(1);
+    for pid in 300..400 {
+        e.host.end(pid);
+    }
+    e.scan(2);
+    assert!(lock_view(&e.view)
+        .last_seen()
+        .get(&Host::key(358, "first"))
+        .is_none());
+    assert_eq!(e.entries()[0].2, "PID 358 · ended 14:00:02 UTC");
+    assert_eq!(e.entries()[0].4, "Remove");
+}
+
+/// An exit stays known for as long as its process is selected: after the
+/// record of it has aged out, and after its recording was removed or has.
+#[test]
+fn an_ended_process_is_not_offered_again_while_it_stays_selected() {
+    for removed in [true, false] {
+        let mut e = Explorer::start();
+        e.record(300);
+        e.scans(1..=2);
+        e.host.end(300);
+        e.scan(3);
+        if removed {
+            e.settle();
+            e.click(recorded::entry(0).remove);
+            assert!(e.entries().is_empty());
+            assert!(!e.enabled(RECORD_BUTTON));
+        }
+        for second in [500, 700, 1_000, 1_001] {
+            e.scan(second);
+        }
+        assert!(e.entries().is_empty());
+        assert!(!e.enabled(RECORD_BUTTON), "removed: {removed}");
+        assert_eq!(e.help(RECORD_BUTTON), PROCESS_ENDED);
+        assert_eq!(
+            e.text(window::HISTORY_CAPTION),
+            "Not recorded. The process ended at 14:00:03 UTC."
+        );
+    }
+}
+
+/// Rule 4 and R5: a thread goes on being recorded while user threads are
+/// hidden, and its exit is seen.
+#[test]
+fn a_recorded_thread_is_read_while_threads_are_hidden() {
+    let mut host = Host::default();
+    host.start(1, "i", "init");
+    host.start(300, "first", "worker");
+    host.threads = vec![(300, 301, "helper".into()), (300, 302, "other".into())];
+    let mut e = Explorer::on(host, 900);
+    let observed = e.session.current_revision();
+    let show = |e: &mut Explorer, observed: u64, on: bool| {
+        e.event(
+            ALICE,
+            observed,
+            MV_USER_THREADS,
+            VALUE_CHANGED,
+            vec![(PropertyRef::VALUE, Value::Bool(on))],
+        )
+        .unwrap();
+    };
+    show(&mut e, observed, true);
+    e.scan(1);
+    let item = e.session.with_store(|store| {
+        let model = store.get_model(MODEL).unwrap();
+        let helper = |value: &Value| match value {
+            Value::List(cells) => cells.contains(&Value::from("helper")),
+            _ => false,
+        };
+        let row = model.items.values().find(|item| helper(&item.value));
+        row.expect("the thread is listed").item_id
+    });
+    e.select_in(TABLE, item);
+    e.click(RECORD_BUTTON);
+    e.scan(2);
+    let observed = e.session.current_revision();
+    show(&mut e, observed, false);
+    e.scans(3..=5);
+    assert_eq!(
+        e.session
+            .with_store(|store| store.get_model(MODEL).unwrap().item_count()),
+        2
+    );
+    assert_eq!(sampled(&e.recorded()[0].1), [2, 3, 4, 5]);
+    e.host.threads.remove(0);
+    e.scan(6);
+    assert!(
+        e.entries()[0].2.contains("ended 14:00:06 UTC"),
+        "{:?}",
+        e.entries()
+    );
+    // Nothing recorded needs them any more.
+    assert!(!lock_view(&e.view).threads_requested());
+}
+
+/// A scan that could not read which host it is on still lists the same
+/// processes: the table says so, and so does a recording.
+#[test]
+fn a_scan_without_the_host_s_name_is_recorded() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.scans(1..=2);
+    e.host.nameless = true;
+    e.scans(3..=4);
+    assert_eq!(e.marked(MODEL), [300]);
+    assert_eq!(sampled(&e.recorded()[0].1), [1, 2, 3, 4]);
+    // And no exit is concluded from a scan that cannot say whose PIDs it has.
+    e.host.end(300);
+    e.scan(5);
+    assert_eq!(e.entries()[0].4, "Stop");
+    e.host.nameless = false;
+    e.scan(6);
+    assert_eq!(e.entries()[0].2, "PID 300 · ended 14:00:06 UTC");
+}
+
+/// A recording that is as long as one can be loses nothing of what its graph
+/// showed when it is stopped or its process ends, at either bound: the number
+/// of samples, and their age.
+#[test]
+fn closing_a_full_recording_drops_no_sample() {
+    for (interval, samples) in [(500, 903), (1_000, 903), (2_000, 452)] {
+        let mut e = Explorer::start();
+        e.record(300);
+        e.record(301);
+        for step in 1..=samples {
+            e.set_clock(step * interval);
+            lock_view(&e.view).refresh(&e.session, &mut e.host).unwrap();
+        }
+        let shown = e.recorded();
+        e.click(recorded::entry(0).stop);
+        e.host.end(301);
+        e.set_clock((samples + 1) * interval);
+        lock_view(&e.view).refresh(&e.session, &mut e.host).unwrap();
+        for ((_, before), (_, after)) in shown.iter().zip(e.recorded()) {
+            assert!(before.len() >= 450, "{interval}: {}", before.len());
+            assert_eq!(after[..after.len() - 1], before[..], "every {interval} ms");
+        }
+    }
+}
+
+/// The store stays within its bound when a Stop leaves the live view behind,
+/// and a process it has no room for is refused before its control is pressed,
+/// with the reason.
+#[test]
+fn what_identifies_a_process_counts_against_the_memory_bound() {
+    let mut host = Host::default();
+    host.start(1, "i", "init");
+    for (pid, bytes) in [(300, 60 << 10), (301, 60 << 10), (302, 150 << 10)] {
+        host.start(pid, &"x".repeat(bytes), &format!("worker-{pid}"));
+    }
+    let mut e = Explorer::on(host, 900);
+    let held = |e: &Explorer| lock_view(&e.view).history().unwrap().bytes();
+    e.select(302);
+    assert!(
+        !e.enabled(RECORD_BUTTON),
+        "refused at once, without a sample"
+    );
+    assert_eq!(e.help(RECORD_BUTTON), TOO_LARGE);
+    e.record(300);
+    e.scans(1..=2);
+    assert!(held(&e) <= MAX_RECORDINGS_BYTES);
+    e.select(301);
+    assert!(!e.enabled(RECORD_BUTTON));
+    assert_eq!(e.help(RECORD_BUTTON), MEMORY_FULL);
+    // The room for it was kept when the recording was started.
+    e.select(300);
+    e.click(RECORD_BUTTON);
+    e.scan(3);
+    assert_eq!(sampled(&e.live().unwrap()), [1, 2, 3]);
+    assert!(held(&e) <= MAX_RECORDINGS_BYTES, "{}", held(&e));
+    e.settle();
+    e.click(recorded::entry(0).remove);
+    e.record(301);
+}
+
+/// A process that renames itself at every sample: the page and its graphs say
+/// the newest name, at most once in ten seconds, and the two agree.
+#[test]
+fn a_recording_takes_a_new_name_at_most_every_ten_seconds() {
+    let mut e = Explorer::start();
+    e.record(300);
+    let mut names = Vec::new();
+    for second in 1..=30 {
+        e.host.start(300, "first", &format!("name-{second}"));
+        e.scan(second);
+        let name = e.entries()[0].1.clone();
+        assert_eq!(e.recorded()[0].0, name);
+        if names.last() != Some(&name) {
+            names.push(name);
+        }
+    }
+    assert_eq!(names, ["name-1", "name-11", "name-21"]);
+    e.scans(31..=32);
+    assert_eq!(e.entries()[0].1, "name-30", "the last one is not missed");
+}
+
+/// What is stopped or ended is not read again at every sample.
+#[test]
+fn a_closed_recording_costs_no_work_per_sample() {
+    let mut e = Explorer::start();
+    for pid in 300..304 {
+        e.record(pid);
+    }
+    e.scans(1..=5);
+    let compared = |e: &Explorer| {
+        let view = lock_view(&e.view);
+        view.dashboard().unwrap().recorded_series_compared()
+    };
+    let before = compared(&e);
+    e.scan(6);
+    assert_eq!(compared(&e) - before, 8, "two series of each that goes on");
+    for slot in 0..3 {
+        e.click(recorded::entry(slot).stop);
+    }
+    let closed = e.recorded();
+    let before = compared(&e);
+    e.scans(7..=16);
+    assert_eq!(compared(&e) - before, 20, "the two of the one that goes on");
+    assert_eq!(e.recorded()[..3], closed[..3]);
+}
+
+/// Two names a client may read as the same text, which is another spelling of
+/// it to this server, get lines that are told apart by their PIDs, and by more
+/// where even that is the same.
+#[test]
+fn names_that_read_alike_get_different_lines() {
+    let mut host = Host::default();
+    host.start(1, "i", "init");
+    for (pid, name) in [
+        (401, "caf\u{e9}"),
+        (402, "cafe\u{301}"),
+        (403, "K"),
+        (404, "\u{212a}"),
+    ] {
+        host.start(pid, "first", name);
+    }
+    let mut e = Explorer::on(host, 900);
+    let labels = |e: &Explorer| -> Vec<String> {
+        e.recorded().into_iter().map(|(label, _)| label).collect()
+    };
+    e.record(401);
+    e.record(403);
+    assert_eq!(labels(&e), ["caf\u{e9}", "K"], "nothing to tell apart");
+    e.record(402);
+    e.record(404);
+    assert_eq!(
+        labels(&e),
+        ["caf\u{e9} 401", "K 403", "cafe\u{301} 402", "\u{212a} 404"]
+    );
+    // The same name, spelled otherwise, under a reused PID.
+    for slot in [1, 3] {
+        e.settle();
+        e.click(recorded::entry(slot).stop);
+        e.settle();
+        e.click(recorded::entry(slot).remove);
+    }
+    e.host.start(401, "second", "cafe\u{301}");
+    e.scan(10);
+    e.record(401);
+    let labels = labels(&e);
+    assert_eq!(labels[..2], ["caf\u{e9} 401", "cafe\u{301} 402"]);
+    assert!(labels[2].starts_with("cafe\u{301} ~"), "{labels:?}");
+}
+
+/// A change whose rows, graphs or texts a commit refused is not lost: it is
+/// tried again, also while no sample comes.
+#[test]
+fn a_refused_publication_of_a_recording_is_tried_again_while_paused() {
+    let model = |slot: u64| FIRST_MODEL + slot * MODELS_PER_GRAPH;
+    for refused in [model(8), MODEL.get(), RECORDED_SPLIT.get()] {
+        let mut e = Explorer::start();
+        e.scans(1..=2);
+        e.click(SAMPLING_PAUSE);
+        e.select(300);
+        *e.refuse.0.lock().unwrap() = vec![refused];
+        e.click(RECORD_BUTTON);
+        let shown = |e: &Explorer| {
+            let marked = e.marked(MODEL) == [300];
+            marked && e.recorded().len() == 1 && e.visible(RECORDED_SPLIT)
+        };
+        assert!(!shown(&e), "{refused}: refused");
+        e.tick(3 * SECOND);
+        assert!(!shown(&e), "{refused}: refused again");
+        e.refuse.0.lock().unwrap().clear();
+        e.tick(4 * SECOND);
+        assert!(shown(&e), "{refused}");
+        assert!(
+            lock_view(&e.view).dashboard_stale_due().is_none(),
+            "{refused}: and then nothing is due"
+        );
+    }
+}
+
+/// Nothing of a recording is left in the window once it has left the page:
+/// not for a client that attaches later either.
+#[test]
+fn a_removed_recording_leaves_nothing_in_the_tree() {
+    let mut e = Explorer::start();
+    e.host.start(301, "first", "secretive");
+    e.scan(1);
+    e.record(301);
+    e.scan(2);
+    e.select(302);
+    e.click(recorded::entry(0).stop);
+    e.settle();
+    e.click(recorded::entry(0).remove);
+    let ids = recorded::entry(0);
+    for node in [ids.name, ids.state, ids.figures] {
+        assert_eq!(e.text(node), "", "{node:?}");
+    }
+    assert_eq!(e.label(ids.row), "");
+    for graph in [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH] {
+        let said = e.string(graph, PropertyRef::VALUE_DESCRIPTION);
+        assert!(!said.contains("secretive"), "{said}");
+    }
 }

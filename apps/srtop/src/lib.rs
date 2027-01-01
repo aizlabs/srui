@@ -1080,42 +1080,42 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     session.on(
         RECORDED_STOP_1,
         ACTIVATE,
-        command(|view, session, _| recording_stopped(view, session, 0)),
+        command(|view, session, event| recording_stopped(view, session, 0, event)),
     );
     session.on(
         RECORDED_STOP_2,
         ACTIVATE,
-        command(|view, session, _| recording_stopped(view, session, 1)),
+        command(|view, session, event| recording_stopped(view, session, 1, event)),
     );
     session.on(
         RECORDED_STOP_3,
         ACTIVATE,
-        command(|view, session, _| recording_stopped(view, session, 2)),
+        command(|view, session, event| recording_stopped(view, session, 2, event)),
     );
     session.on(
         RECORDED_STOP_4,
         ACTIVATE,
-        command(|view, session, _| recording_stopped(view, session, 3)),
+        command(|view, session, event| recording_stopped(view, session, 3, event)),
     );
     session.on(
         RECORDED_REMOVE_1,
         ACTIVATE,
-        command(|view, session, _| recording_removed(view, session, 0)),
+        command(|view, session, event| recording_removed(view, session, 0, event)),
     );
     session.on(
         RECORDED_REMOVE_2,
         ACTIVATE,
-        command(|view, session, _| recording_removed(view, session, 1)),
+        command(|view, session, event| recording_removed(view, session, 1, event)),
     );
     session.on(
         RECORDED_REMOVE_3,
         ACTIVATE,
-        command(|view, session, _| recording_removed(view, session, 2)),
+        command(|view, session, event| recording_removed(view, session, 2, event)),
     );
     session.on(
         RECORDED_REMOVE_4,
         ACTIVATE,
-        command(|view, session, _| recording_removed(view, session, 3)),
+        command(|view, session, event| recording_removed(view, session, 3, event)),
     );
     session.on(
         MV_RECORDED,
@@ -1633,15 +1633,27 @@ fn record_requested(view: &refresh::SharedView, session: &Session, event: &srui_
 }
 
 /// Stop, on one of the Recorded page's entries.
-fn recording_stopped(view: &refresh::SharedView, session: &Session, slot: usize) {
-    if let Err(error) = refresh::lock_view(view).stop_recording(session, slot) {
+fn recording_stopped(
+    view: &refresh::SharedView,
+    session: &Session,
+    slot: usize,
+    event: &srui_protocol::Event,
+) {
+    let observed = event.observed_revision;
+    if let Err(error) = refresh::lock_view(view).stop_recording(session, slot, observed) {
         eprintln!("srtop: recording not published: {error}");
     }
 }
 
 /// Remove, on one of the Recorded page's entries.
-fn recording_removed(view: &refresh::SharedView, session: &Session, slot: usize) {
-    if let Err(error) = refresh::lock_view(view).remove_recording(session, slot) {
+fn recording_removed(
+    view: &refresh::SharedView,
+    session: &Session,
+    slot: usize,
+    event: &srui_protocol::Event,
+) {
+    let observed = event.observed_revision;
+    if let Err(error) = refresh::lock_view(view).remove_recording(session, slot, observed) {
         eprintln!("srtop: recording not published: {error}");
     }
 }

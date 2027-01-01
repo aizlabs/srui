@@ -319,7 +319,7 @@ where
             &|step| clock.advance(step),
             (prefill_scans(seconds, interval), interval),
             (PREFILL_PID, PREFILL_DISK, PREFILL_INTERFACE),
-            &prefill_recordings_of(prefill_recordings, prefill_scans(seconds, interval)),
+            &prefill_recordings_of(prefill_recordings, prefill_scans(seconds, interval))?,
         )?;
         // From here on time passes as it does.
         clock.run();
@@ -550,6 +550,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--prefill-recordings needs --prefill-history and --process-history".into());
     }
     let prefill_recordings = prefill_recordings.unwrap_or(0);
+    if let Some(seconds) = prefill {
+        // Refused before anything is opened.
+        prefill_recordings_of(prefill_recordings, prefill_scans(seconds, interval))?;
+    }
     // The explanations read the process history (PX-096).
     if (explanations || guided_demo) && history.is_none() {
         return Err("--explanations and --guided-demo need --process-history".into());

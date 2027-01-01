@@ -67,9 +67,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use srui_sdk::metrics::{
     format_clock, format_value, props, series_cell, AxisSpec, GapReason, GraphIds, GraphSpec,
     MetricsNamespace, MetricsProfile, MetricsTxn, Reading, SampleKind, SeriesAxis, SeriesGraph,
-    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_SAMPLES_PER_SERIES, MAX_SERIES_LABEL_BYTES,
-    MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES, MAX_WINDOW_MS,
-    STALE_AFTER_INTERVALS,
+    SeriesId, SeriesSpec, Unit, MAX_ABS_VALUE, MAX_FALLBACK_SAMPLES, MAX_SAMPLES_PER_SERIES,
+    MAX_SERIES_LABEL_BYTES, MAX_SERIES_PER_GRAPH, MAX_SUBJECT_LABEL_BYTES, MAX_SUMMARY_BYTES,
+    MAX_WINDOW_MS, STALE_AFTER_INTERVALS,
 };
 use srui_sdk::{
     Column, EnumToken, Icon, ItemId, ModelId, ModelItem, NodeId, Operation, PropertyRef,
@@ -1054,6 +1054,13 @@ struct Shown {
     /// window's values follow, so a value never reads as current beside a
     /// graph that ends in a gap.
     figures: [Option<Reading>; 2],
+    /// The newest item of each of its two series.
+    ends: [Option<Reading>; 2],
+    /// The CPU scale its samples need ([`process_cpu_top`]).
+    cpu_top: f64,
+    /// Which closed recording the two series hold whole, by its generation
+    /// and its end: nothing of it is read again until either changes.
+    settled: Option<(u64, u64)>,
 }
 
 impl Shown {
@@ -1074,9 +1081,8 @@ enum Subjects {
     Recorded,
 }
 
-/// One series of a process graph to write: whether its label changed, and
-/// every item it should hold.
-type SeriesWrite = (ProcessSeries, SeriesId, bool, Vec<(u64, Reading)>);
+/// One series of a process graph to write, and every item it should hold.
+type SeriesWrite = (ProcessSeries, SeriesId, Vec<(u64, Reading)>);
 
 /// Two graphs of processes' histories on one time axis, each with one value
 /// axis (window-chrome.md decision D6): CPU share, and resident memory.
@@ -1095,6 +1101,9 @@ struct ProcessGraphs {
     /// The top of the CPU graph's value axis as published, percent of one
     /// CPU ([`process_cpu_top`]).
     cpu_top: f64,
+    /// How many series were compared with their history so far: what a sample
+    /// costs, which a test bounds.
+    compared: u64,
 }
 
 /// A process as its graphs should show it.
@@ -1107,7 +1116,14 @@ struct Wanted<'a> {
     /// The gap its lines end in once it takes no more samples: nothing is
     /// read from there on, so no value is, and a graph of such lines alone
     /// dates its right edge instead of calling it now.
-    closed: Option<(u64, GapReason)>,
+    closed: Option<Closed>,
+}
+
+/// A recording that takes no more samples.
+struct Closed {
+    generation: u64,
+    at: u64,
+    reason: GapReason,
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -1245,22 +1261,23 @@ impl ProcessGraphs {
             kept.iter()
                 .any(|shown| shown.cpu == *id || shown.resident == *id)
         });
-        let mut newest = Vec::with_capacity(wanted.len());
-        // What each series should hold, and whether its label changed.
+        // What each series should hold.
         let mut writes: Vec<SeriesWrite> = Vec::with_capacity(2 * wanted.len());
         for (index, wanted) in wanted.iter().enumerate() {
-            let mut relabelled = [false; 2];
             if let Some(shown) = kept.get_mut(index) {
                 // The label is the current row's (PX-090 hand-off (a)).
                 for series in ProcessSeries::ALL {
                     let at = series.index();
-                    relabelled[at] = shown.labels[at] != wanted.labels[at];
-                    if relabelled[at] || shown.subject_label != wanted.subject_label {
+                    let relabelled = shown.labels[at] != wanted.labels[at];
+                    if relabelled || shown.subject_label != wanted.subject_label {
                         let graph = self.graph_of(series);
                         let mut spec = drill_spec_of(m.store(), graph, shown.id(series))?;
                         spec.label.clone_from(&wanted.labels[at]);
                         spec.subject_label.clone_from(&wanted.subject_label);
                         update_descriptor(m, graph, shown.id(series), &spec)?;
+                    }
+                    if relabelled {
+                        relabel_fallback(m, self.graph_of(series), shown.id(series))?;
                     }
                 }
                 shown.labels.clone_from(&wanted.labels);
@@ -1293,10 +1310,19 @@ impl ProcessGraphs {
                     cpu,
                     resident,
                     figures: [None; 2],
+                    ends: [None; 2],
+                    cpu_top: ONE_CPU_PERCENT,
+                    settled: None,
                 });
             }
             let shown = &mut kept[index];
-            let mut ends = [None; 2];
+            let settled = wanted
+                .closed
+                .as_ref()
+                .map(|closed| (closed.generation, closed.at));
+            if settled.is_some() && settled == shown.settled {
+                continue;
+            }
             for series in ProcessSeries::ALL {
                 let id = shown.id(series);
                 let mut want: Vec<(u64, Reading)> = wanted
@@ -1328,47 +1354,48 @@ impl ProcessGraphs {
                         want.insert(at, (gap, Reading::Gap(GapReason::Stale)));
                     }
                 }
-                if let (Some((end, reason)), Some((last, reading))) = (wanted.closed, want.last()) {
-                    if *reading != Reading::Gap(reason) {
-                        want.push((end.max(last + 1), Reading::Gap(reason)));
+                let graph = self.graph_of(series);
+                // A recording's graph keeps room for the gap its line will end
+                // in, so that Stop or an exit takes no sample away.
+                let room = u64::from(self.subjects == Subjects::Recorded);
+                want.drain(..want.len() - retained(&want, graph.window_ms(), room).len());
+                if let (Some(closed), Some((last, reading))) = (&wanted.closed, want.last()) {
+                    if *reading != Reading::Gap(closed.reason) {
+                        want.push((last + 1, Reading::Gap(closed.reason)));
                     }
                 }
-                ends[series.index()] = want.last().map(|(_, reading)| *reading);
+                shown.ends[series.index()] = want.last().map(|(_, reading)| *reading);
                 shown.figures[series.index()] = newest_reading(&want);
-                writes.push((series, id, relabelled[series.index()], want));
+                if series == ProcessSeries::CpuShare {
+                    shown.cpu_top = process_cpu_top(&want);
+                }
+                writes.push((series, id, want));
             }
-            newest.push(ends);
+            shown.settled = settled;
         }
+        self.compared += writes.len() as u64;
         self.shown = kept;
         // The CPU graph's scale is a step that holds every sample it keeps
-        // (`retained`: the history may still hold one the graph has
-        // evicted): raised before a larger sample is published (a share
-        // above its range is refused), lowered once the larger ones have
-        // left the graph.
-        let top = writes
+        // (the history may still hold one the graph has evicted): raised
+        // before a larger sample is published (a share above its range is
+        // refused), lowered once the larger ones have left the graph.
+        let top = self
+            .shown
             .iter()
-            .filter(|(series, ..)| *series == ProcessSeries::CpuShare)
-            .map(|(_, _, _, want)| process_cpu_top(retained(want, self.graph.window_ms())))
+            .map(|shown| shown.cpu_top)
             .fold(ONE_CPU_PERCENT, f64::max);
         if top > self.cpu_top {
             set_process_cpu_top(m, &self.graph, namespace, top)?;
             self.cpu_top = top;
         }
-        for (series, id, relabelled, want) in &writes {
-            let graph = self.graph_of(*series);
-            if *relabelled {
-                // The fallback rows name their series: all of them by its
-                // new label.
-                m.replace_series(graph, *id, retained(want, graph.window_ms()))?;
-            } else {
-                mirror(m, graph, *id, want)?;
-            }
+        for (series, id, want) in &writes {
+            mirror(m, self.graph_of(*series), *id, want)?;
         }
         if top < self.cpu_top {
             set_process_cpu_top(m, &self.graph, namespace, top)?;
             self.cpu_top = top;
         }
-        Ok(newest)
+        Ok(self.shown.iter().map(|shown| shown.ends).collect())
     }
 
     /// Publishes the two graphs' summaries where they changed.
@@ -1487,31 +1514,25 @@ impl ProcessGraphs {
                 self.marked.retain(|(series, _)| series != id);
                 self.marked.push((*id, gap));
                 self.shown[index].figures[series.index()] = Some(Reading::Gap(GapReason::Stale));
+                self.shown[index].ends[series.index()] = Some(Reading::Gap(GapReason::Stale));
             }
         }
         // A gap may have evicted the sample the CPU scale was raised for.
         let mut top = ONE_CPU_PERCENT;
-        for shown in &self.shown {
-            top = top.max(process_cpu_top(&held(m.store(), &self.graph, shown.cpu)?));
+        for shown in &mut self.shown {
+            if due.iter().any(|(id, _)| *id == shown.cpu) {
+                shown.cpu_top = process_cpu_top(&held(m.store(), &self.graph, shown.cpu)?);
+            }
+            top = top.max(shown.cpu_top);
         }
-        if !due.is_empty() && top != self.cpu_top {
+        if top != self.cpu_top {
             set_process_cpu_top(m, &self.graph, namespace, top)?;
             self.cpu_top = top;
         }
         // The summaries follow the stale gaps the graphs now hold, as the
         // host panels' do (Codex review of PR #139).
         if marked > 0 {
-            let mut newest = Vec::with_capacity(self.shown.len());
-            for shown in &self.shown {
-                let mut ends = [None; 2];
-                for series in ProcessSeries::ALL {
-                    ends[series.index()] =
-                        held(m.store(), self.graph_of(series), shown.id(series))?
-                            .last()
-                            .map(|(_, reading)| *reading);
-                }
-                newest.push(ends);
-            }
+            let newest: Vec<_> = self.shown.iter().map(|shown| shown.ends).collect();
             let summaries = self.summaries(history, &newest, interval_ms);
             self.summarize(m, summaries)?;
         }
@@ -1687,6 +1708,14 @@ impl Dashboard {
         self.recorded
             .as_ref()
             .map(|recorded| [&recorded.graph, &recorded.resident_graph])
+    }
+
+    /// How many series of the Recorded page were compared with their history
+    /// so far: a closed recording's only when it closes.
+    pub fn recorded_series_compared(&self) -> u64 {
+        self.recorded
+            .as_ref()
+            .map_or(0, |recorded| recorded.compared)
     }
 
     /// The newest CPU share and resident memory of a recording as the
@@ -2980,6 +3009,7 @@ impl Dashboard {
             summaries: [summary.clone(), summary],
             marked: Vec::new(),
             cpu_top: ONE_CPU_PERCENT,
+            compared: 0,
         });
         Ok(())
     }
@@ -3054,6 +3084,7 @@ impl Dashboard {
             summaries,
             marked: Vec::new(),
             cpu_top: ONE_CPU_PERCENT,
+            compared: 0,
         });
         Ok(())
     }
@@ -3966,10 +3997,14 @@ impl Dashboard {
                     closed: match entry.state() {
                         RecordedState::Recording => None,
                         RecordedState::Stopped(at) => Some((at, GapReason::Paused)),
-                        // No feed any more: the profile's word for one that
-                        // stopped.
-                        RecordedState::Ended(at, _) => Some((at, GapReason::Stale)),
-                    },
+                        // There is no process to read any more.
+                        RecordedState::Ended(at, _) => Some((at, GapReason::Unavailable)),
+                    }
+                    .map(|(at, reason)| Closed {
+                        generation: entry.generation(),
+                        at,
+                        reason,
+                    }),
                 })
                 .collect();
             let newest = recorded.sync(m, &wanted, interval_ms, namespace)?;
@@ -4098,7 +4133,8 @@ impl Dashboard {
                 }
                 if let Some(history) = history {
                     for graphs in staged.drill.iter_mut().chain(&mut staged.recorded) {
-                        marked += graphs.mark_stale(m, history, &drill_due, interval_ms, namespace)?;
+                        marked +=
+                            graphs.mark_stale(m, history, &drill_due, interval_ms, namespace)?;
                     }
                 }
                 Ok(marked)
@@ -4337,20 +4373,92 @@ fn update_descriptor(
     })
 }
 
+/// The model that holds the samples of `id`.
+fn samples_of(
+    store: &SemanticStore,
+    graph: &SeriesGraph,
+    id: SeriesId,
+) -> Result<ModelId, StoreError> {
+    let ns = namespace_of(store, graph)?;
+    let (_, item) = descriptor(store, graph, id)?;
+    match property(&item, ns.prop(props::SAMPLES_MODEL)) {
+        Some(Value::UnsignedInt(slot)) => Ok(ModelId::new(*slot)),
+        _ => Err(inconsistent("a descriptor names no slot")),
+    }
+}
+
+/// Where the fallback rows of `id` begin and how many it has: the newest
+/// [`MAX_FALLBACK_SAMPLES`] items of each series, one series after the other
+/// in the descriptors' order (F2).
+fn fallback_block(
+    store: &SemanticStore,
+    graph: &SeriesGraph,
+    id: SeriesId,
+) -> Result<(u64, u64), StoreError> {
+    let (at, _) = descriptor(store, graph, id)?;
+    let set = store
+        .get_model(graph.ids().series_set)
+        .ok_or_else(|| inconsistent("the series set is missing"))?;
+    let rows = |index: u64| {
+        let series = set
+            .get_item_by_index(index)
+            .ok_or_else(|| inconsistent("the series set is not dense"))?;
+        let model = samples_of(store, graph, SeriesId(series.item_id.get()))?;
+        let samples = store.get_model(model).map_or(0, |model| model.item_count());
+        Ok::<u64, StoreError>(samples.min(MAX_FALLBACK_SAMPLES as u64))
+    };
+    let start = (0..at).map(rows).sum::<Result<u64, _>>()?;
+    Ok((start, rows(at)?))
+}
+
+/// Gives the fallback rows of `id` the name its descriptor has now (F3): the
+/// at most [`MAX_FALLBACK_SAMPLES`] rows, in place, and none of the samples.
+fn relabel_fallback(
+    m: &mut MetricsTxn<'_>,
+    graph: &SeriesGraph,
+    id: SeriesId,
+) -> Result<(), StoreError> {
+    let ns = namespace_of(m.store(), graph)?;
+    let (_, item) = descriptor(m.store(), graph, id)?;
+    let cell = match property(&item, ns.prop(props::SERIES_LABEL)) {
+        Some(Value::String(label)) => Value::String(series_cell(label)),
+        _ => return Err(inconsistent("a descriptor has no label")),
+    };
+    let (start, count) = fallback_block(m.store(), graph, id)?;
+    let rows = m
+        .store()
+        .get_model(graph.ids().fallback_model)
+        .ok_or_else(|| inconsistent("the fallback model is missing"))?;
+    let mut items = Vec::with_capacity(count as usize);
+    for index in start..start + count {
+        let mut row = rows
+            .get_item_by_index(index)
+            .ok_or_else(|| inconsistent("a fallback row is missing"))?
+            .clone();
+        match &mut row.value {
+            Value::List(cells) if !cells.is_empty() => cells[0] = cell.clone(),
+            _ => return Err(inconsistent("a fallback row has no cells")),
+        }
+        items.push(row);
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    m.apply(Operation::ModelUpdate {
+        id: graph.ids().fallback_model,
+        index: Some(start),
+        items,
+    })
+}
+
 /// The items `id` holds in the store, oldest first.
 fn held(
     store: &SemanticStore,
     graph: &SeriesGraph,
     id: SeriesId,
 ) -> Result<Vec<(u64, Reading)>, StoreError> {
-    let ns = namespace_of(store, graph)?;
-    let (_, item) = descriptor(store, graph, id)?;
-    let slot = match property(&item, ns.prop(props::SAMPLES_MODEL)) {
-        Some(Value::UnsignedInt(slot)) => ModelId::new(*slot),
-        _ => return Err(inconsistent("a descriptor names no slot")),
-    };
     let model = store
-        .get_model(slot)
+        .get_model(samples_of(store, graph, id)?)
         .ok_or_else(|| inconsistent("a slot is missing"))?;
     (0..model.item_count())
         .map(|index| {
@@ -4379,10 +4487,33 @@ fn mirror(
     id: SeriesId,
     want: &[(u64, Reading)],
 ) -> Result<(), StoreError> {
-    let want = retained(want, graph.window_ms());
-    let held_now = held(m.store(), graph, id)?;
+    let want = retained(want, graph.window_ms(), 0);
+    let mut held_now = held(m.store(), graph, id)?;
     if held_now == want {
         return Ok(());
+    }
+    // What `want` no longer holds goes first, with its fallback rows: `want`
+    // can be held to a tighter bound than the SDK's own eviction knows.
+    if let Some((first, _)) = want.first() {
+        let older = held_now.partition_point(|(offset, _)| offset < first);
+        if older > 0 && older < held_now.len() {
+            let (start, rows) = fallback_block(m.store(), graph, id)?;
+            held_now.drain(..older);
+            let fewer = rows - rows.min(held_now.len() as u64);
+            for (model, index, count) in [
+                (samples_of(m.store(), graph, id)?, 0, older as u64),
+                (graph.ids().fallback_model, start, fewer),
+            ] {
+                if count > 0 {
+                    m.apply(Operation::ModelDelete {
+                        id: model,
+                        index: Some(index),
+                        count: Some(count),
+                        item_ids: Vec::new(),
+                    })?;
+                }
+            }
+        }
     }
     if let Some(newest) = held_now.last() {
         if let Some(position) = want.iter().position(|item| item == newest) {
@@ -4400,17 +4531,18 @@ fn mirror(
 /// The newest part of the ascending `items` a series keeps, by the SDK's own
 /// eviction (`MetricsTxn::record`, T6): nothing older than the newest
 /// offset less `window_ms`, and at most [`MAX_SAMPLES_PER_SERIES`], the
-/// oldest dropped first. The history and a carried `stale` gap together can
+/// oldest dropped first; with `room` for as many more items, each 1 ms after
+/// the one before it. The history and a carried `stale` gap together can
 /// exceed the bound by the gap; bounded here, a rebuild equals what the
 /// incremental writes left and is never refused (Codex review of PR #139).
-fn retained(items: &[(u64, Reading)], window_ms: u64) -> &[(u64, Reading)] {
+fn retained(items: &[(u64, Reading)], window_ms: u64, room: u64) -> &[(u64, Reading)] {
     let Some((newest, _)) = items.last() else {
         return items;
     };
-    let mut first = newest.checked_sub(window_ms).map_or(0, |cutoff| {
+    let mut first = (newest + room).checked_sub(window_ms).map_or(0, |cutoff| {
         items.partition_point(|(offset, _)| *offset < cutoff)
     });
-    let cap = usize::try_from(MAX_SAMPLES_PER_SERIES).unwrap_or(usize::MAX);
+    let cap = usize::try_from(MAX_SAMPLES_PER_SERIES - room).unwrap_or(usize::MAX);
     first = first.max(items.len().saturating_sub(cap));
     &items[first..]
 }
@@ -5019,9 +5151,45 @@ fn recorded_summary(
     )
 }
 
+/// Whether a client may take two labels for one: it compares text by
+/// canonical equivalence (Swift's `String`), this server by its bytes. Without
+/// the tables of that equivalence, two texts that are not ASCII are told apart
+/// by the ASCII they end in alone: no character but the three below is
+/// equivalent to one that ends in ASCII.
+fn may_read_alike(one: &str, other: &str) -> bool {
+    let plain = |text: &str| -> String {
+        text.chars()
+            .filter(|character| *character != '…')
+            .map(|character| match character {
+                '\u{212a}' => 'K',
+                '\u{37e}' => ';',
+                '\u{1fef}' => '`',
+                other => other,
+            })
+            .collect()
+    };
+    if one == other {
+        return true;
+    }
+    let (one, other) = (plain(one), plain(other));
+    match (one.is_ascii(), other.is_ascii()) {
+        (true, true) => one == other,
+        (false, false) => {
+            let end = |text: &str| {
+                text.rsplit(|character: char| !character.is_ascii())
+                    .next()
+                    .map(str::to_string)
+            };
+            end(&one) == end(&other)
+        }
+        _ => false,
+    }
+}
+
 /// The label of each recording's two lines: its process's name, with the PID
-/// where another recorded process has the same name, and a tag where even
-/// that is the same (a reused PID), so no two read alike (D1).
+/// where another recorded process's name may read the same
+/// ([`may_read_alike`]), and a tag where even that may (a reused PID), so no
+/// two read alike (D1).
 fn recorded_labels(recordings: &[crate::history::Recorded]) -> Vec<String> {
     let parts: Vec<(&str, &str)> = recordings
         .iter()
@@ -5031,40 +5199,36 @@ fn recorded_labels(recordings: &[crate::history::Recorded]) -> Vec<String> {
         let room = MAX_SERIES_LABEL_BYTES - tag.len();
         format!("{}{tag}", cut(name, room))
     };
+    let alike = |one: &str, other: &str| may_read_alike(&series_cell(one), &series_cell(other));
     let plain: Vec<String> = parts.iter().map(|(_, name)| bounded(name, "")).collect();
-    let mut taken = HashSet::new();
-    parts
-        .iter()
-        .zip(&plain)
-        .zip(recordings)
-        .map(|(((process, name), own), recorded)| {
-            let cell = series_cell(own);
-            let alone = plain
-                .iter()
-                .filter(|other| series_cell(other) == cell)
-                .count()
-                == 1;
-            let named = if alone {
-                own.clone()
-            } else {
-                let number = process.rsplit(' ').next().unwrap_or_default();
-                bounded(name, &format!(" {}", cut(number, 10)))
-            };
-            let label = if taken.contains(&series_cell(&named)) {
-                // At most four recordings, each in a place of its own: one
-                // of these tags is free whatever the processes are called.
-                (0..)
-                    .map(|step| recorded.slot() + 1 + step * crate::history::MAX_RECORDINGS)
-                    .map(|tag| bounded(name, &format!(" ~{tag}")))
-                    .find(|label| !taken.contains(&series_cell(label)))
-                    .unwrap_or(named)
-            } else {
-                named
-            };
-            taken.insert(series_cell(&label));
-            label
-        })
-        .collect()
+    let mut taken: Vec<String> = Vec::with_capacity(recordings.len());
+    for (index, ((process, name), recorded)) in parts.iter().zip(recordings).enumerate() {
+        let own = &plain[index];
+        let alone = plain
+            .iter()
+            .enumerate()
+            .all(|(other, label)| other == index || !alike(own, label));
+        let named = if alone {
+            own.clone()
+        } else {
+            let number = process.rsplit(' ').next().unwrap_or_default();
+            bounded(name, &format!(" {}", cut(number, 10)))
+        };
+        let free = |label: &String| taken.iter().all(|other| !alike(label, other));
+        let label = if free(&named) {
+            named
+        } else {
+            // At most four recordings, each in a place of its own: one of
+            // these tags is free whatever the processes are called.
+            (0..)
+                .map(|step| recorded.slot() + 1 + step * crate::history::MAX_RECORDINGS)
+                .map(|tag| bounded(name, &format!(" ~{tag}")))
+                .find(free)
+                .unwrap_or(named)
+        };
+        taken.push(label);
+    }
+    taken
 }
 
 /// The drill-down's summary: `figures` are the newest CPU and resident items

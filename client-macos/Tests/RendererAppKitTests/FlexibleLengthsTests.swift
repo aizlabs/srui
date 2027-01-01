@@ -42,13 +42,24 @@ struct FlexibleLengthsTests {
     /// Layout holds it to whatever it is placed at.
     @Test
     func aTextIsPlacedAtAWholePointWithinItsBounds() {
-        func placed(_ width: CGFloat, _ minimum: CGFloat, _ maximum: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
-            WrappingRowView.wholePoints(width, within: Item(base: width, minimum: minimum, maximum: maximum))
+        func placed(_ width: CGFloat, _ minimum: CGFloat, _ maximum: CGFloat = .greatestFiniteMagnitude, room: CGFloat = 1000) -> CGFloat {
+            WrappingRowView.wholePoints([width], of: [Item(base: width, minimum: minimum, maximum: maximum)], texts: [true], available: room)[0]
         }
-        #expect(placed(39.5, 0) == 39 && placed(39, 39) == 39 && placed(39.999, 0) == 40)
+        #expect(placed(39.5, 0) == 39 && placed(39, 39) == 39 && placed(40 - 1e-9, 0) == 40)
         #expect(placed(39.5, 39.5) == 40, "the point above, where the one below is less than its minimum")
         #expect(placed(39.5, 39.5, 39.5) == 39.5, "no whole point is within its bounds")
-        #expect(placed(39.7, 39.5, 39.8) == 39.7)
+        #expect(placed(39.7, 39.5, 39.8) == 39.7 && placed(39.995, 39.995, 39.995) == 39.995)
+        #expect(placed(160.25, 160.25, room: 160.25) == 160.25, "the line has no room for the point above")
+        // What another Text gave up is room; a child that is no Text keeps its fraction.
+        let line = [Item(base: 50.9), Item(base: 160.25, minimum: 160.25), Item(base: 20.5)]
+        #expect(WrappingRowView.wholePoints([50.9, 160.25, 20.5], of: line, texts: [true, true, false], available: 231.65) == [50, 161, 20.5])
+        // No line is made wider, whatever the widths and bounds.
+        for step in 0..<400 {
+            let (a, b) = (30 + CGFloat(step) * 0.37, 60 + CGFloat(step) * 0.113)
+            let items = [Item(base: a, minimum: step % 3 == 0 ? a : 0), Item(base: b, minimum: step % 2 == 0 ? b : 0)]
+            let whole = WrappingRowView.wholePoints([a, b], of: items, texts: [true, true], available: a + b)
+            #expect(whole.reduce(0, +) <= a + b + 1e-5 && zip(whole, items).allSatisfy { $0 >= $1.minimum }, "\([a, b]) -> \(whole)")
+        }
 
         let row = WrappingRowView()
         row.spacing = 0

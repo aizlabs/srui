@@ -791,9 +791,9 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BUTTONS),
         [
+            ACTION_PREPARE,
             srui_process_explorer::chrome::TERMINATE_SPACER,
             srui_process_explorer::chrome::TERMINATE_CANCEL,
-            ACTION_PREPARE,
         ]
     );
     // Disks and Network: one summary line in the page's first row, and the

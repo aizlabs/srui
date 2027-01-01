@@ -819,6 +819,15 @@ pub struct ProcessView {
     stated: Stated,
     /// The process row the fixture's pre-fill promoted, while it stands.
     prefilled: Option<ItemId>,
+    /// The latest promotion committed in the shown collection: its revision,
+    /// from which every client shows that item selected (PX-073-G21).
+    promotion: Option<(u64, ItemId)>,
+    /// The revision the latest report of a selection was observed at: one
+    /// observed before a promotion is replaced by it on its client.
+    reported_at: u64,
+    /// Whether the Terminate sheet is to be dismissed and the commit that
+    /// dismisses it was refused: the next publication tries again.
+    question_leaving: bool,
     /// Per device table, the newest promotion the server made: its revision,
     /// and what a client shows selected once it applied it and what followed.
     device_stated: [Option<(u64, Option<ItemId>)>; 2],
@@ -927,6 +936,7 @@ impl ProcessView {
             columns: &mut self.columns,
             search: &mut self.search_published,
             promoted: &mut self.promoted,
+            promotion: &mut self.promotion,
             keep_visible: &mut self.keep_visible,
             owner: &mut self.owner_published,
             inspector: &mut self.inspector_published,
@@ -1175,6 +1185,9 @@ impl ProcessView {
                 device_reported: [None, None],
                 stated,
                 prefilled: None,
+                promotion: None,
+                reported_at: 0,
+                question_leaving: false,
                 device_stated: [None, None],
                 window_due: false,
                 devices_due: false,
@@ -3568,6 +3581,7 @@ impl ProcessView {
         // client's, decides whether the inspector's and follow's process is
         // hidden (PX-018).
         self.holder = Holder::Client(client.to_vec());
+        self.reported_at = session.current_revision();
         // A row hidden under a parent the client keeps collapsed cannot be
         // selected there: a report naming one was sent before a commit moved
         // the row under that parent, and the client has since dropped the
@@ -3620,6 +3634,24 @@ impl ProcessView {
         self.inspector.clear();
         self.follow.cleared();
         self.publish_selection(session)
+    }
+
+    /// Whether `client`, in what it had seen at revision `observed`, shows the
+    /// inspector's process selected, so that a command it sent then means
+    /// that process (PX-073-G21). A selection is client-local (§22.5) and the
+    /// inspector is shared: after another client's selection this one still
+    /// shows its own row, and a right-click on that row reports nothing,
+    /// because it is selected already. So it is the client that reported the
+    /// selection last; or, for a promotion (a search, a switch of the view),
+    /// which replaces every client's selection, any client that had it. A
+    /// report observed before the newest promotion lost to it on its client.
+    pub fn selection_shown_to(&self, client: &[u8], observed: u64) -> bool {
+        match self.promotion {
+            Some((at, item)) if self.reported_at < at => {
+                observed >= at && self.inspector.selected() == Some(item)
+            }
+            _ => self.holder == Holder::Client(client.to_vec()),
+        }
     }
 
     /// Publishes the inspector and follow after a selection or a clear.
@@ -5169,8 +5201,10 @@ impl ProcessView {
         };
         let marked = dashboard.mark_stale(session, now, self.history.as_ref());
         // The meters, the cards and the inspectors go stale with their
-        // graphs, whatever the timer could write there.
+        // graphs, whatever the timer could write there. So does what they
+        // would terminate (PX-073-G21).
         self.sync_window(session);
+        self.sync_actions(session);
         marked
     }
 
@@ -5751,6 +5785,12 @@ impl ProcessView {
         // Due until both have committed: whatever fails here is published by
         // the next call, which starts from what did commit.
         self.window_due = true;
+        let change = match change {
+            crate::dashboard::WindowChange::Refresh if self.question_leaving => {
+                crate::dashboard::WindowChange::Sheet(None)
+            }
+            change => change,
+        };
         let selection = self.sync_selection_controls(session)?;
         let chrome = self.window_chrome();
         let system = self
@@ -5763,7 +5803,47 @@ impl ProcessView {
             None => false,
         };
         self.window_due = false;
+        self.follow_question(session);
         Ok(committed || selection)
+    }
+
+    /// Dismisses the Terminate sheet, if it is the one presented
+    /// (PX-073-G21). A refused commit leaves it presented and due to go: the
+    /// next publication of the window dismisses it, and none shows its
+    /// question as open again.
+    pub fn dismiss_terminate(&mut self, session: &Session) -> Result<(), SessionError> {
+        if !self.terminate_presented() {
+            return Ok(());
+        }
+        self.question_leaving = true;
+        self.set_window(session, crate::dashboard::WindowChange::Sheet(None))?;
+        Ok(())
+    }
+
+    pub(crate) fn terminate_presented(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.sheet() == Some(crate::chrome::Sheet::Terminate))
+    }
+
+    /// Has the action gate withdraw its question once the sheet that asks it
+    /// is gone, whatever dismissed it (PX-073-G21): another sheet's Done,
+    /// sent before this one was presented, closes it too.
+    fn follow_question(&mut self, session: &Session) {
+        if self.terminate_presented() {
+            return;
+        }
+        self.question_leaving = false;
+        let Some(gate) = &self.actions else {
+            return;
+        };
+        let mut gate = crate::actions::lock_actions(gate);
+        if gate.sheet_gone() {
+            gate.hold_for(self);
+            if let Err(error) = gate.publish(session) {
+                eprintln!("srtop: action controls not published: {error}");
+            }
+        }
     }
 
     /// In the dashboard's window the shell's Tag and Tag-with-descendants
@@ -6557,6 +6637,9 @@ pub fn selection_changed(
         }
         None => view.select_item_in(session, client, node, None),
     };
+    if node == view.mode.node() {
+        view.reported_at = event.observed_revision;
+    }
     if let Err(error) = published {
         eprintln!("srtop: inspector not published: {error}");
     }
@@ -6669,6 +6752,13 @@ impl crate::actions::ActionTargets for ProcessView {
         self.sampling.resuming()
     }
 
+    /// As the window's figures are (PX-073-G21); the shell marks none.
+    fn stale(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.figures_stale(self.clock.now()))
+    }
+
     fn selected(&self) -> Option<ProcessKey> {
         self.inspector.selected_row().map(|row| row.key.clone())
     }
@@ -6694,14 +6784,10 @@ impl crate::actions::ActionTargets for ProcessView {
     /// without a record.
     fn exited(&self, key: &ProcessKey) -> bool {
         use crate::actions::TargetState;
-        match self.state_of(key) {
-            TargetState::Replaced => true,
-            TargetState::Historical => self
-                .last_seen
-                .get(key)
-                .is_some_and(|tombstone| tombstone.departure().exited()),
-            _ => false,
-        }
+        matches!(
+            self.state_of(key),
+            TargetState::Replaced | TargetState::Historical
+        )
     }
 
     /// A detail read found the inspector's target exited while its row is
@@ -6755,10 +6841,12 @@ impl ProcessView {
             });
         if replaced {
             TargetState::Replaced
-        } else if self.last_seen.get(key).is_some() {
-            TargetState::Historical
         } else {
-            TargetState::Unknown
+            match self.last_seen.get(key) {
+                Some(record) if record.departure().exited() => TargetState::Historical,
+                Some(_) => TargetState::Unobserved,
+                None => TargetState::Unknown,
+            }
         }
     }
 }
@@ -7496,6 +7584,9 @@ fn commit_reaching(
                 });
                 *published.promoted = promoted;
                 *published.keep_visible = keep_visible;
+                if let Some(item) = promotion_in(chunk) {
+                    *published.promotion = Some((session.current_revision(), item));
+                }
                 committed += 1;
             }
             Err(error) => return (committed, start, Err(error)),
@@ -8068,6 +8159,8 @@ struct Published<'a> {
     search: &'a mut SearchView,
     /// The table's promoted selection as the store holds it (PX-011).
     promoted: &'a mut Option<ItemId>,
+    /// The latest promotion committed, with its revision (PX-073-G21).
+    promotion: &'a mut Option<(u64, ItemId)>,
     /// The table's `keep_visible` hint as the store holds it (PX-017).
     keep_visible: &'a mut Option<ItemId>,
     /// The user-filter controls as announced (PX-012).
@@ -8352,6 +8445,8 @@ impl Effect {
             view_status,
             threads,
             tags,
+            // Recorded with the commit, above.
+            promotion: _,
         } = published;
         match self {
             Self::ViewMode(shown) => **mode = *shown,

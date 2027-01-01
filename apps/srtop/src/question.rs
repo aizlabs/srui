@@ -91,6 +91,13 @@ pub fn reason(refusal: &Refusal, lifetime: Duration) -> String {
         Refusal::Paused => "Resume updates to terminate a process.".into(),
         Refusal::Resuming => "Wait for the first update after resuming.".into(),
         Refusal::History => "Choose Live to terminate a process.".into(),
+        Refusal::Stale => {
+            "No update has arrived for a while: wait for the next one to terminate a process.".into()
+        }
+        Refusal::SelectedElsewhere => {
+            "The selected process was changed elsewhere: click another row, then the one you mean."
+                .into()
+        }
         Refusal::NothingSelected => "Select a process to terminate it.".into(),
         Refusal::NotAProcess => "This is a thread: select its process to terminate it.".into(),
         Refusal::PidUnknown => "The PID of this process could not be read.".into(),
@@ -98,6 +105,10 @@ pub fn reason(refusal: &Refusal, lifetime: Duration) -> String {
             "The latest update could not confirm that this process is still running.".into()
         }
         Refusal::Historical => "This process has ended.".into(),
+        Refusal::Unobserved => {
+            "This process is no longer in the list, and it is not known whether it has ended."
+                .into()
+        }
         Refusal::Replaced => "This process has ended, and another one now uses its PID.".into(),
         Refusal::Unknown => "This process is no longer in the list.".into(),
         Refusal::NotOwned {
@@ -159,8 +170,8 @@ pub fn unsupported(why: &str) -> String {
 }
 
 /// A request the sheet sent, and how long its line stays (PX-073-G21): until
-/// the outcome is known and another process is selected after that, or the
-/// next question is asked.
+/// the outcome is known and another process is selected after that, the
+/// next question is asked, or another process with its PID is selected.
 #[derive(Debug, Clone)]
 pub struct Aftermath {
     subject: Subject,
@@ -189,7 +200,18 @@ impl Aftermath {
         outcome: Option<&ObservedOutcome>,
         selected: Option<ProcessKey>,
     ) -> bool {
-        if !self.dry_run && matches!(outcome, None | Some(ObservedOutcome::Watching)) {
+        let waiting = !self.dry_run && matches!(outcome, None | Some(ObservedOutcome::Watching));
+        // The line names a name and a PID: never beside another instance that
+        // has both, which it would seem to be about. A thread has its
+        // process's PID, and may be the watched process's own.
+        if selected.as_ref().is_some_and(|selected| {
+            *selected != self.subject.key
+                && selected.pid == self.subject.key.pid
+                && !(waiting && selected.is_thread())
+        }) {
+            return false;
+        }
+        if waiting {
             return true;
         }
         match &self.settled_on {
@@ -247,11 +269,14 @@ mod tests {
             Refusal::Paused,
             Refusal::Resuming,
             Refusal::History,
+            Refusal::Stale,
+            Refusal::SelectedElsewhere,
             Refusal::NothingSelected,
             Refusal::NotAProcess,
             Refusal::PidUnknown,
             Refusal::Unconfirmed,
             Refusal::Historical,
+            Refusal::Unobserved,
             Refusal::Replaced,
             Refusal::Unknown,
             Refusal::NotOwned {

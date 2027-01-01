@@ -3561,6 +3561,18 @@ impl Dashboard {
             .map(|due| due.max(earliest))
     }
 
+    /// Whether the figures, and the rows beside them, are out of date at
+    /// `now`: `stale` was stated since the newest accepted scan, or is due
+    /// ([`Freshness::stale_deadline`]). A failed scan since does not make
+    /// them current.
+    pub fn figures_stale(&self, now: Duration) -> bool {
+        self.freshness.stale_marked
+            || self
+                .freshness
+                .stale_deadline(self.interval_ms)
+                .is_some_and(|deadline| deadline <= self.offset(now))
+    }
+
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
         let (Some(drill), Some(history)) = (&self.drill, history) else {
             return Vec::new();

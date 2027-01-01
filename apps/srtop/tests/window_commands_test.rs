@@ -242,6 +242,11 @@ impl Explorer {
             )
         });
         install_actions(&session, &view, &Arc::new(Mutex::new(gate))).unwrap();
+        // The sheet names the owner, which a worker looks up.
+        assert!(lock_view(&view)
+            .owner_filter()
+            .names()
+            .wait_idle(Duration::from_secs(10)));
         install_history_view(&session, &view).unwrap();
         let refuse = Arc::new(Refuse::default());
         session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
@@ -2256,7 +2261,7 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     let buttons = e.children(TERMINATE_BUTTONS);
     assert_eq!(
         buttons[..3],
-        [TERMINATE_SPACER, TERMINATE_CANCEL, ACTION_PREPARE]
+        [ACTION_PREPARE, TERMINATE_SPACER, TERMINATE_CANCEL]
     );
     assert_eq!(buttons.len(), 4, "{buttons:?}");
     assert_eq!(e.kind(buttons[3]), TypeRef::BUTTON);
@@ -3080,8 +3085,11 @@ fn each_about_sheet_has_a_title_and_its_done_button_at_the_right() {
             e.property(about.done, PropertyRef::SHORTCUT),
             Some(Value::from(srui_sdk::Dialog::DEFAULT_SHORTCUT))
         );
-        // The same shape as the Terminate sheet's button row.
-        assert_eq!(e.kind(e.children(TERMINATE_BUTTONS)[0]), TypeRef::SPACER);
+        // The same shape as the Terminate sheet's button row, after its Ask
+        // Again, which is shown under an expired question only (PX-073-G21).
+        assert_eq!(e.children(TERMINATE_BUTTONS)[0], ACTION_PREPARE);
+        assert!(!e.shown(ACTION_PREPARE));
+        assert_eq!(e.kind(e.children(TERMINATE_BUTTONS)[1]), TypeRef::SPACER);
         // It still opens from its card and closes on Done.
         e.click(window::card(panel).info);
         assert!(e.presented(Sheet::About(panel)));

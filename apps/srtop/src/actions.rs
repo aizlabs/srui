@@ -111,7 +111,12 @@
 //! [`crate::question`]'s, published by this gate in the transaction that
 //! creates or deletes the button. The process is the server's resolved
 //! selection when the click arrives, which a context menu's row has become
-//! by then. An expired question offers Ask Again, which asks anew for the
+//! by then; where another client has changed it since, nothing is asked
+//! ([`ProcessView::selection_shown_to`]). Every event of the sheet counts for
+//! the question it was made on: it is accepted only while that question's
+//! sheet is presented and only when observed at or after the commit that
+//! presented it ([`of_presented_question`]), and the question is withdrawn
+//! with its sheet, whatever dismissed it. An expired question offers Ask Again, which asks anew for the
 //! same instance and nothing else ([`ActionGate::ask_again`]); the refresh
 //! loop's timer withdraws it on time whatever the sampling interval, paused
 //! or not ([`ActionGate::observation_due`]).
@@ -533,8 +538,13 @@ pub enum TargetState {
     },
     /// A row kept from an earlier scan: the latest one did not confirm it.
     Unconfirmed,
-    /// Only a last-observed record is left of it (PX-021).
+    /// Only a last-observed record is left of it, which says that it exited
+    /// (PX-021).
     Historical,
+    /// Only a last-observed record is left of it, and nothing established
+    /// that it exited: a scan that could not list it all, or a record evicted
+    /// at a limit (PX-021, PX-073-G21).
+    Unobserved,
     /// The latest scan lists another instance under its PID.
     Replaced,
     /// The server knows nothing of it.
@@ -555,6 +565,12 @@ pub trait ActionTargets {
     /// Whether the view was resumed and has not yet published a sample, so
     /// its rows are still the frozen ones, not the latest scan.
     fn resuming(&self) -> bool;
+    /// Whether the view's rows are out of date, by the rule that marks the
+    /// window's figures `stale` (PX-073-G21): three intervals without a
+    /// sample, so never for one late scan. A view that marks none has none.
+    fn stale(&self) -> bool {
+        false
+    }
     /// The process instance the server resolved as selected.
     fn selected(&self) -> Option<ProcessKey>;
     /// Whether that instance has a row published now: a filtered process, or
@@ -635,6 +651,12 @@ pub enum Refusal {
     /// The view shows the recorded history (PX-091): no action applies to a
     /// recorded sample, and none is taken while History is shown.
     History,
+    /// The view's rows are out of date ([`ActionTargets::stale`]): a request
+    /// waits for the next sample (PX-073-G21).
+    Stale,
+    /// The selected process is not the one the requesting client chose or was
+    /// shown as selected (PX-073-G21).
+    SelectedElsewhere,
     /// No process row is selected.
     NothingSelected,
     /// A thread row is selected; actions target processes.
@@ -644,8 +666,11 @@ pub enum Refusal {
     /// The latest scan did not confirm the process: its row is kept from an
     /// earlier one.
     Unconfirmed,
-    /// The process left; only its last-observed record remains.
+    /// The process exited; only its last-observed record remains.
     Historical,
+    /// Only its last-observed record remains, and whether it exited is not
+    /// known (PX-073-G21).
+    Unobserved,
     /// Another process now holds its PID.
     Replaced,
     /// The server knows nothing of the process.
@@ -702,6 +727,12 @@ impl Refusal {
                 "the view shows recorded history, to which no action applies; choose Live first"
                     .into()
             }
+            Self::Stale => {
+                "no sample arrived for three intervals, so the rows are out of date".into()
+            }
+            Self::SelectedElsewhere => {
+                "the selected process was changed by another client or a search".into()
+            }
             Self::NothingSelected => "select a process row first".into(),
             Self::NotAProcess => "a thread is selected; actions target processes".into(),
             Self::PidUnknown => "the scan could not read the process's PID".into(),
@@ -709,7 +740,9 @@ impl Refusal {
                 "the latest scan did not confirm the process; its row is kept from an earlier scan"
                     .into()
             }
-            Self::Historical => "the process left; only its last-observed record remains".into(),
+            Self::Historical | Self::Unobserved => {
+                "the process left; only its last-observed record remains".into()
+            }
             Self::Replaced => "another process now holds its PID".into(),
             Self::Unknown => "the server does not know the process".into(),
             Self::NotOwned {
@@ -764,14 +797,15 @@ pub fn hold_of(targets: &dyn ActionTargets) -> Option<Refusal> {
 
 /// Why no action can be prepared or confirmed on `targets` now, whatever the
 /// target: the view shows the recorded history (PX-091), or its rows are
-/// not the latest scan ([`hold_of`]). What Prepare and Confirm check and
+/// not the latest scan ([`hold_of`]) or out of date
+/// ([`ActionTargets::stale`], PX-073-G21). What Prepare and Confirm check and
 /// what the controls' enabled state is published by. Observation of a sent
 /// request asks [`hold_of`] alone: in History the rows are still current.
 pub fn gate_of(targets: &dyn ActionTargets) -> Option<Refusal> {
     if targets.inspecting_history() {
         Some(Refusal::History)
     } else {
-        hold_of(targets)
+        hold_of(targets).or_else(|| targets.stale().then_some(Refusal::Stale))
     }
 }
 
@@ -787,6 +821,7 @@ pub fn ineligible(state: &TargetState, departed: bool) -> Option<Refusal> {
         TargetState::Current { .. } => None,
         TargetState::Unconfirmed => Some(Refusal::Unconfirmed),
         TargetState::Historical => Some(Refusal::Historical),
+        TargetState::Unobserved => Some(Refusal::Unobserved),
         TargetState::Replaced => Some(Refusal::Replaced),
         TargetState::Unknown => Some(Refusal::Unknown),
     }
@@ -1223,6 +1258,12 @@ pub struct ActionGate {
     /// Whether the selection still names it, as last recorded
     /// ([`Self::hold_for`]): Ask Again asks for that instance alone.
     subject_selected: bool,
+    /// The revision from which an event of the Terminate sheet belongs to
+    /// what the sheet presents now: the commit that presented it, or that
+    /// replaced an expired question by a new one (Ask Again). `None` while
+    /// the sheet is not presented, and then no event of it is accepted
+    /// (PX-073-G21).
+    presented: Option<u64>,
     /// The request the sheet sent last, while its line is shown.
     aftermath: Option<Aftermath>,
     published: Option<ActionsView>,
@@ -1284,6 +1325,7 @@ impl ActionGate {
             confirm_parent: None,
             subject: None,
             subject_selected: false,
+            presented: None,
             aftermath: None,
             published: None,
             shown: None,
@@ -1637,6 +1679,7 @@ impl ActionGate {
             } => (pid, owner, thread, who),
             TargetState::Unconfirmed => return Err(Refusal::Unconfirmed),
             TargetState::Historical => return Err(Refusal::Historical),
+            TargetState::Unobserved => return Err(Refusal::Unobserved),
             TargetState::Replaced => return Err(Refusal::Replaced),
             TargetState::Unknown => return Err(Refusal::Unknown),
         };
@@ -1686,6 +1729,17 @@ impl ActionGate {
         client: &[u8],
         operation: ActionOperation,
     ) -> Result<IntentId, ActionOutcome> {
+        self.prepare_unless(None, targets, client, operation)
+    }
+
+    /// [`Self::prepare`], refused for `refusal` if there is one.
+    fn prepare_unless(
+        &mut self,
+        refusal: Option<Refusal>,
+        targets: &dyn ActionTargets,
+        client: &[u8],
+        operation: ActionOperation,
+    ) -> Result<IntentId, ActionOutcome> {
         // A new Prepare replaces the old intent whatever its result: a
         // refused one leaves nothing pending, and the old panel goes with the
         // next publication.
@@ -1702,7 +1756,13 @@ impl ActionGate {
             // The line about an earlier request has been read by now.
             self.aftermath = self.aftermath.take().filter(|earlier| !earlier.settled());
         }
-        let prepared = self.prepare_intent(targets, client, operation);
+        let prepared = match refusal {
+            Some(reason) => Err(ActionOutcome::Refused {
+                intent: None,
+                reason,
+            }),
+            None => self.prepare_intent(targets, client, operation),
+        };
         match prepared {
             Ok((intent, slot)) => {
                 let id = intent.id;
@@ -1943,9 +2003,9 @@ impl ActionGate {
 
     /// Withdraws the pending intent when it can no longer be confirmed
     /// (PX-030): expired, navigated away from, the server read-only, or its
-    /// target no longer the latest scan's eligible instance. A paused or
-    /// resuming view keeps it on hold instead, unless it expired or the
-    /// selection moved. The panel goes with the next publication.
+    /// target no longer the latest scan's eligible instance. A paused,
+    /// resuming or stale view keeps it on hold instead, unless it expired or
+    /// the selection moved. The panel goes with the next publication.
     pub fn revalidate(&mut self, targets: &dyn ActionTargets) {
         let Some(pending) = &self.pending else {
             return;
@@ -2000,7 +2060,7 @@ impl ActionGate {
         if targets.inspecting_history() {
             return Some(Refusal::History);
         }
-        if hold_of(targets).is_some() {
+        if gate_of(targets).is_some() {
             return None;
         }
         match Self::account(targets) {
@@ -2041,6 +2101,32 @@ impl ActionGate {
         if self.pending.is_some() {
             self.cancel();
         }
+    }
+
+    /// The sheet was presented, or its expired question replaced, by the
+    /// commit of `revision`: what it shows counts from there on.
+    fn present(&mut self, revision: u64) {
+        self.presented = Some(revision);
+        if let Some(pending) = &mut self.pending {
+            pending.confirmable_from = Some(revision);
+        }
+    }
+
+    /// The Terminate sheet is not presented (any more), whoever dismissed it
+    /// (PX-073-G21): a question nobody can see is withdrawn. Returns whether
+    /// it was presented.
+    pub(crate) fn sheet_gone(&mut self) -> bool {
+        let presented = self.presented.take().is_some();
+        if presented {
+            self.cancel_pending();
+        }
+        presented
+    }
+
+    /// Whether an event observed at `revision` is one of what the sheet
+    /// presents now, and not of an earlier question or of no sheet at all.
+    fn presents(&self, revision: u64) -> bool {
+        self.presented.is_some_and(|from| revision >= from)
     }
 
     /// The prepare button's label in this mode.
@@ -2175,10 +2261,12 @@ impl ActionGate {
         Some(match (&self.report, &self.pending) {
             (_, Some(_)) => SheetView {
                 title: question,
-                aside: match self.hold.as_ref().or(target) {
-                    Some(reason) => question::reason(reason, self.lifetime),
-                    None if self.mode == ActionMode::Terminate => String::new(),
-                    None => question::TEST_LINE.into(),
+                aside: {
+                    let test = (self.mode != ActionMode::Terminate)
+                        .then(|| question::TEST_LINE.to_string());
+                    let held = self.hold.as_ref().or(target);
+                    let held = held.map(|reason| question::reason(reason, self.lifetime));
+                    test.into_iter().chain(held).collect::<Vec<_>>().join(" ")
                 },
                 leave: question::CANCEL.into(),
                 asking: true,
@@ -2218,10 +2306,26 @@ impl ActionGate {
                     format!("It is not known whether it was asked to quit: {reason}."),
                 ),
                 // Sent: the sheet closes, and the inspector's line says the
-                // rest ([`Aftermath`]).
-                _ => closing(question),
+                // rest ([`Aftermath`]). One that could not be closed says it
+                // too, and never asks again what was answered.
+                _ => match &self.aftermath {
+                    Some(aftermath) if self.presented.is_some() => stated(
+                        question,
+                        aftermath.text(self.observed(), self.observation_window),
+                    ),
+                    _ => closing(question),
+                },
             },
-            (Report::Idle | Report::Prepared | Report::Cancelled(_), None) => closing(question),
+            (Report::Idle | Report::Prepared | Report::Cancelled(_), None) => {
+                if self.presented.is_some() {
+                    stated(
+                        question,
+                        question::reason(&Refusal::Withdrawn, self.lifetime),
+                    )
+                } else {
+                    closing(question)
+                }
+            }
         })
     }
 
@@ -2450,9 +2554,24 @@ impl ActionGate {
         Ok(())
     }
 
+    /// The pending intent's panel is published at `revision`: it can be
+    /// confirmed from there on. In the window only once its sheet is presented
+    /// too ([`Self::present`]), which a new question's is not yet, and an
+    /// expired one's, asked again, is.
+    fn shown_at(&mut self, revision: u64) {
+        let fresh = |pending: &&mut Pending| pending.confirmable_from.is_none();
+        if self.confirm_parent.is_some() {
+            if self.presented.is_some() && self.pending.as_mut().filter(fresh).is_some() {
+                self.present(revision);
+            }
+        } else if let Some(pending) = self.pending.as_mut().filter(fresh) {
+            pending.confirmable_from = Some(revision);
+        }
+    }
+
     /// Publishes what changed in the controls, in one transaction. A pending
     /// intent becomes confirmable from the revision of the commit that first
-    /// shows its panel; one whose panel never committed is discarded, so a
+    /// shows its panel ([`Self::shown_at`]); one whose panel never committed is discarded, so a
     /// client can confirm only a confirmation it can have seen. A withdrawn,
     /// cancelled or confirmed intent's panel is deleted in the same commit.
     pub fn publish(&mut self, session: &Session) -> Result<(), SessionError> {
@@ -2524,12 +2643,8 @@ impl ActionGate {
         });
         if published == target {
             self.published = Some(target);
-            if let Some(pending) = &mut self.pending {
-                // Already shown, unchanged: confirmable from now on.
-                pending
-                    .confirmable_from
-                    .get_or_insert(session.current_revision());
-            }
+            // Already shown, unchanged: confirmable from now on.
+            self.shown_at(session.current_revision());
             return Ok(());
         }
         let committed = session.transaction_with_result(|ui, _| {
@@ -2616,13 +2731,10 @@ impl ActionGate {
         });
         match committed {
             Ok(result) => {
+                let revision = result.transaction.new_revision;
                 self.shown = target.panel.as_ref().map(|panel| panel.slot);
                 self.published = Some(target);
-                if let Some(pending) = &mut self.pending {
-                    pending
-                        .confirmable_from
-                        .get_or_insert(result.transaction.new_revision);
-                }
+                self.shown_at(revision);
                 Ok(())
             }
             Err(error) => {
@@ -2819,8 +2931,11 @@ pub fn cancel_requested(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, ses
 /// (PX-073-G21): prepares the intent for the process the server resolved as
 /// selected, publishes its question, or why there is none, and presents the
 /// Terminate sheet. Nothing while a sheet is presented: a second client's
-/// click never replaces the question another one is reading. Only the event's
-/// `client_instance_id` is read.
+/// click never replaces the question another one is reading. A client whose
+/// selection another one has since replaced is refused
+/// ([`ProcessView::selection_shown_to`]): the process it clicked is not the
+/// one this would ask about. Only the event's `client_instance_id` and
+/// `observed_revision` are read.
 pub fn question_requested(
     view: &Mutex<ProcessView>,
     session: &Session,
@@ -2837,10 +2952,12 @@ pub fn question_requested(
     {
         return;
     }
+    let elsewhere = !view.selection_shown_to(&event.client_instance_id, event.observed_revision);
     {
         let mut gate = lock_actions(&gate);
         // A refusal is what the sheet then says.
-        let _ = gate.prepare(
+        let _ = gate.prepare_unless(
+            elsewhere.then_some(Refusal::SelectedElsewhere),
             &*view,
             &event.client_instance_id,
             ActionOperation::Terminate,
@@ -2854,26 +2971,41 @@ pub fn question_requested(
     }
     // The refresh loop arms the question's expiry.
     view.wake_observation();
-    if let Err(error) = view.set_window(session, WindowChange::Sheet(Some(Sheet::Terminate))) {
-        // A question nobody can see is no question.
-        eprintln!("srtop: terminate sheet not presented: {error}");
-        let mut gate = lock_actions(&gate);
-        gate.cancel_pending();
-        if let Err(error) = gate.publish(session) {
-            eprintln!("srtop: action controls not published: {error}");
+    let presented = view.set_window(session, WindowChange::Sheet(Some(Sheet::Terminate)));
+    let mut gate = lock_actions(&gate);
+    match presented {
+        // Only now has anyone been asked. No commit that precedes this one
+        // showed the question, though its button was there already.
+        Ok(_) => gate.present(session.current_revision()),
+        Err(error) => {
+            // A question nobody can see is no question.
+            eprintln!("srtop: terminate sheet not presented: {error}");
+            gate.cancel_pending();
+            if let Err(error) = gate.publish(session) {
+                eprintln!("srtop: action controls not published: {error}");
+            }
         }
     }
 }
 
-/// Dismisses the Terminate sheet, if it is the one presented.
+/// Whether `event`, of a control of the Terminate sheet, is one of what that
+/// sheet presents now: the sheet is presented, and the event was observed at
+/// or after the commit that presented this question or statement. The one rule
+/// every event of the sheet passes first (PX-073-G21); one that does not is
+/// an earlier question's, and changes nothing.
+fn of_presented_question(
+    gate: &Mutex<ActionGate>,
+    view: &ProcessView,
+    event: &srui_protocol::Event,
+) -> bool {
+    view.terminate_presented() && lock_actions(gate).presents(event.observed_revision)
+}
+
+/// Dismisses the Terminate sheet. One that could not be dismissed is due to
+/// be until it is ([`ProcessView::dismiss_terminate`]), and says meanwhile
+/// what became of its question.
 fn dismiss_question(view: &mut ProcessView, session: &Session) {
-    let asked = view
-        .dashboard()
-        .is_some_and(|dashboard| dashboard.sheet() == Some(Sheet::Terminate));
-    if !asked {
-        return;
-    }
-    if let Err(error) = view.set_window(session, WindowChange::Sheet(None)) {
+    if let Err(error) = view.dismiss_terminate(session) {
         eprintln!("srtop: window not published: {error}");
     }
 }
@@ -2891,6 +3023,11 @@ pub fn question_answered(
     slot: u32,
 ) {
     let mut view = lock_view(view);
+    if !of_presented_question(gate, &view, event) {
+        lock_actions(gate)
+            .record("srtop: action confirm refused: that question is not presented".into());
+        return;
+    }
     let outcome = lock_actions(gate).confirm_panel(
         &*view,
         &event.client_instance_id,
@@ -2903,15 +3040,25 @@ pub fn question_answered(
         dismiss_question(&mut view, session);
     }
     republish(gate, &view, session);
+    view.retry_window(session);
 }
 
 /// Dispatches one `ACTIVATE` on the sheet's Cancel or Close (PX-073-G21):
 /// the sheet closes and a waiting question is withdrawn.
-pub fn question_left(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, session: &Session) {
+pub fn question_left(
+    gate: &Mutex<ActionGate>,
+    view: &Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+) {
     let mut view = lock_view(view);
+    if !of_presented_question(gate, &view, event) {
+        return;
+    }
     dismiss_question(&mut view, session);
     lock_actions(gate).cancel_pending();
     republish(gate, &view, session);
+    view.retry_window(session);
 }
 
 /// Dispatches one `ACTIVATE` on Ask Again (PX-073-G21), which the sheet
@@ -2923,10 +3070,10 @@ pub fn question_repeated(
     event: &srui_protocol::Event,
 ) {
     let view = lock_view(view);
-    let asked = view
-        .dashboard()
-        .is_some_and(|dashboard| dashboard.sheet() == Some(Sheet::Terminate));
-    if asked && lock_actions(gate).ask_again(&*view, &event.client_instance_id) {
+    if !of_presented_question(gate, &view, event) {
+        return;
+    }
+    if lock_actions(gate).ask_again(&*view, &event.client_instance_id) {
         view.wake_observation();
     }
     republish(gate, &view, session);

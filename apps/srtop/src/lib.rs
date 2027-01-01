@@ -2034,7 +2034,11 @@ pub fn install_actions(
                 ui.apply_op(&Operation::move_node(
                     ACTION_PREPARE,
                     Some(chrome::TERMINATE_BUTTONS),
-                    None,
+                    // First, before the spacer: at the row's leading end,
+                    // while the question's Terminate, which takes its place,
+                    // is at the trailing one. So the second click of a
+                    // double-click on it never lands on Terminate.
+                    Some(0),
                 ))?;
                 ui.set(
                     ACTION_PREPARE,
@@ -2072,7 +2076,12 @@ pub fn install_actions(
         });
     }
     let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
-    session.on(ACTION_CANCEL, ACTIVATE, move |session, _| {
+    session.on(ACTION_CANCEL, ACTIVATE, move |session, event| {
+        if window {
+            // Not shown there: what it would leave is the sheet.
+            actions::question_left(&cancel_gate, &cancel_view, session, event);
+            return;
+        }
         actions::cancel_requested(&cancel_gate, &cancel_view, session);
         refresh::lock_view(&cancel_view).sync_chrome(session, None);
     });
@@ -2080,8 +2089,8 @@ pub fn install_actions(
         // The Terminate sheet's Cancel or Close (PX-073-G14, PX-073-G21).
         use chrome::TERMINATE_CANCEL;
         let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
-        session.on(TERMINATE_CANCEL, ACTIVATE, move |session, _| {
-            actions::question_left(&cancel_gate, &cancel_view, session);
+        session.on(TERMINATE_CANCEL, ACTIVATE, move |session, event| {
+            actions::question_left(&cancel_gate, &cancel_view, session, event);
         });
         // Terminate… follows Prepare from the first publication.
         refresh::lock_view(view).sync_chrome(session, None);

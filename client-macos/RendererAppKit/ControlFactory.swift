@@ -73,9 +73,8 @@ public final class ControlFactory {
     /// Presentation offset from UTC for the sample times native metrics graphs show and read aloud
     /// (PX-073). Local presentation only: the client's time zone unless a caller pins it.
     public var metricsUTCOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
-    /// The pointer, the application and the window as native metrics graphs see them, unless a
-    /// caller pins them (PX-073-G19).
-    public var metricsSurroundings = MetricsSurroundings()
+    /// What shows the readings of native metrics graphs (PX-073-G19); `nil`: the application's own.
+    public var metricsReadoutPanel: MetricsReadoutPanel?
 
     /// Promoted and local selection per collection node, kept across remounts (§6.3, §22.5).
     var collectionSelectionMemory: [NodeId: CollectionSelectionMemory] = [:]
@@ -181,7 +180,7 @@ public final class ControlFactory {
             case .metricsSeriesGraph:
                 let view = MetricsGraphView(frame: .zero)
                 view.utcOffsetSeconds = metricsUTCOffsetSeconds
-                view.surroundings = metricsSurroundings
+                view.readoutPanel = metricsReadoutPanel
                 // The graph's least height follows its presentation (48 full, 37 plain).
                 view.leastHeightConstraint.isActive = true
                 result = (view, nil, nil, nil)
@@ -661,8 +660,6 @@ public final class ControlFactory {
                 handle.view.isHidden = false
                 handle.view.alphaValue = 1
             }
-            // A hidden graph has no reading; AppKit tells no view that it lost its opacity.
-            MetricsReadoutPanel.refresh(in: handle.view)
             // A collapsed child collapses its Split pane; `hidden` keeps the pane's space.
             if let pane = handle.view.superview as? SplitPaneView {
                 pane.owner?.setPane(pane, collapsed: handle.view.isHidden)

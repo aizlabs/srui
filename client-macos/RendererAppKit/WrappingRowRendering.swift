@@ -542,13 +542,26 @@ public final class WrappingRowView: NSView {
         return NSSize(width: min(ceil(width - 0.01), max(hints.minimum, hints.maximum)), height: measured.height)
     }
 
-    /// `width` at a whole point within the child's required bounds: the one below, else the one
-    /// above, else, where the bounds hold none, `width` itself. Auto Layout gives the child no
-    /// width outside its bounds, whatever it is placed at.
-    static func wholePoints(_ width: CGFloat, within item: FlexItem) -> CGFloat {
-        let (below, above) = (floor(width + 0.01), ceil(width - 0.01))
-        if below >= item.minimum - 0.001 { return below }
-        return above <= item.maximum + 0.001 ? above : width
+    /// A line's `widths` with its `texts` at whole points: each at the one below, where its
+    /// required bounds allow that; else at the one above, where they do and the line has room left
+    /// for it (`available`); else as it is. Auto Layout gives a child no width outside its bounds,
+    /// whatever it is placed at, and a line is never made wider than it was.
+    static func wholePoints(_ widths: [CGFloat], of items: [FlexItem], texts: [Bool], available: CGFloat) -> [CGFloat] {
+        func allows(_ item: FlexItem, _ width: CGFloat) -> Bool { width >= item.minimum && width <= item.maximum }
+        // What the arithmetic leaves of a whole number is no fraction.
+        let noise: CGFloat = 1e-6
+        var placed = zip(zip(widths, items), texts).map { child, isText -> CGFloat in
+            let below = floor(child.0 + noise)
+            return isText && allows(child.1, below) ? below : child.0
+        }
+        var room = available - placed.reduce(0, +)
+        for index in placed.indices where texts[index] && placed[index] != placed[index].rounded() {
+            let above = ceil(placed[index])
+            guard allows(items[index], above), above - placed[index] <= room + noise else { continue }
+            room -= above - placed[index]
+            placed[index] = above
+        }
+        return placed
     }
 
     // MARK: - Resolving flexible lengths
@@ -744,9 +757,10 @@ public final class WrappingRowView: NSView {
             if bases > room, bases <= room + 0.5 { room = bases }
             // A Text is placed at whole points, as it is measured (`naturalSize`): what is left of
             // a shared or shrunk width is less than a point.
-            let widths = zip(zip(line, items), Self.resolveFlexibleWidths(items, available: room)).map { child, width in
-                child.0.solid && Self.wraps(child.0.view) ? Self.wholePoints(width, within: child.1) : width
-            }
+            let widths = Self.wholePoints(
+                Self.resolveFlexibleWidths(items, available: room), of: items,
+                texts: line.map { $0.solid && Self.wraps($0.view) }, available: room
+            )
             let filled = widths.reduce(0, +) + gaps(line)
             let leftover = max(0, available - filled)
             let side = effectiveLineAlignment

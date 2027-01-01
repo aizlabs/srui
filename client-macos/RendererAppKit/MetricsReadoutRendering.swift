@@ -19,17 +19,20 @@
 //  - It stands below and right of the point read, and on its other side where the window ends
 //    there; where the window is too small for it, it may reach past the window but not past the
 //    screen's visible part.
-//  - The newest reading has it: a pointer over one graph takes it from another graph's keyboard
-//    reading, which has it back at once when the pointer left.
-//  - Whether a graph has a reading is a function of the present (`MetricsGraphView`): the
-//    pointer's place on the screen or the arrow keys' sample, and what can be seen. This file
-//    only has the graphs ask again whenever something of that may have changed without an event
-//    of theirs: a container scrolled, moved, hidden or shown, the window moved, covered, closed
-//    or given a sheet, the application no longer or again the active one.
+//  - There is one reading at a time, and the panel decides which (`reconcile`): a function of the
+//    present, computed anew at the end of every turn of the run loop, when all layout of the turn
+//    is done, as well as with every event of the pointer over a graph and every step of the arrow
+//    keys. It is the graph under the pointer, or the sample the arrow keys stand at; of the two
+//    the keys while the pointer has not moved since they were used. No notification is observed
+//    and nothing is told to it: whatever scrolls, moves, covers, hides, closes or deactivates
+//    does so in some turn. A turn in which nothing of the reading changed costs the pointer's
+//    place, one hit test in the window it is over and, over a graph, one question to the window
+//    server; it looks through no list of graphs.
 //
 
 import AppKit
 import Metrics
+import SemanticModel
 
 /// What a graph's crosshair reads at one place of its time axis.
 public struct MetricsReadout: Equatable, Sendable {
@@ -98,8 +101,7 @@ public struct MetricsReadout: Equatable, Sendable {
     }
 }
 
-/// What a graph's reading depends on outside the graph: the pointer, the application and the
-/// window. The system's own unless a test pins them.
+/// What a reading depends on outside the graphs. The system's own unless a test pins it.
 @MainActor
 public struct MetricsSurroundings {
     /// The pointer's place on the screen, whether or not it has just moved.
@@ -114,28 +116,48 @@ public struct MetricsSurroundings {
     public var windowIsUnderPointer: (NSWindow, NSPoint) -> Bool = { window, point in
         NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window.windowNumber
     }
-
-    /// Where the readout is shown; `nil`: the application's one panel.
-    public var panel: MetricsReadoutPanel?
+    public var screens: () -> [(frame: NSRect, visible: NSRect)] = { NSScreen.screens.map { ($0.frame, $0.visibleFrame) } }
 
     public init() {}
 }
 
-/// The readout's panel: one for the application (`shared`), whatever shows it.
+/// The readout's panel, and who has it: one for the application (`shared`).
 @MainActor
 public final class MetricsReadoutPanel: NSPanel {
     public static let shared = MetricsReadoutPanel()
 
+    /// A place on a graph's time axis that is read.
+    struct Place: Equatable {
+        let graph: MetricsGraphView
+        let offset: Int64
+        /// In the graph, and on the screen.
+        let x: CGFloat
+        let screen: NSPoint
+        let isSample: Bool
+    }
+
+    /// The sample the arrow keys stand at, and the series it is a sample of.
+    private struct Stop {
+        weak var graph: MetricsGraphView?
+        let offset: Int64
+        let series: Set<ItemId>
+    }
+
+    public var surroundings = MetricsSurroundings()
     /// The graph whose reading is shown.
     public private(set) weak var graph: MetricsGraphView?
     public var readout: MetricsReadout? { graph == nil ? nil : content.readout }
     /// How often the panel was put over a window; a reading that goes on is not a reason to.
     public private(set) var attachCount = 0
     private let content = MetricsReadoutView()
-    /// The graphs that are in a window.
-    private static let graphs = NSHashTable<MetricsGraphView>.weakObjects()
-    private static var asksAgain = false
-    private static let observers = observe()
+    /// The windows that have, or had, a graph.
+    private let windows = NSHashTable<NSWindow>.weakObjects()
+    private var turns: CFRunLoopObserver?
+    private var stop: Stop?
+    /// Whether the arrow keys were used since the pointer last moved, and where it was then.
+    private var keysLead = false
+    private var pointerAtKeys: NSPoint?
+    private var shown: (place: Place, version: Int, window: NSRect)?
 
     public init() {
         super.init(
@@ -159,20 +181,122 @@ public final class MetricsReadoutPanel: NSPanel {
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
 
-    /// Shows `readout` beside `point` of the screen. `claims` is a reading somebody just asked for;
-    /// a refresh of an older one leaves another graph's alone.
-    func show(_ readout: MetricsReadout, at point: NSPoint, for graph: MetricsGraphView, claims: Bool) {
-        guard claims || self.graph == nil || self.graph === graph, let window = graph.window else { return }
-        self.graph = graph
-        appearance = graph.effectiveAppearance
+    // MARK: - Who is read
+
+    /// A graph came into `window`: from now on the reading is brought up to date once a turn.
+    func follow(_ window: NSWindow) {
+        windows.add(window)
+        guard turns == nil else { return }
+        // After every other observer of the turn: AppKit lays out and Core Animation commits in
+        // theirs, and both run at these two points as well.
+        let activities = CFRunLoopActivity([.beforeWaiting, .exit]).rawValue
+        turns = CFRunLoopObserverCreateWithHandler(nil, activities, true, .max) { [weak self] observer, _ in
+            MainActor.assumeIsolated {
+                // What changed is drawn in the next turn, which must not wait for an event.
+                if self?.reconcile() == true { CFRunLoopWakeUp(CFRunLoopGetMain()) }
+                guard self?.windows.anyObject == nil else { return }
+                self?.turns = nil
+                CFRunLoopObserverInvalidate(observer)
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), turns, .commonModes)
+    }
+
+    /// The arrow keys went to the sample at `offset`, which is one of each of `series`.
+    func stand(at offset: Int64, of series: Set<ItemId>, in graph: MetricsGraphView) {
+        stop = Stop(graph: graph, offset: offset, series: series)
+        (keysLead, pointerAtKeys) = (true, surroundings.pointer())
+        reconcile()
+    }
+
+    /// Where the arrow keys stand in `graph`, whether or not it can be seen.
+    func sample(in graph: MetricsGraphView) -> Int64? { stop?.graph === graph ? stop?.offset : nil }
+
+    /// The arrow keys' reading of `graph` is over.
+    func leaveSample(of graph: MetricsGraphView) {
+        guard stop?.graph === graph else { return }
+        stop = nil
+        reconcile()
+    }
+
+    /// Brings the one reading up to date with the present. Whether anything changed.
+    @discardableResult
+    public func reconcile() -> Bool {
+        if let stop, stop.graph?.window == nil || stop.graph?.holds(stop.offset, of: stop.series) != true { self.stop = nil }
+        guard surroundings.applicationIsActive() else { return show(nil) }
+        let pointer = surroundings.pointer()
+        if pointer != pointerAtKeys { keysLead = false }
+        let sample = samplePlace()
+        if keysLead, let sample { return show(sample) }
+        return show(pointer.flatMap(pointerPlace) ?? sample)
+    }
+
+    private func canBeRead(_ window: NSWindow) -> Bool {
+        surroundings.windowIsSeen(window) && window.attachedSheet == nil
+    }
+
+    /// The place of the graph that a click at `pointer` would reach: AppKit's own hit test, which
+    /// knows each view's edges and what clips it.
+    private func pointerPlace(_ pointer: NSPoint) -> Place? {
+        for window in windows.allObjects where NSMouseInRect(pointer, window.frame, false) && canBeRead(window) {
+            guard let content = window.contentView else { continue }
+            let point = window.convertPoint(fromScreen: pointer)
+            var hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
+            // An overlay scroller comes and goes by itself over what it scrolls.
+            if let scroller = hit as? NSScroller, scroller.scrollerStyle == .overlay, let scroll = scroller.superview as? NSScrollView {
+                hit = scroll.contentView.hitTest(scroll.convert(point, from: nil))
+            }
+            guard let graph = hit as? MetricsGraphView, graph.panel === self, graph.isShown,
+                  let read = graph.reading(under: graph.convert(point, from: nil)),
+                  surroundings.windowIsUnderPointer(window, pointer) else { continue }
+            return Place(graph: graph, offset: read.offset, x: read.x, screen: pointer, isSample: false)
+        }
+        return nil
+    }
+
+    /// The place of the arrow keys' sample, when its line in the plot can be seen: in what its
+    /// containers show of the graph, and on a screen.
+    private func samplePlace() -> Place? {
+        guard let stop, let graph = stop.graph, let window = graph.window, canBeRead(window), graph.isShown,
+              let (x, line) = graph.line(at: stop.offset) else { return nil }
+        let onScreen = window.convertToScreen(graph.convert(line, to: nil))
+        guard let seen = surroundings.screens().map({ $0.frame.intersection(onScreen) }).first(where: { $0.height >= 1 && $0.width > 0 })
+        else { return nil }
+        let y = Swift.min(Swift.max(onScreen.midY, seen.minY), seen.maxY)
+        return Place(graph: graph, offset: stop.offset, x: x, screen: NSPoint(x: onScreen.midX, y: y), isSample: true)
+    }
+
+    // MARK: - Showing it
+
+    @discardableResult
+    private func show(_ place: Place?) -> Bool {
+        guard let place, let window = place.graph.window, let snapshot = place.graph.snapshot else {
+            guard shown != nil || graph != nil else { return false }
+            graph?.show(nil, nil)
+            shown = nil
+            graph = nil
+            detach()
+            return true
+        }
+        let version = place.graph.snapshotVersion
+        if let shown, shown.place == place, shown.version == version, shown.window == window.frame,
+           parent === window || !window.isVisible { return false }
+        shown = (place, version, window.frame)
+        if graph !== place.graph { graph?.show(nil, nil) }
+        graph = place.graph
+        let readout = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: place.graph.utcOffsetSeconds)
+        place.graph.show(place, readout)
+        appearance = place.graph.effectiveAppearance
+        let screen = Self.visibleFrame(at: place.screen, screens: surroundings.screens(), otherwise: window.screen?.visibleFrame)
+        content.greatestWidth = (screen ?? window.frame).width
         content.readout = readout
-        let screen = Self.visibleFrame(
-            at: point, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }, otherwise: window.screen?.visibleFrame
-        )
-        let place = Self.frame(size: content.fittingSize, point: point, window: window.frame, screen: screen)
-        if place != frame { setFrame(place, display: false) }
+        let frame = Self.frame(size: content.fittingSize, point: place.screen, window: window.frame, screen: screen)
+        if frame != self.frame { setFrame(frame, display: false) }
         // A window that is not on screen has no readout on screen either.
-        guard window.isVisible else { return detach() }
+        guard window.isVisible else {
+            detach()
+            return true
+        }
         // Nor is it to be seen over a window that is not (`SurfacePresentation.concealed`).
         alphaValue = window.alphaValue
         if parent !== window {
@@ -180,17 +304,7 @@ public final class MetricsReadoutPanel: NSPanel {
             window.addChildWindow(self, ordered: .above)
             attachCount += 1
         }
-    }
-
-    /// Takes the reading of `graph` away, at once; another graph that has one shows it.
-    func dismiss(_ graph: MetricsGraphView) {
-        guard self.graph === graph || self.graph == nil else { return }
-        self.graph = nil
-        for other in Self.graphs.allObjects where other !== graph && other.panel === self && other.readout != nil {
-            other.refreshCrosshair()
-            if self.graph != nil { return }
-        }
-        detach()
+        return true
     }
 
     private func detach() {
@@ -218,74 +332,6 @@ public final class MetricsReadoutPanel: NSPanel {
         origin.y = max(bounds.minY, min(origin.y, bounds.maxY - size.height))
         return NSRect(origin: NSPoint(x: origin.x.rounded(), y: origin.y.rounded()), size: size)
     }
-
-    // MARK: - When the graphs ask again
-
-    /// `graph` came into a window or left one.
-    static func follow(_ graph: MetricsGraphView) {
-        guard graph.window != nil else { return graphs.remove(graph) }
-        graphs.add(graph)
-        _ = observers
-        // A clip view says nothing of its scrolling unless it is asked to.
-        var ancestor = graph.superview
-        while let view = ancestor {
-            (view as? NSClipView)?.postsBoundsChangedNotifications = true
-            ancestor = view.superview
-        }
-        geometryDidChange()
-    }
-
-    /// Has every graph in `view` (without one: every graph) bring its reading up to date, now.
-    static func refresh(in view: NSView? = nil) {
-        for graph in graphs.allObjects where view.map(graph.isDescendant(of:)) ?? true { graph.refreshCrosshair() }
-    }
-
-    /// Has every graph ask again once the layout that is under way is done. Halfway through one
-    /// the pointer may be over no graph, and the readout would blink.
-    static func geometryDidChange() {
-        guard !asksAgain, graphs.anyObject != nil else { return }
-        asksAgain = true
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                asksAgain = false
-                refresh()
-            }
-        }
-    }
-
-    /// What may change a reading without an event of its graph, observed from the first graph on for
-    /// as long as the application runs.
-    private static func observe() -> [NSObjectProtocol] {
-        var observers: [NSObjectProtocol] = []
-        func on(_ names: [Notification.Name], _ body: @escaping @MainActor (AnyObject?) -> Void) {
-            for name in names {
-                observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { note in
-                    nonisolated(unsafe) let object = note.object as AnyObject?
-                    MainActor.assumeIsolated { body(object) }
-                })
-            }
-        }
-        func graphs(of window: AnyObject?) -> [MetricsGraphView] { Self.graphs.allObjects.filter { $0.window === window } }
-        // About to go: the window does not say so itself yet.
-        on([NSWindow.willCloseNotification, NSWindow.willMiniaturizeNotification, NSWindow.willBeginSheetNotification]) {
-            graphs(of: $0).forEach { $0.endReading() }
-        }
-        on([
-            NSWindow.didMoveNotification, NSWindow.didDeminiaturizeNotification, NSWindow.didEndSheetNotification,
-            NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification,
-        ]) {
-            graphs(of: $0).forEach { $0.refreshCrosshair() }
-        }
-        on([NSApplication.didResignActiveNotification, NSApplication.didBecomeActiveNotification]) { _ in Self.refresh() }
-        on([NSView.boundsDidChangeNotification]) { ($0 as? NSClipView).map { Self.refresh(in: $0) } }
-        on([NSView.frameDidChangeNotification]) { object in
-            // Most of these are of leaves, which hold no graph.
-            guard !Self.asksAgain, let view = object as? NSView, view is MetricsGraphView || !view.subviews.isEmpty,
-                  Self.graphs.allObjects.contains(where: { $0.isDescendant(of: view) }) else { return }
-            Self.geometryDidChange()
-        }
-        return observers
-    }
 }
 
 /// What the readout panel draws.
@@ -309,7 +355,19 @@ final class MetricsReadoutView: NSView {
             needsDisplay = true
         }
     }
-    private var measured: (size: NSSize, nameWidth: CGFloat)?
+    /// The width of the screen it is for. Where the columns are wider, the names give way first,
+    /// cut with `…`; then the values go on in further lines.
+    var greatestWidth: CGFloat = .greatestFiniteMagnitude {
+        didSet { if greatestWidth != oldValue { measured = nil } }
+    }
+    static let leastNameWidth: CGFloat = 80
+    private struct Measures {
+        var size: NSSize
+        var nameWidth: CGFloat
+        var valueWidth: CGFloat
+        var rowHeights: [CGFloat]
+    }
+    private var measured: Measures?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -318,18 +376,34 @@ final class MetricsReadoutView: NSView {
         ceil((text as NSString).size(withAttributes: [.font: font]).width)
     }
 
-    private func measure() -> (size: NSSize, nameWidth: CGFloat) {
+    private func measure() -> Measures {
         if let measured { return measured }
         let rows = readout?.rows ?? []
-        let names = min(Self.maxNameWidth, rows.map { Self.width($0.name, Self.nameFont) }.max() ?? 0)
-        let values = rows.map { Self.width($0.value, Self.valueFont) }.max() ?? 0
-        let body = Self.swatchWidth + 6 + names + Self.columnGap + values
-        let size = NSSize(
-            width: max(Self.width(readout?.title ?? "", Self.titleFont), rows.isEmpty ? 0 : body) + 2 * Self.padding,
-            height: CGFloat(rows.count + 1) * Self.rowHeight + 2 * Self.padding - 2
+        var names = min(Self.maxNameWidth, rows.map { Self.width($0.name, Self.nameFont) }.max() ?? 0)
+        var values = rows.map { Self.width($0.value, Self.valueFont) }.max() ?? 0
+        let fixed = 2 * Self.padding + Self.swatchWidth + 6 + Self.columnGap
+        let room = max(0, greatestWidth - fixed)
+        if names + values > room {
+            names = min(names, max(Self.leastNameWidth, room - values))
+            values = min(values, max(0, room - names))
+        }
+        let heights = rows.map { row -> CGFloat in
+            let needed = (row.value as NSString).boundingRect(
+                with: NSSize(width: values, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin],
+                attributes: [.font: Self.valueFont]
+            ).height
+            return max(Self.rowHeight, ceil(needed) + 2)
+        }
+        let title = Self.width(readout?.title ?? "", Self.titleFont) + 2 * Self.padding
+        let measures = Measures(
+            size: NSSize(
+                width: max(title, rows.isEmpty ? 0 : fixed + names + values),
+                height: Self.rowHeight + heights.reduce(0, +) + 2 * Self.padding - 2
+            ),
+            nameWidth: names, valueWidth: values, rowHeights: heights
         )
-        measured = (size, names)
-        return (size, names)
+        measured = measures
+        return measures
     }
 
     override var fittingSize: NSSize { measure().size }
@@ -346,25 +420,29 @@ final class MetricsReadoutView: NSView {
         shape.fill()
         (strong ? NSColor.labelColor : .separatorColor).setStroke()
         shape.stroke()
-        let nameWidth = measure().nameWidth
+        let measures = measure()
         (readout.title as NSString).draw(
             at: NSPoint(x: Self.padding, y: Self.padding), withAttributes: [.font: Self.titleFont, .foregroundColor: NSColor.labelColor]
         )
         let cut = NSMutableParagraphStyle()
         cut.lineBreakMode = .byTruncatingTail
-        for (index, row) in readout.rows.enumerated() {
-            let y = Self.padding + CGFloat(index + 1) * Self.rowHeight
+        let right = NSMutableParagraphStyle()
+        right.alignment = .right
+        var y = Self.padding + Self.rowHeight
+        for (row, height) in zip(readout.rows, measures.rowHeights) {
+            defer { y += height }
             row.style.drawSwatch(in: NSRect(x: Self.padding, y: y, width: Self.swatchWidth, height: Self.rowHeight - 2))
             (row.name as NSString).draw(
-                in: NSRect(x: Self.padding + Self.swatchWidth + 6, y: y, width: nameWidth, height: Self.rowHeight),
+                in: NSRect(x: Self.padding + Self.swatchWidth + 6, y: y, width: measures.nameWidth, height: Self.rowHeight),
                 withAttributes: [
                     .font: Self.nameFont, .paragraphStyle: cut,
                     .foregroundColor: strong ? NSColor.labelColor : SemanticPalette.secondaryText,
                 ]
             )
             (row.value as NSString).draw(
-                at: NSPoint(x: bounds.maxX - Self.padding - Self.width(row.value, Self.valueFont), y: y),
-                withAttributes: [.font: Self.valueFont, .foregroundColor: NSColor.labelColor]
+                // A point of room over what was measured, so that rounding breaks no line.
+                in: NSRect(x: bounds.maxX - Self.padding - measures.valueWidth - 1, y: y, width: measures.valueWidth + 1, height: height),
+                withAttributes: [.font: Self.valueFont, .paragraphStyle: right, .foregroundColor: NSColor.labelColor]
             )
         }
     }

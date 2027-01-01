@@ -20,31 +20,33 @@ import Testing
 
 private let ns = MetricsFixtures.namespace
 
-extension MetricsSurroundings {
-    /// A seen window of the active application, nothing over it, and no pointer, for as long as
-    /// `lives`: the test process is never the active application, and the real pointer is the
-    /// person's.
-    @MainActor
-    static func pinned(while lives: @escaping () -> Bool = { true }) -> Self {
-        var pinned = Self()
-        pinned.pointer = { nil }
-        pinned.applicationIsActive = lives
-        pinned.windowIsSeen = { _ in true }
-        pinned.windowIsUnderPointer = { _, _ in true }
-        return pinned
+extension MetricsReadoutPanel {
+    /// A panel of a test's own, over seen windows of the active application, and no pointer: the
+    /// test process is never the active application, and the real pointer is the person's.
+    static func pinned() -> MetricsReadoutPanel {
+        let panel = MetricsReadoutPanel()
+        panel.surroundings.pointer = { nil }
+        panel.surroundings.applicationIsActive = { true }
+        panel.surroundings.windowIsSeen = { _ in true }
+        panel.surroundings.windowIsUnderPointer = { _, _ in true }
+        let everywhere = NSRect(x: -100_000, y: -100_000, width: 200_000, height: 200_000)
+        panel.surroundings.screens = { [(everywhere, everywhere)] }
+        return panel
     }
 }
 
 extension MetricsGraphView {
-    /// Puts the pinned pointer on `point` of the graph, without an event.
+    /// Puts the pinned pointer on `point` of the graph, whose window is in front there, without an
+    /// event.
     func point(at point: NSPoint?) {
         let screen = point.flatMap { window?.convertPoint(toScreen: convert($0, to: nil)) }
-        surroundings.pointer = { screen }
+        panel.surroundings.pointer = { screen }
+        panel.surroundings.windowIsUnderPointer = { [weak window] over, _ in over === window }
     }
 
-    /// Moves the pointer to `x` of the plot, or to its nearest edge.
-    func setCrosshair(atViewX x: CGFloat) {
-        let place = NSPoint(x: min(max(x, plotRect.minX), plotRect.maxX), y: plotRect.midY)
+    /// Moves the pointer to `x` of the plot, or to just inside its nearest edge.
+    func movePointer(toViewX x: CGFloat) {
+        let place = NSPoint(x: min(max(x, plotRect.minX), plotRect.maxX - 0.01), y: plotRect.midY)
         point(at: place)
         mouseMoved(with: NSEvent.mouseEvent(
             with: .mouseMoved, location: convert(place, to: nil), modifierFlags: [], timestamp: 0, windowNumber: 0,
@@ -56,6 +58,7 @@ extension MetricsGraphView {
 @MainActor
 final class MetricsHarness {
     let renderer = AppKitRenderer()
+    let panel = MetricsReadoutPanel.pinned()
     var store: SemanticStore
     var interactions: [SemanticInteraction] = []
     var rangeRequests: [CollectionRangeRequest] = []
@@ -64,7 +67,7 @@ final class MetricsHarness {
     init(store: SemanticStore, capable: Bool) throws {
         self.store = store
         renderer.controlFactory.metricsUTCOffsetSeconds = 0
-        renderer.controlFactory.metricsSurroundings = .pinned { [weak self] in self != nil }
+        renderer.controlFactory.metricsReadoutPanel = panel
         if capable {
             try renderer.registerMetricsTypes(namespace: ns)
         }
@@ -352,7 +355,7 @@ struct MetricsRenderingTests {
         #expect(graph.crosshairDescription == "08:00:03\nCPU busy: 100.0% of 8 logical CPUs, sampled 08:00:03")
         for _ in 0..<5 { graph.moveCrosshair(by: -1) }
         #expect(graph.crosshairDescription == "08:00:00\nCPU busy: warming up 1s, since 08:00:00", "a gap is announced, never read as zero")
-        graph.setCrosshair(atViewX: graph.plotRect.maxX)
+        graph.movePointer(toViewX: graph.plotRect.maxX)
         #expect(graph.readout?.rows.map(\.value) == ["0.0% of 8 logical CPUs"])
 
         // Unavailable state: fixture 04's gauge warms up and its series ends in a collector error.
@@ -378,7 +381,7 @@ struct MetricsRenderingTests {
             #expect(graph.lastLayout?.rightOffset == 4000, "axes, the right-edge time label and the lines drew")
             let series = try #require(graph.accessibilityElements.first { $0.accessibilityLabel() == "CPU busy" })
             #expect(series.accessibilityValue() as? String == "0.0% of 8 logical CPUs, sample time unknown")
-            graph.setCrosshair(atViewX: graph.plotRect.maxX)
+            graph.movePointer(toViewX: graph.plotRect.maxX)
             #expect(graph.crosshairDescription?.hasPrefix(MetricsFormat.unknownClock) == true)
             #expect(graph.readout?.title == "sample time unknown")
             for _ in 0..<6 { graph.moveCrosshair(by: -1) }
@@ -391,7 +394,7 @@ struct MetricsRenderingTests {
             } else {
                 #expect(!second.contains("unknown"), "offset 1000 is representable at max - 2500: \(second)")
             }
-            graph.setCrosshair(atViewX: graph.plotRect.minX - 20)
+            graph.movePointer(toViewX: graph.plotRect.minX - 20)
             harness.place(NSSize(width: 150, height: 300))
             graph.display()
             #expect(graph.isCompact)
@@ -403,7 +406,7 @@ struct MetricsRenderingTests {
 
     /// Fixture 01 with `count` series in its graph (labels `Series 2`...; one sample each). Built with
     /// the generic store: these tests are about drawing, not validation.
-    private func seriesStore(count: Int) throws -> SemanticStore {
+    static func seriesStore(count: Int) throws -> SemanticStore {
         var store = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json").0
         guard count > 1 else { return store }
         let p = { (local: UInt32) in ns.property(local) }
@@ -463,7 +466,7 @@ struct MetricsRenderingTests {
     @Test("The legend names every series with its trace style for 1, 3 and 18 series")
     func legendMatchesTraceStyles() throws {
         for count in [1, 3, 18] {
-            let harness = try MetricsHarness(store: try seriesStore(count: count), capable: true)
+            let harness = try MetricsHarness(store: try Self.seriesStore(count: count), capable: true)
             harness.place(NSSize(width: 1000, height: 700))
             let graph = try #require(harness.graph())
             graph.display()
@@ -486,7 +489,7 @@ struct MetricsRenderingTests {
 
     @Test("At small sizes the legend stays above the plot and collapses to a +N more item")
     func legendCollapsesAtSmallSizes() throws {
-        let harness = try MetricsHarness(store: try seriesStore(count: 18), capable: true)
+        let harness = try MetricsHarness(store: try Self.seriesStore(count: 18), capable: true)
         let graph = try #require(harness.graph())
         var sawOverflow = false
         for size in [NSSize(width: 420, height: 260), NSSize(width: 330, height: 200), NSSize(width: 260, height: 170)] {
@@ -513,12 +516,17 @@ struct MetricsRenderingTests {
     @Test("The crosshair's readout carries each series' trace style")
     func readoutSwatchesMatchTraces() throws {
         for count in [3, 18] {
-            let harness = try MetricsHarness(store: try seriesStore(count: count), capable: true)
+            let harness = try MetricsHarness(store: try Self.seriesStore(count: count), capable: true)
             harness.place(NSSize(width: 1000, height: 700))
             let graph = try #require(harness.graph())
-            graph.setCrosshair(atViewX: graph.plotRect.maxX)
+            graph.movePointer(toViewX: graph.plotRect.maxX)
             graph.display()
             let styles = (0..<count).map { MetricsSeriesStyle.forSeries(at: $0) }
+            // Each label is measured for the legend, and for no move of the pointer.
+            let measured = graph.legendLayoutCount
+            for x in stride(from: graph.plotRect.minX, through: graph.plotRect.maxX, by: 50) { graph.movePointer(toViewX: x) }
+            graph.movePointer(toViewX: graph.plotRect.maxX)
+            #expect(graph.legendLayoutCount == measured)
             let rows = try #require(graph.readout).rows
             #expect(rows.map(\.style) == styles)
             #expect(rows.map(\.style) == graph.lastTraceStyles)
@@ -534,13 +542,10 @@ struct MetricsRenderingTests {
         let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
         let graph = try #require(harness.graph())
         // 37.4% is the mean over (1000, 2000]: at 1500 the reading is 37.4%, not 12.5%.
-        graph.setCrosshair(offset: 1500)
-        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
-        graph.setCrosshair(offset: 2000)
-        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        #expect(graph.description(at: 1500)?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
+        #expect(graph.description(at: 2000)?.components(separatedBy: "\n").last == "CPU busy: 37.4% of 8 logical CPUs, sampled 08:00:02")
         // Inside the warming-up gap the reading is the gap, never the value after it.
-        graph.setCrosshair(offset: 500)
-        #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: warming up 1s, since 08:00:00")
+        #expect(graph.description(at: 500)?.components(separatedBy: "\n").last == "CPU busy: warming up 1s, since 08:00:00")
         #expect(harness.sent == 0)
     }
 
@@ -609,7 +614,7 @@ struct MetricsRenderingTests {
         let last = try #require(layout.series.first?.segments.last?.last)
         #expect(abs(last.x - layout.width) < 0.001, "the trace reaches the animated right edge")
         #expect(abs(last.y - 0.42 * layout.height) < 0.001, "at the new 42.0% value, which covers (4000, 5000]")
-        graph.setCrosshair(atViewX: graph.plotRect.maxX)
+        graph.movePointer(toViewX: graph.plotRect.maxX)
         #expect(graph.crosshairDescription?.components(separatedBy: "\n").last == "CPU busy: 42.0% of 8 logical CPUs, sampled 08:00:05", "the crosshair agrees with the trace")
         now += 0.2
         graph.animationTick()
@@ -659,7 +664,7 @@ struct MetricsRenderingTests {
 
         // A quarter into the window, between the left edge and 4500, the reading is the retained
         // 3500 sample (an instant series reads at or before), never the interpolated height.
-        graph.setCrosshair(atViewX: graph.plotRect.minX + graph.plotRect.width * 0.25)
+        graph.movePointer(toViewX: graph.plotRect.minX + graph.plotRect.width * 0.25)
         #expect(graph.crosshairOffset == 4250)
         let snapshot = try #require(graph.snapshot)
         let reading = MetricsAccessibility.itemText(snapshot.series[0], at: 0, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: 0)

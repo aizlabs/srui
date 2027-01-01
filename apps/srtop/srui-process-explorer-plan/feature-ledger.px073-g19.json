@@ -15,7 +15,7 @@
   {
    "feature_id": "SRUI-PX073G19-001",
    "feature": "While the pointer is over a graph a readout beside it says the samples' time and each series' swatch, name and value with its unit or a gap's reason; it is there with the first event, through every new sample and the axis's motion, is cut by nothing, takes no click and no focus, and ends with the pointer, the graph, its window, a sheet or the active application. The arrow keys show the same readout at the sample",
-   "scope": "client-macos/RendererAppKit/MetricsReadoutRendering.swift; client-macos/RendererAppKit/MetricsRendering.swift crosshairPlace, refreshCrosshair",
+   "scope": "client-macos/RendererAppKit/MetricsReadoutRendering.swift; client-macos/RendererAppKit/MetricsRendering.swift reading(under:), line(at:)",
    "source_refs": [
     "D1",
     "DB",

@@ -845,7 +845,7 @@ fn the_window_with_terminate_is_truthful_about_what_it_can_send() {
     assert!(!client.enabled(TB_TERMINATE), "nothing is selected");
     client.select(4410);
     if client.enabled(TB_TERMINATE) {
-        assert!(cfg!(target_os = "linux"));
+        assert_eq!(std::env::consts::OS, "linux");
         assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), "");
         assert_eq!(client.click(TB_TERMINATE).status, processed());
         let panel = client.panel(0).expect("one click asks");

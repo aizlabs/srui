@@ -86,7 +86,7 @@ Top to bottom. Heights are the mocks' values at the default size and are targets
 
 **Tabs.** Processes shows the process table (or the tree, when View › As Process Tree is on) and the process inspector. Disks shows the block-device table and, for the selected device, its identity, totals and read/written series in the inspector. Network does the same for interfaces. The device and interface tables keep their current columns except `Rate baseline` and `Identity`, which move to the inspector and the tab strip's status line. `dashboard.md` E3(e) is read as: selecting a device and showing its series changes structure exactly once.
 
-**Inspector (Processes).** Name and state; owner, parent, start time, CPU, resident memory, tags; the command line and executable (the existing selectable text, ⌘I); History; then Tag and Terminate…, with the two existing action status lines under them. History is two graphs on one time axis, CPU and resident memory, each with its own value axis; today's single graph with a percent axis and a byte axis is not kept, because two value axes on one plot invite reading a crossing that means nothing. The exited-process state keeps today's wording as one status line under the name.
+**Inspector (Processes).** Name and state; owner, parent, start time, CPU, resident memory, tags; the command line and executable (the existing selectable text, ⌘I); History; then Tag and Terminate…, with one line under them that says what became of the last request (PX-073-G21). History is two graphs on one time axis, CPU and resident memory, each with its own value axis; today's single graph with a percent axis and a byte axis is not kept, because two value axes on one plot invite reading a crossing that means nothing. The exited-process state keeps today's wording as one status line under the name.
 
 **Small window (760 by 560).** The toolbar keeps Pause, Refresh, Live/History, the Graphs toggle and the filter field; AppKit's overflow menu holds the rest. The meter line shows CPU, memory, load and process count. Graph cards shrink to name, one figure and a sparkline. The inspector is hidden until asked for.
 
@@ -162,7 +162,7 @@ All are window sheets (`Dialog`), dismissed by Escape and by their Cancel or Don
 | Dialog | Contents |
 | --- | --- |
 | Customize Layout… | a three-way choice (Meters, Graphs, Columns); the chosen list with one row per item: a checkbox (shown), the name, and for meters a Bar or Text choice; Move Up and Move Down act on the selected row; Restore Defaults; Done |
-| Terminate… | the selected process's name and PID; one line saying a dry run comes first and sends nothing; Cancel and Prepare Dry Run (default). After the dry run the sheet shows today's outcome text and whatever today's flow offers next |
+| Terminate… | one question, asked as the sheet opens (PX-073-G21, decision D9): `Terminate rdash-busy (PID 4410)?`; one line naming the owner and saying that Terminate asks the process to quit; Cancel (Escape) and Terminate, which is marked destructive and has no key. A dry run adds one line that this is a test. A process that cannot be terminated: the reason in one sentence and Close. An expired question: that nothing was sent, Cancel and Ask Again (Return). Terminate closes the sheet; a refusal stays in it |
 | Save as New View…, Rename Active View… | the View name field with its existing limits; Cancel and Save |
 | Update Interval › Other… | the interval field; Cancel and Apply |
 | About the <panel> figures | the panel's explanation paragraphs, which today are visible text; Done |
@@ -248,7 +248,7 @@ All are window sheets (`Dialog`), dismissed by Escape and by their Cancel or Don
 | 71 | Rename active view | saved views | View › Saved Views › Rename Active View… (dialog with the name field) |  |
 | 72 | Delete active view | saved views | View › Saved Views › Delete Active View |  |
 | 73 | Restore default views | saved views | View › Saved Views › Restore Default Views |  |
-| 74 | Prepare dry run: terminate selected | process action | Toolbar: Terminate…; Process › Terminate…; row menu; inspector button. Each opens the Terminate sheet, whose default button is Prepare Dry Run |  |
+| 74 | Prepare dry run: terminate selected | process action | Toolbar: Terminate…; Process › Terminate…; row menu; inspector button. Each opens the Terminate sheet, which prepares and asks at once (PX-073-G21) |  |
 | 75 | Cancel | process action | Terminate sheet: Cancel (Escape) |  |
 | 76 | Live | other | Toolbar: Live segment; View › Live |  |
 | 77 | History | other | Toolbar: History segment; View › History |  |
@@ -362,5 +362,7 @@ The person delegated the remaining choices on 2026-12-30 ("continue to end to en
 | D6 | Process history is two graphs, not one graph with two value axes | Keeping the dual-axis graph |
 | D7 | Split the build into PX-073-G16 (layout) then PX-073-G14 (commands) | One ticket for both |
 | D8 | No new shortcuts; existing ones move to menu items | The wireframe's proposed ⌘1/⌘2 for Live/History and ⌥⌘I for the inspector, which collide with existing bindings |
+| D9 | Terminate… asks one question; the separate Prepare step is gone from the window, and a dry run has the same two buttons (the owner, 2027-01-01, after trying the window; PX-073-G21). The server's checks are PX-028 to PX-031's, unchanged | The three clicks of Terminate…, Prepare Dry Run, Confirm Dry Run |
+| D10 | The package's standard start offers real Terminate; `--read-only` starts it without (the owner, 2027-01-01; PX-073-G21) | A read-only standard start, as R1's |
 
 Node budget: `dashboard.md` section 7 allows 96 dashboard nodes beyond the shell, 18 of them panel controls. This design removes about 58 control nodes from the content and adds menu and toolbar item nodes. PX-073-G14 restates the bound with the measured counts; no byte bound changes.

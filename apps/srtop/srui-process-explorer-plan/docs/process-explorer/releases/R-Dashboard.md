@@ -19,6 +19,13 @@ better than btop: each comparison below is a measured number under named, matche
   starts `srtop --live-source --dashboard --process-history 900` as your own user, with the R1
   package's `sshd_config` subsystem line. It offers no process action. Without it srtop publishes
   the R1 shell, unchanged.
+  **Changed on 2027-01-01 (PX-073-G21, the user's decision), after the runs below:** the launcher
+  now adds `--actions terminate`, so the candidate's window can ask one process of your own account
+  at a time to quit (SIGTERM), after a question that names it
+  ([what it can do and what it refuses](../../../../README.md#what-srtop-can-do-to-processes));
+  `--read-only` starts it without, `--no-dashboard` starts the R1 window. The runs recorded here
+  used `--actions dry-run` and the earlier sheet with its Prepare button; they are not evidence for
+  this change, and the gate stays open.
 - **What it shows.** The four core panels (CPU, memory and swap, disk, network) above the
   searchable process table, the inspector with the selected process's sampled history (drill-down),
   panel configuration (PX-073-G03), and, per window, the client-owned host, account and session

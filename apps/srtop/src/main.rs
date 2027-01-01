@@ -15,7 +15,8 @@
 //! sends nothing; in `terminate` a confirmed intent is handed to the PID file
 //! descriptor terminator, which sends SIGTERM to exactly the confirmed
 //! process instance, and where this host has no PID file descriptors the
-//! controls say so and stay disabled. Without the option no action control or
+//! controls say so and stay disabled. With `--dashboard` Terminate… asks its
+//! one question at once (PX-073-G21). Without the option no action control or
 //! handler exists, and the package stays read-only. `--protect-pid PID`
 //! (repeatable, at most 64, only with `--actions`) adds a PID no action may
 //! target, besides PID 1 and the support chain the server derives itself.

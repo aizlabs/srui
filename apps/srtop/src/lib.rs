@@ -254,7 +254,9 @@ pub const TAGS_NODE_COUNT: usize = 5;
 /// charges their reserve whether they exist or not. A prepared intent's
 /// confirmation panel takes fresh node IDs of its own
 /// ([`actions::PanelIds`]). Node 85 was PX-028's generic Confirm, which a
-/// panel's own Confirm replaced in PX-030; it is never created.
+/// panel's own Confirm replaced in PX-030; it is never created. In the
+/// dashboard's window Prepare is the Terminate sheet's Ask Again and the
+/// status is not shown (PX-073-G21).
 pub const ACTIONS_ROW: NodeId = NodeId::new(83);
 pub const ACTION_PREPARE: NodeId = NodeId::new(84);
 pub const ACTION_CANCEL: NodeId = NodeId::new(86);
@@ -263,7 +265,7 @@ pub const ACTION_CANCEL: NodeId = NodeId::new(86);
 pub const ACTIONS_STATUS: NodeId = NodeId::new(87);
 /// What was observed of the process after a sent request (PX-031), kept
 /// apart from [`ACTIONS_STATUS`]: a signal requested is not a process
-/// exited.
+/// exited. In the dashboard's window the process inspector's last line.
 pub const ACTIONS_OBSERVED: NodeId = NodeId::new(88);
 /// The saved views' switcher and controls (PX-069): a Row under the shell's
 /// column holding one Button per view slot, the view name field, the Save as

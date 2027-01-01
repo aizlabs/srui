@@ -135,7 +135,7 @@ struct CommitRenderCostTests {
             let word = String(repeating: "w", count: Int.random(in: 0...40, using: &random)) + "\(Int.random(in: 0..<100, using: &random))"
             let text = Self.texts.randomElement(using: &random)!
             let some = held.randomElement(using: &random)
-            switch Int.random(in: 0..<16, using: &random) {
+            switch Int.random(in: 0..<17, using: &random) {
             case 0, 1: return .setProperty(id: text, property: .text, value: .string(word))
             case 2: return .setProperty(id: text, property: .text, value: store.getNode(text)?.getProperty(.text) ?? .string(""))
             case 3: return .setProperty(id: [text, Self.nested, Self.row].randomElement(using: &random)!, property: .visibility,
@@ -161,6 +161,8 @@ struct CommitRenderCostTests {
             case 14:
                 next += 1
                 return .modelInsert(id: Self.model, index: UInt64.random(in: 0...count, using: &random), items: [Self.item(next, word)])
+            case 15: return .setProperty(id: Self.table, property: .selectionMode, value: .enumToken(
+                [.selectionModeSingle, .selectionModeMultiple, .selectionModeNone].randomElement(using: &random)!))
             default:
                 guard let some else { return .setProperty(id: text, property: .text, value: .string(word)) }
                 return .modelUpdate(id: Self.model, index: nil, items: [Self.item(some.1.itemID.value, Bool.random(using: &random) ? word : "row")])

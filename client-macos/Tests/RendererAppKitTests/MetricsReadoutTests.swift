@@ -515,8 +515,9 @@ struct MetricsReadoutTests {
         #expect(graph.plotLayoutCount == count)
     }
 
-    /// A pointer that rests on a graph in motion is read again with each frame of the motion, and no
-    /// reading asks for the next one: the run loop is left to sleep between two frames.
+    /// A pointer that rests on a graph in motion is read again with each frame of the motion, by the
+    /// run loop's own turn, and with nothing between two frames however long that is: no reading
+    /// asks for the next one.
     @Test
     func aGraphInMotionIsReadOnceAFrame() async throws {
         let harness = try make(Self.cpu)
@@ -524,19 +525,116 @@ struct MetricsReadoutTests {
         let graph = try #require(harness.graph())
         graph.reduceMotionProvider = { false }
         graph.leastScrollDistance = 0
-        // Long between two frames, and far to go: the place read would change every millisecond.
+        // Time goes on with every look at the clock, and there is far to go: a place read from the
+        // clock would be another one in every turn. The graph's own timer fires once a second.
+        var now: TimeInterval = 100
+        graph.clock = { now += 0.01; return now }
         graph.displayCadenceHz = 1
         graph.scrollAnimationDuration = 1_000
         try Self.enter(graph, Self.middle(graph))
         try await Self.turn()
-        let (shows, frames) = (panel.showCount, graph.animationFrameCount)
-        _ = try harness.commit(Self.append(5, at: 500_000).map { _ in
-            .modelInsert(id: ModelId(101), index: 5, items: [ModelItem(itemID: ItemId(500_000), value: .float64(5))])
-        })
+        _ = try harness.commit([.modelInsert(id: ModelId(101), index: 5, items: [ModelItem(itemID: ItemId(500_000), value: .float64(5))])])
         try #require(graph.isAnimating)
-        for _ in 0..<10 { try await Self.turn() }
-        let drawn = graph.animationFrameCount - frames
-        #expect(panel.graph === graph && panel.showCount - shows <= drawn + 2, "\(panel.showCount - shows) readings in \(drawn) frames")
+        // The turn that reads the commit itself.
+        try await Self.turn()
+        var read = try #require(graph.crosshairOffset)
+        for _ in 0..<3 {
+            var (shows, turns, frames) = (panel.showCount, panel.turnsAsked, graph.animationFrameCount)
+            for _ in 0..<10 { try await Self.turn() }
+            let drawn = graph.animationFrameCount - frames
+            #expect(panel.graph === graph && panel.showCount - shows <= drawn && panel.turnsAsked - turns <= drawn,
+                    "\(panel.showCount - shows) readings and \(panel.turnsAsked - turns) turns in \(drawn) frames")
+            // One frame, a good part of the way on. Nothing here asks for a reading.
+            read = try #require(graph.crosshairOffset)
+            now += 200
+            (shows, turns, frames) = (panel.showCount, panel.turnsAsked, graph.animationFrameCount)
+            graph.animationTick()
+            let deadline = ContinuousClock.now + .seconds(20)
+            while graph.crosshairOffset == read, ContinuousClock.now < deadline { try await Self.turn() }
+            #expect(try #require(graph.crosshairOffset) > read, "the frame was read")
+            #expect(panel.showCount > shows && panel.turnsAsked > turns && graph.animationFrameCount > frames)
+        }
+    }
+
+    /// A graph is taken off its window and put back, as a container does that is laid out anew,
+    /// during its last motion: it stands at its newest sample, and so does the reading.
+    @Test
+    func aMotionIsOverWhereTheGraphLeavesItsWindow() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
+        try Self.enter(graph, Self.rightEnd(graph))
+        _ = try harness.commit(Self.append(5, at: 5000))
+        now += 0.1
+        graph.animationTick()
+        panel.reconcile()
+        try #require(graph.isAnimating)
+        #expect(try #require(graph.crosshairOffset) < 5000)
+        let container = try #require(graph.superview), frame = graph.frame
+        graph.removeFromSuperview()
+        #expect(graph.timer == nil)
+        container.addSubview(graph)
+        graph.frame = frame
+        #expect(!graph.isAnimating && graph.displayedRightOffset == 5000)
+        panel.reconcile()
+        #expect(panel.graph === graph && graph.crosshairOffset == 5000)
+        graph.display()
+        #expect(graph.lastLayout?.rightOffset == 5000)
+    }
+
+    /// Commits without a newer sample, faster than the frames, neither begin a motion again nor
+    /// keep its timer from firing.
+    @Test
+    func aCommitWithoutANewerSampleLeavesTheMotionAlone() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
+        _ = try harness.commit(Self.append(5, at: 5000))
+        let timer = try #require(graph.timer)
+        for step in 1...20 {
+            now += 0.01
+            _ = try harness.commit([.setProperty(id: NodeId(10), property: .valueDescription, value: .string("CPU busy, \(step)"))])
+            #expect(graph.timer === timer, "the same timer, whose first frame is still to come")
+        }
+        graph.animationTick()
+        // 200 of 250 ms, 4000 to 5000.
+        #expect((4750...4850).contains(try #require(graph.displayedRightOffset)))
+        now += 0.06
+        graph.animationTick()
+        #expect(!graph.isAnimating && graph.displayedRightOffset == 5000)
+    }
+
+    /// A sample that moves the plot by less than can be seen is drawn where it belongs at once, and
+    /// a pointer that rests at the right end reads it.
+    @Test
+    func aSampleThatJumpsToItsPlaceIsDrawnAndRead() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        graph.reduceMotionProvider = { false }
+        // A second of a quarter of an hour is less than half a point here.
+        try #require(graph.leastScrollDistance == 2 && graph.plotRect.width * 1000 / CGFloat(try #require(graph.snapshot).windowMs) < 1)
+        try Self.enter(graph, Self.rightEnd(graph))
+        graph.display()
+        #expect(graph.lastLayout?.rightOffset == 4000 && graph.crosshairOffset == 4000)
+        _ = try harness.commit(Self.append(37.5, at: 5000))
+        #expect(!graph.isAnimating)
+        harness.window.displayIfNeeded()
+        graph.displayIfNeeded()
+        #expect(graph.lastLayout?.rightOffset == 5000, "drawn because of the commit alone")
+        let newest = try #require(graph.lastLayout?.series.first?.segments.last?.last)
+        #expect(newest.x == graph.lastLayout?.width, "the newest sample is at the right end: \(newest)")
+        panel.reconcile()
+        #expect(panel.graph === graph && graph.crosshairOffset == 5000)
+        #expect(panel.readout?.rows.first?.value.hasPrefix("37.5%") == true, "\(panel.readout?.rows ?? [])")
     }
 
     /// A graph that became too small for its plot states its newest values, and the arrow keys'

@@ -426,7 +426,7 @@ public final class MetricsGraphView: NSView {
     /// sees, and every frame of it draws the whole plot again (PX-073-G20).
     public var leastScrollDistance: CGFloat = 2
     private var lastAdvance: TimeInterval = -.infinity
-    private var timer: Timer?
+    private(set) var timer: Timer?
     private var elements: [MetricsAccessibilityElement] = []
 
     public override init(frame frameRect: NSRect) {
@@ -555,13 +555,15 @@ public final class MetricsGraphView: NSView {
         plainLegend = nil
         fullLegend = nil
         refreshIntrinsicLegendHeight()
-        if let from = shownRight, let to = snapshot?.newestOffset, to > from,
+        if let animation, animation.to == snapshot?.newestOffset, !reduceMotionProvider() {
+            // No newer sample: the motion goes on to where it was going, at its own pace. Commits
+            // that come faster than its frames would otherwise begin it again and again.
+        } else if let from = shownRight, let to = snapshot?.newestOffset, to > from,
            !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp, scrollDistance(to - from) >= leastScrollDistance {
             animation = (from: from, to: to, start: now, shown: from)
             startTimer()
         } else {
-            animation = nil
-            stopTimer()
+            finishMotion()
         }
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
@@ -589,6 +591,12 @@ public final class MetricsGraphView: NSView {
         timer = nil
     }
 
+    /// The plot stands at its newest sample.
+    private func finishMotion() {
+        animation = nil
+        stopTimer()
+    }
+
     /// One local animation frame. Public so tests can step frames without waiting on a run loop.
     public func animationTick() {
         guard let animation else {
@@ -598,8 +606,7 @@ public final class MetricsGraphView: NSView {
         animationFrameCount += 1
         let progress = (clock() - animation.start) / scrollAnimationDuration
         if progress >= 1 {
-            self.animation = nil
-            stopTimer()
+            finishMotion()
         } else {
             self.animation?.shown = animation.from + UInt64(Double(animation.to - animation.from) * Swift.max(0, progress))
         }
@@ -609,7 +616,13 @@ public final class MetricsGraphView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let window { panel.follow(window) } else { stopTimer() }
+        if let window { return panel.follow(window) }
+        // Nobody sees the rest of a motion out of a window, and the graph may come back into one
+        // with no newer sample to follow (a container laid out anew).
+        guard isAnimating else { return }
+        finishMotion()
+        placeCrosshair()
+        needsDisplay = true
     }
 
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and

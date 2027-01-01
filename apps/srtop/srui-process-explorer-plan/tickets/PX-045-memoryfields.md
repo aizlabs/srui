@@ -38,6 +38,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 
 Add virtual, resident, shared/private estimate, code/data/stack/library fields, and swap where reliably available. Distinguish a cheap RSS-minus-shared estimate from precise private memory; do not label them as equivalent.
 Use the catalogue to explain unsupported historical fields rather than filling them with zeros. Verify host page size at runtime; never hardcode 4 KiB.
+Add **Memory %**, as htop's MEM% has it: resident memory as a share of the host's physical memory, with one decimal, sortable, in the process list and the tree, and among the columns the dashboard's window shows by default.
 
 ### Out of scope
 

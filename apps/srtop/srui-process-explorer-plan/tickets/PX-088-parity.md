@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-088 — Close the pinned Linux htop feature ledger
 
 **Phase:** I · **Scope size:** S · **Status:** planned · **Gate:** R3
-**Dependencies:** PX-087, PX-041, PX-059, PX-067, PX-075
+**Dependencies:** PX-087, PX-041, PX-059, PX-067, PX-075, PX-043, PX-045, PX-052
 **Read:** D1 §§31–32; D2 T33–T34; sources H1–H8
 
 ### Standing execution contract

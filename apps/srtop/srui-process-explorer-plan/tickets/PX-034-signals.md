@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-034 — Add an advanced signal chooser
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-033
+**Dependencies:** PX-035
 **Read:** D1 §§6.4, 7.7, 27; D2 T24, T32; sources H4
 
 ### Standing execution contract

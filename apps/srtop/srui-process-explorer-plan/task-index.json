@@ -979,7 +979,7 @@
       "verify": "A disposable worker stops making progress and later resumes. Pause view never sends a stop signal. A lost connection cannot strand test cleanup indefinitely. Permission failures and exited processes produce typed results.",
       "out": "No automatic remediation, arbitrary shell commands, root session daemon, privileged helper, or changes to other action families.",
       "deps": [
-        "outcomes"
+        "force"
       ],
       "refs": "D1 §§18.2, 27; D2 T24, T32",
       "sources": "",
@@ -987,7 +987,7 @@
       "size": "S",
       "id": "PX-032",
       "depends_on": [
-        "PX-031"
+        "PX-033"
       ],
       "file": "tickets/PX-032-stopresume.md",
       "status": "planned"
@@ -1000,7 +1000,8 @@
       "verify": "Only an explicitly confirmed disposable worker is force-terminated. SIGTERM timeout never triggers SIGKILL. Replayed settled confirmation does not execute again. Historical/expired/protected targets fail closed.",
       "out": "No automatic remediation, arbitrary shell commands, root session daemon, privileged helper, or changes to other action families.",
       "deps": [
-        "stopresume"
+        "outcomes",
+        "sixteen-recordings"
       ],
       "refs": "D1 §§7.7, 18.2, 27; D2 T24, T32",
       "sources": "",
@@ -1008,7 +1009,8 @@
       "size": "S",
       "id": "PX-033",
       "depends_on": [
-        "PX-032"
+        "PX-031",
+        "PX-073-G22"
       ],
       "file": "tickets/PX-033-force.md",
       "status": "planned"
@@ -1021,7 +1023,7 @@
       "verify": "Invalid numbers/names cannot reach the OS. Fixtures use different remote signal mappings to prove client neutrality. Cancellation and stale chooser state produce no effect. Every advertised signal has a documented test or an explicit restricted test-environment status.",
       "out": "No automatic remediation, arbitrary shell commands, root session daemon, privileged helper, or changes to other action families.",
       "deps": [
-        "force"
+        "bulk"
       ],
       "refs": "D1 §§6.4, 7.7, 27; D2 T24, T32",
       "sources": "H4",
@@ -1029,7 +1031,7 @@
       "size": "M",
       "id": "PX-034",
       "depends_on": [
-        "PX-033"
+        "PX-035"
       ],
       "file": "tickets/PX-034-signals.md",
       "status": "planned"
@@ -1042,7 +1044,7 @@
       "verify": "A batch with permitted, protected, disappeared, and denied targets reports each outcome. PID reuse and newly spawned descendants do not expand the batch. Disconnect/duplicate delivery cannot repeat completed members. Cancellation semantics distinguish unstarted from already executed members.",
       "out": "No automatic remediation, arbitrary shell commands, root session daemon, privileged helper, or changes to other action families.",
       "deps": [
-        "signals"
+        "stopresume"
       ],
       "refs": "D1 §§7.7, 12, 18.2, 27; D2 T24, T32",
       "sources": "",
@@ -1050,7 +1052,7 @@
       "size": "M",
       "id": "PX-035",
       "depends_on": [
-        "PX-034"
+        "PX-032"
       ],
       "file": "tickets/PX-035-bulk.md",
       "status": "planned"
@@ -1086,7 +1088,7 @@
       "verify": "Fixtures cover out-of-range values, permission denial, thread/process scope, identity churn, and partial bulk failure. A disposable worker can have its priority decreased and observed. No test assumes an ordinary user can raise priority or restore a prior setting.",
       "out": "No automatic remediation, arbitrary shell commands, root session daemon, privileged helper, or changes to other action families.",
       "deps": [
-        "bulk",
+        "signals",
         "action-feasibility"
       ],
       "refs": "D1 §27; D2 T32",
@@ -1095,7 +1097,7 @@
       "size": "M",
       "id": "PX-036",
       "depends_on": [
-        "PX-035",
+        "PX-034",
         "PX-035-G01"
       ],
       "file": "tickets/PX-036-nice.md",
@@ -1273,7 +1275,7 @@
       "key": "memoryfields",
       "phase": "E",
       "title": "Add detailed low-cost memory columns",
-      "build": "Add virtual, resident, shared/private estimate, code/data/stack/library fields, and swap where reliably available. Distinguish a cheap RSS-minus-shared estimate from precise private memory; do not label them as equivalent.\nUse the catalogue to explain unsupported historical fields rather than filling them with zeros. Verify host page size at runtime; never hardcode 4 KiB.",
+      "build": "Add virtual, resident, shared/private estimate, code/data/stack/library fields, and swap where reliably available. Distinguish a cheap RSS-minus-shared estimate from precise private memory; do not label them as equivalent.\nUse the catalogue to explain unsupported historical fields rather than filling them with zeros. Verify host page size at runtime; never hardcode 4 KiB.\nAdd **Memory %**, as htop's MEM% has it: resident memory as a share of the host's physical memory, with one decimal, sortable, in the process list and the tree, and among the columns the dashboard's window shows by default.",
       "verify": "Fixtures cover multiple page sizes, large processes, unavailable components, and estimates. Impossible negative derived values are handled explicitly. Every field has provenance, units, and sort tests.",
       "out": "No host configuration changes, automatic privilege grants, all-metric polling, or implementation of unrelated metric families.",
       "deps": [
@@ -2405,7 +2407,10 @@
         "controlgate",
         "battery",
         "selinux",
-        "startup"
+        "startup",
+        "processfields",
+        "memoryfields",
+        "cpudetail"
       ],
       "refs": "D1 §§31–32; D2 T33–T34",
       "sources": "H1–H8",
@@ -2417,7 +2422,10 @@
         "PX-041",
         "PX-059",
         "PX-067",
-        "PX-075"
+        "PX-075",
+        "PX-043",
+        "PX-045",
+        "PX-052"
       ],
       "file": "tickets/PX-088-parity.md",
       "status": "planned"
@@ -4219,6 +4227,50 @@
       ]
     },
     {
+      "key": "graph-bound",
+      "phase": "G",
+      "title": "Raise the metrics profile's bound on graphs in a session",
+      "build": "The metrics profile allows 16 `SeriesGraph` nodes in a session's lifetime, and the dashboard's window with four recordings uses all of them. Sixteen recordings with two graphs each need about 40. Raise that one bound (S4) to the number PX-073-G22 needs, with its reason and the memory it costs written into metrics-profile.md. Every changed limit is a new major version of the profile (N3), so publish the next major with its own URI suffix; nothing else in it changes. Server, SDK and client implement the new major and negotiate exactly one major per session. Decide and record whether the earlier major stays implemented beside it: an older client then shows the text form, or four recordings with graphs, and never half of either.\nRecompute the worst-case item, descriptor and byte totals of section 6 for the new number against the generic store's limits (§26), and lower the samples per series if the total does not fit rather than raising a generic limit.",
+      "verify": "Conformance vectors for the new major: the last admitted graph and the first refused one in one transaction and over a session's lifetime, in Rust and Swift, with exact manifest counts; negotiation between old and new server and client in both directions ends in one major or in the fallback; the earlier major's vectors pass unchanged where it is still implemented. Memory of a client and a server with the full number of graphs and samples is measured and written into the completion note.",
+      "out": "No other change to the profile, no raised §26 limit, no srtop change beyond choosing the major, no change to the standard registry.",
+      "deps": [
+        "dashboard-gate-close"
+      ],
+      "refs": "D1 §§4, 11.1, 26; metrics-profile.md §§3 (N1–N3), 6 (S4), 9, 10; PX-071, PX-072, PX-073 and PX-073-G20 completion notes",
+      "sources": "",
+      "gate": "none",
+      "size": "M",
+      "id": "PX-071-G01",
+      "depends_on": [
+        "PX-073-G06"
+      ],
+      "file": "tickets/PX-071-G01-graph-bound.md",
+      "status": "planned"
+    },
+    {
+      "key": "sixteen-recordings",
+      "phase": "G",
+      "title": "Record up to 16 processes at once",
+      "build": "The owner asked on 2027-01-01 for the Recorded page to hold sixteen processes. Raise the limit from 4 to 16 recordings, each with its CPU and its resident memory for 15 minutes, in the page PX-073-G20 built: rows of a minimum height that scroll while column headings and time axis stay in place.\nRestate the bounds of dashboard.md section 7 from measurements and keep them: history memory of the server, traffic in the steady state and in the worst case, nodes, snapshot size and time on reconnecting. Four recordings cost about 1.3 KB per second; sixteen must not cost four times that for rows nobody sees: send the samples of rows that are not visible together and less often, or not until they are scrolled into view, and never leave a hole in a line that was shown complete. Every wording that names the limit takes it from one place. A client without the new profile major keeps a usable page with the number of recordings that fits it, and says how many that is.",
+      "verify": "With sixteen recordings on the fake and on a Linux host: every bound of section 7 measured and asserted, in the steady state, while scrolling, with renames and exits in the same second, and for reconnecting after a short and a long cut; the seventeenth start is refused with the reason and nothing is dropped; rows keep their order; scrolling shows complete lines; the client's processor time with the page open is measured with four and with sixteen. The page at 760 by 560 and at full screen, in both appearances, is compared with the drawing. Each rule's test fails with the rule broken.",
+      "out": "No writing to disk, no recording without the user starting it, no further recorded figure, no alert or comparison.",
+      "deps": [
+        "recording",
+        "graph-bound"
+      ],
+      "refs": "D1 §§12, 22, 26; dashboard.md §§6.5, 7, 11.3; window-chrome.md §12 (drawing of the Recorded page with sixteen recordings); PX-073-G20 and PX-085 tickets",
+      "sources": "",
+      "gate": "none",
+      "size": "M",
+      "id": "PX-073-G22",
+      "depends_on": [
+        "PX-073-G20",
+        "PX-071-G01"
+      ],
+      "file": "tickets/PX-073-G22-sixteen-recordings.md",
+      "status": "planned"
+    },
+    {
       "id": "PX-070-G03",
       "key": "split-width",
       "title": "Let a Split pane's content follow the pane's width",
@@ -4329,6 +4381,19 @@
     "PX-073-G20",
     "PX-073-G21",
     "PX-073-G06",
+    "PX-071-G01",
+    "PX-073-G22",
+    "PX-033",
+    "PX-032",
+    "PX-035",
+    "PX-034",
+    "PX-035-G01",
+    "PX-036",
+    "PX-037",
+    "PX-038",
+    "PX-039",
+    "PX-040",
+    "PX-041",
     "PX-091",
     "PX-092",
     "PX-092-G01",
@@ -4337,17 +4402,6 @@
     "PX-094",
     "PX-096",
     "PX-097",
-    "PX-032",
-    "PX-033",
-    "PX-034",
-    "PX-035",
-    "PX-035-G01",
-    "PX-036",
-    "PX-037",
-    "PX-038",
-    "PX-039",
-    "PX-040",
-    "PX-041",
     "PX-084",
     "PX-074",
     "PX-075",
@@ -4364,6 +4418,17 @@
     "PX-065",
     "PX-066",
     "PX-067",
+    "PX-043",
+    "PX-044",
+    "PX-045",
+    "PX-046",
+    "PX-047",
+    "PX-048",
+    "PX-049",
+    "PX-050",
+    "PX-051",
+    "PX-052",
+    "PX-053",
     "PX-085",
     "PX-077",
     "PX-078",
@@ -4376,17 +4441,6 @@
     "PX-087",
     "PX-088",
     "PX-089",
-    "PX-043",
-    "PX-044",
-    "PX-045",
-    "PX-046",
-    "PX-047",
-    "PX-048",
-    "PX-049",
-    "PX-050",
-    "PX-051",
-    "PX-052",
-    "PX-053",
     "PX-098",
     "PX-099",
     "PX-100",

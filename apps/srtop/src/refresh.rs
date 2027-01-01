@@ -2134,6 +2134,7 @@ impl ProcessView {
         // Then the rows that changed place, each moved under its own item ID
         // (PX-009), and only then what really appeared, ended or changed; in
         // the tree, one index-range unit (PX-018).
+        plan.extend(self.heading_effects(session));
         plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
         // The rows reach the client once every entry before this one has.
         let rows_end = plan.len();
@@ -2433,9 +2434,10 @@ impl ProcessView {
         let (batch, max_ops, max_bytes) = self.planning_limits(session);
         // Both collections' headings follow the one layout, whichever is
         // shown, so switching views never re-lays out a column (PX-018).
+        let (table, tree) = self.window_headings(session, &layout).unzip();
         let mut plan = vec![
-            Planned::new(Effect::Columns(layout.clone(), self.marks())),
-            Planned::new(Effect::TreeColumns(layout.clone(), self.marks())),
+            Planned::new(Effect::Columns(layout.clone(), self.marks(), table)),
+            Planned::new(Effect::TreeColumns(layout.clone(), self.marks(), tree)),
         ];
         for (node, action) in COLUMN_CHOOSER_BUTTONS {
             let label = action.label(&layout);
@@ -2475,6 +2477,58 @@ impl ProcessView {
         }
         self.ids.retain(&self.unfiltered_rows);
         outcome.map(|()| result)
+    }
+
+    /// The table's and the tree's headings for `layout` as the dashboard's
+    /// window words them ([`crate::chrome::headings`]), with the heading of
+    /// the recording marks and of the tags while there are any; `None` in the
+    /// shell, whose own they are.
+    fn window_headings(
+        &self,
+        session: &Session,
+        layout: &ColumnLayout,
+    ) -> Option<(Vec<Value>, Vec<Value>)> {
+        self.dashboard.as_ref()?;
+        let model = crate::chrome::Model {
+            columns: layout.fields().to_vec(),
+            ..self.chrome_model()
+        };
+        let table = session.with_store(|store| crate::chrome::headings(store, &model));
+        let mut tree = table.clone();
+        tree.push(Value::from(crate::tree::PARENT_HEADING));
+        Some((table, tree))
+    }
+
+    /// The headings that rows about to be planned need and the store has not:
+    /// the first mark or tag brings its column's heading, and the last one
+    /// takes it away, in the transaction of the cells, so no client shows one
+    /// without the other. Followed by the rows.
+    fn heading_effects(&self, session: &Session) -> Vec<Planned> {
+        let Some((table, tree)) = self.window_headings(session, &self.columns) else {
+            return Vec::new();
+        };
+        let (layout, marks) = (&self.columns, self.marks());
+        let mut plan = Vec::new();
+        session.with_store(|store| {
+            let holds = |node: NodeId, headings: &[Value]| {
+                let held = store
+                    .get_node(node)
+                    .and_then(|node| node.get_property(COLUMNS));
+                matches!(held, Some(Value::List(held)) if held == headings)
+            };
+            if !holds(TABLE, &table) {
+                let effect = Effect::Columns(layout.clone(), marks, Some(table));
+                plan.push(Planned::new(effect));
+            }
+            if !holds(TREE, &tree) {
+                let effect = Effect::TreeColumns(layout.clone(), marks, Some(tree));
+                plan.push(Planned::new(effect));
+            }
+        });
+        for planned in &mut plan {
+            planned.joins_next = true;
+        }
+        plan
     }
 
     /// The item identities of the published rows, in published order.
@@ -3114,6 +3168,7 @@ impl ProcessView {
                 true
             }
             None => {
+                plan.extend(self.heading_effects(session));
                 plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
                 false
             }
@@ -8841,7 +8896,8 @@ enum Effect {
     /// The table's headings set to a layout's, which becomes the published
     /// layout as this effect commits (PX-068).
     /// With whether the published cells hold the recording mark.
-    Columns(ColumnLayout, bool),
+    /// With the dashboard window's own words for them, if it is shown.
+    Columns(ColumnLayout, bool, Option<Vec<Value>>),
     /// One column chooser button's label set (PX-068).
     ChooserLabel {
         node: NodeId,
@@ -8882,7 +8938,7 @@ enum Effect {
     Withdraw(NodeId),
     /// The tree's headings set to a layout's, with the parent column last
     /// (PX-018). The layout itself is recorded by [`Effect::Columns`].
-    TreeColumns(ColumnLayout, bool),
+    TreeColumns(ColumnLayout, bool, Option<Vec<Value>>),
     /// A collection shown or collapsed out of the layout (PX-018).
     Visibility {
         node: NodeId,
@@ -9033,9 +9089,10 @@ impl Planned {
             // PX-094: one batch sets the headings and restates both declarations,
             // so a reorder moves each column's unit and sensitivity with its
             // heading in the same commit (PX-094-G01's restate rule).
-            Effect::Columns(layout, marks) => {
-                Operation::batch_property_set(TABLE, table_column_properties(layout, *marks))
-            }
+            Effect::Columns(layout, marks, headings) => Operation::batch_property_set(
+                TABLE,
+                worded(table_column_properties(layout, *marks), headings),
+            ),
             Effect::ChooserLabel { node, label } => {
                 Operation::set_property(*node, LABEL, Value::String(label.clone()))
             }
@@ -9062,9 +9119,10 @@ impl Planned {
             }
             Effect::ClearKeepVisible(node) => Operation::clear_property(*node, KEEP_VISIBLE),
             Effect::Withdraw(node) => Operation::clear_property(*node, VALUE),
-            Effect::TreeColumns(layout, marks) => {
-                Operation::batch_property_set(TREE, tree_column_properties(layout, *marks))
-            }
+            Effect::TreeColumns(layout, marks, headings) => Operation::batch_property_set(
+                TREE,
+                worded(tree_column_properties(layout, *marks), headings),
+            ),
             Effect::Visibility { node, shown } => Tree::op_set_visibility_for(
                 *node,
                 if *shown {
@@ -9195,8 +9253,8 @@ impl Effect {
             Self::SortLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::FilterStatus(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::FilterValue(val) => VALUE_FRAMING_BYTES + val.len(),
-            Self::Columns(layout, marks) => {
-                column_properties_bytes(&table_column_properties(layout, *marks))
+            Self::Columns(layout, marks, headings) => {
+                column_properties_bytes(&worded(table_column_properties(layout, *marks), headings))
             }
             Self::ChooserLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::ChooserEnabled { .. }
@@ -9231,8 +9289,8 @@ impl Effect {
             }
             // A clear carries no value.
             Self::ClearKeepVisible(_) | Self::Withdraw(_) => 0,
-            Self::TreeColumns(layout, marks) => {
-                column_properties_bytes(&tree_column_properties(layout, *marks))
+            Self::TreeColumns(layout, marks, headings) => {
+                column_properties_bytes(&worded(tree_column_properties(layout, *marks), headings))
             }
             Self::Visibility { .. } | Self::ViewMode(_) => VALUE_FRAMING_BYTES + SCALAR_VALUE_BYTES,
             Self::Shortcut { .. } => VALUE_FRAMING_BYTES + LIST_SHORTCUT.len(),
@@ -9355,7 +9413,7 @@ impl Effect {
                     search.go = *enabled;
                 }
             }
-            Self::Columns(layout, _) => columns.clone_from(layout),
+            Self::Columns(layout, ..) => columns.clone_from(layout),
             Self::Summary(change) => {
                 let key = (change.node, change.property);
                 match &change.value {
@@ -9679,6 +9737,21 @@ fn column_properties(
             column_sensitivities_value(&sensitivities),
         ),
     ]
+}
+
+/// `properties` with `headings` in place of the shell's, if there are any.
+fn worded(
+    mut properties: Vec<(PropertyRef, Value)>,
+    headings: &Option<Vec<Value>>,
+) -> Vec<(PropertyRef, Value)> {
+    if let Some(headings) = headings {
+        for (property, value) in &mut properties {
+            if *property == COLUMNS {
+                *value = Value::List(headings.clone());
+            }
+        }
+    }
+    properties
 }
 
 /// An upper bound on a `BATCH_PROPERTY_SET` body's entries: each entry's

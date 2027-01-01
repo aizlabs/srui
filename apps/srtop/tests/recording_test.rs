@@ -1446,6 +1446,147 @@ fn a_selection_between_two_samples_ends_the_live_view() {
     assert_eq!(sampled(&e.recorded()[0].1), [4, 5, 6, 7, 8, 9]);
 }
 
+/// No commit shows cells under headings that are not theirs, in the table or
+/// the tree: the column of the marks, and that of the tags, is named in every
+/// commit that has one in it and in no other, and the window's headings are
+/// its own in each, whatever brings or takes the column.
+#[test]
+fn headings_and_cells_change_in_one_commit() {
+    use srui_process_explorer::chrome::{CT_TAG, MV_COLUMNS_RESTORE, MV_COLUMN_RESIDENT, MV_TREE};
+    #[derive(Debug, Default)]
+    struct Headings {
+        commits: std::sync::atomic::AtomicU64,
+        wrong: Mutex<Vec<String>>,
+    }
+    impl CommitValidator for Headings {
+        fn check(
+            &self,
+            before: &SemanticStore,
+            _: &[Operation],
+            after: &SemanticStore,
+        ) -> Result<(), StoreError> {
+            let list = |store: &SemanticStore, node: NodeId| match store
+                .get_node(node)
+                .and_then(|node| node.get_property(PropertyRef::COLUMNS))
+            {
+                Some(Value::List(headings)) => headings.clone(),
+                other => panic!("{other:?}"),
+            };
+            for (node, model, behind) in [(TABLE, MODEL, 0), (TREE, TREE_MODEL, 1)] {
+                let headings = list(after, node);
+                if headings != list(before, node) {
+                    self.commits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let at = |heading: &str| {
+                    headings
+                        .iter()
+                        .position(|held| held.as_string() == Some(heading))
+                };
+                let tags = headings.len() - 1 - behind;
+                let marks = at("Name").expect("the names") - 1;
+                let holds = |column: usize| {
+                    let items = &after.get_model(model).unwrap().items;
+                    let mut cells = items.values().map(|item| match &item.value {
+                        Value::List(cells) => &cells[column],
+                        other => panic!("{other:?}"),
+                    });
+                    cells.any(|cell| cell.as_string().is_some_and(|text| !text.is_empty()))
+                };
+                let empty = after.get_model(model).unwrap().items.is_empty();
+                for (column, heading) in [(marks, MARK_HEADING), (tags, "Tag")] {
+                    let named = headings[column].as_string() == Some(heading);
+                    if !empty && named != holds(column) {
+                        self.wrong.lock().unwrap().push(format!(
+                            "{node:?} at {}: {heading} over column {column} of {headings:?}",
+                            after.revision().get()
+                        ));
+                    }
+                }
+                if headings
+                    .iter()
+                    .any(|held| held.as_string().is_some_and(|text| text.contains('(')))
+                {
+                    let revision = after.revision().get();
+                    let what = format!("{node:?} at {revision}: the shell's {headings:?}");
+                    self.wrong.lock().unwrap().push(what);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut e = Explorer::start();
+    let seen = Arc::new(Headings::default());
+    e.session
+        .add_commit_validator(Arc::clone(&seen) as Arc<dyn CommitValidator>);
+    let right = |what: &str| {
+        let wrong = std::mem::take(&mut *seen.wrong.lock().unwrap());
+        assert!(wrong.is_empty(), "{what}: {wrong:#?}");
+        seen.commits.swap(0, std::sync::atomic::Ordering::SeqCst)
+    };
+    fn select(e: &mut Explorer, tree: bool, pid: u32) {
+        let (collection, model) = if tree {
+            (TREE, TREE_MODEL)
+        } else {
+            (TABLE, MODEL)
+        };
+        let item = e.row(model, pid).expect("the process is listed").0;
+        e.select_in(collection, item);
+    }
+    for tree in [false, true] {
+        select(&mut e, tree, 300);
+        e.click(RECORD_BUTTON);
+        assert_eq!(right("the first recording"), 2);
+        select(&mut e, tree, 301);
+        e.click(RECORD_BUTTON);
+        assert_eq!(right("the second"), 0);
+        e.click(RECORD_BUTTON);
+        select(&mut e, tree, 300);
+        e.click(RECORD_BUTTON);
+        assert_eq!(right("the last one stopped"), 2);
+        for toggle in [MV_COLUMN_RESIDENT, MV_COLUMNS_RESTORE] {
+            if toggle == MV_COLUMNS_RESTORE {
+                e.click(toggle);
+            } else {
+                let observed = e.session.current_revision();
+                let hidden = vec![(PropertyRef::VALUE, Value::Bool(false))];
+                e.event(ALICE, observed, toggle, VALUE_CHANGED, hidden)
+                    .expect("admitted");
+            }
+            assert_eq!(right("another layout"), 2, "{toggle:?}");
+        }
+        e.click(CT_TAG);
+        assert_eq!(right("the first tag"), 2);
+        e.click(CT_TAG);
+        assert_eq!(right("and no tag"), 2);
+        // The recorded, tagged process ends.
+        let second = 10 * (1 + u64::from(tree));
+        e.scan(second);
+        e.click(RECORD_BUTTON);
+        e.click(CT_TAG);
+        assert_eq!(right("both"), 4);
+        e.host.end(300);
+        e.scan(second + 1);
+        assert_eq!(right("its end"), 2);
+        e.host
+            .start(300, if tree { "third" } else { "second" }, "worker-300");
+        e.scan(second + 2);
+        if !tree {
+            let observed = e.session.current_revision();
+            let on = vec![(PropertyRef::VALUE, Value::Bool(true))];
+            e.event(ALICE, observed, MV_TREE, VALUE_CHANGED, on)
+                .expect("admitted");
+            right("the other view");
+        }
+        // The stopped and ended recordings would fill the page.
+        e.settle();
+        for slot in [0, 1] {
+            e.click(recorded::entry(slot).remove);
+            e.settle();
+        }
+    }
+}
+
 /// At four recordings held, the caption of a process that has ended says
 /// that, as its button does: removing one would not let it start.
 #[test]

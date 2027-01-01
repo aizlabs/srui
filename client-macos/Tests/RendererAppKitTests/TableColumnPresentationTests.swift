@@ -256,6 +256,61 @@ struct TableColumnPresentationTests {
         #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
     }
 
+    /// A column of marks that is named when its first mark comes, beside another column without a
+    /// name: no native column changes places, the flexible column gives exactly what the marks
+    /// take and has it back with the last one, and the column that still has nothing in it is
+    /// not shown. In one commit, and cells first.
+    @Test(arguments: [TypeRef.table, .tree], [true, false])
+    func anUnnamedColumnIsKnownByItsPlace(nodeType: TypeRef, atOnce: Bool) throws {
+        let names = ["PID", "", "Name", "Resident", "CPU", ""]
+        func item(_ i: UInt64, mark: String = "", tag: String = "") -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([
+                .unsignedInt(4400 + i), .string(mark), .string("process-\(i)"), .string("\(i + 1).2 MiB"), .string("\(i % 9).0%"), .string(tag),
+            ]))
+        }
+        var store = try Self.store(nodeType, columns: names, units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<30).map { item($0) })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        let native = harness.tableView.tableColumns
+        func shown() -> [String] { harness.tableView.tableColumns.filter { !$0.isHidden }.map(\.title) }
+        /// What the columns leave free beside them.
+        func spare() -> CGFloat {
+            let shown = harness.tableView.tableColumns.filter { !$0.isHidden }
+            let taken = shown.map { $0.width + harness.tableView.intercellSpacing.width }.reduce(0, +)
+            return harness.scrollView.contentView.bounds.width - 2 * harness.tableView.rect(ofColumn: 0).minX - taken
+        }
+        func commit(_ titles: [String], _ row: ModelItem) throws {
+            let cells = SemanticModel.Operation.modelUpdate(id: Self.modelID, index: 0, items: [row])
+            let headings = SemanticModel.Operation.setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))
+            if atOnce {
+                try harness.commit([cells, headings])
+            } else {
+                try harness.commit([cells])
+                try harness.commit([headings])
+            }
+            #expect(harness.tableView.tableColumns == native, "no column changes places for \(titles)")
+            #expect((0..<1.001).contains(spare()), "\(spare()) points free beside \(shown())")
+        }
+        let before = harness.widths
+        #expect(shown() == ["PID", "Name", "Resident", "CPU"])
+        for _ in 0..<2 {
+            try commit(["PID", "Rec", "Name", "Resident", "CPU", ""], item(0, mark: "\u{1F534}"))
+            #expect(shown() == ["PID", "Rec", "Name", "Resident", "CPU"])
+            let marked = harness.widths
+            #expect(before[2] - marked[2] == marked[1] + harness.tableView.intercellSpacing.width, "\(before) \(marked)")
+            #expect([0, 3, 4].allSatisfy { before[$0] == marked[$0] })
+            #expect(try harness.cell(row: 0, column: 1).stringValue == "\u{1F534}" && harness.cell(row: 0, column: 2).stringValue == "process-0")
+            try commit(["PID", "Rec", "Name", "Resident", "CPU", "Tag"], item(0, mark: "\u{1F534}", tag: "Tagged"))
+            #expect(shown() == ["PID", "Rec", "Name", "Resident", "CPU", "Tag"])
+            try commit(["PID", "", "Name", "Resident", "CPU", "Tag"], item(0, tag: "Tagged"))
+            #expect(shown() == ["PID", "Name", "Resident", "CPU", "Tag"])
+            try commit(names, item(0))
+            #expect(shown() == ["PID", "Name", "Resident", "CPU"])
+            #expect([0, 2, 3, 4].allSatisfy { harness.widths[$0] == before[$0] }, "\(harness.widths) was \(before)")
+        }
+    }
+
     @Test
     func whenEveryColumnIsNumericTheLastTakesTheSpareWidth() throws {
         let harness = try Harness(store: Self.store(units: ["count", "count", "bytes", "percent"]))

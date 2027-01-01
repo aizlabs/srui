@@ -181,23 +181,38 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
     }
 
-    /// The columns that already are one of `identifiers`, and the others, which may be renamed.
-    /// Claimed before any is renamed: a column inserted among them must not take over the next
-    /// one's native column and, with it, its width.
+    /// The native column of `columns`, in their order, that each heading of `titles` takes
+    /// (`nil`: a new one), and those left over.
+    ///
+    /// First the columns that keep their heading: one inserted among them must not take over the
+    /// next one's native column and, with it, its width. Then a heading that changed stays where
+    /// it was, in the column beside the one before it. A column without a heading has no name to
+    /// be known by, and several may have none (`columnIdentifiers(for:)` only numbers them), so it
+    /// is known by its place: when one of them gets a heading, the others stay where they are.
+    /// What is left is used for what is new.
     static func claimColumns(
-        _ identifiers: [NSUserInterfaceItemIdentifier], from columns: [NSTableColumn]
-    ) -> (matched: [NSUserInterfaceItemIdentifier: NSTableColumn], unused: [NSTableColumn]) {
-        let wanted = Set(identifiers)
-        var matched: [NSUserInterfaceItemIdentifier: NSTableColumn] = [:]
-        var unused: [NSTableColumn] = []
-        for column in columns {
-            if wanted.contains(column.identifier), matched[column.identifier] == nil {
-                matched[column.identifier] = column
-            } else {
-                unused.append(column)
-            }
+        _ titles: [String], _ identifiers: [NSUserInterfaceItemIdentifier], from columns: [NSTableColumn]
+    ) -> (claimed: [NSTableColumn?], unused: [NSTableColumn]) {
+        var claimed = [NSTableColumn?](repeating: nil, count: titles.count)
+        var free = columns
+        func claim(_ column: NSTableColumn, for index: Int) {
+            claimed[index] = column
+            free.removeAll { $0 === column }
         }
-        return (matched, unused)
+        for index in titles.indices where !titles[index].isEmpty {
+            if let column = free.first(where: { !$0.title.isEmpty && $0.identifier == identifiers[index] }) { claim(column, for: index) }
+        }
+        for index in titles.indices where claimed[index] == nil {
+            let before = index == 0 ? nil : claimed[index - 1]
+            if index > 0, before == nil { continue }
+            let start = before.flatMap { before in columns.firstIndex { $0 === before } }.map { $0 + 1 } ?? 0
+            let beside = columns[start...].prefix { column in free.contains { $0 === column } }
+            if let column = beside.first(where: { $0.title.isEmpty == titles[index].isEmpty }) ?? beside.first { claim(column, for: index) }
+        }
+        for index in titles.indices where claimed[index] == nil {
+            if let column = free.first { claim(column, for: index) }
+        }
+        return (claimed, free)
     }
 
     public static func reconcileColumns(
@@ -207,24 +222,15 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     ) {
         if let columns, !columns.isEmpty {
             let identifiers = columnIdentifiers(for: columns)
-            var (matched, unused) = claimColumns(identifiers, from: tableView.tableColumns)
+            let (claimed, unused) = claimColumns(columns, identifiers, from: tableView.tableColumns)
             var ordered: [NSTableColumn] = []
 
-            for (title, identifier) in zip(columns, identifiers) {
-                if let column = matched.removeValue(forKey: identifier) {
-                    column.title = title
-                    ordered.append(column)
-                } else if !unused.isEmpty {
-                    let column = unused.removeFirst()
-                    column.identifier = identifier
-                    column.title = title
-                    ordered.append(column)
-                } else {
-                    let column = NSTableColumn(identifier: identifier)
-                    column.title = title
-                    column.width = max(80, 360 / CGFloat(columns.count))
-                    ordered.append(column)
-                }
+            for (index, claimed) in claimed.enumerated() {
+                let column = claimed ?? NSTableColumn(identifier: identifiers[index])
+                if claimed == nil { column.width = max(80, 360 / CGFloat(columns.count)) }
+                column.identifier = identifiers[index]
+                column.title = columns[index]
+                ordered.append(column)
             }
 
             for leftover in unused {

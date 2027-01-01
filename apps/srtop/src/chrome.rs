@@ -1566,6 +1566,55 @@ impl Shell<'_> {
     }
 }
 
+/// The process list's headings (PX-073-G15): each column's short name, with
+/// the direction on the sort key, where the shell's say the unit in words
+/// (`CPU (100% = 1 CPU)`; the inspector and About the CPU figures say that
+/// now). The tag column is named only while something is tagged: unnamed and
+/// empty, a client gives it no width. Of the table; the tree has the parent's
+/// after them.
+pub fn headings(store: &SemanticStore, model: &Model) -> Vec<Value> {
+    let shell = Shell(store);
+    let sorted = |field: ProcessField| {
+        crate::SORT_BUTTONS
+            .iter()
+            .find(|(_, sorted)| *sorted == field)
+            .map(|(button, _)| shell.label(*button))
+            .and_then(|title| title.chars().last())
+            .filter(|arrow| *arrow == '↑' || *arrow == '↓')
+    };
+    let mut headings: Vec<Value> = model
+        .columns
+        .iter()
+        .map(|field| {
+            Value::String(match sorted(*field) {
+                Some(arrow) => format!("{} {arrow}", field.button_name()),
+                None => field.button_name().to_string(),
+            })
+        })
+        .collect();
+    // The recording mark's column, before the name: named, like the tag
+    // column, only while something is in it.
+    let mark = model
+        .columns
+        .iter()
+        .position(|field| *field == ProcessField::Name)
+        .unwrap_or(headings.len());
+    headings.insert(
+        mark,
+        Value::from(if model.any_recorded {
+            crate::recorded::MARK_HEADING
+        } else {
+            ""
+        }),
+    );
+    headings.push(Value::from(if model.any_tagged {
+        crate::tags::TAG_HEADING
+    } else {
+        ""
+    }));
+    headings
+}
+
 /// What every mirrored property of this module's nodes should be now, from
 /// the shell controls `store` holds and from `model`.
 pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
@@ -1721,49 +1770,7 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         shell.enabled(model.section.restore()),
     ));
 
-    // The process list's headings (PX-073-G15): each column's short name,
-    // with the direction on the sort key, where the shell's say the unit in
-    // words (`CPU (100% = 1 CPU)`; the inspector and About the CPU figures
-    // say that now). The tag column is named only while something is
-    // tagged: unnamed and empty, a client gives it no width.
-    let sorted = |field: ProcessField| {
-        crate::SORT_BUTTONS
-            .iter()
-            .find(|(_, sorted)| *sorted == field)
-            .map(|(button, _)| shell.label(*button))
-            .and_then(|title| title.chars().last())
-            .filter(|arrow| *arrow == '↑' || *arrow == '↓')
-    };
-    let mut headings: Vec<Value> = model
-        .columns
-        .iter()
-        .map(|field| {
-            Value::String(match sorted(*field) {
-                Some(arrow) => format!("{} {arrow}", field.button_name()),
-                None => field.button_name().to_string(),
-            })
-        })
-        .collect();
-    // The recording mark's column, before the name: named, like the tag
-    // column, only while something is in it.
-    let mark = model
-        .columns
-        .iter()
-        .position(|field| *field == ProcessField::Name)
-        .unwrap_or(headings.len());
-    headings.insert(
-        mark,
-        Value::from(if model.any_recorded {
-            crate::recorded::MARK_HEADING
-        } else {
-            ""
-        }),
-    );
-    headings.push(Value::from(if model.any_tagged {
-        crate::tags::TAG_HEADING
-    } else {
-        ""
-    }));
+    let mut headings = headings(store, model);
     let listed = |node: NodeId| {
         shell
             .0

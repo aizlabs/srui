@@ -446,14 +446,19 @@ public final class TableColumnLayout: NSObject {
         self.source = source
         isReplacing = false
         let native = Dictionary(table.tableColumns.map { ($0.identifier, $0) }) { first, _ in first }
-        let renamed = Self.renamedColumns(from: previous.map(\.identifier), to: source.columns)
+        // A column without a heading is known by its place alone, as the adapters know it
+        // (`TableCollectionAdapter.claimColumns`).
+        let unnamed = Set(
+            previous.filter(\.title.isEmpty).map(\.identifier) + table.tableColumns.filter(\.title.isEmpty).map(\.identifier)
+        )
+        let renamed = Self.renamedColumns(from: previous.map(\.identifier), to: source.columns, unnamed: unnamed)
         columns = source.columns.enumerated().compactMap { index, identifier in
             guard let native = native[identifier] else { return nil }
             var column = Column(
                 identifier: identifier, native: native, title: native.title,
                 unit: index < source.units.count && source.units[index]
             )
-            guard let known = (previousPlaces[identifier] ?? renamed[identifier]).map({ previous[$0] }) else { return column }
+            guard let known = (unnamed.contains(identifier) ? renamed[identifier] : previousPlaces[identifier] ?? renamed[identifier]).map({ previous[$0] }) else { return column }
             column.width = known.width
             // The user's widths stay the user's, but a heading that changed is not cut for it,
             // now or when the column is shown again: a sort arrow the server wrote into it is
@@ -506,28 +511,30 @@ public final class TableColumnLayout: NSObject {
 
     /// Which of the columns that are no longer declared each new one was: the one that stood in
     /// its place, after the same column that is still declared. A heading that changes (a sort
-    /// arrow) keeps its column's width; a column inserted elsewhere is a new one.
+    /// arrow) keeps its column's width; a column inserted elsewhere is a new one. Those in
+    /// `unnamed` have no heading: they are never the same by their identifier, which only numbers
+    /// them, and of several in one place they are each other's first.
     // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts as
     // a new one and is sized afresh: nothing but the wording ties the two headings together;
     // upgrade path: column identities declared by the server, apart from the headings.
     static func renamedColumns(
-        from old: [NSUserInterfaceItemIdentifier], to new: [NSUserInterfaceItemIdentifier]
+        from old: [NSUserInterfaceItemIdentifier], to new: [NSUserInterfaceItemIdentifier],
+        unnamed: Set<NSUserInterfaceItemIdentifier> = []
     ) -> [NSUserInterfaceItemIdentifier: Int] {
-        let kept = Set(old).intersection(new)
+        let kept = Set(old).intersection(new).subtracting(unnamed)
         var gone: [NSUserInterfaceItemIdentifier?: [Int]] = [:]
         var before: NSUserInterfaceItemIdentifier?
         for (place, identifier) in old.enumerated() {
             if kept.contains(identifier) { before = identifier } else { gone[before, default: []].append(place) }
         }
         var renamed: [NSUserInterfaceItemIdentifier: Int] = [:]
-        var taken = 0
         before = nil
         for identifier in new {
             if kept.contains(identifier) {
-                (before, taken) = (identifier, 0)
-            } else if let places = gone[before], taken < places.count {
-                renamed[identifier] = places[taken]
-                taken += 1
+                before = identifier
+            } else if let places = gone[before], !places.isEmpty {
+                let alike = places.firstIndex { unnamed.contains(old[$0]) == unnamed.contains(identifier) }
+                renamed[identifier] = gone[before]?.remove(at: alike ?? 0)
             }
         }
         return renamed

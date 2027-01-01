@@ -3,8 +3,8 @@
 // RendererAppKitTests
 //
 // The native tree a resumed session keeps (§18, §22.5; PX-073-G18): a mounted tree is kept exactly
-// when it is the session's own, no window of it was closed, and it shows the state the session
-// resumes at; what the user changed without a live session is then what a mount would show.
+// when it is the session's own, no window of it was closed, it shows the state the session
+// resumes at, and no view of it lost what only a mount gives back; what the user changed without a live session is then what a mount would show.
 //
 
 import AppKit
@@ -206,6 +206,160 @@ struct MountedTreeAdoptionTests {
         sizes = []
         #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
         #expect(try await reported() == size)
+    }
+
+    // MARK: - What only a mount gives back
+
+    /// Mounts as a resume does when it cannot keep the tree; that tree can be kept.
+    private func remount(_ renderer: AppKitRenderer, _ store: SemanticStore) throws {
+        try renderer.layoutRenderer.mount(store: store, preserveLocalText: true, owner: Self.owner)
+        #expect(try renderer.adoptMountedTree(for: store, owner: Self.owner), "a fresh mount is kept")
+    }
+
+    @Test("an editor left with the text of a canceled edit is mounted; one with text to send is kept",
+          arguments: [TypeRef.textInput, .textArea])
+    func aCanceledEditIsMounted(type: TypeRef) throws {
+        let id = NodeId(40)
+        let applier = try committed([
+            .createNode(id: id, nodeType: type, parentID: Self.column, properties: [(.value, .string("published"))])])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        let session = renderer.textEditingSession
+        func adapter() throws -> NativeTextEditorAdapter { try #require(renderer.registry.handle(for: id)?.textAdapter) }
+        let view = try #require(renderer.registry.view(for: id))
+        func write(_ text: String) throws {
+            if let field = view as? NSTextField { field.stringValue = text }
+            ((view as? NSScrollView)?.documentView as? NSTextView)?.string = text
+            try adapter().notifyTextDidChangeForTests()
+        }
+
+        // A draft, one being composed on, then an edit in flight: still to be settled, it stays.
+        try write("min")
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
+        try adapter().compositionOverride = true
+        try write("mine")
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
+        try adapter().compositionOverride = false
+        try write("mine")
+        session.flushPending(nodeID: id)
+        let edit = Event.textEdit(
+            eventSeq: 1, eventId: EventId(string: "e1"), observedRevision: applier.store.revision,
+            nodeId: id, text: "mine", editSeq: try #require(EditSeq(1)))
+        session.noteAssigned(edit)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
+        #expect(try adapter().currentString == "mine")
+
+        // A forced resync cancels it; its snapshot never came.
+        session.noteCanceled(nodeID: id, eventId: edit.eventId)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        #expect(try adapter().currentString == "published")
+    }
+
+    @Test("a Terminal that a reorder took off its output is mounted")
+    func aTerminalWithoutOutputIsMounted() throws {
+        let type = TypeRef(namespaceID: 7, localID: 1), id = NodeId(30)
+        let applier = try committed([.createNode(id: id, nodeType: type, parentID: Self.column)])
+        let renderer = AppKitRenderer()
+        defer { renderer.layoutRenderer.closeForTesting() }
+        try renderer.registerTerminalType(type)
+        try renderer.attach(store: applier.store, owner: Self.owner)
+        let reorder = Transaction(baseRevision: applier.store.revision, operations: [
+            .reorderChildren(parentID: Self.column, newOrder: [id, Self.text, Self.table])])
+        let next = try applier.applyDelivered(record: reorder).get()
+        try renderer.apply(transaction: reorder, newStore: next.store)
+        #expect(try renderer.adoptMountedTree(for: next.store, owner: Self.owner) == false)
+        try remount(renderer, next.store)
+    }
+
+    @Test("a Tree whose selected rows a local collapse took away is mounted, and shows them again")
+    func aSelectionHiddenByACollapseIsMounted() throws {
+        let tree = NodeId(50), model = ModelId(5), parent = ItemId(1), child = ItemId(2), other = ItemId(3)
+        func item(_ id: ItemId, _ depth: UInt64, _ descendants: UInt64) -> ModelItem {
+            ModelItem(itemID: id, value: .string("item"), properties: [
+                .treeDepth: .unsignedInt(depth), .descendantCount: .unsignedInt(descendants)])
+        }
+        let applier = try committed([
+            .createModel(id: model, modelType: .tree, itemCount: 0),
+            .modelInsert(id: model, index: 0, items: [item(parent, 0, 1), item(child, 1, 0), item(other, 0, 0)]),
+            .createNode(id: tree, nodeType: .tree, parentID: Self.column, properties: [
+                (.modelRef, .unsignedInt(model.value)), (.selectionMode, .enumToken(.selectionModeSingle)),
+                (.value, .itemID(child)),
+            ]),
+        ])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        func outline() throws -> (OutlineCollectionAdapter, NSOutlineView) {
+            let handle = try #require(renderer.registry.handle(for: tree))
+            return (try #require(handle.modelAdapter as? OutlineCollectionAdapter), try #require(renderer.controlFactory.outlineView(in: handle)))
+        }
+        var (adapter, native) = try outline()
+        #expect(native.selectedRowIndexes == [1])
+
+        adapter.setExpanded(false, itemID: parent, outlineView: native)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        (adapter, native) = try outline()
+        #expect(!adapter.isExpanded(parent) && native.selectedRowIndexes.isEmpty, "the user's collapse stays")
+        adapter.setExpanded(true, itemID: parent, outlineView: native)
+        #expect(native.selectedRowIndexes == [1])
+
+        // The user's own later selection wins over the promoted one, and comes back the same way.
+        native.selectRowIndexes([2], byExtendingSelection: false)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
+        #expect(native.selectedRowIndexes == [2])
+        native.selectRowIndexes([1], byExtendingSelection: false)
+        adapter.setExpanded(false, itemID: parent, outlineView: native)
+        adapter.setExpanded(true, itemID: parent, outlineView: native)
+        #expect(native.selectedRowIndexes.isEmpty)
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        #expect(try outline().1.selectedRowIndexes == [1])
+    }
+
+    @Test("a Table whose promoted row left the replica is mounted once, and waits for it again")
+    func aPromotedRowThatLeftIsMounted() throws {
+        let applier = try committed()
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        func commit(_ operations: [Op]) throws {
+            let transaction = Transaction(baseRevision: applier.store.revision, operations: operations)
+            let next = try applier.applyDelivered(record: transaction).get()
+            try renderer.apply(transaction: transaction, newStore: next.store)
+        }
+        try commit([.setProperty(id: Self.table, property: .value, value: .itemID(ItemId(6)))])
+        #expect(try nativeTable(renderer).selectedRowIndexes == [5])
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner))
+        try commit([.modelDelete(id: Self.model, index: 5, count: 1, itemIds: [])])
+        #expect(try renderer.adoptMountedTree(for: applier.store, owner: Self.owner) == false)
+        try remount(renderer, applier.store)
+        try commit([.modelInsert(id: Self.model, index: 0, items: [ModelItem(itemID: ItemId(6), value: .list([.string("back")]))])])
+        #expect(try nativeTable(renderer).selectedRowIndexes == [0])
+    }
+
+    @Test("a Dialog that opened while its window was hidden is presented by a mount")
+    func aSheetThatNeverCameUpIsMounted() throws {
+        let dialog = NodeId(60)
+        let applier = try committed([
+            .createNode(id: dialog, nodeType: .dialog, parentID: Self.surface, properties: [
+                (.visibility, .enumToken(.visibilityCollapsed))])])
+        let renderer = try mounted(applier.store)
+        defer { renderer.layoutRenderer.closeForTesting() }
+        func sheet() throws -> DialogSheetController {
+            try #require(renderer.registry.handle(for: dialog).flatMap(renderer.controlFactory.dialogController(of:)))
+        }
+        let window = try #require(renderer.registry.handle(for: Self.surface)?.window)
+        window.orderOut(nil)
+        let shows = Transaction(baseRevision: applier.store.revision, operations: [
+            .setProperty(id: dialog, property: .visibility, value: .enumToken(.visibilityVisible))])
+        let next = try applier.applyDelivered(record: shows).get()
+        try renderer.apply(transaction: shows, newStore: next.store)
+        #expect(try renderer.adoptMountedTree(for: next.store, owner: Self.owner), "a hidden window stays hidden")
+        window.orderBack(nil)
+        #expect(try !sheet().isPresented)
+        #expect(try renderer.adoptMountedTree(for: next.store, owner: Self.owner) == false)
+        try remount(renderer, next.store)
+        #expect(try sheet().isPresented)
     }
 }
 

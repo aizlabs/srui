@@ -16,7 +16,7 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// commit, and every view outside that subtree keeps its identity, scroll position, selection and
 /// keyboard focus (`applyStructure`). A full remount (`mount(store:)`) is the attach and
 /// replacement path, and a resume's only when the mounted tree is not that session's at the state
-/// it resumes at (§18; `MountedTreeAdoption.swift`).
+/// it resumes at, or lacks what only a mount restores (§18; `MountedTreeAdoption.swift`).
 ///
 /// A standard Scroll keeps what it shows across a layout change (`ScrollAnchorRendering.swift`):
 /// each commit notes it before changing any view, and the window's next layout pass restores it.

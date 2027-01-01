@@ -450,7 +450,9 @@ public final class MetricsGraphView: NSView {
     public func update(snapshot: MetricsGraphSnapshot?) {
         let shownRight = displayedRightOffset
         let now = clock()
-        let advances = self.snapshot?.newestOffset.map { $0 != snapshot?.newestOffset } ?? false
+        // The first sample of an empty graph counts too; what a graph is mounted with does not.
+        let advances = self.snapshot != nil && snapshot?.newestOffset != nil
+            && snapshot?.newestOffset != self.snapshot?.newestOffset
         let catchesUp = advances && now - lastAdvance < Self.leastScrollInterval
         if advances { lastAdvance = now }
         self.snapshot = snapshot

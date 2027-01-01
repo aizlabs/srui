@@ -62,6 +62,31 @@ extension ControlFactory {
         }
     }
 
+    /// Whether `handle` has the selection, or waits for the promoted item, as a remount would leave
+    /// it (`applyPromotedSelection` with no operation on `value`). It does not once rows went out of
+    /// the view that are part of the selection: a local collapse hid them, or their items left the
+    /// replica. The view forgets those, and the remembered selection does not.
+    func showsRememberedSelection(in handle: RenderHandle, for node: Node) -> Bool {
+        let selected: IndexSet, mode: StandardSelectionMode, pending: ItemId?, row: (ItemId) -> Int?
+        if let adapter = handle.modelAdapter as? TableCollectionAdapter, let table = tableView(in: handle) {
+            (selected, mode, pending) = (table.selectedRowIndexes, adapter.selectionMode, adapter.pendingPromotion?.itemID)
+            row = adapter.row(of:)
+        } else if let adapter = handle.modelAdapter as? OutlineCollectionAdapter, let outline = outlineView(in: handle) {
+            (selected, mode, pending) = (outline.selectedRowIndexes, adapter.selectionMode, adapter.pendingPromotion?.itemID)
+            row = adapter.row(of:)
+        } else {
+            return true
+        }
+        guard mode != .none else { return true }
+        let memory = collectionSelectionMemory[node.id] ?? CollectionSelectionMemory()
+        guard memory.promoted == node.promotedSelection else { return false }
+        if memory.local == nil, let promoted = memory.promoted, row(promoted) == nil {
+            return selected.isEmpty && pending == promoted
+        }
+        let remembered = memory.local ?? memory.promoted.map { [$0] } ?? []
+        return selected == IndexSet(remembered.compactMap(row))
+    }
+
     /// Drops selection and disclosure memory for collections no longer rendered.
     public func pruneCollectionSelectionMemory(keeping present: Set<NodeId>) {
         collectionSelectionMemory = collectionSelectionMemory.filter { present.contains($0.key) }

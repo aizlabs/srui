@@ -76,6 +76,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     public private(set) var isNestedInScroll = false
     private(set) var lastRowUpdate: TableRowUpdate = .none
     private(set) var rangeTracker = CollectionRangeTracker()
+    /// The monotonic clock pending ranges expire by; injectable for deterministic tests.
+    var clock: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
 
     private var isSuppressingSelectionEvents = false
     private weak var observedTableView: NSTableView?
@@ -93,7 +95,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     private var configured: (explicit: Bool, headings: [String])?
     /// Whether a native column shows another declared one than when the realized cells were
     /// built, though no row changed. A heading that only reads differently moves no cell.
-    private var cellsMoved = false
+    /// Tests set it to have the next update reload every realized row.
+    var cellsMoved = false
 
     /// Applies `columns` to the view and to the cell projection, as
     /// `OutlineCollectionAdapter.setColumns` does. Unchanged columns are a no-op, so the order
@@ -400,8 +403,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
             tableView.reloadData()
             lastRowUpdate = .fullReload
         } else {
-            let reloaded = reloadRealizedRows(in: tableView, changedSince: cellsMoved ? nil : previous)
-            lastRowUpdate = reloaded.isEmpty ? .none : .contentReload(reloaded)
+            lastRowUpdate = reloadRealizedRows(in: tableView, changedSince: cellsMoved ? nil : previous)
         }
         cellsMoved = false
 
@@ -640,7 +642,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
             itemCount: model.itemCount,
             model: model,
             nodeID: nodeID,
-            modelID: modelID
+            modelID: modelID,
+            nowNanos: clock()
         )
         for request in requests {
             onRangeRequest(request)
@@ -678,7 +681,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
         if oldRows.map(\.itemID) == newRows.map(\.itemID), oldRows.count == newRows.count {
             if cellsMoved {
-                lastRowUpdate = .contentReload(reloadRealizedRows(in: tableView))
+                lastRowUpdate = reloadRealizedRows(in: tableView)
                 return
             }
             let changed = IndexSet(oldRows.indices.filter { oldRows[$0].cells != newRows[$0].cells })
@@ -703,7 +706,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         return IndexSet(integersIn: start..<end)
     }
 
-    /// Reloads every row AppKit holds a view for and returns those rows (§8, §22.7).
+    /// Reloads every row AppKit holds a view for and returns what it reloaded (§8, §22.7).
     ///
     /// The visible rows are not enough: AppKit also keeps views for rows outside `visibleRect`,
     /// those it prepared around the viewport and any realized on demand by
@@ -712,10 +715,11 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     /// for example on the row a local selection just moved to by ItemId. Rows without a view are
     /// built from the current model when they appear.
     ///
-    /// With `previous`, the model those views were built from, only the rows that hold another item
-    /// now, as the inline rows do (`applyRowUpdate`): a table of devices or processes changes a few
-    /// of its rows in a commit.
-    private func reloadRealizedRows(in tableView: NSTableView, changedSince previous: Model? = nil) -> IndexSet {
+    /// With `previous`, the model those views were built from, only the rows whose cells read
+    /// otherwise now, as the inline rows do (`applyRowUpdate`): a table of devices or processes
+    /// changes a few of its rows in a commit. The texts are compared, not the values: -0.0 and 0.0
+    /// are equal and read differently.
+    private func reloadRealizedRows(in tableView: NSTableView, changedSince previous: Model? = nil) -> TableRowUpdate {
         var indexes = visibleRowIndexes(in: tableView)
         let rowCount = tableView.numberOfRows
         tableView.enumerateAvailableRowViews { _, row in
@@ -723,17 +727,18 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         }
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
         if let previous, let model, !indexes.isEmpty, !columnIndexes.isEmpty {
-            indexes = indexes.filteredIndexSet {
-                previous.getItemByIndex(UInt64($0)) != model.getItemByIndex(UInt64($0))
+            func cells(_ row: Int, in model: Model) -> [String]? {
+                model.getItemByIndex(UInt64(row)).map { CollectionCells.cells(from: $0.value) }
             }
-            guard !indexes.isEmpty else { return indexes }
+            indexes = indexes.filteredIndexSet { cells($0, in: previous) != cells($0, in: model) }
+            guard !indexes.isEmpty else { return .none }
         }
-        if !indexes.isEmpty, !columnIndexes.isEmpty {
-            tableView.reloadData(forRowIndexes: indexes, columnIndexes: columnIndexes)
-        } else {
+        guard !indexes.isEmpty, !columnIndexes.isEmpty else {
             tableView.reloadData()
+            return .fullReload
         }
-        return indexes
+        tableView.reloadData(forRowIndexes: indexes, columnIndexes: columnIndexes)
+        return .contentReload(indexes)
     }
 
     private func refreshNestedChrome(tableView: NSTableView) {

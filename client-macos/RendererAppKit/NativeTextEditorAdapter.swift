@@ -91,6 +91,13 @@ public final class NativeTextEditorAdapter: NSObject, NSTextFieldDelegate, NSTex
         }
     }
 
+    /// Whether the control shows what an editor rebuilt for `value` would show. It does not after
+    /// an edit was canceled: the session forgets the text, and the control keeps it (§18.3, §22.6).
+    func showsTextAfterRemount(_ value: Value?) -> Bool {
+        let published = value?.asString ?? ""
+        return currentString == session?.textAfterRemount(nodeID: nodeID, published: published) ?? published
+    }
+
     public func applyReadOnly(_ readOnly: Bool) {
         self.readOnly = readOnly
         applyEditability()

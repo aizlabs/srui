@@ -13,7 +13,7 @@
  "entries": [
   {
    "feature_id": "SRUI-PX073G18-001",
-   "feature": "A same-session resume at exactly the committed state the window shows keeps the native tree: windows, views, scroll positions, selection and focus. The tree must be this session's (the same saved connection, session and negotiation), drawn with the same extension types, with no window of it closed. Controls a user changed while no event could be sent show what a mount shows, a Terminal reports its size to the new connection, and a page scrolled to meanwhile is requested. Any other tree, and one a failed render left, is mounted",
+   "feature": "A same-session resume at exactly the committed state the window shows keeps the native tree: windows, views, scroll positions, selection and focus. The tree must be this session's (the same saved connection, session and negotiation), drawn with the same extension types, with no window of it closed. Controls a user changed while no event could be sent show what a mount shows, a Terminal reports its size to the new connection, and a page scrolled to meanwhile is requested. Any other tree, one a failed render left, and one in which a view lost what only a mount restores (the text before a canceled edit, a Terminal's output, a selection, a Dialog's sheet) is mounted",
    "scope": "client-macos/RendererAppKit/MountedTreeAdoption.swift; client-macos/RendererAppKit/LayoutRenderer.swift mountedTree; client-macos/RendererAppKit/AppKitRenderer.swift adoptMountedTree(for:owner:); client-macos/Session/SessionController.swift MountedTreeOwner, renderCommittedSnapshotBeforeResumeIfNeeded",
    "source_refs": [
     "D1",
@@ -27,7 +27,7 @@
   },
   {
    "feature_id": "SRUI-PX073G18-002",
-   "feature": "A commit is rendered on its own, in revision order, and costs what it changed: a table reloads the realized rows that hold another item and measures each text once, a wrapping row measures a child once a pass, the mounted handles and wholly cached models are walked without sorting, and only models that ever held a resource reference are read for one",
+   "feature": "A commit is rendered on its own, in revision order, and costs what it changed: a table reloads the realized rows whose cells read otherwise and measures each text once, a wrapping row measures a child once a pass, the mounted handles and wholly cached models are walked without sorting, and only models that ever held a resource reference are read for one",
    "scope": "client-macos/RendererAppKit/RenderRegistry.swift; client-macos/RendererAppKit/TableRendering.swift textWidth; client-macos/RendererAppKit/WrappingRowRendering.swift measuredSizes; client-macos/Collections/TableCollectionAdapter.swift reloadRealizedRows; client-macos/SemanticModel/Model.swift cachedIndices, mayReferenceResources; client-macos/Metrics/MetricsTransactionCheck.swift nodesInIDOrder",
    "source_refs": [
     "D1",

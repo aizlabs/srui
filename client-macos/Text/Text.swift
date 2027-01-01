@@ -93,6 +93,11 @@ public final class TextEditingSession {
         var localValue: String = ""
         var deferredAuthoritative: String?
         var composing: Bool = false
+
+        /// The user's text has not been settled by the server yet.
+        var hasLocalWork: Bool {
+            pendingValue != nil || unassignedFlushedEditSeq != nil || assignedEventId != nil
+        }
     }
 
     private var nodes: [NodeId: NodeState] = [:]
@@ -538,10 +543,7 @@ public final class TextEditingSession {
             return .keepLocal
         }
 
-        let hasLocalWork = state.pendingValue != nil
-            || state.unassignedFlushedEditSeq != nil
-            || state.assignedEventId != nil
-        if preservingLocalTextAcrossRemount, hasLocalWork, state.lastKnownAuthoritative == published {
+        if preservingLocalTextAcrossRemount, state.hasLocalWork, state.lastKnownAuthoritative == published {
             nodes[nodeID] = state
             return .keepLocal
         }
@@ -577,6 +579,14 @@ public final class TextEditingSession {
             onAssignedIdentityRevoked?(revokedEventId)
         }
         return deferNativeReplacement ? .deferred : .apply
+    }
+
+    /// What `applyPublishedValue` leaves in an editor rebuilt under `withPreservedLocalText`, without
+    /// changing anything: the local text while it is still the user's work, else `published`.
+    public func textAfterRemount(nodeID: NodeId, published: String) -> String {
+        guard let state = nodes[nodeID], state.lastSubmittedValue == published
+                || state.hasLocalWork && state.lastKnownAuthoritative == published else { return published }
+        return state.localValue
     }
 
     /// Retires protocol-visible local work when an editor property is present with the wrong

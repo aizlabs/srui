@@ -53,8 +53,8 @@ struct CommitRenderCostTests {
         ]),
     ]
 
-    private func applier(_ operations: [Op] = Self.base) throws -> TransactionApplier {
-        let applier = TransactionApplier()
+    private func applier(_ operations: [Op] = Self.base, limits: StoreLimits = StoreLimits()) throws -> TransactionApplier {
+        let applier = TransactionApplier(limits: limits)
         _ = try applier.applyDelivered(record: Transaction(baseRevision: .initial, operations: operations)).get()
         return applier
     }
@@ -107,11 +107,17 @@ struct CommitRenderCostTests {
             return found.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }
         }
 
+        /// What the user may select, as the adapter and the native table each hold it.
+        var mode: String {
+            "mode \(String(describing: adapter?.selectionMode)) highlight \(native.selectionHighlightStyle.rawValue)"
+                + " multiple \(native.allowsMultipleSelection) empty \(native.allowsEmptySelection)"
+        }
+
         /// What depends on the commits before, not only on the state now.
         var history: [String] {
             let clip = native.enclosingScrollView!.contentView
             return ["columns \(native.tableColumns.map { "\($0.title) \($0.width)" })", "rows \(native.numberOfRows)",
-                    "selected \(Array(native.selectedRowIndexes)) mode \(native.selectionHighlightStyle.rawValue)",
+                    "selected \(Array(native.selectedRowIndexes))", mode,
                     "scroll \(clip.bounds.origin)", "promoted \(String(describing: adapter?.promotedItemID))",
                     "waiting \(String(describing: adapter?.pendingPromotion))",
                     "focus \(renderer.layoutRenderer.focusedViews(in: renderer.registry.allHandles).map(\.nodeID))",
@@ -125,6 +131,19 @@ struct CommitRenderCostTests {
             native.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integersIn: 0..<native.numberOfColumns))
             for handle in renderer.registry.allHandles { (handle.view as? WrappingRowView)?.setNeedsArrange() }
         }
+    }
+
+    /// The places that held an item before a commit and hold none after it. Only an eviction
+    /// does that to a model no item was inserted into or deleted from.
+    private func evictedRows(by transaction: Transaction, _ before: SemanticStore, _ after: SemanticStore) -> IndexSet {
+        let moved = transaction.operations.contains {
+            switch $0 {
+            case .modelInsert, .modelDelete: true
+            default: false
+            }
+        }
+        guard !moved, let old = before.getModel(Self.model), let new = after.getModel(Self.model) else { return [] }
+        return IndexSet(old.iterCachedItems().map { Int($0.0) }.filter { new.getItemByIndex(UInt64($0)) == nil })
     }
 
     /// Some operations on the state the replica holds; the applier may refuse the commit.
@@ -153,7 +172,7 @@ struct CommitRenderCostTests {
                 ["Name", "Key", "More"].shuffled(using: &random).prefix(Int.random(in: 1...3, using: &random)).map(Value.string)))
             case 12:
                 // A distant page comes in, perhaps with items the replica held elsewhere.
-                let start = UInt64.random(in: 0...max(1, count) / 2, using: &random)
+                let start = UInt64.random(in: 0...max(1, count), using: &random)
                 let items = (0..<min(40, count - min(count, start))).map { Self.item(5000 + start + $0, word) }
                 return .modelResetRange(id: Self.model, startIndex: start, items: items, totalCount: count)
             case 13:
@@ -173,8 +192,12 @@ struct CommitRenderCostTests {
     @Test("a chain of commits leaves what rebuilding every row and line after each leaves", arguments: 0..<20)
     func whatIsLeftOutChangesNothing(seed: Int) throws {
         var random = SeededGenerator(state: UInt64(seed) &* 7919 &+ 1)
-        let applier = try applier()
+        // Room for ten more items than the replica starts with, so a distant page evicts some.
+        let applier = try applier(limits: StoreLimits(maxCachedItemsPerModel: 110))
         let live = try Shown(applier.store), rebuilt = try Shown(applier.store)
+        // Pending ranges expire after two seconds: both by one clock, that no slow machine moves.
+        var now: UInt64 = 0
+        for shown in [live, rebuilt] { try #require(shown.adapter).clock = { now } }
         defer { for shown in [live, rebuilt] { shown.renderer.layoutRenderer.closeForTesting() } }
         // The user's own state: a selection, a scroll position and the focus.
         for shown in [live, rebuilt] {
@@ -182,17 +205,30 @@ struct CommitRenderCostTests {
             shown.native.scrollRowToVisible(seed % 2 == 0 ? 0 : 60)
             shown.window.makeFirstResponder(seed % 3 == 0 ? shown.native : shown.renderer.registry.view(for: Self.input))
         }
-        var committed = 0, next: UInt64 = 1000
+        var committed = 0, next: UInt64 = 1000, evictedShown = 0
         for step in 0..<40 {
-            let transaction = Transaction(
-                baseRevision: applier.store.revision,
-                operations: randomOperations(&random, next: &next, store: applier.store)
-            )
+            now += 150_000_000
+            let before = applier.store
+            var operations = randomOperations(&random, next: &next, store: before)
+            if step == 10 || step == 11, let count = before.getModel(Self.model)?.itemCount {
+                // Every chain once loses the rows it shows: their own page comes, then one far away
+                // that is as large.
+                let shown = UInt64(live.native.rows(in: live.native.visibleRect).location)
+                let start = step == 10 ? min(shown, count - 100) : shown < count / 2 ? count - 100 : 0
+                operations = [.modelResetRange(
+                    id: Self.model, startIndex: start,
+                    items: (0..<100).map { Self.item(UInt64(step) * 1000 + $0, "page") }, totalCount: count)]
+            }
+            let transaction = Transaction(baseRevision: before.revision, operations: operations)
             guard case .success(let snapshot) = applier.applyDelivered(record: transaction) else { continue }
             committed += 1
             #expect(snapshot.revision == Revision(UInt64(committed) + 1), "a real chain of revisions")
+            let gone = evictedRows(by: transaction, before, snapshot.store)
+            live.native.enumerateAvailableRowViews { _, row in if row >= 0, gone.contains(row) { evictedShown += 1 } }
             // AppKit may lay out and draw after a commit, or only after several.
             let laysOut = Bool.random(using: &random)
+            // As after a column moved: the whole of a table's update, every realized row in it.
+            rebuilt.adapter?.cellsMoved = true
             for shown in [live, rebuilt] {
                 try shown.renderer.apply(transaction: transaction, newStore: snapshot.store)
                 if shown === rebuilt { shown.rebuild() }
@@ -202,8 +238,10 @@ struct CommitRenderCostTests {
             try #require(live.cells == rebuilt.cells, "cells at step \(step): \(transaction.operations)")
             try #require(live.views == rebuilt.views, "views at step \(step): \(transaction.operations)")
             try #require(live.history == rebuilt.history, "history at step \(step): \(transaction.operations)")
+            try #require(live.adapter?.rangeTracker == rebuilt.adapter?.rangeTracker, "pending ranges at step \(step)")
         }
         #expect(committed > 20)
+        #expect(evictedShown > 0, "a page that came in evicted an item of a shown row")
 
         // And what depends on the state alone is what a mount of that state shows.
         let fresh = try Shown(applier.store)
@@ -211,6 +249,7 @@ struct CommitRenderCostTests {
         live.window.layoutIfNeeded()
         #expect(live.views == fresh.views)
         #expect(live.adapter?.materialisedRows == fresh.adapter?.materialisedRows)
+        #expect(live.mode == fresh.mode)
     }
 
     // MARK: - Work counts
@@ -222,7 +261,7 @@ struct CommitRenderCostTests {
         try shown.renderer.apply(transaction: transaction, newStore: snapshot.store)
     }
 
-    @Test("a commit to a model reloads the realized rows that hold another item, and no other")
+    @Test("a commit to a model reloads the realized rows that read otherwise, and no other")
     func onlyChangedRowsAreReloaded() throws {
         let applier = try applier()
         let shown = try Shown(applier.store)
@@ -243,6 +282,50 @@ struct CommitRenderCostTests {
             return
         }
         #expect(rows.count > 1 && rows.contains(0))
+    }
+
+    @Test("a row is reloaded for what its cells read, which is not always what its item equals")
+    func rowsAreComparedByWhatTheyShow() throws {
+        let applier = try applier()
+        let shown = try Shown(applier.store)
+        defer { shown.renderer.layoutRenderer.closeForTesting() }
+        func item(_ value: Double) -> ModelItem { ModelItem(itemID: ItemId(1), value: .list([.string("rate"), .float64(value)])) }
+        for (value, text) in [(-0.0, "-0.0"), (0.0, "0.0")] {
+            try commit(applier, shown, [.modelUpdate(id: Self.model, index: nil, items: [item(value)])])
+            #expect(shown.adapter?.lastRowUpdate == .contentReload([0]))
+            shown.window.layoutIfNeeded()
+            let cell = shown.native.view(atColumn: 1, row: 0, makeIfNecessary: false) as? NSTextField
+            #expect(cell?.stringValue == text)
+            #expect(shown.native.rowView(atRow: 0, makeIfNecessary: false)?.accessibilityLabel() == "rate, \(text)")
+        }
+    }
+
+    @Test("a row whose item a distant page evicted says so")
+    func anEvictedRowIsReloaded() throws {
+        let applier = try applier(limits: StoreLimits(maxCachedItemsPerModel: 100))
+        let shown = try Shown(applier.store)
+        defer { shown.renderer.layoutRenderer.closeForTesting() }
+        let cell = { shown.native.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTextField }
+        #expect(cell()?.stringValue == "row 1")
+        try commit(applier, shown, [
+            .modelResetRange(id: Self.model, startIndex: 200, items: (1...20).map { Self.item(5000 + $0, "far") }, totalCount: 300)])
+        #expect(applier.store.getModel(Self.model)?.getItemByIndex(0) == nil)
+        shown.window.layoutIfNeeded()
+        #expect(cell()?.stringValue == CollectionCells.loadingPlaceholder)
+    }
+
+    @Test("a table without a row view is reloaded whole, and says so")
+    func aFullReloadIsCounted() throws {
+        let model = try #require(try applier().store.getModel(Self.model))
+        let adapter = TableCollectionAdapter(nodeID: Self.table, model: model, modelID: Self.model)
+        let native = NSTableView()
+        native.addTableColumn(NSTableColumn(identifier: TableCollectionAdapter.primaryColumnIdentifier))
+        native.dataSource = adapter
+        native.delegate = adapter
+        // On a page of a Tabs that is not shown.
+        native.isHidden = true
+        adapter.update(model: model, modelID: Self.model, tableView: native)
+        #expect(adapter.lastRowUpdate == .fullReload)
     }
 
     @Test("a cell's text is measured once, however often its row comes again")
@@ -371,6 +454,29 @@ struct CommitRenderCostTests {
         now += 1
         try sample(5)
         #expect(graph.isAnimating && graph.displayedRightOffset == 8000)
+    }
+
+    @Test("the first sample of an empty graph counts: one that follows at once is not scrolled in")
+    func theFirstSampleCounts() throws {
+        let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
+        let graph = try #require(harness.graph())
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        _ = try harness.commit([.modelDelete(id: ModelId(101), index: 0, count: 5, itemIds: [])])
+        #expect(graph.snapshot != nil && graph.displayedRightOffset == nil)
+        func sample(_ index: UInt64) throws {
+            _ = try harness.commit([.modelInsert(id: ModelId(101), index: index, items: [
+                ModelItem(itemID: ItemId(5000 + index * 1000), value: .float64(10))])])
+        }
+        now += 1
+        try sample(0)
+        now += 0.01
+        try sample(1)
+        #expect(!graph.isAnimating && graph.displayedRightOffset == 6000)
+        now += 1
+        try sample(2)
+        #expect(graph.isAnimating && graph.displayedRightOffset == 6000)
     }
 }
 

@@ -22,10 +22,12 @@ extension LayoutRenderer {
     /// Comparing the stores is cheap in that case: unchanged since, they share their storage.
     ///
     /// What a user changed in a control while no event could be sent is put back to the committed
-    /// state, and a Terminal tells the new connection its size, as a mount would do.
+    /// state, and a Terminal tells the new connection its size, as a mount would do. A view that
+    /// has lost something else only a mount gives back is not kept (`lacksWhatAMountRestores`).
     func adoptMountedTree(for store: SemanticStore, owner: AnyHashable) throws -> Bool {
         guard let mountedTree, mountedTree.owner == owner, mountedTree.store == store,
-              mountedTree.extensionKinds == controlFactory.extensionMountResolver.extensionKinds else {
+              mountedTree.extensionKinds == controlFactory.extensionMountResolver.extensionKinds,
+              !registry.allHandles.contains(where: { lacksWhatAMountRestores($0, store: store) }) else {
             return false
         }
         for handle in registry.allHandles {
@@ -44,5 +46,24 @@ extension LayoutRenderer {
         if !surfacesShown { showWindows() }
         RendererDiagnostics.log("kept mounted tree revision=\(store.revision) handles=\(registry.count)")
         return true
+    }
+
+    /// The rare states that no commit repairs and a mount does.
+    private func lacksWhatAMountRestores(_ handle: RenderHandle, store: SemanticStore) -> Bool {
+        guard let node = store.getNode(handle.nodeID) else { return true }
+        if let editor = handle.textAdapter {
+            return !editor.showsTextAfterRemount(ControlFactory.displayedEditorText(for: node))
+        }
+        if let terminal = handle.view as? TerminalView {
+            // A reorder that took the view out of its parent ended it.
+            return terminal.snapshotSubscriptionTask == nil
+        }
+        if let dialog = controlFactory.dialogController(of: handle) {
+            // A sheet is not presented while its window is hidden or minimized, nor when that ends.
+            return !dialog.isPresented && hostWindow(of: handle)?.isVisible == true
+                && dialogIsPresented(visibility: node.getProperty(.visibility))
+        }
+        return isSelectableCollection(handle.nodeType)
+            && !controlFactory.showsRememberedSelection(in: handle, for: node)
     }
 }

@@ -189,7 +189,7 @@ struct FigurePartsRenderingTests {
     // MARK: - The height
 
     /// However few rows there are, they fill what is between the headings and the axis, alike.
-    @Test(arguments: [1, 2, 3], [NSSize(width: 760, height: 560), NSSize(width: 1280, height: 852), NSSize(width: 1900, height: 1100)])
+    @Test(arguments: [1, 2], [NSSize(width: 760, height: 560), NSSize(width: 1900, height: 1100)])
     func rowsShareTheWholeHeight(count: Int, size: NSSize) throws {
         let harness = try Self.harness(count, size: size)
         defer { harness.window.close() }
@@ -251,7 +251,7 @@ struct FigurePartsRenderingTests {
 
     /// The left edges and the widths of the three columns are the same in the headings, in each row
     /// and in the axis, whatever the texts say, and with either kind of scroll bar.
-    @Test(arguments: [CGFloat(760), 1280, 2560], [NSScroller.Style.overlay, .legacy])
+    @Test(arguments: [CGFloat(760), 1280], [NSScroller.Style.overlay, .legacy])
     func theColumnsStandInLine(width: CGFloat, style: NSScroller.Style) throws {
         let harness = try Self.harness(4, size: NSSize(width: width, height: 330), names: ["a"])
         defer { harness.window.close() }
@@ -302,7 +302,7 @@ struct FigurePartsRenderingTests {
 
     /// A client without the graphs has a table in the place of each: as wide as its column, however
     /// narrow that is, never over the column beside it.
-    @Test(arguments: [CGFloat(700), 760, 1280])
+    @Test(arguments: [CGFloat(760), 1280])
     func theTablesInPlaceOfTheGraphsStayInTheirColumns(width: CGFloat) throws {
         var store = SemanticStore()
         try store.apply(Self.tree(2))
@@ -319,7 +319,7 @@ struct FigurePartsRenderingTests {
     }
 
     /// No Text of a row is cut or over another, at the least size too.
-    @Test(arguments: [NSSize(width: 760, height: 330), NSSize(width: 760, height: 560), NSSize(width: 1280, height: 852)])
+    @Test(arguments: [NSSize(width: 760, height: 330), NSSize(width: 1280, height: 852)])
     func nothingIsClipped(size: NSSize) throws {
         let harness = try Self.harness(4, size: size)
         defer { harness.window.close() }

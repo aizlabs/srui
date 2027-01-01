@@ -169,8 +169,10 @@ pub const CUSTOMIZE_BUTTONS: NodeId = NodeId::new(455);
 pub const CUSTOMIZE_RESTORE: NodeId = NodeId::new(456);
 pub const CUSTOMIZE_SPACER: NodeId = NodeId::new(457);
 pub const CUSTOMIZE_DONE: NodeId = NodeId::new(458);
-/// The Terminate sheet. It holds the action controls themselves: the
-/// status lines, a prepared request's confirmation and Prepare.
+/// The Terminate sheet (PX-073-G21): its title asks, its body holds the
+/// prepared request's confirmation, and its buttons are the way out, that
+/// request's own Terminate and, under an expired question, Ask Again. The
+/// action gate publishes all of it ([`crate::actions::ActionGate`]).
 pub const TERMINATE: NodeId = NodeId::new(459);
 pub const TERMINATE_TARGET: NodeId = NodeId::new(460);
 pub const TERMINATE_BODY: NodeId = NodeId::new(461);
@@ -354,9 +356,6 @@ const _: () = assert!(
 /// The Customize Layout sheet's list: its model, of at most six rows.
 pub const CUSTOMIZE_MODEL: srui_sdk::ModelId = srui_sdk::ModelId::new(13);
 
-/// Prepare's title as the Terminate sheet's default button, where the
-/// shell's says "Prepare dry run: terminate selected".
-pub const PREPARE_TITLE: &str = "Prepare Dry Run";
 /// The Update Interval sheet's first line: what the field is, and its unit.
 pub const INTERVAL_TITLE: &str = "Update interval, in milliseconds";
 /// The headings of the Customize Layout sheet's list.
@@ -689,9 +688,8 @@ fn visibility(shown: bool) -> Value {
 const CUSTOMIZE_DESCRIPTION: &str = "Chooses which meters, graphs and process columns the \
      window shows and in what order. Select a row, then show or hide it or move it. Changes \
      nothing on the host.";
-const TERMINATE_DESCRIPTION: &str = "Prepares a request for the process selected in the \
-     table and shows exactly what it would do before anything is sent. Cancel discards a \
-     prepared request.";
+const TERMINATE_DESCRIPTION: &str = "Asks whether to terminate the process it names. Nothing \
+     is sent until you choose Terminate; Cancel sends nothing.";
 const SCOPE_DESCRIPTION: &str = "My processes shows only the processes of the account this \
      server runs as. All users shows every process this server can see.";
 const SAVED_VIEW_DESCRIPTION: &str = "Applies a saved view: its columns, sort, filters, table \
@@ -1273,7 +1271,7 @@ pub fn create_operations() -> Vec<Operation> {
         TERMINATE_BUTTONS,
         vec![
             label("Cancel"),
-            help("Closes this sheet and discards a prepared request without acting on it."),
+            help("Closes this sheet. Nothing is sent to the process."),
             cancel_key.clone(),
         ],
     );
@@ -1767,40 +1765,11 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         ));
     }
 
-    // The Terminate sheet shows the observation line only while a sent
-    // request is being watched.
+    // The inspector's line under Terminate… shows while it says something:
+    // what became of the last request, or that this server cannot terminate
+    // (PX-073-G21). The sheet itself is the action gate's.
     if let Some(observed) = shell.string(crate::ACTIONS_OBSERVED, PropertyRef::TEXT) {
-        targets.push(shown(
-            crate::ACTIONS_OBSERVED,
-            observed != crate::actions::OBSERVED_IDLE,
-        ));
-    }
-    // A prepared request waits for Confirm exactly while the shell's Cancel
-    // is enabled. The sheet then shows its title, the request's one
-    // question and one secondary line, and nothing that restates them
-    // (PX-073-G15, second round).
-    let waiting = shell.enabled(crate::ACTION_CANCEL);
-    // The status line shows only once it says more than the sheet's own
-    // lines do: a refusal, a request on hold, an outcome. Its text is
-    // published whatever the sheet shows.
-    if let Some(status) = shell.string(crate::ACTIONS_STATUS, PropertyRef::TEXT) {
-        let idle = [
-            crate::actions::DRY_RUN_STATUS,
-            crate::actions::TERMINATE_STATUS,
-            crate::actions::READ_ONLY_STATUS,
-        ]
-        .contains(&status.as_str());
-        let restated = waiting && crate::actions::restates_prepared(&status);
-        targets.push(shown(crate::ACTIONS_STATUS, !idle && !restated));
-    }
-    // In the Terminate sheet, Prepare gives its place to a prepared
-    // request's Confirm button: the button row holds Cancel and one action.
-    // The opening body line gives its place to the question, and the
-    // deadline line is shown under it.
-    if shell.exists(crate::ACTION_PREPARE) {
-        targets.push(shown(crate::ACTION_PREPARE, !waiting));
-        targets.push(shown(window::TERMINATE_NOTE, !waiting));
-        targets.push(shown(window::TERMINATE_DEADLINE, waiting));
+        targets.push(shown(crate::ACTIONS_OBSERVED, !observed.is_empty()));
     }
 
     // The view-name sheet's Save is the shell's Save as new view or Rename

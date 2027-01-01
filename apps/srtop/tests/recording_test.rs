@@ -5,7 +5,8 @@
 
 use srui_process_explorer::actions::{ActionGate, ActionMode, DryRunExecutor, ProcessActions};
 use srui_process_explorer::chrome::{
-    CM_TABLE, CM_TREE, MENU_PROCESS, MV_COLUMN_CPU, MV_COLUMN_PID, MV_USER_THREADS, TERMINATE_ITEMS,
+    Sheet, CM_TABLE, CM_TREE, MENU_PROCESS, MV_COLUMN_CPU, MV_COLUMN_PID, MV_USER_THREADS,
+    TERMINATE_ITEMS,
 };
 use srui_process_explorer::dashboard::{DRILL_GRAPH, FIRST_MODEL, MODELS_PER_GRAPH};
 use srui_process_explorer::history::{
@@ -359,8 +360,12 @@ impl Explorer {
 
     fn select_in(&mut self, collection: NodeId, item: ItemId) {
         let observed = self.session.current_revision();
+        self.select_as(ALICE, observed, collection, item);
+    }
+
+    fn select_as(&mut self, client: &[u8], observed: u64, collection: NodeId, item: ItemId) {
         self.event(
-            ALICE,
+            client,
             observed,
             collection,
             TypeRef::EVENT_SELECTION_CHANGED,
@@ -936,7 +941,7 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     // Asked past the control: still refused.
     let revision = e.session.current_revision();
     assert!(!lock_view(&e.view)
-        .request_recording(&e.session, revision)
+        .request_recording(&e.session, revision, None)
         .unwrap());
     assert_eq!(held(&e), four);
     // Three minutes on nothing has gone either.
@@ -1225,12 +1230,16 @@ fn recording_changes_no_process_action() {
     e.scan(3);
     e.click(recorded::entry(0).remove);
     offered(&e);
-    // The prepared request is the user's until they answer it: a recording
-    // does not withdraw it.
-    e.click(ACTION_PREPARE);
+    // The question is the user's until they answer it: a recording another
+    // client starts does not withdraw it, also not on the page Recorded.
+    e.click(window::INSPECTOR_TERMINATE);
     assert!(e.enabled(ACTION_CANCEL), "{}", e.text(ACTIONS_STATUS));
-    e.click(RECORD_BUTTON);
+    e.click_as(BOB, RECORD_BUTTON);
+    assert_eq!(e.marked(MODEL), [300]);
     assert!(e.enabled(ACTION_CANCEL));
+    assert!(lock_view(&e.view)
+        .dashboard()
+        .is_some_and(|dashboard| dashboard.sheet() == Some(Sheet::Terminate)));
 }
 
 /// Rule 8: the window has no follow, and nothing brings one: not an earlier
@@ -1865,4 +1874,57 @@ fn a_removed_recording_leaves_nothing_in_the_tree() {
         let said = e.string(graph, PropertyRef::VALUE_DESCRIPTION);
         assert!(!said.contains("secretive"), "{said}");
     }
+}
+
+/// A command of a menu is about the row its window shows selected, as
+/// Terminate… is (PX-073-G21): where another client has selected another
+/// process since, it does nothing. The button stands over the graphs of the
+/// process it is for, which every window shows.
+#[test]
+fn a_menu_s_command_is_about_the_row_its_window_shows() {
+    for menu in [MP_RECORD, CT_RECORD, CR_RECORD] {
+        let mut e = Explorer::start();
+        let others = e.row(MODEL, 301).unwrap().0;
+        e.select(300);
+        let now = e.session.current_revision();
+        e.select_as(BOB, now, TABLE, others);
+        // Alice has seen that the command is for 301 now, and still has 300
+        // selected: her right-click on it reports nothing.
+        e.click(menu);
+        assert!(e.marked(MODEL).is_empty(), "{menu:?}");
+        e.click_as(BOB, menu);
+        assert_eq!(e.marked(MODEL), [301], "{menu:?}");
+        e.click(menu);
+        assert_eq!(e.marked(MODEL), [301], "nor does Stop: {menu:?}");
+        e.click(RECORD_BUTTON);
+        assert!(e.marked(MODEL).is_empty(), "{menu:?}");
+        // What she selects then is hers again.
+        e.select(302);
+        e.click(menu);
+        assert_eq!(e.marked(MODEL), [302], "{menu:?}");
+    }
+}
+
+/// A selection that a search replaced before it arrived is no selection: it
+/// starts and stops nothing, and neither does the command sent with it.
+#[test]
+fn a_selection_a_search_has_replaced_records_nothing() {
+    let mut e = Explorer::start();
+    e.record(302);
+    e.select(300);
+    let before = e.session.current_revision();
+    let late = e.row(MODEL, 303).unwrap().0;
+    lock_view(&e.view)
+        .set_search_from(&e.session, ALICE, "worker-302")
+        .unwrap();
+    assert_eq!(e.label(RECORD_BUTTON), "Stop Recording", "the match");
+    e.select_as(ALICE, before, TABLE, late);
+    assert_eq!(e.label(RECORD_BUTTON), "Stop Recording", "still the match");
+    for control in RECORD_CONTROLS {
+        e.press(before, control);
+        assert_eq!(e.marked(MODEL), [302], "{control:?}");
+    }
+    // Once her window shows the match, the command is about it.
+    e.click(CT_RECORD);
+    assert!(e.marked(MODEL).is_empty());
 }

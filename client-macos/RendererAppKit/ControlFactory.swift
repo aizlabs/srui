@@ -510,6 +510,7 @@ public final class ControlFactory {
         }
         if let control = handle.view as? NSControl {
             control.isEnabled = enabled
+            if isDestructive(handle) { refreshButtonFace(of: handle) }
         }
         if let group = handle.view as? SemanticChoiceGroupView {
             group.isEnabled = enabled
@@ -625,7 +626,8 @@ public final class ControlFactory {
             let description = value?.asString
             handle.accessibilityMetadata.description = description
             handle.view.setAccessibilityHelp(description)
-            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) || handle.showsStaleReason {
+            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) || handle.showsStaleReason
+                || explainsItselfWhileDisabled(handle) {
                 refreshShortcutDiscoverability(of: handle)
             }
 
@@ -670,8 +672,12 @@ public final class ControlFactory {
             }
 
         case .enabled:
+            let explained = explainsItselfWhileDisabled(handle)
             handle.publishedEnabled = value?.asBool ?? true
             applyEnabledState(to: handle)
+            if explained != explainsItselfWhileDisabled(handle) {
+                refreshShortcutDiscoverability(of: handle)
+            }
 
         case .readOnly:
             let readOnly = value?.asBool ?? false
@@ -1285,6 +1291,8 @@ public final class ControlFactory {
               let button = handle.view as? NSButton else {
             return
         }
+        // AppKit's own mark of a destructive action (PX-073-G21).
+        button.hasDestructiveAction = actionRole == .destructive
         switch actionRole ?? .normal {
         case .normal:
             button.bezelStyle = .rounded

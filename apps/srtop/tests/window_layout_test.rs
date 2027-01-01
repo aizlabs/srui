@@ -740,7 +740,16 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             .unwrap_or_else(|| panic!("{node:?} is in the inspector"))
     };
     assert!(at(INSPECTOR_COMMAND) < at(window::HISTORY_GROUP));
-    assert_eq!(at(window::INSPECTOR_ACTIONS), 2, "{inspector:?}");
+    // Under them the one line of what became of the process, or that this
+    // server cannot terminate (PX-073-G21); collapsed while there is neither.
+    assert_eq!(
+        inspector[2..4],
+        [
+            window::INSPECTOR_ACTIONS,
+            srui_process_explorer::ACTIONS_OBSERVED
+        ],
+        "{inspector:?}"
+    );
     assert_eq!(*inspector.last().unwrap(), window::HISTORY_GROUP);
     assert_eq!(
         e.children(window::HISTORY_GROUP),
@@ -770,21 +779,29 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         e.children(window::INSPECTOR_ACTIONS),
         [TAG_TOGGLE, window::INSPECTOR_TERMINATE]
     );
-    // The action controls themselves are the Terminate sheet's: the two
-    // status lines, and Prepare as its default button beside its Cancel.
+    // The Terminate sheet's body holds a question only while one waits
+    // (PX-073-G21), and its buttons are Cancel and, under an expired
+    // question, Prepare as Ask Again. The shell's status line is not shown.
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BODY),
+        []
+    );
+    assert_eq!(
+        e.children(srui_process_explorer::ACTIONS_ROW),
         [
-            srui_process_explorer::ACTIONS_STATUS,
-            srui_process_explorer::ACTIONS_OBSERVED
+            srui_process_explorer::ACTION_CANCEL,
+            srui_process_explorer::ACTIONS_STATUS
         ]
     );
+    assert!(e
+        .children(window::PARKED)
+        .contains(&srui_process_explorer::ACTIONS_ROW));
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BUTTONS),
         [
+            ACTION_PREPARE,
             srui_process_explorer::chrome::TERMINATE_SPACER,
             srui_process_explorer::chrome::TERMINATE_CANCEL,
-            ACTION_PREPARE,
         ]
     );
     // Disks and Network: one summary line in the page's first row, and the
@@ -1826,10 +1843,12 @@ fn the_inspector_is_a_head_and_label_value_rows() {
     assert!(!e.shown(window::INSPECTOR_FIELDS) && !e.shown(INSPECTOR_STATUS));
     assert_eq!(e.label(TAG_TOGGLE), "Tag");
     assert_eq!(
-        e.children(INSPECTOR)[..4],
+        e.children(INSPECTOR)[..6],
         [
             window::INSPECTOR_TITLE,
             window::INSPECTOR_SUBTITLE,
+            window::INSPECTOR_ACTIONS,
+            srui_process_explorer::ACTIONS_OBSERVED,
             INSPECTOR_STATUS,
             window::INSPECTOR_FIELDS,
         ]

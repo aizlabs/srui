@@ -53,6 +53,7 @@ pub mod owner;
 pub mod panel_layout;
 pub mod procfs;
 mod projection;
+pub mod question;
 pub mod recorded;
 pub mod refresh;
 pub mod sampling;
@@ -254,7 +255,9 @@ pub const TAGS_NODE_COUNT: usize = 5;
 /// charges their reserve whether they exist or not. A prepared intent's
 /// confirmation panel takes fresh node IDs of its own
 /// ([`actions::PanelIds`]). Node 85 was PX-028's generic Confirm, which a
-/// panel's own Confirm replaced in PX-030; it is never created.
+/// panel's own Confirm replaced in PX-030; it is never created. In the
+/// dashboard's window Prepare is the Terminate sheet's Ask Again and the
+/// status is not shown (PX-073-G21).
 pub const ACTIONS_ROW: NodeId = NodeId::new(83);
 pub const ACTION_PREPARE: NodeId = NodeId::new(84);
 pub const ACTION_CANCEL: NodeId = NodeId::new(86);
@@ -263,7 +266,8 @@ pub const ACTION_CANCEL: NodeId = NodeId::new(86);
 pub const ACTIONS_STATUS: NodeId = NodeId::new(87);
 /// What was observed of the process after a sent request (PX-031), kept
 /// apart from [`ACTIONS_STATUS`]: a signal requested is not a process
-/// exited.
+/// exited. In the dashboard's window the line under the process inspector's
+/// Tag and Terminate….
 pub const ACTIONS_OBSERVED: NodeId = NodeId::new(88);
 /// The saved views' switcher and controls (PX-069): a Row under the shell's
 /// column holding one Button per view slot, the view name field, the Save as
@@ -1074,9 +1078,9 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     // control, fixed here; of the event only the revision it was made at is
     // read, and no process is touched.
     session.on(RECORD_BUTTON, ACTIVATE, command(record_requested));
-    session.on(MP_RECORD, ACTIVATE, command(record_requested));
-    session.on(CT_RECORD, ACTIVATE, command(record_requested));
-    session.on(CR_RECORD, ACTIVATE, command(record_requested));
+    session.on(MP_RECORD, ACTIVATE, command(record_chosen));
+    session.on(CT_RECORD, ACTIVATE, command(record_chosen));
+    session.on(CR_RECORD, ACTIVATE, command(record_chosen));
     session.on(
         RECORDED_STOP_1,
         ACTIVATE,
@@ -1472,40 +1476,31 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
             refresh::tag_requested(view, session, refresh::TagRequest::Clear)
         }),
     );
+    // Each Terminate… asks its one question at once (PX-073-G21).
     session.on(
         TB_TERMINATE,
         ACTIVATE,
-        command(|view, session, _| {
-            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
-        }),
+        command(|view, session, event| actions::question_requested(view, session, event)),
     );
     session.on(
         MP_TERMINATE,
         ACTIVATE,
-        command(|view, session, _| {
-            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
-        }),
+        command(|view, session, event| actions::question_requested(view, session, event)),
     );
     session.on(
         CT_TERMINATE,
         ACTIVATE,
-        command(|view, session, _| {
-            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
-        }),
+        command(|view, session, event| actions::question_requested(view, session, event)),
     );
     session.on(
         CR_TERMINATE,
         ACTIVATE,
-        command(|view, session, _| {
-            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
-        }),
+        command(|view, session, event| actions::question_requested(view, session, event)),
     );
     session.on(
         INSPECTOR_TERMINATE,
         ACTIVATE,
-        command(|view, session, _| {
-            change_window(view, session, WindowChange::Sheet(Some(Sheet::Terminate)))
-        }),
+        command(|view, session, event| actions::question_requested(view, session, event)),
     );
 
     // The Customize Layout sheet. Its list's selection is local presentation
@@ -1623,11 +1618,27 @@ fn interval_preset(view: &refresh::SharedView, session: &Session, milliseconds: 
     }
 }
 
-/// One activation of the recording control: on the button above the selected
-/// process's graphs, in the Process menu or in a row's context menu.
+/// One activation of the recording control on the button above the selected
+/// process's graphs.
 fn record_requested(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
+    request_recording(view, session, event, None);
+}
+
+/// The same in the Process menu or in a row's context menu, which are about
+/// the row their client shows selected.
+fn record_chosen(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
+    request_recording(view, session, event, Some(&event.client_instance_id));
+}
+
+fn request_recording(
+    view: &refresh::SharedView,
+    session: &Session,
+    event: &srui_protocol::Event,
+    menu_of: Option<&[u8]>,
+) {
     let observed = event.observed_revision;
-    if let Err(error) = refresh::lock_view(view).request_recording(session, observed) {
+    let changed = refresh::lock_view(view).request_recording(session, observed, menu_of);
+    if let Err(error) = changed {
         eprintln!("srtop: recording not published: {error}");
     }
 }
@@ -2021,11 +2032,12 @@ pub fn install_actions(
     let (slots, base) = {
         let mut gate = actions::lock_actions(gate);
         // In the Terminate sheet once the dashboard's window is installed
-        // (PX-073-G14): the two status lines, a prepared intent's
-        // confirmation under them, and Prepare as the sheet's default
-        // button. Each keeps its node, handler and enabled rule. The shell's
-        // Cancel is not shown: the sheet's own Cancel discards a prepared
-        // request through the same function and closes the sheet.
+        // (PX-073-G14): a prepared intent's confirmation, and Prepare, which
+        // is Ask Again there and shown only under an expired question
+        // (PX-073-G21). Each keeps its node and enabled rule. What was
+        // observed of a sent request is the inspector's line under its
+        // Terminate…. The shell's Cancel and its status line, which keeps its
+        // published text, are not shown.
         let parent = if window {
             chrome::TERMINATE_BODY
         } else {
@@ -2033,29 +2045,28 @@ pub fn install_actions(
         };
         gate.create_controls(session, parent)?;
         if window {
-            let short = gate.prepare_label() == actions::PREPARE_LABEL;
             session.transaction(|ui| {
-                for line in [ACTIONS_STATUS, ACTIONS_OBSERVED] {
-                    ui.apply_op(&Operation::move_node(
-                        line,
-                        Some(chrome::TERMINATE_BODY),
-                        None,
-                    ))?;
-                    ui.apply_op(&chrome::sheet_text_width(line))?;
-                }
+                ui.apply_op(&Operation::move_node(
+                    ACTIONS_OBSERVED,
+                    Some(INSPECTOR),
+                    // Right under Tag and Terminate… (PX-073-G20).
+                    Some(window::INSPECTOR_ACTIONS_PLACE + 1),
+                ))?;
                 ui.apply_op(&Operation::move_node(
                     ACTION_PREPARE,
                     Some(chrome::TERMINATE_BUTTONS),
-                    None,
+                    // First, before the spacer: at the row's leading end,
+                    // while the question's Terminate, which takes its place,
+                    // is at the trailing one. So the second click of a
+                    // double-click on it never lands on Terminate.
+                    Some(0),
                 ))?;
                 ui.set(
                     ACTION_PREPARE,
                     PropertyRef::SHORTCUT,
                     Dialog::DEFAULT_SHORTCUT,
                 )?;
-                if short {
-                    ui.set(ACTION_PREPARE, LABEL, chrome::PREPARE_TITLE)?;
-                }
+                ui.set(ACTION_PREPARE, LABEL, question::ASK_AGAIN)?;
                 ui.apply_op(&Operation::move_node(
                     ACTIONS_ROW,
                     Some(window::PARKED),
@@ -2067,36 +2078,40 @@ pub fn install_actions(
     };
     let (prepare_gate, prepare_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
     session.on(ACTION_PREPARE, ACTIVATE, move |session, event| {
-        actions::prepare_requested(&prepare_gate, &prepare_view, session, event);
-        refresh::lock_view(&prepare_view).sync_chrome(session, None);
+        if window {
+            actions::question_repeated(&prepare_gate, &prepare_view, session, event);
+        } else {
+            actions::prepare_requested(&prepare_gate, &prepare_view, session, event);
+        }
     });
     for slot in 0..slots {
         let panel_confirm = actions::PanelIds::at(base, slot).confirm;
         let (confirm_gate, confirm_view) =
             (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
         session.on(panel_confirm, ACTIVATE, move |session, event| {
-            actions::confirm_requested(&confirm_gate, &confirm_view, session, event, slot);
-            // In the Terminate sheet, Cancel reads Done from now on.
-            change_window(
-                &confirm_view,
-                session,
-                dashboard::WindowChange::TerminateDone,
-            );
+            if window {
+                actions::question_answered(&confirm_gate, &confirm_view, session, event, slot);
+            } else {
+                actions::confirm_requested(&confirm_gate, &confirm_view, session, event, slot);
+            }
         });
     }
     let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
-    session.on(ACTION_CANCEL, ACTIVATE, move |session, _| {
+    session.on(ACTION_CANCEL, ACTIVATE, move |session, event| {
+        if window {
+            // Not shown there: what it would leave is the sheet.
+            actions::question_left(&cancel_gate, &cancel_view, session, event);
+            return;
+        }
         actions::cancel_requested(&cancel_gate, &cancel_view, session);
         refresh::lock_view(&cancel_view).sync_chrome(session, None);
     });
-    if dashboard::is_installed(session) {
-        // The Terminate sheet's Cancel (PX-073-G14): the shell's Cancel,
-        // which discards a prepared request, and then the sheet closes.
+    if window {
+        // The Terminate sheet's Cancel or Close (PX-073-G14, PX-073-G21).
         use chrome::TERMINATE_CANCEL;
         let (cancel_gate, cancel_view) = (std::sync::Arc::clone(gate), std::sync::Arc::clone(view));
-        session.on(TERMINATE_CANCEL, ACTIVATE, move |session, _| {
-            actions::cancel_requested(&cancel_gate, &cancel_view, session);
-            change_window(&cancel_view, session, dashboard::WindowChange::Sheet(None));
+        session.on(TERMINATE_CANCEL, ACTIVATE, move |session, event| {
+            actions::question_left(&cancel_gate, &cancel_view, session, event);
         });
         // Terminate… follows Prepare from the first publication.
         refresh::lock_view(view).sync_chrome(session, None);

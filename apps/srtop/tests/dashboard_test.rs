@@ -2698,7 +2698,10 @@ fn four_recordings_stay_within_every_bound(what: &str, step: fn(u64) -> Step) {
     for pid in 300..304 {
         h.select(pid);
         let revision = h.session.current_revision();
-        assert!(h.view.request_recording(&h.session, revision).unwrap());
+        assert!(h
+            .view
+            .request_recording(&h.session, revision, None)
+            .unwrap());
     }
     h.select(304);
     let warm = 905;

@@ -3583,7 +3583,13 @@ extension ProcessExplorerShellTests {
         if modifiers.contains(.control) { flags.insert(.maskControl) }
         if let made = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true) {
             made.flags = flags
-            if let event = NSEvent(cgEvent: made), event.charactersIgnoringModifiers?.lowercased() == key {
+            // With Shift, a layout of another script (a Ukrainian or a Greek one) names the key by
+            // its own letter, and by the Latin one with Command held, which is the one AppKit's menus
+            // match there too.
+            if let event = NSEvent(cgEvent: made),
+               event.charactersIgnoringModifiers?.lowercased() == key
+                   || (modifiers.isSuperset(of: [.command, .shift])
+                       && event.characters(byApplyingModifiers: .command)?.lowercased() == key) {
                 return event
             }
         }
@@ -3732,6 +3738,155 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// PX-073-G21's images, and only where `PX073G21_CAPTURE_DIR` is set (it waits out the 30 s of
+    /// one question): the Terminate sheet over the window it belongs to, in a small and a large
+    /// window, as a test run asks, as a real run asks (the same sheet without the test line), with a
+    /// refusal and after the question expired, each in AppKit's own drawing and never the screen.
+    /// The expired sheet offers Ask Again, and the question it brings is a new one.
+    @Test(
+        .enabled(if: ProcessInfo.processInfo.environment["PX073G21_CAPTURE_DIR"] != nil),
+        .timeLimit(.minutes(4)))
+    @MainActor
+    func terminateSheetInEveryState() async throws {
+        let variable = "PX073G21_CAPTURE_DIR"
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500",
+            ]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, NodeId(436))
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let controller = try #require(registry.handle(for: NodeId(459))?.modelAdapter as? DialogSheetController)
+            let sheet = controller.sheet
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            @MainActor func shownNote() -> String {
+                let note = registry.view(for: NodeId(514)) as? NSTextField
+                return note?.isHiddenOrHasHiddenAncestor == false ? note?.stringValue ?? "" : ""
+            }
+            @MainActor func select(_ pid: String) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID \(pid) listed") {
+                    ((try? client.semanticRows(of: NodeId(5))) ?? []).contains { $0.cells.first == pid }
+                }
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == pid })
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID \(pid) inspected") {
+                    (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID \(pid) ")
+                }
+            }
+            @MainActor func open() async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Terminate… offered") {
+                    registry.handle(for: NodeId(436))?.menuItem?.isEnabled == true
+                }
+                try Self.chooseMenuItem(client, NodeId(436))
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the sheet") { controller.isPresented }
+            }
+            @MainActor func close() async throws {
+                NativeActivation.click(try #require(registry.view(for: NodeId(464)) as? NSButton))
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the sheet closed") { !controller.isPresented }
+            }
+            /// The window with its sheet over it, in both appearances and two sizes.
+            @MainActor func capture(_ name: String) async throws {
+                guard let directory = ProcessInfo.processInfo.environment[variable] else { return }
+                for (size, width, height) in [("small", 900.0, 600.0), ("large", 1728.0, 1084.0)] {
+                    window.setFrame(NSRect(x: 40, y: 40, width: width, height: height), display: true)
+                    try await Task.sleep(for: .milliseconds(300))
+                    for (appearance, native) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                        @MainActor func drawing(_ target: NSWindow) throws -> NSBitmapImageRep {
+                            target.appearance = NSAppearance(named: native)
+                            target.contentView?.layoutSubtreeIfNeeded()
+                            target.display()
+                            let frame = try #require(target.contentView?.superview)
+                            let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+                            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                            return bitmap
+                        }
+                        let (back, front) = (try drawing(window), try drawing(sheet))
+                        let image = NSImage(size: back.size)
+                        image.lockFocus()
+                        back.draw(in: NSRect(origin: .zero, size: back.size))
+                        NSColor.black.withAlphaComponent(0.25).setFill()
+                        NSRect(origin: .zero, size: back.size).fill(using: .sourceOver)
+                        front.draw(
+                            in: NSRect(
+                                x: ((back.size.width - front.size.width) / 2).rounded(),
+                                y: ((back.size.height - front.size.height) / 2).rounded(),
+                                width: front.size.width, height: front.size.height),
+                            from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+                        image.unlockFocus()
+                        let data = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?
+                            .representation(using: .png, properties: [:])
+                        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                        try data?.write(to: URL(fileURLWithPath: "\(directory)/\(name)-\(size)-\(appearance).png"))
+                        try front.representation(using: .png, properties: [:])?
+                            .write(to: URL(fileURLWithPath: "\(directory)/sheet-\(name)-\(appearance).png"))
+                    }
+                }
+            }
+
+            // Asked, in a test run.
+            try await select("4410")
+            try await open()
+            try await capture("question-test")
+            // Asked, in a real run: the sheet the server publishes then is this one without the
+            // test line (`the_terminate_sheet_opens_with_one_question`), which needs Linux to ask.
+            let aside = try #require(registry.view(for: NodeId(575)))
+            let asked = sheet.frame
+            aside.isHidden = true
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            if let content = sheet.contentView { sheet.setContentSize(content.fittingSize) }
+            try await capture("question")
+            aside.isHidden = false
+            sheet.setFrame(asked, display: true)
+            // Left alone until it expires; then asked again.
+            let first = try #require(ProcessExplorerShellTests.panelConfirm(registry, 0))
+            try await AsyncTestSupport.eventually(timeout: .seconds(45), description: "the question expired") {
+                ProcessExplorerShellTests.panelConfirm(registry, 0) == nil
+            }
+            let again = try #require(registry.view(for: NodeId(84)) as? NSButton)
+            try await AsyncTestSupport.eventually(timeout: .seconds(5), description: "Ask Again") {
+                !again.isHiddenOrHasHiddenAncestor && again.isEnabled
+            }
+            #expect(shownNote() == "You did not answer within 30 seconds, so nothing was sent.")
+            #expect(controller.isPresented && first.window == nil)
+            try await capture("expired")
+            // Where the pointer is during a double-click on Ask Again, on the screen.
+            let pressed = again.convert(again.bounds, to: nil)
+            let pressedOnScreen = sheet.convertToScreen(pressed)
+            NativeActivation.click(again)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "asked again") {
+                ProcessExplorerShellTests.panelConfirm(registry, 1)?.isEnabled == true && again.isHiddenOrHasHiddenAncestor
+            }
+            #expect(shownNote().isEmpty)
+            // Its second click is over no part of the Terminate that came: the two are at the two
+            // ends of the row.
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            let confirm = try #require(ProcessExplorerShellTests.panelConfirm(registry, 1))
+            let confirmOnScreen = sheet.convertToScreen(confirm.convert(confirm.bounds, to: nil))
+            #expect(pressedOnScreen.maxX < confirmOnScreen.minX, "Ask Again \(pressedOnScreen), Terminate \(confirmOnScreen)")
+            print("PX-073-G21 native: Ask Again was at \(pressedOnScreen), Terminate is at \(confirmOnScreen)")
+            NativeActivation.click(confirm)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "answered") { !controller.isPresented }
+            let outcome = try #require(registry.view(for: NodeId(88)) as? NSTextField)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
+                !outcome.isHiddenOrHasHiddenAncestor && outcome.stringValue.hasPrefix("Test: rdash-busy (PID 4410) ")
+            }
+            window.setFrame(NSRect(x: 40, y: 40, width: 1728, height: 1084), display: true)
+            try await Task.sleep(for: .milliseconds(300))
+            _ = try Self.captureWindowImage(window, name: "outcome-in-the-inspector", variable: variable)
+            // Refused.
+            try await select("1")
+            try await open()
+            #expect(shownNote() == "This process belongs to another user (UID 0); this server only terminates those of its own account (UID 1001).")
+            try await capture("refused")
+            try await close()
+        }
+    }
+
     /// The body of `windowCommandsAreInTheToolbarTheMenusAndTheSheets`.
     @MainActor
     fileprivate static func exerciseWindowCommands(_ client: AutomationClient) async throws {
@@ -3791,6 +3946,8 @@ extension ProcessExplorerShellTests {
             let tree = inspector.snapshot()
             return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID 4410 ")
                 && tree.node(NodeId(436))?.state.enabled == true && tree.node(NodeId(432))?.state.enabled == true
+                // The inspector's buttons are shown by the window's own commit, which follows.
+                && registry.view(for: NodeId(328))?.isHiddenOrHasHiddenAncestor == false
         }
 
         // 1. The toolbar: the window's `NSToolbar`, its items the nodes' controls, in order.
@@ -4078,72 +4235,114 @@ extension ProcessExplorerShellTests {
         try capture(sheet, "sheet-customize-layout")
         try await dismiss("Customize Layout", NodeId(447), by: NodeId(458))
 
-        // Terminate…: the selected process, Prepare Dry Run as the default button; then the
-        // prepared request's confirmation in the same sheet; Cancel discards it.
+        // Terminate…: one question with Cancel and Terminate (PX-073-G21). Opening it prepares;
+        // Return answers nothing in it, and Escape is Cancel's.
         try Self.chooseMenuItem(client, NodeId(436))
         sheet = try await presented("Terminate", NodeId(459))
-        #expect(inspector.snapshot().node(NodeId(460))?.text == "Dry run: terminate rdash-busy (PID 4410)?")
-        let prepare = try button(NodeId(84))
-        #expect(prepare.window === sheet && prepare.isEnabled && prepare.title == "Prepare Dry Run", "\(prepare.title)")
-        try expectDialogKeys("Terminate", sheet, [(NodeId(84), "return"), (NodeId(464), "escape")])
-        try expectWidth("Terminate", sheet)
-        try capture(sheet, "sheet-terminate")
         @MainActor func actionStatus() -> String { inspector.snapshot().node(NodeId(87))?.text ?? "" }
-        // Return as a user presses it, the sheet being the key window: the first one prepares the
-        // request (so the key does reach the sheet's Buttons here), and the next confirms nothing.
+        let askAgain = try button(NodeId(84))
+        #expect(askAgain.window === sheet && askAgain.isHiddenOrHasHiddenAncestor && askAgain.title == "Ask Again", "\(askAgain.title)")
+        let confirm = try #require(ProcessExplorerShellTests.panelConfirm(registry, 0), "the question is there at once")
+        let cancel = try button(NodeId(464))
+        #expect(confirm.window === sheet && confirm.isEnabled && confirm.title == "Terminate", "\(confirm.title)")
+        #expect(confirm.superview === cancel.superview, "Cancel and Terminate are one button row")
+        #expect(cancel.title == "Cancel" && cancel.isEnabled)
+        #expect(actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)"))
+        try expectDialogKeys("Terminate", sheet, [(NodeId(464), "escape")])
+        // Marked as destructive, by the standard role, and said so to assistive technology's user
+        // by its title and help.
+        #expect(confirm.hasDestructiveAction, "the destructive role is shown as AppKit shows it")
+        #expect(confirm.accessibilityHelp() == "This is a test: nothing is sent to the process.")
+        // Return as a user presses it, the sheet being the key window.
         let router = client.renderer.layoutRenderer.shortcutRouter
         router.isWindowKey = { [sheet] in $0 === sheet }
         @MainActor func pressReturn() throws -> Bool {
             sheet.performKeyEquivalent(with: try Self.keyboardEvent("\r", [], keyCode: 36, in: sheet))
         }
-        let prepareSent = client.tap.events.count
-        #expect(try pressReturn(), "Return is Prepare Dry Run's")
-        try await expectEvents(1, after: prepareSent, "Return in the Terminate sheet")
-        #expect(client.tap.events.last?.wire.nodeID == 84)
-        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a prepared request with its Confirm in the sheet") {
-            actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)")
-                && ProcessExplorerShellTests.panelConfirm(registry, 0)?.window === sheet
-                // Prepare gives its place to Confirm while the request waits (PX-073-G15): the
-                // button row is Cancel and one action, and Return confirms nothing.
-                && prepare.isHiddenOrHasHiddenAncestor
-        }
-        #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.superview === prepare.superview,
-                "Confirm is in the sheet's button row")
-        // What Return and the sheet's buttons offer while the prepared request waits.
-        let confirm = ProcessExplorerShellTests.panelConfirm(registry, 0)
         let waiting = actionStatus(), confirmSent = client.tap.events.count
-        #expect(confirm?.isEnabled == true, "Confirm could be pressed")
-        #expect(try !pressReturn(), "nothing in the prepared sheet takes Return")
+        #expect(try !pressReturn(), "nothing in the Terminate sheet takes Return")
         // Nor does AppKit's own default button, which Return presses where no view sees the key.
-        #expect(sheet.defaultButtonCell == nil || sheet.defaultButtonCell !== confirm?.cell, "Confirm is not the default button")
-        #expect(confirm?.keyEquivalent != "\r", "Confirm does not answer Return itself")
-        try await expectEvents(0, after: confirmSent, "Return while the request waits")
+        #expect(sheet.defaultButtonCell == nil || sheet.defaultButtonCell !== confirm.cell, "Terminate is not the default button")
+        #expect(confirm.keyEquivalent != "\r", "Terminate does not answer Return itself")
+        try await expectEvents(0, after: confirmSent, "Return while the question waits")
         #expect(actionStatus() == waiting && ProcessExplorerShellTests.panelConfirm(registry, 0) === confirm,
-                "the request still waits: \(actionStatus())")
-        router.isWindowKey = { $0 === window }
-        note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true), key equivalent "
-            + "\"\(confirm?.keyEquivalent ?? "")\"; Prepare Dry Run hidden \(prepare.isHiddenOrHasHiddenAncestor)")
-        try expectWidth("Terminate, prepared", sheet)
-        // PX-073-G15, second round (item 15): while the request waits the sheet says it once. Its
-        // Texts are the title, one question naming the process, and one line saying how long
-        // Confirm stays open and what it sends; the opening note (514) and the status line (87,
-        // which still holds the request: the check above reads it) are not shown.
-        let sheetTexts = registry.allHandles.filter { handle in
-            handle.nodeType == .text && handle.view.window === sheet && !handle.view.isHiddenOrHasHiddenAncestor
-                && !((handle.view as? NSTextField)?.stringValue ?? "").isEmpty
-        }.map { ($0.nodeID.value, ($0.view as? NSTextField)?.stringValue ?? "") }
+                "the question still waits: \(actionStatus())")
+        try expectWidth("Terminate", sheet)
+        // The sheet says it once: the title, whose process it is and what Terminate does, and that
+        // this is a test. The reason (514) and the status line (87) are not shown.
+        @MainActor func sheetTexts() -> [UInt64: String] {
+            let texts = registry.allHandles.filter { handle in
+                handle.nodeType == .text && handle.view.window === sheet && !handle.view.isHiddenOrHasHiddenAncestor
+                    && !((handle.view as? NSTextField)?.stringValue ?? "").isEmpty
+            }
+            return Dictionary(uniqueKeysWithValues: texts.map { ($0.nodeID.value, ($0.view as? NSTextField)?.stringValue ?? "") })
+        }
         let question = ProcessExplorerShellTests.panelQuestion(registry, 0)
-        #expect(question == "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?", "\(question)")
-        #expect(sheetTexts.map(\.1).sorted() == [
-            "Confirm within 30 s. Nothing is sent to the process.", "Dry run: terminate rdash-busy (PID 4410)?", question,
-        ].sorted(), "the prepared sheet's texts: \(sheetTexts)")
-        #expect(sheetTexts.contains { $0.0 == 575 } && !sheetTexts.contains { $0.0 == 87 || $0.0 == 514 }, "\(sheetTexts.map(\.0))")
-        #expect(!actionStatus().isEmpty && sheetTexts.allSatisfy { !$0.1.contains("Prepared #") }, "no internal number is shown: \(sheetTexts)")
-        note("Terminate, prepared: the sheet shows \(sheetTexts.map(\.1))")
-        try capture(sheet, "sheet-terminate-prepared")
-        try await dismiss("Terminate", NodeId(459), by: NodeId(464))
-        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the prepared request discarded") {
-            actionStatus() == "Cancelled #1: nothing was requested"
+        #expect(question == "Owned by srui (UID 1001). Terminate asks it to quit (SIGTERM); it may take a moment, or refuse.", "\(question)")
+        #expect(sheetTexts().values.sorted() == [
+            "Terminate rdash-busy (PID 4410)?", question, "This is a test: nothing is sent to the process.",
+        ].sorted(), "the sheet's texts: \(sheetTexts())")
+        #expect(sheetTexts()[460] != nil && sheetTexts()[575] != nil && sheetTexts()[514] == nil && sheetTexts()[87] == nil)
+        note("Terminate: the sheet shows \(sheetTexts().values.sorted()); Terminate's key equivalent \"\(confirm.keyEquivalent)\"")
+        try capture(sheet, "sheet-terminate")
+        // Escape is Cancel: the question is withdrawn and nothing was asked of the process.
+        let escapeSent = client.tap.events.count
+        #expect(try sheet.performKeyEquivalent(with: Self.keyboardEvent("\u{1b}", [], keyCode: 53, in: sheet)), "Escape is Cancel's")
+        try await expectEvents(1, after: escapeSent, "Escape in the Terminate sheet")
+        #expect(client.tap.events.last?.wire.nodeID == 464)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the question withdrawn and the sheet dismissed") {
+            actionStatus() == "Cancelled #1: nothing was requested" && window.attachedSheet == nil
+                && ProcessExplorerShellTests.panelConfirm(registry, 0) == nil
+        }
+        router.isWindowKey = { $0 === window }
+
+        // The context menu's Terminate… on a row that was not the selected one: the menu, opened by
+        // a right-click as AppKit opens it, selects that row, and the command that follows at once
+        // asks about it. Terminate closes the sheet, and the inspector says what came of it.
+        @MainActor func openContextMenu(on pid: String) throws {
+            let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == pid }, "PID \(pid) is listed")
+            #expect(!tableView.selectedRowIndexes.contains(row), "PID \(pid) is not the selected row")
+            tableView.scrollRowToVisible(row)
+            let rect = tableView.rect(ofRow: row)
+            let click = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: tableView.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: 1))
+            // AppKit names the clicked row, then asks the menu's delegate before it shows the menu.
+            #expect(tableView.menu(for: click) === context && tableView.clickedRow == row)
+            context.delegate?.menuNeedsUpdate?(context)
+            #expect(tableView.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
+        }
+        try openContextMenu(on: "4401")
+        try Self.chooseMenuItem(client, NodeId(441))
+        sheet = try await presented("Terminate, another row", NodeId(459))
+        #expect(inspector.snapshot().node(NodeId(460))?.text == "Terminate bash (PID 4401)?")
+        NativeActivation.click(try #require(ProcessExplorerShellTests.panelConfirm(registry, 1), "a question about the clicked row"))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the answered sheet is dismissed") {
+            (try? controller(NodeId(459)).isPresented) == false && window.attachedSheet == nil
+        }
+        let outcome = try #require(try view(NodeId(88)) as? NSTextField)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
+            outcome.stringValue == "Test: bash (PID 4401) would have been asked to quit. Nothing was sent."
+                && !outcome.isHiddenOrHasHiddenAncestor && outcome.window === window
+        }
+        note("Terminate, answered: \"\(outcome.stringValue)\"")
+        // A row that cannot be terminated: the reason, and only the way out.
+        try openContextMenu(on: "1")
+        try Self.chooseMenuItem(client, NodeId(441))
+        sheet = try await presented("Terminate, refused", NodeId(459))
+        let refusedTitle = inspector.snapshot().node(NodeId(460))?.text ?? ""
+        #expect(refusedTitle.hasPrefix("Cannot terminate ") && refusedTitle.hasSuffix("(PID 1)"), "\(refusedTitle)")
+        #expect(cancel.title == "Close" && !sheetTexts()[514, default: ""].isEmpty)
+        #expect(ProcessExplorerShellTests.panelConfirm(registry, 2) == nil && askAgain.isHiddenOrHasHiddenAncestor)
+        try capture(sheet, "sheet-terminate-refused")
+        try await dismiss("Terminate, refused", NodeId(459), by: NodeId(464))
+        tableView.selectRowIndexes(
+            IndexSet(integer: try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == "4410" })),
+            byExtendingSelection: false)
+        #expect(window.makeFirstResponder(tableView))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID 4410 inspected again") {
+            (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID 4410 ")
         }
 
         // Save as New View…, Update Interval › Other… and one About, each opened and cancelled.

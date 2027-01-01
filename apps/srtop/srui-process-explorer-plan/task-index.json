@@ -4131,6 +4131,29 @@
       ]
     },
     {
+      "id": "PX-073-G21",
+      "key": "one-question-terminate",
+      "title": "Ask one question before terminating, and offer Terminate in the standard start",
+      "depends_on": [
+        "PX-031-G01",
+        "PX-073-G18"
+      ],
+      "gate": "none",
+      "build": "Two decisions of the owner, 2027-01-01. (A) In the dashboard's window every Terminate… (toolbar, inspector, Process menu, a row's context menu) opens the sheet with its question already there: `Terminate NAME (PID N)?`, one secondary line (the owner; that the process is asked to quit with SIGTERM and may take a moment or refuse), Cancel and Terminate. A dry run is the same sheet with one plain line that it is a test. A process that cannot be terminated: why, in one sentence, and Close. After Terminate the sheet closes or shows a refusal, and the inspector says what was observed. PX-028 to PX-031 stay as they are: the intent is built on the server when the sheet opens, for the process instance under the click, immutable, for 30 s (then the sheet says so and offers to ask again), withdrawn on cancel and when the process changes, is replaced, exits or is no longer selected; one confirmation sends at most one signal; no general confirm; nothing on stale, paused, disconnected or recorded data; the support chain, PID 1, protected PIDs and other owners refused. Cancel answers Escape; Terminate has the destructive role and no key. A disabled Terminate… says why at the pointer and to assistive technology. The shell without `--dashboard` is unchanged. (B) `apps/srtop/rdash/srtop-dashboard-launch.sh` starts srtop with `--actions terminate`; `--read-only` starts it without, `--no-dashboard` starts R1's window; every document that says what srtop can do to a process says it truthfully.",
+      "verify": "Deterministic tests over a fake kernel that records every open and signal: two clicks send one SIGTERM to that instance; a double confirm, a redelivered click, an expired question, a selection change, an exit, a reused PID (before and after the last scan), a pause, a second client and a second Terminate… send nothing and leave no dead button; Ask Again asks only for the same process; the right-click's row is the one asked about; a reconnect keeps the question; the refresh loop expires it between scans; every refusal and every disabled Terminate… has its plain reason. Each test fails when its rule is broken. Native: the sheet opens with its question, Return sends nothing, Escape cancels, a disabled titled Button shows its description at the pointer. Images of the sheet in both modes, refused and expired, light and dark, over a small and a large window. The launcher's argument lists are read back by `rdash/selftest.sh`.",
+      "out": "No protocol or registry change, no new signal, no escalation, no change to the shell without `--dashboard` or to R1's package, no change to the gate's criteria or to its harness on PX-073-G06's branch, and no claim that the gate is closed.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§6.2, 7.2, 7.5, 7.7, 18.2, 22.8, 27; window-chrome.md section 5; dashboard.md sections 4, 11; PX-028 to PX-031-G01, PX-073-G14 and PX-073-G15 completion notes",
+      "sources": "",
+      "file": "tickets/PX-073-G21-one-question-terminate.md",
+      "deps": [
+        "historical-prepare",
+        "reconnect-cost"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -4156,7 +4179,8 @@
         "PX-073-G17",
         "PX-073-G18",
         "PX-073-G19",
-        "PX-073-G20"
+        "PX-073-G20",
+        "PX-073-G21"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -4190,7 +4214,8 @@
         "open-by-cpu",
         "reconnect-cost",
         "owner-review",
-        "recording"
+        "recording",
+        "one-question-terminate"
       ]
     },
     {
@@ -4302,6 +4327,7 @@
     "PX-073-G18",
     "PX-073-G19",
     "PX-073-G20",
+    "PX-073-G21",
     "PX-073-G06",
     "PX-091",
     "PX-092",

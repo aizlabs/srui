@@ -3164,10 +3164,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G21 — Ask one question before terminating, and offer Terminate in the standard start
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-031-G01, PX-073-G18
+**Read:** D1 §§6.2, 7.2, 7.5, 7.7, 18.2, 22.8, 27; window-chrome.md section 5; dashboard.md sections 4, 11; PX-028 to PX-031-G01, PX-073-G14 and PX-073-G15 completion notes
+
+##### Build
+
+Two decisions of the owner, 2027-01-01. (A) In the dashboard's window every Terminate… (toolbar, inspector, Process menu, a row's context menu) opens the sheet with its question already there: `Terminate NAME (PID N)?`, one secondary line (the owner; that the process is asked to quit with SIGTERM and may take a moment or refuse), Cancel and Terminate. A dry run is the same sheet with one plain line that it is a test. A process that cannot be terminated: why, in one sentence, and Close. After Terminate the sheet closes or shows a refusal, and the inspector says what was observed. PX-028 to PX-031 stay as they are: the intent is built on the server when the sheet opens, for the process instance under the click, immutable, for 30 s (then the sheet says so and offers to ask again), withdrawn on cancel and when the process changes, is replaced, exits or is no longer selected; one confirmation sends at most one signal; no general confirm; nothing on stale, paused, disconnected or recorded data; the support chain, PID 1, protected PIDs and other owners refused. Cancel answers Escape; Terminate has the destructive role and no key. A disabled Terminate… says why at the pointer and to assistive technology. The shell without `--dashboard` is unchanged. (B) `apps/srtop/rdash/srtop-dashboard-launch.sh` starts srtop with `--actions terminate`; `--read-only` starts it without, `--no-dashboard` starts R1's window; every document that says what srtop can do to a process says it truthfully.
+
+##### Out of scope
+
+No protocol or registry change, no new signal, no escalation, no change to the shell without `--dashboard` or to R1's package, no change to the gate's criteria or to its harness on PX-073-G06's branch, and no claim that the gate is closed.
+
+##### Verification / acceptance criteria
+
+Deterministic tests over a fake kernel that records every open and signal: two clicks send one SIGTERM to that instance; a double confirm, a redelivered click, an expired question, a selection change, an exit, a reused PID (before and after the last scan), a pause, a second client and a second Terminate… send nothing and leave no dead button; Ask Again asks only for the same process; the right-click's row is the one asked about; a reconnect keeps the question; the refresh loop expires it between scans; every refusal and every disabled Terminate… has its plain reason. Each test fails when its rule is broken. Native: the sheet opens with its question, Return sends nothing, Escape cancels, a disabled titled Button shows its description at the pointer. Images of the sheet in both modes, refused and expired, light and dark, over a small and a large window. The launcher's argument lists are read back by `rdash/selftest.sh`.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G21.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18, PX-073-G19, PX-073-G20
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18, PX-073-G19, PX-073-G20, PX-073-G21
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

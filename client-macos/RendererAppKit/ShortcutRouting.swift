@@ -455,6 +455,10 @@ extension ControlFactory {
            metadata.label != nil, let named = toolTip {
             // Its description, such as the reason a command is not available, follows the name.
             toolTip = "\(named)\n\(description)"
+        } else if explainsItselfWhileDisabled(handle), let description = metadata.description,
+                  !description.isEmpty {
+            // A titled Button that is not enabled says why where the pointer rests (PX-073-G21).
+            toolTip = (toolTip.map { "\($0)\n" } ?? "") + description
         }
         // While a stale session holds the control back both say so (PX-073-G12).
         help = withStaleReason(help, of: handle)

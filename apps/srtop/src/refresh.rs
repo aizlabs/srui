@@ -776,11 +776,6 @@ pub struct ProcessView {
     /// (PX-028): set by [`crate::install_actions`]. Lock order is always this
     /// view, then the gate.
     actions: Option<crate::actions::SharedActions>,
-    /// The gate's mode, read when it is attached.
-    action_mode: Option<crate::actions::ActionMode>,
-    /// How long the action gate keeps a prepared intent, once the action
-    /// controls are attached: what the Terminate sheet says of Confirm.
-    action_lifetime: Option<Duration>,
     /// How many samples this view has applied since the first (PX-031), so
     /// the gate can tell a scan sampled after a request from one that may
     /// have been taken before it.
@@ -831,6 +826,15 @@ pub struct ProcessView {
     stated: Stated,
     /// The process row the fixture's pre-fill promoted, while it stands.
     prefilled: Option<ItemId>,
+    /// The latest promotion committed in the shown collection (PX-073-G21).
+    promotion: Option<Promotion>,
+    /// What each client reported selected last, and the revision the report
+    /// was taken at ([`Self::selection_shown_to`]). Bounded
+    /// ([`Self::record_choice`]), and gone with this view.
+    chosen: HashMap<Vec<u8>, (u64, Option<ProcessKey>)>,
+    /// Whether the Terminate sheet is to be dismissed and the commit that
+    /// dismisses it was refused: the next publication tries again.
+    question_leaving: bool,
     /// Per device table, the newest promotion the server made: its revision,
     /// and what a client shows selected once it applied it and what followed.
     device_stated: [Option<(u64, Option<ItemId>)>; 2],
@@ -980,6 +984,7 @@ impl ProcessView {
             columns: &mut self.columns,
             search: &mut self.search_published,
             promoted: &mut self.promoted,
+            promotion: &mut self.promotion,
             keep_visible: &mut self.keep_visible,
             owner: &mut self.owner_published,
             inspector: &mut self.inspector_published,
@@ -1214,8 +1219,6 @@ impl ProcessView {
                 confirmed_at: snapshot.sampled_at.0,
                 unconfirmed_since: HashMap::new(),
                 actions: None,
-                action_mode: None,
-                action_lifetime: None,
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1230,6 +1233,9 @@ impl ProcessView {
                 device_reported: [None, None],
                 stated,
                 prefilled: None,
+                promotion: None,
+                chosen: HashMap::new(),
+                question_leaving: false,
                 device_stated: [None, None],
                 window_due: false,
                 devices_due: false,
@@ -1403,7 +1409,7 @@ impl ProcessView {
     }
 
     fn note_exit(&mut self, key: &ProcessKey, departure: Departure) {
-        if self.exited(key).is_none() {
+        if self.exit_of(key).is_none() {
             let now = self.clock.now();
             self.exits.push((key.clone(), departure, now));
         }
@@ -1411,7 +1417,7 @@ impl ProcessView {
 
     /// How a watched instance exited and when that was established, if it
     /// was.
-    fn exited(&self, key: &ProcessKey) -> Option<(Departure, Duration)> {
+    fn exit_of(&self, key: &ProcessKey) -> Option<(Departure, Duration)> {
         self.exits
             .iter()
             .find(|(exited, ..)| exited == key)
@@ -1641,12 +1647,13 @@ impl ProcessView {
     ) {
         let mut view = lock_view(view);
         view.actions = Some(Arc::clone(gate));
-        // Read once: a gate's mode never changes (the Terminate sheet's
-        // wording, PX-073-G15).
-        view.action_mode = Some(crate::actions::lock_actions(gate).mode());
-        // Likewise its intent lifetime, which the sheet states.
-        view.action_lifetime = Some(crate::actions::lock_actions(gate).lifetime());
         view.sync_actions(session);
+    }
+
+    /// The action gate that follows this view, once one is attached: what
+    /// the window's Terminate… asks through (PX-073-G21).
+    pub fn action_gate(&self) -> Option<crate::actions::SharedActions> {
+        self.actions.clone()
     }
 
     /// Has the action gate observe a watched request now (PX-031): what the
@@ -3692,6 +3699,7 @@ impl ProcessView {
         let hidden = row
             .as_ref()
             .is_some_and(|row| self.hidden_under(&self.rows, row.item_id).is_some());
+        self.record_choice(session, client, row.as_ref().filter(|_| !hidden));
         if hidden {
             self.inspector.clear_hidden();
         } else {
@@ -3730,9 +3738,76 @@ impl ProcessView {
             return Ok(Refreshed::default());
         }
         self.holder = Holder::Client(client.to_vec());
+        self.record_choice(session, client, None);
         self.inspector.clear();
         self.follow.cleared();
         self.publish_selection(session)
+    }
+
+    /// Whether the inspector's process is the one `client` showed selected
+    /// when it had seen revision `observed`, as far as the server knows
+    /// (PX-073-G21), so that a command it sent then means that process. A
+    /// selection is client-local (§22.5) and the inspector is shared: after
+    /// another client's selection this one still shows its own row, and a
+    /// right-click on that row reports nothing, because it is selected
+    /// already. What it shows is what it reported last, or what was promoted
+    /// after that; compared by the whole [`ProcessKey`]. A client that shows
+    /// nothing selected, one that has just attached for instance, means the
+    /// process the inspector names.
+    pub fn selection_shown_to(&self, client: &[u8], observed: u64) -> bool {
+        let reported = self.chosen.get(client);
+        let promoted = self.promotion.as_ref().filter(|last| {
+            // A search promotes its match again with every letter typed: a
+            // client that had an earlier one of these shows the same row.
+            let from = if observed >= last.revision {
+                last.revision
+            } else {
+                last.since
+            };
+            observed >= from && reported.is_none_or(|(reported, _)| *reported < from)
+        });
+        let shown = match promoted {
+            // Withdrawn, its row is deselected again.
+            Some(last) => (self.promoted == Some(last.item)).then_some(&last.key),
+            None => reported.and_then(|(_, key)| key.as_ref()),
+        };
+        shown.is_none_or(|key| {
+            self.inspector
+                .selected_row()
+                .is_some_and(|row| row.key == *key)
+        })
+    }
+
+    /// Records what `client` reported selected: the process of `row`, or
+    /// nothing. At most [`MAX_DISCLOSURE_CLIENTS`] clients are remembered;
+    /// the one that reported longest ago is forgotten for another, and is
+    /// then one that shows nothing selected.
+    fn record_choice(&mut self, session: &Session, client: &[u8], row: Option<&Row>) {
+        if self.chosen.len() >= MAX_DISCLOSURE_CLIENTS && !self.chosen.contains_key(client) {
+            // lc-debt: as `Disclosure::record`; drop a client's entry on its
+            // detach once the SDK reports one.
+            let oldest = self.chosen.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(oldest) = oldest.map(|(client, _)| client.clone()) {
+                self.chosen.remove(&oldest);
+            }
+        }
+        if let Some(last) = &mut self.promotion {
+            last.followed = true;
+        }
+        let choice = (session.current_revision(), row.map(|row| row.key.clone()));
+        self.chosen.insert(client.to_vec(), choice);
+    }
+
+    /// Whether a report observed at `observed` was sent before its client had
+    /// the newest promotion, which then replaced that selection there without
+    /// a further report (§7.6). Only the window asks (PX-073-G21): the shell
+    /// takes such a report as it always did.
+    fn replaced_by_promotion(&self, observed: u64) -> bool {
+        self.dashboard.is_some()
+            && self
+                .promotion
+                .as_ref()
+                .is_some_and(|last| observed < last.revision)
     }
 
     /// Publishes the inspector and follow after a selection or a clear.
@@ -5157,7 +5232,7 @@ impl ProcessView {
                 // As a user does: select the process, start, and go back.
                 let item = row_of(self, *recorded).map(|row| row.item_id);
                 self.select_item(session, PREFILL_CLIENT, item)?;
-                self.request_recording(session, session.current_revision())?;
+                self.request_recording(session, session.current_revision(), None)?;
                 let item = row_of(self, pid).map(|row| row.item_id);
                 self.select_item(session, PREFILL_CLIENT, item)?;
             }
@@ -5374,8 +5449,10 @@ impl ProcessView {
         };
         let marked = dashboard.mark_stale(session, now, self.history.as_ref());
         // The meters, the cards and the inspectors go stale with their
-        // graphs, whatever the timer could write there.
+        // graphs, whatever the timer could write there. So does what they
+        // would terminate (PX-073-G21).
         self.sync_window(session);
+        self.sync_actions(session);
         marked
     }
 
@@ -5603,9 +5680,6 @@ impl ProcessView {
             selected_devices: self.selected_devices(),
             alerts: self.alerts_view.is_some(),
             explanations: self.explain_view.is_some(),
-            terminate_target: self.terminate_title(),
-            terminate_note: self.terminate_note(),
-            terminate_deadline: self.terminate_deadline(),
             inspected: self.inspector.selected_row().map(|row| row.key.clone()),
             inspector: self.inspector.summary(
                 &self.rows,
@@ -5743,67 +5817,6 @@ impl ProcessView {
             &[(capitalized(&full), ""), (capitalized(&lead), "")],
             &restrictions,
         )
-    }
-
-    /// The Terminate sheet's title (PX-073-G15): what the sheet asks, of
-    /// the process the server resolved as selected.
-    fn terminate_title(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some(row) = self.inspector.selected_row() else {
-            return "No process selected".to_string();
-        };
-        let name = crate::bounded(row.display_name.as_str(), 48);
-        let pid = match &row.key.pid {
-            crate::source::Observed::Known(pid) => format!("PID {pid}"),
-            crate::source::Observed::Missing(_) => "PID unknown".to_string(),
-        };
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => format!("Terminate {name} ({pid})?"),
-            _ => format!("Dry run: terminate {name} ({pid})?"),
-        }
-    }
-
-    /// The Terminate sheet's one body line: what Prepare and Confirm do in
-    /// this instance's action mode.
-    fn terminate_note(&self) -> String {
-        use crate::actions::ActionMode;
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => "Prepare checks this process and shows the exact \
-                 request. Nothing is sent until you confirm it."
-                .to_string(),
-            Some(ActionMode::DryRun) => "A dry run comes first: it shows the signal and the \
-                 exact process it would reach. Nothing is sent."
-                .to_string(),
-            Some(ActionMode::ReadOnly) | None => {
-                "This instance is read-only: no request can be prepared.".to_string()
-            }
-        }
-    }
-
-    /// The Terminate sheet's secondary line while a prepared request waits
-    /// (PX-073-G15, second round): how long Confirm stays open, from the
-    /// gate's own intent lifetime, and what Confirm sends in this
-    /// instance's action mode.
-    fn terminate_deadline(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some((mode, lifetime)) = self.action_mode.zip(self.action_lifetime) else {
-            return String::new();
-        };
-        let within = lifetime.as_secs();
-        match mode {
-            ActionMode::Terminate => format!(
-                "Confirm within {within} s. Confirm sends SIGTERM, which the process may handle \
-                 or ignore."
-            ),
-            ActionMode::DryRun | ActionMode::ReadOnly => {
-                format!("Confirm within {within} s. Nothing is sent to the process.")
-            }
-        }
-    }
-
-    /// The action gate's mode, once the action controls are attached.
-    fn action_mode(&self) -> Option<crate::actions::ActionMode> {
-        self.action_mode
     }
 
     /// The rows of the Customize Layout sheet's three lists (PX-073-G14),
@@ -5996,6 +6009,12 @@ impl ProcessView {
         // Due until both have committed: whatever fails here is published by
         // the next call, which starts from what did commit.
         self.window_due = true;
+        let change = match change {
+            crate::dashboard::WindowChange::Refresh if self.question_leaving => {
+                crate::dashboard::WindowChange::Sheet(None)
+            }
+            change => change,
+        };
         let selection = self.sync_selection_controls(session)?;
         let chrome = self.window_chrome();
         let system = self
@@ -6020,6 +6039,7 @@ impl ProcessView {
                 };
             }
         }
+        self.follow_question(session);
         Ok(committed || selection)
     }
 
@@ -6089,7 +6109,7 @@ impl ProcessView {
                 .and_then(|key| history.recorded(key))
                 .map(crate::history::Recorded::state),
             selected
-                .and_then(|key| self.exited(key))
+                .and_then(|key| self.exit_of(key))
                 .map(|(_, at)| history.recording().offset_ms(at)),
             selected
                 .and_then(|key| history.get(key))
@@ -6142,7 +6162,7 @@ impl ProcessView {
                 refusal: None,
             };
         }
-        let ended = self.exited(&row.key).is_some();
+        let ended = self.exit_of(&row.key).is_some();
         let refusal = match history.start_refusal(&row.key) {
             _ if ended => Some(recorded::PROCESS_ENDED.to_string()),
             Some(StartRefusal::Ended) => Some(recorded::PROCESS_ENDED.to_string()),
@@ -6162,15 +6182,20 @@ impl ProcessView {
     /// One activation of the recording control (PX-073-G20), made by a
     /// client that had applied `observed`: what the control offered it, for
     /// the process it offered it for. Where that has changed since, the user
-    /// saw another control, and nothing is done. Reads nothing else of the
-    /// event, and touches no process. Returns whether a recording started or
-    /// stopped.
+    /// saw another control, and nothing is done. `menu_of` names the client
+    /// where the command came from one of its menus, which are about the row
+    /// it shows selected: nothing is done where that is another process than
+    /// the inspector's ([`Self::selection_shown_to`], as for Terminate…). The
+    /// button stands over the graphs of the process it is for. Touches no
+    /// process. Returns whether a recording started or stopped.
     pub fn request_recording(
         &mut self,
         session: &Session,
         observed: u64,
+        menu_of: Option<&[u8]>,
     ) -> Result<bool, SessionError> {
-        let offer = self.answered(0, observed);
+        let meant = menu_of.is_none_or(|client| self.selection_shown_to(client, observed));
+        let offer = self.answered(0, observed).filter(|_| meant);
         self.change_recordings(session, offer)
     }
 
@@ -6258,6 +6283,45 @@ impl ProcessView {
     fn retry_recordings(&mut self, session: &Session) {
         if let Err(error) = self.publish_recordings(session) {
             eprintln!("srtop: recordings not published: {error}");
+        }
+    }
+
+    /// Dismisses the Terminate sheet, if it is the one presented
+    /// (PX-073-G21). A refused commit leaves it presented and due to go: the
+    /// next publication of the window dismisses it, and none shows its
+    /// question as open again.
+    pub fn dismiss_terminate(&mut self, session: &Session) -> Result<(), SessionError> {
+        if !self.terminate_presented() {
+            return Ok(());
+        }
+        self.question_leaving = true;
+        self.set_window(session, crate::dashboard::WindowChange::Sheet(None))?;
+        Ok(())
+    }
+
+    pub(crate) fn terminate_presented(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.sheet() == Some(crate::chrome::Sheet::Terminate))
+    }
+
+    /// Has the action gate withdraw its question once the sheet that asks it
+    /// is gone, whatever dismissed it (PX-073-G21): another sheet's Done,
+    /// sent before this one was presented, closes it too.
+    fn follow_question(&mut self, session: &Session) {
+        if self.terminate_presented() {
+            return;
+        }
+        self.question_leaving = false;
+        let Some(gate) = &self.actions else {
+            return;
+        };
+        let mut gate = crate::actions::lock_actions(gate);
+        if gate.sheet_gone() {
+            gate.hold_for(self);
+            if let Err(error) = gate.publish(session) {
+                eprintln!("srtop: action controls not published: {error}");
+            }
         }
     }
 
@@ -6855,7 +6919,7 @@ impl ProcessView {
                     // From the same scan's `stat` read (PX-092-G01).
                     state: crate::history::RunState::of(&record.state),
                 },
-                None => match self.exited(key) {
+                None => match self.exit_of(key) {
                     Some((departure, _)) => Observation::Left(departure),
                     None => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
                 },
@@ -7056,6 +7120,9 @@ pub fn selection_changed(
         .ok()
         .and_then(|event| event.selection_change());
     let mut view = lock_view(view);
+    if node == view.mode.node() && view.replaced_by_promotion(event.observed_revision) {
+        return;
+    }
     let published = match change {
         Some(srui_sdk::SelectionChange::Cleared) => view.clear_selection_in(session, client, node),
         Some(srui_sdk::SelectionChange::Item(item)) => {
@@ -7175,12 +7242,26 @@ impl crate::actions::ActionTargets for ProcessView {
         self.sampling.resuming()
     }
 
+    /// As the window's figures are (PX-073-G21); the shell marks none.
+    fn stale(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.figures_stale(self.clock.now()))
+    }
+
     fn selected(&self) -> Option<ProcessKey> {
         self.inspector.selected_row().map(|row| row.key.clone())
     }
 
     fn selection_published(&self) -> bool {
         self.selection_published()
+    }
+
+    fn account_name(&self, uid: u32) -> Option<String> {
+        match self.owner.names().name(uid) {
+            crate::owner::AccountName::Named(name) => Some(name.to_string()),
+            _ => None,
+        }
     }
 
     fn scans(&self) -> u64 {
@@ -7193,14 +7274,10 @@ impl crate::actions::ActionTargets for ProcessView {
     /// without a record.
     fn exited(&self, key: &ProcessKey) -> bool {
         use crate::actions::TargetState;
-        match self.state_of(key) {
-            TargetState::Replaced => true,
-            TargetState::Historical => self
-                .last_seen
-                .get(key)
-                .is_some_and(|tombstone| tombstone.departure().exited()),
-            _ => false,
-        }
+        matches!(
+            self.state_of(key),
+            TargetState::Replaced | TargetState::Historical
+        )
     }
 
     /// A detail read found the inspector's target exited while its row is
@@ -7254,10 +7331,12 @@ impl ProcessView {
             });
         if replaced {
             TargetState::Replaced
-        } else if self.last_seen.get(key).is_some() {
-            TargetState::Historical
         } else {
-            TargetState::Unknown
+            match self.last_seen.get(key) {
+                Some(record) if record.departure().exited() => TargetState::Historical,
+                Some(_) => TargetState::Unobserved,
+                None => TargetState::Unknown,
+            }
         }
     }
 }
@@ -7468,6 +7547,20 @@ fn subtree_holds(rows: &[Row], ancestor: ItemId, item: ItemId) -> bool {
         .iter()
         .enumerate()
         .any(|(index, row)| row.item_id == ancestor && holds(row, index, at))
+}
+
+/// A promotion as committed (PX-073-G21): from `revision` on every client
+/// shows `item` selected, whatever it selected before.
+#[derive(Debug, Clone)]
+struct Promotion {
+    revision: u64,
+    /// The first of the promotions of this same process that led up to it,
+    /// with no other promotion and no report of a selection between.
+    since: u64,
+    /// Whether a client has reported a selection after it.
+    followed: bool,
+    item: ItemId,
+    key: ProcessKey,
 }
 
 /// Whose selection the inspector and follow describe (PX-018).
@@ -7953,7 +8046,7 @@ fn commit_reaching(
         // planning and its commit, outside the session's transaction.
         #[cfg(test)]
         commit_fault::before_commit();
-        match session.transaction(|ui| {
+        match session.transaction_with_result(|ui, _| {
             // Test-only: a failed session commit, injected here so tests can
             // exercise what a plan that stops partway leaves behind. A
             // property of a node that cannot exist is refused and the whole
@@ -7982,7 +8075,7 @@ fn commit_reaching(
             }
             Ok(())
         }) {
-            Ok(()) => {
+            Ok(result) => {
                 record_committed(chunk, published);
                 // Settlement may have cleared the promotion or the hint in this
                 // commit, when its row left the model: the store is the record
@@ -7995,6 +8088,22 @@ fn commit_reaching(
                 });
                 *published.promoted = promoted;
                 *published.keep_visible = keep_visible;
+                for planned in chunk {
+                    if let Effect::Promote(_, row) = &planned.effect {
+                        let revision = result.transaction.new_revision;
+                        let again = published
+                            .promotion
+                            .take()
+                            .filter(|last| !last.followed && last.key == row.key);
+                        *published.promotion = Some(Promotion {
+                            revision,
+                            since: again.map_or(revision, |last| last.since),
+                            item: row.item_id,
+                            followed: false,
+                            key: row.key.clone(),
+                        });
+                    }
+                }
                 committed += 1;
             }
             Err(error) => return (committed, start, Err(error)),
@@ -8571,6 +8680,8 @@ struct Published<'a> {
     search: &'a mut SearchView,
     /// The table's promoted selection as the store holds it (PX-011).
     promoted: &'a mut Option<ItemId>,
+    /// The latest promotion committed, with its revision (PX-073-G21).
+    promotion: &'a mut Option<Promotion>,
     /// The table's `keep_visible` hint as the store holds it (PX-017).
     keep_visible: &'a mut Option<ItemId>,
     /// The user-filter controls as announced (PX-012).
@@ -8859,6 +8970,8 @@ impl Effect {
             view_status,
             threads,
             tags,
+            // Recorded with the commit, above.
+            promotion: _,
         } = published;
         match self {
             Self::ViewMode(shown) => **mode = *shown,

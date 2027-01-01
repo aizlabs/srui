@@ -1183,14 +1183,13 @@ pub struct Dashboard {
     page: Page,
     /// The sheet presented, if any: a window presents one at a time.
     sheet: Option<Sheet>,
+    /// The revision of the commit that presented it (PX-073-G21).
+    sheet_from: Option<u64>,
     /// The Customize Layout sheet's list and its selected row.
     section: Section,
     selected: Option<Item>,
     /// The rows of the Customize Layout sheet's list as published.
     customize: Vec<(Item, [String; 3])>,
-    /// Whether a request was confirmed since the Terminate sheet opened:
-    /// its Cancel then reads Done.
-    terminate_done: bool,
     /// The window texts and states as published ([`Self::publish_window`]).
     window: std::collections::BTreeMap<(NodeId, PropertyRef), Value>,
 }
@@ -1642,10 +1641,10 @@ impl Dashboard {
             filter_bar_shown: false,
             page: Page::Processes,
             sheet: None,
+            sheet_from: None,
             section: Section::default(),
             selected: None,
             customize: Vec::new(),
-            terminate_done: false,
             window: std::collections::BTreeMap::new(),
         };
         let mut staged = dashboard.clone();
@@ -2343,7 +2342,7 @@ impl Dashboard {
             window::INSPECTOR_ACTIONS,
             TypeRef::ROW,
             Some(crate::INSPECTOR),
-            Some(2),
+            Some(window::INSPECTOR_ACTIONS_PLACE),
             vec![spacing(SpacingRole::Normal)],
         ));
         // After the status line, before the command line.
@@ -2865,7 +2864,8 @@ impl Dashboard {
         }
         ui.apply_op(&chrome::sheet_text_width(crate::SAMPLING_STATUS))?;
         ui.apply_op(&chrome::sheet_text_width(chrome::TERMINATE_TARGET))?;
-        // The Terminate sheet's one body line, under its title.
+        // The Terminate sheet's reason, under its title (PX-073-G21): the
+        // action gate says it, and shows it while there is one.
         ui.apply_op(&Operation::create_node(
             window::TERMINATE_NOTE,
             TypeRef::TEXT,
@@ -2874,24 +2874,24 @@ impl Dashboard {
             vec![
                 (PropertyRef::TEXT, Value::from("")),
                 (PropertyRef::ROLE, enum_value(TextRole::Body)),
+                (PropertyRef::VISIBILITY, collapsed(false)),
             ],
         ))?;
         ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_NOTE))?;
-        // Its secondary line while a prepared request waits, under the
-        // question and above the buttons: how long Confirm stays open and
-        // what it sends.
+        // Its line under the question and above the buttons: that this is a
+        // test, or why Terminate waits.
         ui.apply_op(&Operation::create_node(
-            window::TERMINATE_DEADLINE,
+            window::TERMINATE_ASIDE,
             TypeRef::TEXT,
             Some(chrome::TERMINATE),
             Some(3),
             vec![
                 (PropertyRef::TEXT, Value::from("")),
-                (PropertyRef::ROLE, enum_value(TextRole::Caption)),
+                (PropertyRef::ROLE, enum_value(TextRole::Body)),
                 (PropertyRef::VISIBILITY, collapsed(false)),
             ],
         ))?;
-        ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_DEADLINE))?;
+        ui.apply_op(&chrome::sheet_text_width(window::TERMINATE_ASIDE))?;
         // The Processes page is shown first.
         Tabs::new(window::PAGES).select_page(ui, window::PAGE_PROCESSES)?;
 
@@ -4053,6 +4053,18 @@ impl Dashboard {
             .chain(figures)
             .min()
             .map(|due| due.max(earliest))
+    }
+
+    /// Whether the figures, and the rows beside them, are out of date at
+    /// `now`: `stale` was stated since the newest accepted scan, or is due
+    /// ([`Freshness::stale_deadline`]). A failed scan since does not make
+    /// them current.
+    pub fn figures_stale(&self, now: Duration) -> bool {
+        self.freshness.stale_marked
+            || self
+                .freshness
+                .stale_deadline(self.interval_ms)
+                .is_some_and(|deadline| deadline <= self.offset(now))
     }
 
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
@@ -5625,8 +5637,6 @@ pub enum WindowChange {
     Section(Section),
     /// The row selected in the Customize Layout sheet's list.
     Select(Option<Item>),
-    /// A request was confirmed in the Terminate sheet.
-    TerminateDone,
 }
 
 impl Dashboard {
@@ -5652,6 +5662,12 @@ impl Dashboard {
     /// The sheet presented, if any.
     pub fn sheet(&self) -> Option<Sheet> {
         self.sheet
+    }
+
+    /// The revision of the commit that presented that sheet: what a client
+    /// shows from there on.
+    pub fn sheet_from(&self) -> Option<u64> {
+        self.sheet_from
     }
 
     /// The card whose About dialog is presented, if any.
@@ -5701,15 +5717,9 @@ impl Dashboard {
             // One sheet at a time (the stores refuse a second presented
             // Dialog): one is presented only while none is.
             WindowChange::Sheet(Some(_)) if staged.sheet.is_some() => return Ok(false),
-            WindowChange::Sheet(sheet) => {
-                if sheet == Some(Sheet::Terminate) {
-                    staged.terminate_done = false;
-                }
-                staged.sheet = sheet;
-            }
+            WindowChange::Sheet(sheet) => staged.sheet = sheet,
             WindowChange::Section(section) => staged.section = section,
             WindowChange::Select(item) => staged.selected = item,
-            WindowChange::TerminateDone => staged.terminate_done = true,
         }
         if !staged.has_tab(staged.page, chrome) {
             staged.page = Page::Processes;
@@ -5745,7 +5755,7 @@ impl Dashboard {
             return Ok(false);
         }
         let selected = staged.customizing().1;
-        session.transaction(|ui| {
+        let committed = session.transaction_with_result(|ui, _| {
             for operation in operations.iter().chain(&list).chain(&commands) {
                 ui.apply_op(operation)?;
             }
@@ -5759,6 +5769,9 @@ impl Dashboard {
             place(ui, window::METER_LINE, &order)
         })?;
         staged.customize = rows;
+        if staged.sheet != self.sheet {
+            staged.sheet_from = staged.sheet.map(|_| committed.transaction.new_revision);
+        }
         *self = staged;
         Ok(true)
     }
@@ -6322,18 +6335,6 @@ impl Dashboard {
             chrome::CUSTOMIZE_SECTION,
             PropertyRef::VALUE,
             Value::ItemId(self.section.item()),
-        ));
-        targets.push(text(chrome::TERMINATE_TARGET, &chrome.terminate_target));
-        targets.push(text(window::TERMINATE_NOTE, &chrome.terminate_note));
-        targets.push(text(window::TERMINATE_DEADLINE, &chrome.terminate_deadline));
-        targets.push((
-            chrome::TERMINATE_CANCEL,
-            PropertyRef::LABEL,
-            Value::from(if self.terminate_done {
-                "Done"
-            } else {
-                "Cancel"
-            }),
         ));
         targets
     }

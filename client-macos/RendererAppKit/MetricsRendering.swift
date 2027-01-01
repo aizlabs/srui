@@ -431,7 +431,7 @@ public final class MetricsGraphView: NSView {
     /// never below its least height.
     public static let fullHeight: CGFloat = 140
     public static let emphasizedPlainHeight: CGFloat = 110
-    public static let deEmphasizedPlainHeight: CGFloat = 64
+    public static let deEmphasizedPlainHeight: CGFloat = 77
     /// The height the graph takes when nothing gives it another; set by `LayoutRenderer` with
     /// `presentation`.
     public var naturalHeight: CGFloat = MetricsGraphView.fullHeight {
@@ -1228,9 +1228,9 @@ public final class MetricsGraphView: NSView {
         case .pointer(let pointer):
             // Over the plot, its headline row or its time axis, as far as the graph is seen.
             let place = convert(pointer, from: nil)
-            guard !isCompact, plot.width > 0, place.x >= plot.minX, place.x <= plot.maxX,
+            guard !isCompact, plot.width > 0, place.x >= plot.minX - 0.5, place.x <= plot.maxX + 0.5,
                   visibleRect.intersection(bounds).insetBy(dx: -0.5, dy: -0.5).contains(place) else { return clearReading() }
-            offset = layout.offset(atX: Double(place.x - plot.minX))
+            offset = layout.offset(atX: Double(Swift.min(Swift.max(place.x, plot.minX), plot.maxX) - plot.minX))
             point = pointer
         case .sample(let sample):
             offset = sample

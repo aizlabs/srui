@@ -3370,6 +3370,151 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// Where PX-073-G19's images go, when set.
+    fileprivate static let readoutCaptureVariable = "PX073G19_CAPTURE_DIR"
+
+    /// PX-073-G19, the owner's review of the window, in the unchanged generic client over srtop:
+    ///
+    ///  - every graph of the window (the four cards, the process details' two and the two device
+    ///    graphs) says under the pointer what its samples are, each figure with its unit; the
+    ///    readout is there while new samples arrive, and gone when the pointer is;
+    ///  - each of them states the value of its top line, and the CPU graph of a nearly idle process
+    ///    is drawn to the whole of one CPU;
+    ///  - no Text of the window is cut, at every width from 760 to 2560 points.
+    ///
+    /// With `PX073G19_CAPTURE_DIR` set it also writes images of the window with the readout over
+    /// it, at several sizes (`PX073_CAPTURE_APPEARANCE` as for the other captures).
+    @Test(.timeLimit(.minutes(5)))
+    @MainActor
+    func everyGraphReadsUnderThePointerAndStatesItsScaleAndNoTextIsCut() async throws {
+        let capturing = ProcessInfo.processInfo.environment[Self.readoutCaptureVariable] != nil
+        let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"] : ["--refresh-interval-ms", "500"]
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run"] + sampling,
+            socketTimeout: capturing ? .seconds(120) : .seconds(5)
+        ) { client in
+            let residentGraph = NodeId(329)
+            client.inspector = client.controller.makeSemanticInspector()
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.dashboardCPUGraphID, Self.dashboardDrillGraphID)
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            @MainActor func graph(_ id: NodeId) throws -> MetricsGraphView {
+                try #require(registry.view(for: id) as? MetricsGraphView, "#\(id.value) is a native graph")
+            }
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(400))
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            @MainActor func show(_ page: NodeId) async throws {
+                guard tabs.shownPageID != page else { return }
+                tabs.strip.selectedSegment = try #require(tabs.tabPageIDs.firstIndex(of: page))
+                _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+                try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") { tabs.shownPageID == page }
+            }
+            /// The pointer comes to `fraction` of the plot, rests while samples arrive, and leaves.
+            @MainActor func read(_ id: NodeId, at fraction: CGFloat, _ name: String) async throws {
+                let view = try graph(id)
+                view.scrollToVisible(view.bounds)
+                window.contentView?.layoutSubtreeIfNeeded()
+                let plot = view.plotRect
+                let place = view.convert(NSPoint(x: plot.minX + fraction * plot.width, y: plot.midY), to: nil)
+                @MainActor func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                    try #require(NSEvent.enterExitEvent(
+                        with: type, location: place, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
+                    ))
+                }
+                view.mouseEntered(with: try event(.mouseEntered))
+                let panel = MetricsReadoutPanel.shared
+                let newest = try #require(view.snapshot?.newestOffset)
+                #expect(panel.graph === view && panel.parent === window, "\(name): at once")
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): two more samples") {
+                    (view.snapshot?.newestOffset ?? 0) >= newest + 1000
+                }
+                let readout = try #require(panel.graph === view ? panel.readout : nil, "\(name): still there after new samples")
+                #expect(readout.title.hasSuffix("UTC") || readout.title.hasSuffix("UTC)"), "\(name): \(readout.title)")
+                #expect(readout.rows.count == view.snapshot?.series.count)
+                for row in readout.rows {
+                    #expect(row.value.hasSuffix("%") || row.value.hasSuffix("B") || row.value.hasSuffix("B/s"), "\(name): \(row.name) \(row.value)")
+                }
+                view.display()
+                #expect(view.lastScaleLabels?.primary?.contains(where: \.isNumber) == true, "\(name) states its scale: \(String(describing: view.lastScaleLabels))")
+                print("PX-073-G19 readout: \(name): \(readout.title); \(readout.rows.map { "\($0.name) \($0.value)" }); scale \(view.lastScaleLabels?.primary ?? "none")")
+                if let note = try Self.captureWindowImage(window, name: "readout-\(name)", variable: Self.readoutCaptureVariable) {
+                    print("PX-073-G19 image: \(note)")
+                }
+                view.mouseExited(with: try event(.mouseExited))
+                #expect(panel.graph == nil && panel.parent == nil && !panel.isVisible, "\(name): gone with the pointer")
+            }
+            @MainActor func select(_ name: String) async throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.contains(name) }, "\(name) is listed")
+                let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the history of \(name)") {
+                    (registry.view(for: NodeId(487)) as? NSTextField)?.stringValue == name
+                        && ((registry.view(for: Self.dashboardDrillGraphID) as? MetricsGraphView)?.snapshot?.series.first?.samples.count ?? 0) > 2
+                }
+            }
+
+            try await settle(NSSize(width: 1280, height: 852))
+            // A nearly idle process: drawn to one whole CPU, not to its own 0.4%.
+            try await select("srtop")
+            let idle = try graph(Self.dashboardDrillGraphID)
+            #expect(idle.drawnValueRange(for: .primary) == 0...100)
+            #expect(try graph(residentGraph).drawnValueRange(for: .primary)?.lowerBound == 0)
+            for (id, name) in [(Self.dashboardDrillGraphID, "1280-srtop-cpu"), (residentGraph, "1280-srtop-memory")] {
+                try await read(id, at: 1, name)
+            }
+            #expect(idle.lastScaleLabels?.primary == "100%")
+            try await select("rdash-busy")
+            #expect(idle.drawnValueRange(for: .primary) == 0...100)
+
+            let cards = [
+                (Self.dashboardCPUGraphID, "cpu"), (Self.dashboardMemoryGraphID, "memory"),
+                (Self.dashboardDiskGraphID, "disk"), (Self.dashboardNetworkGraphID, "network"),
+            ]
+            for (size, graphs) in [
+                (NSSize(width: 1145, height: 875), cards + [(Self.dashboardDrillGraphID, "process-cpu")]),
+                (NSSize(width: 760, height: 600), cards), (NSSize(width: 1728, height: 1084), Array(cards.suffix(1))),
+            ] {
+                try await settle(size)
+                for (id, name) in graphs { try await read(id, at: name == "process-cpu" ? 1 : 0.8, "\(Int(size.width))-\(name)") }
+            }
+            for page in Self.devicePages {
+                try await show(page.page)
+                _ = try await Self.selectDevice(client, page, row: 0)
+                try await settle(NSSize(width: 1145, height: 875))
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): samples") {
+                    ((registry.view(for: page.graph) as? MetricsGraphView)?.snapshot?.newestOffset ?? 0) > 0
+                }
+                try await read(page.graph, at: 1, "1145-\(page.name.lowercased())-device")
+            }
+            try await show(Self.windowProcessesPageID)
+
+            // Every Text of the window at the width of its frame needs no more height than it has.
+            var cut: [String] = []
+            for width in stride(from: CGFloat(760), through: 2560, by: 20) {
+                window.setFrame(NSRect(x: 40, y: 40, width: width, height: 900), display: false)
+                window.contentView?.layoutSubtreeIfNeeded()
+                for handle in registry.allHandles {
+                    guard let field = handle.view as? NSTextField, !field.isEditable, field.window === window,
+                          !field.isHiddenOrHasHiddenAncestor, !field.stringValue.isEmpty, let cell = field.cell else { continue }
+                    let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
+                    if needed > field.bounds.height + 0.5 { cut.append("\(Int(width)) wide: #\(handle.nodeID.value) '\(field.stringValue)'") }
+                }
+            }
+            #expect(cut.isEmpty, "\(cut.count) cut, such as \(cut.prefix(5))")
+            for width in [CGFloat(760), 900, 1145, 1280, 1728, 2560] where capturing {
+                try await settle(NSSize(width: width, height: width < 1000 ? 600 : 875))
+                _ = try Self.captureWindowImage(window, name: "window-\(Int(width))", variable: Self.readoutCaptureVariable)
+            }
+        }
+    }
+
     // PX-073-G14: the window's commands (apps/srtop/src/chrome.rs): the toolbar and its items, the
     // View and Process menus, the process table's context menu and the sheets.
     fileprivate static let chromeToolbarID = NodeId(331)
@@ -4207,6 +4352,15 @@ extension ProcessExplorerShellTests {
             return "no image: the window has no frame view to draw"
         }
         frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
+        // A graph's readout is a window of its own, over this one.
+        let readout = MetricsReadoutPanel.shared
+        if readout.parent === window, let panel = readout.contentView,
+           let context = NSGraphicsContext(bitmapImageRep: bitmap) {
+            // Drawn into the image itself: a view cached on its own has no transparent corners.
+            context.cgContext.translateBy(x: readout.frame.minX - window.frame.minX, y: readout.frame.minY - window.frame.minY)
+            panel.displayIgnoringOpacity(panel.bounds, in: context)
+            context.flushGraphics()
+        }
         try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
         let note = "\(path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, the window's own drawing)"
         return note

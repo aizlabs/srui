@@ -1570,13 +1570,13 @@ extension ProcessExplorerShellTests {
                 [Self.windowPagesID.value],  // the tab strip
                 [43, 44, 45, Self.windowFilterBarToggleID.value],  // the Find field, Previous, Next, the filter-bar toggle
                 [5],  // the process table
+                [79, 328],  // Tag, Terminate…, under the inspector's name
                 [60],  // the inspector's command line
                 [Self.recordButtonID.value],  // Start Recording, over the graphs
-                [79, 328],  // Tag, Terminate…
             ], in: try keyViewLoop("Processes"), "Processes")
             // The strip, then what it shows (PX-073-G12). Previous and Next are not enabled while
             // the Find field is empty, and a control that is not enabled is no stop.
-            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, Self.recordButtonID.value, 79, 328], "Processes")
+            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 79, 328, 60, Self.recordButtonID.value], "Processes")
             // The filter bar shown: its fields and buttons between its toggle and the table.
             let filterToggle = try #require(registry.view(for: Self.windowFilterBarToggleID) as? NSButton)
             Self.clickToggle(filterToggle)
@@ -1590,7 +1590,7 @@ extension ProcessExplorerShellTests {
                 let view = try #require(registry.view(for: NodeId(id)))
                 #expect(view.isDescendant(of: try #require(registry.view(for: Self.windowFilterBarID))), "#\(id) is the filter bar's")
             }
-            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, Self.recordButtonID.value, 79, 328])
+            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 79, 328, 60, Self.recordButtonID.value])
             print("PX-073-G12 tab stops, Processes with the filter bar: \(bar)")
             Self.clickToggle(filterToggle)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar hidden") {
@@ -4871,8 +4871,9 @@ extension ProcessExplorerShellTests {
     fileprivate static let recordedEmptyID = NodeId(577)
     fileprivate static let recordedGraphIDs = [NodeId(585), NodeId(588)]
     fileprivate static let recordMenuItems = (process: NodeId(622), table: NodeId(624), show: NodeId(628))
-    /// The word and the symbol a recorded process's row has before its name.
-    fileprivate static let recordedMark = "🔴 Rec"
+    /// The symbol a recorded process's row has before its name, and the word over its column.
+    fileprivate static let recordedMark = "🔴"
+    fileprivate static let recordedMarkHeading = "Rec"
 
     /// The list's entry in place `slot`: its row, then name, state, figures, Stop and Remove.
     fileprivate static func recordedEntryID(_ slot: Int, _ part: Int) -> NodeId { NodeId(591 + UInt64(slot) * 7 + UInt64(part)) }
@@ -4895,8 +4896,8 @@ extension ProcessExplorerShellTests {
 
     /// PX-073-G20 on a real window over SSH: a selected process is live and not recorded; Start
     /// Recording in its row's context menu, above its graphs or in the Process menu records it, the
-    /// same command then says Stop Recording everywhere, its row has the mark (a word, not only a
-    /// colour) before its name, and the Recorded page holds its entry and its line, whatever is
+    /// same command then says Stop Recording everywhere, its row has the mark before its name, in a
+    /// column with a word over it (not only a colour), and the Recorded page holds its entry and its line, whatever is
     /// selected. Stop takes the mark away and keeps the entry; Remove, the only other thing the
     /// page can do, takes it off the page. The process actions stay enabled throughout.
     @Test(.timeLimit(.minutes(3)))
@@ -4993,14 +4994,17 @@ extension ProcessExplorerShellTests {
                 && text(windowHistoryCaptionID).hasPrefix("Recording since ")
                 && inspector.snapshot().node(recordedPageID)?.label == "Recorded 1"
         }
-        // The mark is read out: a word, beside its symbol, in a cell of the row.
+        // The mark is read out: the cell's symbol (VoiceOver says "red circle") in the column whose
+        // heading is the word for it.
         let markedRow = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells[1] == recordedMark })
         let markField = try #require(table.view(atColumn: 1, row: markedRow, makeIfNecessary: true) as? NSTextField)
-        #expect(markField.stringValue == recordedMark && recordedMark.contains(where: \.isLetter))
+        #expect(markField.stringValue == recordedMark && markField.accessibilityValue() as? String == recordedMark)
         #expect(markField.cell.map { $0.cellSize.width } ?? .infinity <= markField.frame.width + 0.5, "the mark is whole")
         // The mark's column takes no room from the names: it is as wide as its mark needs.
         let markColumn = table.tableColumns[1]
-        #expect(markColumn.width < 80, "the mark's column is \(markColumn.width) pt wide")
+        #expect(markColumn.width < 50, "the mark's column is \(markColumn.width) pt wide")
+        #expect(markColumn.title == recordedMarkHeading && markColumn.headerCell.accessibilityTitle() == recordedMarkHeading)
+        #expect(table.tableColumns[2].title == "Name" && table.tableColumns[2].width > 4 * markColumn.width, "the names keep the spare width")
 
         // Another process is selected: the first goes on, the second is not recorded until started.
         try select("sshd")

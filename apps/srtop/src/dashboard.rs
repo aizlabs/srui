@@ -2316,12 +2316,14 @@ impl Dashboard {
             "Selected process",
         ));
         // The inspector, top to bottom (PX-073-G15): the process's name and
-        // its PID with its state; the inspector's own status line, shown
-        // only while it says more than they do (an exit, a row not shown);
-        // the label/value rows; the command line; History (two plain graphs
-        // on one time axis, each with its newest value beside its caption);
-        // then Tag and, with `--actions`, Terminate…. The shell's three
-        // sentences are not shown: the rows state what they state.
+        // its PID with its state; Tag and, with `--actions`, Terminate…,
+        // where no window is too low for them and no line that comes or goes
+        // moves them (PX-073-G20); the inspector's own status line, shown
+        // only while it says more than the first two (an exit, a row not
+        // shown); the label/value rows; the command line; then the two plain
+        // graphs on one time axis, each with its newest value beside its
+        // caption. The shell's three sentences are not shown: the rows state
+        // what they state.
         let head = |id: NodeId, role: TextRole, index: usize| {
             Operation::create_node(
                 id,
@@ -2337,12 +2339,19 @@ impl Dashboard {
         };
         operations.push(head(window::INSPECTOR_TITLE, TextRole::Heading, 0));
         operations.push(head(window::INSPECTOR_SUBTITLE, TextRole::Caption, 1));
+        operations.push(Operation::create_node(
+            window::INSPECTOR_ACTIONS,
+            TypeRef::ROW,
+            Some(crate::INSPECTOR),
+            Some(2),
+            vec![spacing(SpacingRole::Normal)],
+        ));
         // After the status line, before the command line.
         operations.push(Operation::create_node(
             window::INSPECTOR_FIELDS,
             TypeRef::COLUMN,
             Some(crate::INSPECTOR),
-            Some(3),
+            Some(4),
             vec![
                 label("Details"),
                 spacing(SpacingRole::Tight),
@@ -2441,12 +2450,6 @@ impl Dashboard {
         }
         operations.push(caption(window::HISTORY_CAPTION, window::HISTORY_GROUP, ""));
         // Filled, with the line of their title, by `recorded`, below.
-        operations.push(node(
-            window::INSPECTOR_ACTIONS,
-            TypeRef::ROW,
-            crate::INSPECTOR,
-            vec![spacing(SpacingRole::Normal)],
-        ));
         operations.push(move_to(crate::TAG_TOGGLE, window::INSPECTOR_ACTIONS));
         // Terminate… opens the Terminate sheet: collapsed until the action
         // controls exist, and then enabled exactly when Prepare is.

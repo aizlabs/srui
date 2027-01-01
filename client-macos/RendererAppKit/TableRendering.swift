@@ -24,9 +24,10 @@
 //   cells in place.
 // - Column widths: each column is as wide as its heading and the cells of the rows in view
 //   (the first rows before the table is laid out); a text column at most
-//   `maximumMeasuredWidth`. The first column that is not numeric and has a name takes the
-//   spare width, so a column of marks ahead of the names (its heading is a symbol or nothing)
-//   stays as narrow as its marks (PX-073-G20); when every column is numeric the last one does.
+//   `maximumMeasuredWidth`. The first column that is not numeric and holds words takes the
+//   spare width, so a column of marks ahead of the names (its cells are symbols or empty)
+//   stays as narrow as its heading and its marks (PX-073-G20); when every column is numeric
+//   the last one does.
 // - No figure is ever cut (`TableColumnLayout.ColumnDemand`, `distribute`): a numeric column
 //   is never narrower than its heading, nor than its widest measured figure with one digit of
 //   headroom, and it gives up no width, however narrow the table. A column of dashes only is
@@ -252,6 +253,9 @@ public final class TableColumnLayout: NSObject {
         var numeric = false
         /// Whether a cell that was read showed anything.
         var hasContent = false
+        /// Whether a cell that was read held a letter or a digit: a column without one holds
+        /// marks beside the names.
+        var hasWords = false
         /// The width it was last given, by this layout or by the user; `nil` until it is shown.
         /// Once the user has sized a column this is the user's: only a column without one is
         /// still measured, and only a changed heading widens it.
@@ -304,19 +308,19 @@ public final class TableColumnLayout: NSObject {
         places[column.identifier].map { columns[$0].numeric } ?? false
     }
 
-    /// The column that takes the spare width: the first declared that is not numeric and has a
-    /// name, else the first that is not numeric, else the last. A heading without a letter or a
-    /// digit (none, or a symbol) names nothing: such a column holds marks beside the names, and
-    /// the spare width would push the names away from them.
+    /// The column that takes the spare width: the first declared that is not numeric, has a
+    /// heading and holds words, else the first that is not numeric and has a heading, else the
+    /// first that is not numeric, else the last. Cells without a letter or a digit are marks
+    /// beside the names, and the spare width would push the names away from them.
     public func flexibleColumn(of count: Int) -> Int? {
         guard count > 0 else { return nil }
         let texts = (0..<count).filter { !isNumeric(column: $0) }
-        return texts.first(where: isNamed) ?? texts.first ?? count - 1
+        let named = texts.filter { columns.indices.contains($0) && Self.holdsWords(columns[$0].title) }
+        return named.first { columns[$0].hasWords } ?? named.first ?? texts.first ?? count - 1
     }
 
-    private func isNamed(column index: Int) -> Bool {
-        columns.indices.contains(index)
-            && columns[index].title.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+    private static func holdsWords(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
     }
 
     /// Whether the column a reusable cell identifier belongs to is numeric; `nil` when it is no
@@ -459,7 +463,7 @@ public final class TableColumnLayout: NSObject {
                 if userSized, let width = known.width { column.width = max(width, ceil(native.headerCell.cellSize.width)) }
                 return column
             }
-            (column.numeric, column.hasContent) = (known.numeric, known.hasContent)
+            (column.numeric, column.hasContent, column.hasWords) = (known.numeric, known.hasContent, known.hasWords)
             (column.content, column.figure) = (known.content, known.figure)
             guard sameRows else { return column }
             column.evidence.figures = known.evidence.figures
@@ -536,7 +540,10 @@ public final class TableColumnLayout: NSObject {
             var column = columns[index]
             for row in rows where index < row.cells.count {
                 column.evidence.note(row.cells[index], in: row.key)
-                if !column.hasContent, !CollectionCells.cellString(from: row.cells[index]).isEmpty { column.hasContent = true }
+                guard !column.hasWords else { continue }
+                let text = CollectionCells.cellString(from: row.cells[index])
+                column.hasContent = column.hasContent || !text.isEmpty
+                column.hasWords = Self.holdsWords(text)
             }
             let numeric = column.unit || column.evidence.holdsFigures
             if numeric != column.numeric {

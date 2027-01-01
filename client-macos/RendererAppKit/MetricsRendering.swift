@@ -168,6 +168,7 @@ public struct MetricsPlainLegendEntry: Equatable, Sendable {
     /// The label as drawn: cut with `…`, or empty, where the graph is too narrow for all of it
     /// beside the value.
     public let shownLabel: String
+    /// Empty where the entry has room for its label alone.
     public let value: String
     /// Where the value is drawn; it ends inside `rect`.
     public let valueX: CGFloat
@@ -178,8 +179,12 @@ public struct MetricsPlainLegendEntry: Equatable, Sendable {
 }
 
 /// The headline row of a plain graph with several series: one line when the entries fit, two
-/// when they do not. Empty for one series and when the graph is too short to hold it. A value
-/// is never cut: a series whose value alone is wider than the graph has no entry.
+/// when they do not. Empty for one series and when the graph is too short to hold it. Each entry
+/// has room for the widest text its unit can have, so neither the lines nor an entry's place
+/// depends on the figures shown (PX-073-G20). Entries that two lines cannot hold so share them in
+/// equal columns, their labels cut in the middle, and without their values where the columns are
+/// too narrow for both: every line of the plot has its key for as long as a key fits. A value is
+/// never cut.
 public struct MetricsPlainLegendLayout: Equatable, Sendable {
     public var entries: [MetricsPlainLegendEntry] = []
     public var rows = 0
@@ -257,12 +262,14 @@ public enum MetricsTimeAxis {
     }
 
     /// Whether the graph's right edge is the present: not when every series that has items
-    /// ends in a `stale` or `paused` gap, the profile's own words for a feed that stopped.
+    /// ends in a `stale`, `paused` or `unavailable` gap, the profile's own words for a feed that
+    /// stopped or states nothing: an ongoing gap is not repeated (T4), so the newest offset is
+    /// when it began.
     public static func isCurrent(_ snapshot: MetricsGraphSnapshot) -> Bool {
         let newest = snapshot.series.compactMap(\.samples.last)
         guard !newest.isEmpty else { return true }
         return !newest.allSatisfy { sample in
-            if case .gap(_, let reason) = sample { return reason == .stale || reason == .paused }
+            if case .gap(_, let reason) = sample { return [.stale, .paused, .unavailable].contains(reason) }
             return false
         }
     }
@@ -283,9 +290,11 @@ public enum MetricsTimeAxis {
         switch series.samples.last {
         case .value(_, let value)?: MetricsFormat.value(value, unit: series.unit)
         case .gap(_, let reason)?: reason.word
-        case nil: "no samples"
+        case nil: noSamples
         }
     }
+
+    static let noSamples = "no samples"
 }
 
 /// The native `SeriesGraph`.
@@ -329,6 +338,8 @@ public final class MetricsGraphView: NSView {
     static let plainLegendRowHeight: CGFloat = 20
     static let plainLegendKeyWidth: CGFloat = 10
     static let plainLegendSpacing: CGFloat = 16
+    /// The least of a label an entry that shares its line in columns keeps: a few letters.
+    static let plainLeastLabelWidth: CGFloat = 40
     static let plainTimeAxisHeight: CGFloat = 14
     /// The band over a plain plot's top line that states its value.
     static let plainScaleHeight: CGFloat = 13
@@ -742,54 +753,118 @@ public final class MetricsGraphView: NSView {
     /// each layout measures every string.
     private var plainLegend: (size: NSSize, presentation: MetricsGraphPresentation, layout: MetricsPlainLegendLayout)?
 
+    private static func textWidth(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: attributes).width)
+    }
+
+    /// The room an entry of the headline row keeps for its value: that of the widest figure of
+    /// its unit and of every word a gap has.
+    private func plainValueRoom(_ series: MetricsSeriesSnapshot) -> CGFloat {
+        let axis = series.axis == .secondary ? snapshot?.secondaryAxis : snapshot?.primaryAxis
+        let top = axis?.intent == .share ? axis?.rangeMax : nil
+        let key = "\(series.unit.rawValue) \(top.map { "\($0)" } ?? "")"
+        if let known = Self.plainValueRooms[key] { return known }
+        let words = MetricsFormat.widestValues(unit: series.unit, rangeMax: top)
+            + GapReason.allCases.map(\.word) + [MetricsTimeAxis.noSamples]
+        let width = words.map { Self.textWidth($0, Self.plainValueAttributes) }.max() ?? 0
+        if Self.plainValueRooms.count >= 64 { Self.plainValueRooms = [:] }
+        Self.plainValueRooms[key] = width
+        return width
+    }
+    private static var plainValueRooms: [String: CGFloat] = [:]
+
+    /// `label` cut in its middle to `room`: names that differ at their ends, as those with a
+    /// number behind them do, stay apart.
+    private static func cutLabel(_ label: String, to room: CGFloat) -> String {
+        guard textWidth(label, plainLabelAttributes) > room else { return label }
+        let characters = Array(label)
+        for tail in [5, 3, 0] where tail * 2 < characters.count {
+            var head = characters.count - tail - 1
+            while head > 0 {
+                let cut = String(characters[..<head]) + "\u{2026}" + String(characters.suffix(tail))
+                if textWidth(cut, plainLabelAttributes) <= room { return cut }
+                head -= 1
+            }
+        }
+        return ""
+    }
+
     private func makePlainLegendLayout() -> MetricsPlainLegendLayout {
         guard presentation == .plain, let snapshot, snapshot.series.count > 1, !isCompact else {
             return MetricsPlainLegendLayout()
         }
-        func width(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
-            ceil((text as NSString).size(withAttributes: attributes).width)
+        let keyWidth = Self.plainLegendKeyWidth + 4
+        /// What one entry asks for: its value, the room that keeps, and the label beside it.
+        @MainActor struct Item {
+            let index: Int
+            let series: MetricsSeriesSnapshot
+            var value: String
+            var valueRoom: CGFloat
+            var shown: String
+            var labelWidth: CGFloat { shown.isEmpty ? 0 : MetricsGraphView.textWidth(shown, MetricsGraphView.plainLabelAttributes) + 5 }
         }
-        var entries: [MetricsPlainLegendEntry] = []
-        var row = 0
-        var x: CGFloat = 0
-        for (index, series) in snapshot.series.enumerated() {
+        var items = snapshot.series.enumerated().compactMap { index, series -> Item? in
             let value = MetricsTimeAxis.newestText(series)
-            let keyWidth = Self.plainLegendKeyWidth + 4
-            let valueWidth = width(value, Self.plainValueAttributes)
-            guard keyWidth + valueWidth <= bounds.width else { continue }
-            // The label gives way to its value: cut to what is left of a line of its own.
-            var shown = series.label
-            let room = bounds.width - keyWidth - valueWidth - 5
-            if width(shown, Self.plainLabelAttributes) > room {
-                var characters = Array(shown)
-                while !characters.isEmpty, width(String(characters) + "\u{2026}", Self.plainLabelAttributes) > room {
-                    characters.removeLast()
-                }
-                shown = characters.isEmpty ? "" : String(characters) + "\u{2026}"
-            }
-            let labelWidth = shown.isEmpty ? 0 : width(shown, Self.plainLabelAttributes) + 5
-            let itemWidth = keyWidth + labelWidth + valueWidth
-            if x > 0, x + itemWidth > bounds.width {
-                row += 1
+            let width = Self.textWidth(value, Self.plainValueAttributes)
+            guard keyWidth + width <= bounds.width else { return nil }
+            return Item(index: index, series: series, value: value, valueRoom: Swift.max(width, plainValueRoom(series)), shown: series.label)
+        }
+        /// The entries of each line, side by side.
+        var lines: [[Item]] = [[]]
+        var x: CGFloat = 0
+        for item in items {
+            let width = keyWidth + item.labelWidth + item.valueRoom
+            if x > 0, x + width > bounds.width {
+                lines.append([])
                 x = 0
             }
-            // Two lines at most: a series that fits on neither is still drawn and still read by
-            // its accessibility element.
-            if row > 1 { break }
-            entries.append(MetricsPlainLegendEntry(
-                seriesIndex: index,
-                label: series.label,
-                shownLabel: shown,
-                value: value,
-                valueX: x + keyWidth + labelWidth,
-                style: MetricsSeriesStyle.forSeries(at: index),
-                row: row,
-                rect: NSRect(
-                    x: x, y: bounds.maxY - CGFloat(row + 1) * Self.plainLegendRowHeight,
-                    width: itemWidth, height: Self.plainLegendRowHeight
-                )
-            ))
-            x += itemWidth + Self.plainLegendSpacing
+            lines[lines.count - 1].append(item)
+            x += width + Self.plainLegendSpacing
+        }
+        var column: CGFloat?
+        if lines.count > 2 {
+            // Two lines at most: equal columns, as many as every entry needs.
+            let perLine = (items.count + 1) / 2
+            let width = ((bounds.width + Self.plainLegendSpacing) / CGFloat(perLine) - Self.plainLegendSpacing).rounded(.down)
+            let beside = items.allSatisfy { width - keyWidth - $0.valueRoom - 5 >= Self.plainLeastLabelWidth }
+            if width - keyWidth >= Self.plainLeastLabelWidth {
+                for index in items.indices {
+                    if !beside { (items[index].value, items[index].valueRoom) = ("", 0) }
+                    items[index].shown = Self.cutLabel(items[index].series.label, to: width - keyWidth - items[index].valueRoom - 5)
+                }
+                lines = [Array(items.prefix(perLine)), Array(items.dropFirst(perLine))]
+                column = width + Self.plainLegendSpacing
+            }
+        }
+        if column == nil {
+            // An entry too wide for a line has one alone: there its label gives way to its value.
+            for (row, line) in lines.enumerated() where line.count == 1 && keyWidth + line[0].labelWidth + line[0].valueRoom > bounds.width {
+                let value = Self.textWidth(line[0].value, Self.plainValueAttributes)
+                lines[row][0].shown = Self.cutLabel(line[0].series.label, to: bounds.width - keyWidth - value - 5)
+            }
+        }
+        var entries: [MetricsPlainLegendEntry] = []
+        // Where not even a key and a few letters fit each, a series on neither line is still
+        // drawn and still read by its accessibility element.
+        for (row, line) in lines.prefix(2).enumerated() {
+            var x: CGFloat = 0
+            for item in line {
+                let width = keyWidth + item.labelWidth + Self.textWidth(item.value, Self.plainValueAttributes)
+                entries.append(MetricsPlainLegendEntry(
+                    seriesIndex: item.index,
+                    label: item.series.label,
+                    shownLabel: item.shown,
+                    value: item.value,
+                    valueX: x + keyWidth + item.labelWidth,
+                    style: MetricsSeriesStyle.forSeries(at: item.index),
+                    row: row,
+                    rect: NSRect(
+                        x: x, y: bounds.maxY - CGFloat(row + 1) * Self.plainLegendRowHeight,
+                        width: width, height: Self.plainLegendRowHeight
+                    )
+                ))
+                x += column ?? (keyWidth + item.labelWidth + item.valueRoom + Self.plainLegendSpacing)
+            }
         }
         guard let last = entries.last else { return MetricsPlainLegendLayout() }
         let rows = last.row + 1

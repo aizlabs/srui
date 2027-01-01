@@ -1352,9 +1352,10 @@ public final class LayoutRenderer {
             return (child, CGFloat(weight))
         }
         return zip(growing, growing.dropFirst()).map { first, next in
-            let share = next.view.heightAnchor.constraint(
-                equalTo: first.view.heightAnchor, multiplier: next.weight / first.weight
-            )
+            // Two weights that are numbers can have a quotient that is none, or one no height
+            // can follow: more than a thousandfold is the same as a thousandfold.
+            let ratio = min(max(next.weight / first.weight, 0.001), 1000)
+            let share = next.view.heightAnchor.constraint(equalTo: first.view.heightAnchor, multiplier: ratio)
             share.priority = Self.growSharePriority
             return share
         }

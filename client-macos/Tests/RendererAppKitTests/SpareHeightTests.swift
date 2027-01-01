@@ -67,6 +67,18 @@ struct SpareHeightTests {
         #expect(abs(lower.minY - page.minY) <= 1 && figures.minY - lower.maxY < 20, "\(lower) under \(figures) in \(page)")
     }
 
+    /// Two weights may be numbers and their quotient none, or next to nothing: the heavier child
+    /// then has nearly all the height, and no constraint is made that AppKit refuses.
+    @Test(arguments: [(1e-200, 1e200), (1e200, 1e-200), (5e-324, 1.7e308)])
+    func weightsWhoseQuotientIsNoNumberStillShareTheHeight(weights: (Double, Double)) throws {
+        let harness = try Harness(Self.tree(weights: weights))
+        defer { harness.window.close() }
+        harness.layout(width: 1000, height: 600)
+        let upper = try harness.rect(Self.upper), lower = try harness.rect(Self.lower)
+        let (heavy, light) = weights.0 > weights.1 ? (upper, lower) : (lower, upper)
+        #expect(heavy.height > 300 && light.height < 100 && light.height > 0, "\(upper) \(lower)")
+    }
+
     @Test(arguments: [CGFloat(760), 1145, 1728])
     func aPanesColumnIsAsWideAsItsPane(width: CGFloat) throws {
         let harness = try Harness(Self.tree(weights: (1, 1)))

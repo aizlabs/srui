@@ -232,20 +232,28 @@ struct TableColumnPresentationTests {
         }
     }
 
-    /// PX-073-G20: a narrow column of marks (its heading a symbol or nothing) before the names
-    /// stays as wide as its marks need; the spare width is the named text column's.
-    @Test(arguments: ["\u{25CF}", ""])
+    /// PX-073-G20: a narrow column of marks (its cells symbols or empty, whatever its heading is)
+    /// before the names stays as wide as its heading and its marks need; the spare width is the
+    /// column's that holds words.
+    @Test(arguments: ["Rec", "\u{25CF}", ""])
     func aColumnOfMarksNeverTakesTheSpareWidth(heading: String) throws {
-        let harness = try Harness(store: Self.store(units: nil))
+        // As a server adds a mark: the column is there with empty cells, then it is named and one
+        // row has its symbol.
+        var store = try Self.store(columns: ["", "Name", "Resident", "CPU"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<30).map { Self.row($0, pid: .string("")) })
+        let harness = try Harness(store: store)
         defer { harness.window.close() }
         try harness.commit([
             .setProperty(id: Self.collectionID, property: .columns, value: .list([heading, "Name", "Resident", "CPU"].map { .string($0) })),
-            .modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string("\u{1F534} Rec"))]),
+            .modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string("\u{1F534}"))]),
         ])
         #expect(harness.columnLayout.numericColumns.prefix(2) == [false, false])
         #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
         let widths = harness.widths
-        #expect(widths[0] < 90 && widths[1] > 3 * widths[0], "\(widths)")
+        #expect(widths[0] < 60 && widths[1] > 3 * widths[0], "\(widths)")
+        // Also where no row in view has the mark.
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string(""))])])
+        #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
     }
 
     @Test

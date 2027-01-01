@@ -727,10 +727,11 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(e.children(window::PROCESS_LIST), [TABLE, TREE]);
     assert_eq!(e.kind(window::PROCESS_INSPECTOR), TypeRef::SCROLL);
     assert_eq!(e.children(window::PROCESS_INSPECTOR), [INSPECTOR]);
-    // The inspector: identity and totals, the command line, the graphs (two on
-    // one time axis, each with one value axis) under the line of their title
-    // and the recording control (PX-073-G20), then Tag and
-    // Terminate…, which opens the Terminate sheet (PX-073-G14).
+    // The inspector: its name and PID line; Tag and Terminate…, which opens
+    // the Terminate sheet (PX-073-G14), right under them, where they are in
+    // view at every height (PX-073-G20); identity and totals, the command line
+    // and the graphs (two on one time axis, each with one value axis) under
+    // the line of their title and the recording control.
     let inspector = e.children(INSPECTOR);
     let at = |node: NodeId| {
         inspector
@@ -739,12 +740,8 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             .unwrap_or_else(|| panic!("{node:?} is in the inspector"))
     };
     assert!(at(INSPECTOR_COMMAND) < at(window::HISTORY_GROUP));
-    assert!(at(window::HISTORY_GROUP) < at(window::INSPECTOR_ACTIONS));
-    assert_eq!(
-        *inspector.last().unwrap(),
-        window::INSPECTOR_ACTIONS,
-        "{inspector:?}"
-    );
+    assert_eq!(at(window::INSPECTOR_ACTIONS), 2, "{inspector:?}");
+    assert_eq!(*inspector.last().unwrap(), window::HISTORY_GROUP);
     assert_eq!(
         e.children(window::HISTORY_GROUP),
         [

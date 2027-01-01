@@ -1234,7 +1234,7 @@ extension ProcessExplorerShellTests {
         // Alerts and Explanations have a tab only when chosen or installed, and the page that
         // holds the shell's own command rows never has one (PX-073-G14).
         let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
-        #expect(tabs.tabPageIDs == [Self.windowProcessesPageID, Self.windowDisksPageID, Self.windowNetworkPageID])
+        #expect(tabs.tabPageIDs == [Self.windowProcessesPageID, Self.windowDisksPageID, Self.windowNetworkPageID, Self.recordedPageID])
         #expect(tabs.shownPageID == Self.windowProcessesPageID, "Processes is shown first")
         let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
         Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
@@ -2022,7 +2022,7 @@ extension ProcessExplorerShellTests {
     fileprivate static let cardItemIDs = [NodeId(399), NodeId(400), NodeId(401), NodeId(402)]
     /// The labelled groups of the approved regions (window-chrome.md §§4, 7).
     fileprivate static let windowGroupNames = [
-        "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "Last 15 minutes",
+        "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "Last 1 minute",
         "Selected disk", "Selected interface", "Activity", "Status",
     ]
 
@@ -2944,7 +2944,7 @@ extension ProcessExplorerShellTests {
                 }
                 // The content's Buttons then: without the inspector's Tag and Terminate… (79, 328).
                 let unselectedButtons = try Self.contentButtons(client, in: window).sorted()
-                #expect(unselectedButtons == Self.chromeContentButtonIDs.filter { $0 != 79 && $0 != 328 }.sorted(), "content buttons with nothing selected: \(unselectedButtons)")
+                #expect(unselectedButtons == Self.chromeContentButtonIDs.filter { ![79, 328, 621].contains($0) }.sorted(), "content buttons with nothing selected: \(unselectedButtons)")
                 report.append("nothing selected: the inspector shows nodes \(inspectorLeaves()); Tag and Terminate… enabled (toolbar node, control; menu items): "
                     + "\(processCommandsEnabled()); content buttons \(unselectedButtons)")
             }
@@ -3298,7 +3298,7 @@ extension ProcessExplorerShellTests {
         let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"]
             : ["--refresh-interval-ms", "500", "--prefill-history", "300"]
         try await Self.withAutomationExplorer(
-            arguments: ["--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run"] + sampling,
+            arguments: ["--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run", "--prefill-recordings", "2"] + sampling,
             socketTimeout: .seconds(120)
         ) { client in
             let residentGraph = NodeId(329)
@@ -3349,7 +3349,7 @@ extension ProcessExplorerShellTests {
                 view.mouseMoved(with: try event(.mouseEntered))
                 #expect(panel.graph === view && panel.parent === window && panel.readout == view.readout, "\(name): in the panel")
                 #expect(readout.title.hasSuffix("UTC") || readout.title.hasSuffix("UTC)"), "\(name): \(readout.title)")
-                #expect(readout.rows.count == view.snapshot?.series.count)
+                #expect(readout.rows.map(\.name) == view.snapshot?.series.map(\.label), "\(name): every line by its name")
                 for row in readout.rows {
                     #expect(row.value.hasSuffix("%") || row.value.hasSuffix("B") || row.value.hasSuffix("B/s"), "\(name): \(row.name) \(row.value)")
                 }
@@ -3404,6 +3404,13 @@ extension ProcessExplorerShellTests {
                     ((registry.view(for: page.graph) as? MetricsGraphView)?.snapshot?.newestOffset ?? 0) > 0
                 }
                 try await read(page.graph, at: 1, "1145-\(page.name.lowercased())-device")
+            }
+            // The Recorded page's two graphs (PX-073-G20): a readout names every process it reads.
+            try await show(Self.recordedPageID)
+            try await settle(NSSize(width: 1145, height: 875))
+            for (id, name) in zip(Self.recordedGraphIDs, ["cpu", "resident"]) {
+                try await read(id, at: 0.85, "1145-recorded-\(name)")
+                #expect(try graph(id).snapshot?.series.map(\.label) == ["rdash-busy", "rdash-disk"], "\(name): one line per process")
             }
             try await show(Self.windowProcessesPageID)
 
@@ -4999,6 +5006,9 @@ extension ProcessExplorerShellTests {
                 let native = try #require(registry.view(for: graph) as? MetricsGraphView)
                 #expect(native.drawnValueRange(for: .primary)?.lowerBound == 0, "a shown scale from 0")
             }
+            // The two share the height of the page beside the list.
+            let heights = recordedGraphIDs.map { registry.view(for: $0)?.frame.height ?? 0 }
+            #expect(abs(heights[0] - heights[1]) < 30 && heights[0] > 60, "the graphs' heights: \(heights)")
         }
 
         // Stopped on the page: nothing more is added, the entry stays, the mark goes.

@@ -786,7 +786,10 @@ public final class ControlFactory {
         case .grow:
             let priority: NSLayoutConstraint.Priority =
                 (numericValue(value) ?? 0) > 0 ? Self.flexibleHuggingPriority : Self.rigidHuggingPriority
-            handle.view.setContentHuggingPriority(priority, for: .horizontal)
+            // A wrapping Row takes the width it is given whether or not it grows.
+            handle.view.setContentHuggingPriority(
+                handle.view is WrappingRowView ? SplitPaneView.flexibleHuggingPriority : priority, for: .horizontal
+            )
             handle.view.setContentHuggingPriority(priority, for: .vertical)
             // In a Split pane, `grow` weighs the pane's first share of the length (a hint).
             (handle.view.superview as? SplitPaneView)?.growWeight = numericValue(value)

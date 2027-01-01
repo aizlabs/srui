@@ -232,6 +232,22 @@ struct TableColumnPresentationTests {
         }
     }
 
+    /// PX-073-G20: a narrow column of marks (its heading a symbol or nothing) before the names
+    /// stays as wide as its marks need; the spare width is the named text column's.
+    @Test(arguments: ["\u{25CF}", ""])
+    func aColumnOfMarksNeverTakesTheSpareWidth(heading: String) throws {
+        let harness = try Harness(store: Self.store(units: nil))
+        defer { harness.window.close() }
+        try harness.commit([
+            .setProperty(id: Self.collectionID, property: .columns, value: .list([heading, "Name", "Resident", "CPU"].map { .string($0) })),
+            .modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string("\u{1F534} Rec"))]),
+        ])
+        #expect(harness.columnLayout.numericColumns.prefix(2) == [false, false])
+        #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
+        let widths = harness.widths
+        #expect(widths[0] < 90 && widths[1] > 3 * widths[0], "\(widths)")
+    }
+
     @Test
     func whenEveryColumnIsNumericTheLastTakesTheSpareWidth() throws {
         let harness = try Harness(store: Self.store(units: ["count", "count", "bytes", "percent"]))

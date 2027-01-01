@@ -120,11 +120,18 @@ struct FlexibleLengthsTests {
 
     // MARK: - Flexibility classification
 
-    /// The two mutually recursive predicates as they were before the single walk (oracle).
+    /// The two mutually recursive predicates as they were before the single walk (oracle). A
+    /// wrapping Row grows by its node's `grow`: it hugs its content little by itself (PX-073-G20).
     enum Oracle {
+        @MainActor static func grows(_ view: NSView) -> Bool {
+            view is WrappingRowView
+                ? (WrappingRowView.growWeights.object(forKey: view)?.doubleValue ?? 0) > 0
+                : view.contentHuggingPriority(for: .horizontal) < .defaultLow
+        }
+
         @MainActor static func isFlexible(_ view: NSView, depth: Int = 0) -> Bool {
             guard depth < 64 else { return false }
-            if view.contentHuggingPriority(for: .horizontal) < .defaultLow || takes(view, depth: depth) { return true }
+            if grows(view) || takes(view, depth: depth) { return true }
             if let stack = view as? NSStackView {
                 return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
             }
@@ -138,7 +145,7 @@ struct FlexibleLengthsTests {
 
         @MainActor static func takes(_ view: NSView, depth: Int = 0) -> Bool {
             guard depth < 64, !view.isHidden else { return false }
-            if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
+            if grows(view) { return true }
             if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView { return true }
             if let stack = view as? NSStackView {
                 if stack.orientation == .horizontal {
@@ -195,7 +202,10 @@ struct FlexibleLengthsTests {
                 view = leaf()
             }
             if next(5) == 0 { view.isHidden = true }
-            if next(4) == 0 { view.setContentHuggingPriority(.init(249), for: .horizontal) }
+            if next(4) == 0 {
+                view.setContentHuggingPriority(.init(249), for: .horizontal)
+                WrappingRowView.growWeights.setObject(1, forKey: view)
+            }
             all.append(view)
             return view
         }

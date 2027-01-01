@@ -3092,10 +3092,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G18 — Show current figures sooner after a short connection cut
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G17
+**Read:** D1 §§12.1, 12.2, 18, 22.5, 23, 26; dashboard.md section 11; PX-022, PX-073-G07, PX-073-G11 and PX-073-G12 completion notes
+
+##### Build
+
+After a 10 s cut the redesigned window needs 1.6 s from ready to current figures in the debug client, and 0.8 s from the first server frame to ready; E4(c) of the R-Dashboard gate fails by 0.3 s. Measure what the time is spent on, by part, in the debug and the release client, and remove the largest causes in the generic client, with no rule for any application. A same-session resume at exactly the state the window shows keeps its native tree (D1 §§18, 22.5); any other resume mounts it as before. Commits that are queued behind one another are still decoded, validated and committed one by one in revision order (D1 §12.1), and the native views are rendered once for the run (D1 §§12.2, 23): a commit waits for a render at most 100 ms and at most 4,096 operations are held, a structural commit is rendered at its own boundary, and no commit waits for a transaction that is refused, dropped or held back by the rate limit.
+
+##### Out of scope
+
+No protocol, registry or design change, no change to any limit, gate criterion or existing test, no srtop change, no change to SSH connection setup, no faster first mount.
+
+##### Verification / acceptance criteria
+
+Tests that count work, not time: a resume at the shown state keeps the window and every view; sixty queued commits give one render after the one the lane was held at, with every revision committed; the time, operation and rate-limit bounds, the structural boundary and the refused transaction each have a test that fails without it. A randomized test compares the native views after one render of many commits with the views after rendering each. A tree that shows another state, was drawn with other extension types or was left by a failed render is not kept; a Toggle the user changed while no event could be sent goes back to the committed value, a Terminal reports its size to the new connection, and a closed window comes back. The E4 short cut measured before and after in the same local rehearsal, debug and release, with what is left named: at least 0.8 s less from ready to current in the debug client.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G18.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

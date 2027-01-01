@@ -1,0 +1,57 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G18",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "what a same-session reconnect costs the generic macOS client (D1 §§12.2, 18, 22.5, 23); no protocol, registry or node change, no srtop change",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G18-001",
+   "feature": "A same-session resume at exactly the committed state the window shows, with the same extension types, keeps the native tree: window, views, scroll positions, selection and focus. Values a user changed while no event could be sent go back to the committed ones, a Terminal reports its size to the new connection, and a closed window is shown again. Any other state, and a tree a failed render left, is mounted",
+   "scope": "client-macos/RendererAppKit/RenderCoalescing.swift LayoutRenderer.adoptMountedTree(for:); client-macos/RendererAppKit/LayoutRenderer.swift presented; client-macos/Session/SessionController.swift renderCommittedSnapshotBeforeResumeIfNeeded",
+   "source_refs": [
+    "D1",
+    "DB"
+   ],
+   "owner": "PX-073-G18",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G18.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G18-002",
+   "feature": "Commits queued behind one another are committed one by one in revision order and rendered together, which shows what rendering each would show. A structural commit is rendered at its own boundary",
+   "scope": "client-macos/Session/SessionController.swift mayDeferRender, renderLiveCommits; client-macos/RendererAppKit/RenderCoalescing.swift RenderCoalescing.merged",
+   "source_refs": [
+    "D1",
+    "DB"
+   ],
+   "owner": "PX-073-G18",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G18.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G18-003",
+   "feature": "A committed state waits at most 100 ms for a render and at most 4,096 operations are held; a commit is shown before a longer rate-limit wait and when the transaction behind it is refused or dropped",
+   "scope": "client-macos/Session/SessionController.swift mayDeferRender, renderDeferredCommits, waitForTransactionAdmission",
+   "source_refs": [
+    "D1",
+    "DB"
+   ],
+   "owner": "PX-073-G18",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G18.md"
+   ]
+  }
+ ]
+}

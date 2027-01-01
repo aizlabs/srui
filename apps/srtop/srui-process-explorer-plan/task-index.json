@@ -4068,6 +4068,27 @@
       ]
     },
     {
+      "id": "PX-073-G18",
+      "key": "reconnect-cost",
+      "title": "Show current figures sooner after a short connection cut",
+      "depends_on": [
+        "PX-073-G17"
+      ],
+      "gate": "none",
+      "build": "After a 10 s cut the redesigned window needs 1.6 s from ready to current figures in the debug client, and 0.8 s from the first server frame to ready; E4(c) of the R-Dashboard gate fails by 0.3 s. Measure what the time is spent on, by part, in the debug and the release client, and remove the largest causes in the generic client, with no rule for any application. A same-session resume at exactly the state the window shows keeps its native tree (D1 §§18, 22.5); any other resume mounts it as before. Commits that are queued behind one another are still decoded, validated and committed one by one in revision order (D1 §12.1), and the native views are rendered once for the run (D1 §§12.2, 23): a commit waits for a render at most 100 ms and at most 4,096 operations are held, a structural commit is rendered at its own boundary, and no commit waits for a transaction that is refused, dropped or held back by the rate limit.",
+      "verify": "Tests that count work, not time: a resume at the shown state keeps the window and every view; sixty queued commits give one render after the one the lane was held at, with every revision committed; the time, operation and rate-limit bounds, the structural boundary and the refused transaction each have a test that fails without it. A randomized test compares the native views after one render of many commits with the views after rendering each. A tree that shows another state, was drawn with other extension types or was left by a failed render is not kept; a Toggle the user changed while no event could be sent goes back to the committed value, a Terminal reports its size to the new connection, and a closed window comes back. The E4 short cut measured before and after in the same local rehearsal, debug and release, with what is left named: at least 0.8 s less from ready to current in the debug client.",
+      "out": "No protocol, registry or design change, no change to any limit, gate criterion or existing test, no srtop change, no change to SSH connection setup, no faster first mount.",
+      "phase": "G",
+      "size": "S",
+      "status": "planned",
+      "refs": "D1 §§12.1, 12.2, 18, 22.5, 23, 26; dashboard.md section 11; PX-022, PX-073-G07, PX-073-G11 and PX-073-G12 completion notes",
+      "sources": "",
+      "file": "tickets/PX-073-G18-reconnect-cost.md",
+      "deps": [
+        "open-by-cpu"
+      ]
+    },
+    {
       "id": "PX-073-G06",
       "key": "dashboard-gate-close",
       "title": "Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision",
@@ -4090,7 +4111,8 @@
         "PX-073-G12",
         "PX-016-G03",
         "PX-073-G16",
-        "PX-073-G17"
+        "PX-073-G17",
+        "PX-073-G18"
       ],
       "gate": "R-Dashboard",
       "build": "Continuation of PX-073-G02, which built the gate's harness (`apps/srtop/rdash/`), ran the automated T35 evaluation on two EC2 cloudboxes and published the measurements (releases/R-Dashboard.md), and left the gate open on items it cannot close: the person's keyboard-only and VoiceOver runs of E1–E4 (`apps/srtop/rdash/CHECKLIST.md`, set up by `checklist-session.sh`), the failed criteria E2(d) and E4(b) (prerequisites PX-031-G01 and PX-022-G03), the numeric-fallback VoiceOver run (PX-073-G05), the split-pane clipping that hides content E1 and E2(d) read on a real window (PX-070-G03), and the user's decision whether the dashboard becomes srtop's default presentation. After the prerequisites land, rerun `gate.sh matrix` and `gate.sh isolation` on fresh cloudboxes from the candidate, record the person's filled checklist, update R-Dashboard.md, and record the user's default-presentation decision (if the dashboard becomes the default, change srtop's launch and the R1 package in the same commit, with the R1 idle-wire and row-ceiling evidence re-measured). Also owned here, from PX-073-G02's verification round 2: (a) E3(c)'s published `warming up` item was never observable live (srtop's first published rate already spans two reads, and a compact panel keeps no history from srtop's start), so either give the harness a way to observe it (for example expanding the Disk and Network panels within srtop's first interval after a fresh start) or put a proposed amendment of section 11.3 E3(c) to the user for decision, never amending it without one; (b) reproduce and resolve the possible false zero of `full-fallback-0-r2` (a newly shown Disk write series beginning at 0 B/s while the harness's reads counted 4,096 B/s), keeping the box-side `e3-first.jsonl` reads as evidence; (c) the E4(c) miss of `full-fallback-300-r3` (current 10.74 s after the reconnect against 7.00 s, cause not determined), rerun with the resume phases the harness now records (transport made, first server frame, ready, every panel current) so the harness under load and the client's resume can be told apart. (d) rerun E2(a) under the corrected latency rule (measured at the first sample showing the new state, the per-sample series recorded), since the published E2(a) runs cannot be re-checked; (e) exercise E4(f)'s old-intent cleanup in every run, including the long-cut run, where PX-073-G02's could not prepare an intent.",
@@ -4121,7 +4143,8 @@
         "keyboard-focus-continuity",
         "dialog-choice-select-tabs",
         "window-layout",
-        "open-by-cpu"
+        "open-by-cpu",
+        "reconnect-cost"
       ]
     },
     {
@@ -4230,6 +4253,7 @@
     "PX-073-G10",
     "PX-073-G15",
     "PX-073-G17",
+    "PX-073-G18",
     "PX-073-G06",
     "PX-091",
     "PX-092",

@@ -148,6 +148,33 @@ struct WholeTextTests {
         }
     }
 
+    /// Cards that state a preferred width share their line by that, not by the words they happen to
+    /// hold: no figure moves a card's edge, which a pointer may be resting on.
+    @Test(arguments: [CGFloat(760), 1145, 1280, 2560])
+    func aCardWithAPreferredWidthKeepsItsWidthThroughChangingFigures(width: CGFloat) throws {
+        let h = try Harness(Self.tree(cards: 4))
+        defer { h.window.close() }
+        h.layout(width: width, height: 700)
+        func frames() throws -> [NSRect] { try (0..<4).map { try h.view(NodeId(100 + UInt64($0) * 10)).frame } }
+        func show(_ cpu: String, _ memory: String) throws {
+            try h.commit([
+                .setProperty(id: Self.headline(0).figure, property: .text, value: .string(cpu)),
+                .setProperty(id: Self.headline(1).figure, property: .text, value: .string(memory)),
+            ])
+        }
+        try h.commit((0..<4).map {
+            .setProperty(id: NodeId(100 + $0 * 10), property: .preferredSize, value: .size(Size(width: 168, height: 0)))
+        })
+        let first = try frames()
+        #expect(first.allSatisfy { $0.height > 30 }, "a preferred width says nothing of the height: \(first)")
+        for (cpu, memory) in [("9.9%", "980 KiB"), ("100.0%", "1.0 MiB"), ("0.1%", "12.3 GiB"), ("88.8%", "1023.9 KiB")] {
+            try show(cpu, memory)
+            let now = try frames()
+            #expect(zip(first, now).allSatisfy { $0.minX == $1.minX && $0.width == $1.width }, "\(cpu), \(memory): \(now), before \(first)")
+            #expect(Self.cutTexts(h).isEmpty, "\(cpu), \(memory): \(Self.cutTexts(h))")
+        }
+    }
+
     @Test
     func aSplitsDividerIsAtAWholePointAtEveryWidth() throws {
         let h = try Harness(Self.tree(cards: 4))

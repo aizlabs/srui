@@ -241,6 +241,17 @@ pub const HISTORY_RESERVE_BYTES: usize = 458_752;
 /// The narrowest a card asks to be, in points: a layout hint (§10). Four
 /// cards and their spacing fit a 760-point window.
 const CARD_MIN_WIDTH: f64 = 150.0;
+/// The width each card asks for, in points: a layout hint (§10), and the
+/// basis the cards share their line by. It is the room a usual headline
+/// needs, and a constant: a card sized by its words would change its width,
+/// and with it its neighbours' places, with every sample.
+const fn card_width(panel: Panel) -> f64 {
+    match panel {
+        Panel::Cpu => 170.0,
+        Panel::Memory => 200.0,
+        Panel::Disk | Panel::Network => CARD_MIN_WIDTH,
+    }
+}
 /// The greatest width of the Find field, in points: a layout hint (§10).
 const FIND_FIELD_WIDTH: f64 = 200.0;
 /// The most the filter bar's fields are wide, in points: a PID, an account
@@ -1329,13 +1340,15 @@ impl ProcessGraphs {
             newest.push(ends);
         }
         self.shown = kept;
-        // The CPU graph's scale is a step that holds every sample it shows:
-        // raised before a larger sample is published (a share above its
-        // range is refused), lowered once the larger ones have left.
+        // The CPU graph's scale is a step that holds every sample it keeps
+        // (`retained`: the history may still hold one the graph has
+        // evicted): raised before a larger sample is published (a share
+        // above its range is refused), lowered once the larger ones have
+        // left the graph.
         let top = writes
             .iter()
             .filter(|(series, ..)| *series == ProcessSeries::CpuShare)
-            .map(|(_, _, _, want)| process_cpu_top(want))
+            .map(|(_, _, _, want)| process_cpu_top(retained(want, self.graph.window_ms())))
             .fold(ONE_CPU_PERCENT, f64::max);
         if top > self.cpu_top {
             set_process_cpu_top(m, &self.graph, namespace, top)?;
@@ -1447,6 +1460,7 @@ impl ProcessGraphs {
         history: &History,
         due: &[(SeriesId, u64)],
         interval_ms: u64,
+        namespace: MetricsNamespace,
     ) -> Result<usize, StoreError> {
         let mut marked = 0;
         for (id, deadline) in due {
@@ -1474,6 +1488,15 @@ impl ProcessGraphs {
                 self.marked.push((*id, gap));
                 self.shown[index].figures[series.index()] = Some(Reading::Gap(GapReason::Stale));
             }
+        }
+        // A gap may have evicted the sample the CPU scale was raised for.
+        let mut top = ONE_CPU_PERCENT;
+        for shown in &self.shown {
+            top = top.max(process_cpu_top(&held(m.store(), &self.graph, shown.cpu)?));
+        }
+        if !due.is_empty() && top != self.cpu_top {
+            set_process_cpu_top(m, &self.graph, namespace, top)?;
+            self.cpu_top = top;
         }
         // The summaries follow the stale gaps the graphs now hold, as the
         // host panels' do (Codex review of PR #139).
@@ -2006,6 +2029,10 @@ impl Dashboard {
             operations.push(Column::op_set_minimum_size_for(
                 ids.column,
                 srui_sdk::Size::new(CARD_MIN_WIDTH, 0.0),
+            ));
+            operations.push(Column::op_set_preferred_size_for(
+                ids.column,
+                srui_sdk::Size::new(card_width(panel), 0.0),
             ));
 
             operations.push(node(
@@ -4045,6 +4072,7 @@ impl Dashboard {
             return Ok(0);
         }
         let mut staged = self.clone();
+        let namespace = self.namespace();
         let profile = Arc::clone(&self.profile);
         let marked = session.transaction(|ui| {
             let marked = profile.transaction(ui, |m| {
@@ -4070,7 +4098,7 @@ impl Dashboard {
                 }
                 if let Some(history) = history {
                     for graphs in staged.drill.iter_mut().chain(&mut staged.recorded) {
-                        marked += graphs.mark_stale(m, history, &drill_due, interval_ms)?;
+                        marked += graphs.mark_stale(m, history, &drill_due, interval_ms, namespace)?;
                     }
                 }
                 Ok(marked)

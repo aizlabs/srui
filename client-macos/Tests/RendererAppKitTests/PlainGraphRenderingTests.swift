@@ -10,7 +10,7 @@
 //    mount and whenever it changes, in place.
 //  - Plain: no value axis, no tick labels, at most two guide lines; one series has an area
 //    fill and no legend, several have lines only and one headline row of label and value.
-//  - A plain graph draws its lines from 24 pt up; its least height is 32 pt.
+//  - A plain graph draws its lines from 24 pt up; its least height is 37 pt.
 //  - The time axis says `15 min ago` and `now`, or a UTC time when the feed stopped: never a
 //    local clock without its zone.
 //  - The first two series have the renderer's own colours.
@@ -199,7 +199,7 @@ struct PlainGraphRenderingTests {
     func aPlainGraphDrawsItsLinesFromTwentyFourPointsAndTheFullChartKeepsItsCompactMode() throws {
         let harness = try Self.harness(Self.cpu)
         let mounted = try #require(harness.graph())
-        #expect(mounted.leastHeightConstraint.isActive && mounted.leastHeightConstraint.constant == 32)
+        #expect(mounted.leastHeightConstraint.isActive && mounted.leastHeightConstraint.constant == 37)
         // The same replica state in a graph of exactly the size asked for.
         let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
         graph.update(snapshot: mounted.snapshot)
@@ -345,8 +345,10 @@ struct PlainGraphRenderingTests {
 
     @Test
     func aPlainGraphHasTheFullChartsAccessibility() throws {
-        let plain = try #require(try Self.harness(Self.network).graph())
-        let full = try #require(try MetricsHarness(fixture: Self.network, capable: true).graph())
+        let harnesses = (plain: try Self.harness(Self.network), full: try MetricsHarness(fixture: Self.network, capable: true))
+        defer { withExtendedLifetime(harnesses) {} }
+        let plain = try #require(harnesses.plain.graph())
+        let full = try #require(harnesses.full.graph())
         #expect(plain.presentation == .plain && full.presentation == .full)
         #expect(plain.isAccessibilityElement() && plain.accessibilityRole() == .group)
         #expect(plain.accessibilityLabel() == full.accessibilityLabel() && plain.accessibilityLabel()?.isEmpty == false)

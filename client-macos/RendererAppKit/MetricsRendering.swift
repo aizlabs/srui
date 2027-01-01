@@ -24,10 +24,14 @@
 //
 // Reading a graph with the pointer (PX-073-G19): while the pointer is over the graph, the
 // crosshair is the vertical line under it and a readout beside it says what the samples there are
-// (`MetricsReadoutRendering.swift`). The crosshair stays at the pointer's place, not at a sample:
+// (`MetricsReadoutRendering.swift`). The reading is a function of the pointer's present place on
+// the screen, or of the sample the arrow keys stand at, and of what can be seen of the graph
+// (`crosshairPlace()`): it does not depend on which events came. The crosshair stays at the
+// pointer's place, not at a sample:
 // as the time axis moves on under a pointer that rests, the line stays under the pointer and the
 // readout follows what has come there. A crosshair placed with the arrow keys stays at its sample,
-// with the same readout beside it, until Escape or until the focus goes. No reading is ever in the
+// with the same readout beside it, until Escape, until the focus goes or until the sample is
+// evicted; while the graph cannot be seen there is no readout. No reading is ever in the
 // system tooltip. Like every hover effect of macOS it works in each window of the active
 // application, the key window or not, and not while another application is active.
 //
@@ -50,7 +54,7 @@
 // graph); several have one headline row above the plot, an entry per series: colour key, the
 // series' short label in the secondary colour, its newest value emphasised. The compact text
 // mode belongs to the full chart only: a plain graph draws its lines at any height of 24 pt or
-// more, and its least height is 32 pt (the full chart's is 48).
+// more, and its least height is 37 pt (that plot and its scale; the full chart's is 48).
 //
 // The time-axis ends never show this Mac's local clock unlabelled, in either presentation. The
 // left end is the window's length (`15 min ago`). The right end is `now` while the graph is
@@ -183,20 +187,47 @@ public struct MetricsPlainLegendLayout: Equatable, Sendable {
 }
 
 /// One line of a name and a figure, as a compact graph and a gauge draw it (PX-073-G19): where
-/// the two do not fit the name is cut with `…`, then left out; the figure keeps its unit.
-enum MetricsFigureLine {
-    static func text(name: String, figure: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> String {
-        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= width }
+/// the two do not fit the name is cut with `…`, then left out; the figure keeps its unit and its
+/// qualifier (`12.5% (stale)`). A view narrower than the figure alone draws it in smaller type,
+/// whole, and one too narrow even for that says `…`: that there is a figure it cannot show.
+struct MetricsFigureLine {
+    let text: String
+    let attributes: [NSAttributedString.Key: Any]
+    /// The smallest type a figure is drawn in.
+    static let leastPointSize: CGFloat = 7
+
+    init(name: String, figure: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) {
+        func fits(_ text: String) -> Bool { Self.width(text, attributes) <= width }
         let whole = "\(name) \(figure)"
-        guard !fits(whole) else { return whole }
-        var characters = Array(name)
-        while characters.count > 1 {
-            characters.removeLast()
-            let line = "\(String(characters))\u{2026} \(figure)"
-            if fits(line) { return line }
+        var (text, drawn) = (figure, attributes)
+        if fits(whole) {
+            text = whole
+        } else if fits(figure) {
+            var characters = Array(name)
+            while characters.count > 1 {
+                characters.removeLast()
+                let line = "\(String(characters))\u{2026} \(figure)"
+                if fits(line) { text = line; break }
+            }
+        } else if let font = attributes[.font] as? NSFont {
+            var size = font.pointSize
+            repeat {
+                size -= 0.5
+                drawn[.font] = NSFont(descriptor: font.fontDescriptor, size: size) ?? font
+            } while size > Self.leastPointSize && Self.width(figure, drawn) > width
+            if Self.width(figure, drawn) > width { text = "\u{2026}" }
         }
-        return figure
+        self.text = text
+        self.attributes = drawn
     }
+
+    var width: CGFloat { Self.width(text, attributes) }
+
+    private static func width(_ text: String, _ attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+        (text as NSString).size(withAttributes: attributes).width
+    }
+
+    func draw(at point: NSPoint) { (text as NSString).draw(at: point, withAttributes: attributes) }
 }
 
 /// The words at the two ends of a graph's time axis.
@@ -264,9 +295,9 @@ public final class MetricsGraphView: NSView {
     public static let compactWidth: CGFloat = 160
     public static let compactHeight: CGFloat = 64
     /// A plain graph draws its plot from this height up, and is never asked to be shorter than
-    /// `plainLeastHeight`; the full chart's least height is `fullLeastHeight`.
+    /// `plainLeastHeight`, which is that plot and the scale over it; the full chart's least height is `fullLeastHeight`.
     public static let plainPlotHeight: CGFloat = 24
-    public static let plainLeastHeight: CGFloat = 32
+    public static let plainLeastHeight: CGFloat = plainPlotHeight + plainScaleHeight
     public static let fullLeastHeight: CGFloat = 48
     static let palette: [NSColor] = [
         SemanticPalette.seriesFirst, SemanticPalette.seriesSecond, .systemGreen, .systemPink, .systemPurple, .systemTeal,
@@ -343,19 +374,20 @@ public final class MetricsGraphView: NSView {
     public private(set) var drawCount = 0
     public private(set) var animationFrameCount = 0
     public private(set) var lastLayout: MetricsPlotLayout?
+    /// How often the whole plot was laid out; a reading never is a reason to.
+    public private(set) var plotLayoutCount = 0
     public private(set) var crosshairOffset: Int64?
-    public private(set) var crosshairDescription: String?
     /// What the readout beside the crosshair says; `nil` without a crosshair.
     public private(set) var readout: MetricsReadout?
     /// Where the last draw put the crosshair's line, or `nil` when it drew none.
     public private(set) var lastCrosshairX: CGFloat?
-    /// What the crosshair stands at: the pointer's place (in window coordinates, so that it stays
-    /// where the pointer is whatever the graph does), or a sample of the timeline.
-    private enum CrosshairAnchor {
-        case pointer(NSPoint)
-        case sample(Int64)
-    }
-    private var crosshairAnchor: CrosshairAnchor?
+    /// What of the world outside the graph its reading depends on; a test pins it.
+    public var surroundings = MetricsSurroundings()
+    /// The sample the arrow keys stand at. While there is one it is the reading; otherwise the
+    /// pointer's place is (`crosshairPlace()`).
+    private var keyboardSample: Int64?
+    private var crosshairX: CGFloat?
+    var panel: MetricsReadoutPanel { surroundings.panel ?? .shared }
     /// The legend, tick labels and trace styles of the last full draw (local presentation).
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
@@ -548,18 +580,24 @@ public final class MetricsGraphView: NSView {
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow !== window { setCrosshair(offset: nil) }
+        if newWindow !== window { endReading() }
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { stopTimer() }
+        MetricsReadoutPanel.follow(self)
     }
 
-    /// The graph or a container of it was collapsed.
+    /// The graph or a container of it was collapsed, or is shown again.
     public override func viewDidHide() {
         super.viewDidHide()
-        setCrosshair(offset: nil)
+        refreshCrosshair()
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        MetricsReadoutPanel.geometryDidChange()
     }
 
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
@@ -662,7 +700,7 @@ public final class MetricsGraphView: NSView {
 
     /// Whether a plain graph has room to state its scale over a plot of a useful height.
     private var plainShowsScale: Bool {
-        bounds.height - plainLegendLayout().height >= Self.plainPlotHeight + Self.plainScaleHeight
+        bounds.height - plainLegendLayout().height >= Self.plainLeastHeight
     }
 
     /// What a plain graph states over its top line: the value drawn there on each axis. An
@@ -756,8 +794,9 @@ public final class MetricsGraphView: NSView {
         guard let last = entries.last else { return MetricsPlainLegendLayout() }
         let rows = last.row + 1
         let height = CGFloat(rows) * Self.plainLegendRowHeight + 2
-        // The plot comes first: a graph too short for both keeps its lines.
-        guard bounds.height - height >= Self.plainPlotHeight else { return MetricsPlainLegendLayout() }
+        // The plot and its scale come first: a graph too short for all three keeps its lines and
+        // says what they are drawn to, so that a little more height never takes the scale away.
+        guard bounds.height - height >= Self.plainLeastHeight else { return MetricsPlainLegendLayout() }
         return MetricsPlainLegendLayout(entries: entries, rows: rows, height: height)
     }
 
@@ -779,6 +818,7 @@ public final class MetricsGraphView: NSView {
     /// The layout for the current size and right edge (pure; nothing is sent).
     public func currentLayout() -> MetricsPlotLayout? {
         guard let snapshot else { return nil }
+        plotLayoutCount += 1
         let rect = plotRect
         return MetricsPlotLayout(
             graph: snapshot,
@@ -807,7 +847,8 @@ public final class MetricsGraphView: NSView {
 
     /// The smallest bound of an auto-scaled axis that is at least `value`, nice in the unit it is
     /// stated in and stated exactly by `MetricsFormat`: bytes in binary steps and no smaller than
-    /// 1 KiB, a count in whole numbers, every other unit in tenths.
+    /// 1 KiB, a count in whole numbers, every other unit in tenths, and none of them zero: a bound
+    /// of zero would leave the trace at its own scale under a top line stated as nothing.
     static func niceBound(atLeast value: Double, unit: MetricsUnit) -> Double {
         guard value > 0, value.isFinite else { return value }
         switch unit {
@@ -817,9 +858,9 @@ public final class MetricsGraphView: NSView {
             let bound = niceBound(atLeast: value / scale)
             return (bound >= 1000 ? 1024 : bound) * scale
         case .count:
-            return ceil(niceBound(atLeast: value) - 1e-9)
+            return Swift.max(1, ceil(niceBound(atLeast: value) - 1e-9))
         default:
-            return ceil(niceBound(atLeast: value) * 10 - 1e-6) / 10
+            return Swift.max(0.1, ceil(niceBound(atLeast: value) * 10 - 1e-6) / 10)
         }
     }
 
@@ -872,7 +913,7 @@ public final class MetricsGraphView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
-        refreshCrosshair()
+        MetricsReadoutPanel.geometryDidChange()
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -976,7 +1017,7 @@ public final class MetricsGraphView: NSView {
                 path.stroke()
             }
         }
-        lastCrosshairX = crosshairX(layout, in: rect)
+        lastCrosshairX = crosshairX
         if let x = lastCrosshairX {
             let line = NSBezierPath()
             line.move(to: NSPoint(x: x, y: rect.minY))
@@ -1122,8 +1163,8 @@ public final class MetricsGraphView: NSView {
                 case .gap(_, let reason): return reason.word
                 }
             } ?? "no samples"
-            let line = MetricsFigureLine.text(name: series.label, figure: newest, width: bounds.width - 12, attributes: attributes)
-            (line as NSString).draw(at: NSPoint(x: 12, y: y), withAttributes: attributes)
+            MetricsFigureLine(name: series.label, figure: newest, width: bounds.width - 12, attributes: attributes)
+                .draw(at: NSPoint(x: 12, y: y))
             y -= 14
         }
     }
@@ -1176,75 +1217,133 @@ public final class MetricsGraphView: NSView {
 
     // MARK: Crosshair, readout and keyboard (local only)
 
-    /// Places the crosshair at an offset of the graph's timeline, where it stays; `nil` takes the
-    /// crosshair and its readout away.
+    /// Stands the crosshair at a sample, as the arrow keys do; `nil` takes it from there, and the
+    /// graph reads under the pointer again where that is over it.
     public func setCrosshair(offset: Int64?) {
-        guard offset != nil || crosshairAnchor != nil else { return }
-        crosshairAnchor = offset.map(CrosshairAnchor.sample)
+        keyboardSample = offset
         refreshCrosshair(claimsReadout: true)
     }
 
-    /// Places the crosshair where a pointer at `x` of the view would (at the nearest edge of the
-    /// plot when it is beside it).
-    public func setCrosshair(atViewX x: CGFloat) {
+    /// Where the crosshair stands now, or `nil` when there is nothing to read. A function of the
+    /// present only: of the sample the arrow keys stand at or else of the pointer's place on the
+    /// screen, and of what can be seen of the graph. Nothing that happened before is remembered,
+    /// so nothing that moves, hides or covers the graph can leave a reading behind, and nothing
+    /// that brings it back needs the pointer to move.
+    private func crosshairPlace() -> (offset: Int64, x: CGFloat, screen: NSPoint)? {
+        guard let snapshot, let window, surroundings.applicationIsActive(), surroundings.windowIsSeen(window),
+              window.attachedSheet == nil, isShown else { return nil }
+        let seen = visibleRect.intersection(bounds)
+        guard !seen.isEmpty else { return nil }
+        // First of all whether the pointer is over the graph: for most graphs of a window it is
+        // not, and a commit then measures no word of them.
+        let pointer = keyboardSample == nil ? surroundings.pointer() : nil
+        let place = pointer.map { convert(window.convertPoint(fromScreen: $0), from: nil) }
+        guard keyboardSample != nil || place.map(seen.insetBy(dx: -0.5, dy: -0.5).contains) == true else { return nil }
         let plot = plotRect
-        trackPointer(at: convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil))
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        guard edges.right > edges.left else { return nil }
+        if let keyboardSample {
+            let fraction = Double(keyboardSample - edges.left) / Double(edges.right - edges.left)
+            // Right of the plot while the axis still moves on to a new sample: at its edge.
+            let x = plot.minX + CGFloat(Swift.min(fraction, 1)) * plot.width
+            guard fraction >= 0, x >= seen.minX - 0.5, x <= seen.maxX + 0.5 else { return nil }
+            let y = Swift.min(Swift.max(plot.midY, seen.minY), seen.maxY)
+            return (keyboardSample, x, window.convertPoint(toScreen: convert(NSPoint(x: x, y: y), to: nil)))
+        }
+        // Over the plot, its headline row or its time axis, as far as the graph is seen.
+        guard !isCompact, plot.width > 0, let pointer, let place, place.x >= plot.minX - 0.5, place.x <= plot.maxX + 0.5,
+              surroundings.windowIsUnderPointer(window, pointer) else { return nil }
+        let x = Swift.min(Swift.max(place.x, plot.minX), plot.maxX)
+        return (MetricsPlotLayout.offset(atX: Double(x - plot.minX), width: Double(plot.width), edges: edges), x, pointer)
     }
 
-    /// The pointer is at `point` of the window.
-    private func trackPointer(at point: NSPoint) {
-        // Under a sheet nothing of the window can be used.
-        guard window?.attachedSheet == nil else { return }
-        crosshairAnchor = .pointer(point)
-        refreshCrosshair(claimsReadout: true)
+    /// Whether the graph is neither collapsed nor hidden, itself or in something that is. A node
+    /// that is `hidden` keeps its place and is drawn with no opacity (§7.4).
+    private var isShown: Bool {
+        guard !isHiddenOrHasHiddenAncestor else { return false }
+        var view: NSView? = self
+        while let current = view {
+            guard current.alphaValue > 0 else { return false }
+            view = current.superview
+        }
+        return true
     }
 
-    /// Ends a reading the pointer made; one made with the arrow keys stays.
-    func endPointerReading() {
-        if case .pointer = crosshairAnchor { setCrosshair(offset: nil) }
-    }
-
-    /// Where the crosshair's line is drawn in a plot at `rect`.
-    private func crosshairX(_ layout: MetricsPlotLayout, in rect: NSRect) -> CGFloat? {
-        guard let crosshairOffset else { return nil }
-        if case .pointer(let point) = crosshairAnchor { return convert(point, from: nil).x }
-        guard layout.rightOffset > layout.leftOffset else { return nil }
-        let fraction = Double(crosshairOffset - layout.leftOffset) / Double(layout.rightOffset - layout.leftOffset)
-        return rect.minX + CGFloat(fraction) * rect.width
-    }
-
-    /// Reads the replica again at the crosshair's place and brings the line, the words and the
-    /// readout up to date. A pointer's place that the graph no longer shows (it was scrolled or
-    /// resized under a pointer that rests) has no reading until it does again.
+    /// Brings the line, the words and the readout up to date with the crosshair's present place.
+    /// It lays nothing out: every commit, frame of motion and move of the pointer asks for it.
     /// `claimsReadout`: somebody just asked for this reading (`MetricsReadoutPanel.show`).
     func refreshCrosshair(claimsReadout: Bool = false) {
-        guard let anchor = crosshairAnchor else {
-            guard crosshairOffset != nil || readout != nil else { return }
-            return clearReading()
-        }
-        guard let snapshot, let layout = currentLayout() else { return clearReading() }
-        let plot = plotRect
-        let point: NSPoint
-        let offset: Int64
-        switch anchor {
-        case .pointer(let pointer):
-            // Over the plot, its headline row or its time axis, as far as the graph is seen.
-            let place = convert(pointer, from: nil)
-            guard !isCompact, plot.width > 0, place.x >= plot.minX - 0.5, place.x <= plot.maxX + 0.5,
-                  visibleRect.intersection(bounds).insetBy(dx: -0.5, dy: -0.5).contains(place) else { return clearReading() }
-            offset = layout.offset(atX: Double(Swift.min(Swift.max(place.x, plot.minX), plot.maxX) - plot.minX))
-            point = pointer
-        case .sample(let sample):
-            offset = sample
-            crosshairOffset = sample
-            let x = crosshairX(layout, in: plot) ?? plot.maxX
-            point = convert(NSPoint(x: Swift.min(Swift.max(x, plot.minX), plot.maxX), y: plot.midY), to: nil)
-        }
-        crosshairOffset = offset
+        // A sample that was evicted cannot be read any more.
+        if let sample = keyboardSample, !holds(sample) { keyboardSample = nil }
+        guard let snapshot, let place = crosshairPlace() else { return clearReading() }
+        let claims = claimsReadout || (readout == nil && keyboardSample == nil)
+        let reading = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: utcOffsetSeconds)
+        crosshairOffset = place.offset
+        crosshairX = place.x
+        readout = reading
+        panel.show(reading, at: place.screen, for: self, claims: claims)
+        needsDisplay = true
+    }
+
+    /// Whether `offset` is within what any series still holds.
+    private func holds(_ offset: Int64) -> Bool {
+        snapshot?.series.contains { series in
+            guard let first = series.samples.first, let last = series.samples.last else { return false }
+            return offset >= Int64(first.offset) && offset <= Int64(last.offset)
+        } ?? false
+    }
+
+    /// Ends the reading and forgets the arrow keys' sample.
+    func endReading() {
+        keyboardSample = nil
+        clearReading()
+    }
+
+    private func clearReading() {
+        guard crosshairOffset != nil || readout != nil else { return }
+        crosshairOffset = nil
+        crosshairX = nil
+        readout = nil
+        needsDisplay = true
+        panel.dismiss(self)
+    }
+
+    /// The pointer did something over the graph: it reads from now on, not the arrow keys.
+    private func pointerMoved() {
+        keyboardSample = nil
+        refreshCrosshair(claimsReadout: true)
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        pointerMoved()
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        pointerMoved()
+    }
+
+    /// A press that began on the graph: the pointer may leave it before the button is released.
+    public override func mouseDragged(with event: NSEvent) {
+        pointerMoved()
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        refreshCrosshair()
+    }
+
+    /// A reading made with the arrow keys goes with the keyboard focus.
+    public override func resignFirstResponder() -> Bool {
+        if keyboardSample != nil { setCrosshair(offset: nil) }
+        return super.resignFirstResponder()
+    }
+
+    /// The crosshair's reading in full words, as the arrow keys announce it.
+    public var crosshairDescription: String? { crosshairOffset.flatMap(description(at:)) }
+
+    private func description(at offset: Int64) -> String? {
+        guard let snapshot else { return nil }
         let time = MetricsFormat.sampleClock(
-            epochUnixMs: snapshot.epochUnixMs,
-            offset: offset,
-            utcOffsetSeconds: utcOffsetSeconds
+            epochUnixMs: snapshot.epochUnixMs, offset: offset, utcOffsetSeconds: utcOffsetSeconds
         ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
             guard let index = series.sampleIndex(covering: offset) else {
@@ -1253,42 +1352,7 @@ public final class MetricsGraphView: NSView {
             let text = MetricsAccessibility.itemText(series, at: index, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: utcOffsetSeconds)
             return "\(MetricsAccessibility.seriesLabel(series)): \(text)"
         }
-        crosshairDescription = ([time] + lines).joined(separator: "\n")
-        let reading = MetricsReadout(snapshot, at: offset, utcOffsetSeconds: utcOffsetSeconds)
-        readout = reading
-        MetricsReadoutPanel.shared.show(reading, at: point, for: self, claims: claimsReadout)
-        needsDisplay = true
-    }
-
-    private func clearReading() {
-        crosshairOffset = nil
-        crosshairDescription = nil
-        readout = nil
-        MetricsReadoutPanel.shared.dismiss(self)
-        needsDisplay = true
-    }
-
-    public override func mouseEntered(with event: NSEvent) {
-        trackPointer(at: event.locationInWindow)
-    }
-
-    public override func mouseMoved(with event: NSEvent) {
-        trackPointer(at: event.locationInWindow)
-    }
-
-    /// A press that began on the graph: the pointer may leave it before the button is released.
-    public override func mouseDragged(with event: NSEvent) {
-        trackPointer(at: event.locationInWindow)
-    }
-
-    public override func mouseExited(with event: NSEvent) {
-        endPointerReading()
-    }
-
-    /// A reading made with the arrow keys goes with the keyboard focus.
-    public override func resignFirstResponder() -> Bool {
-        if case .sample = crosshairAnchor { setCrosshair(offset: nil) }
-        return super.resignFirstResponder()
+        return ([time] + lines).joined(separator: "\n")
     }
 
     /// Every item offset of every series, ascending (the stops of keyboard navigation).
@@ -1301,7 +1365,7 @@ public final class MetricsGraphView: NSView {
         let stops = itemOffsets
         guard !stops.isEmpty else { return }
         let target: Int64
-        if let current = crosshairOffset {
+        if let current = keyboardSample ?? crosshairOffset {
             if step < 0 {
                 target = stops.last { $0 < current } ?? stops[0]
             } else {
@@ -1311,11 +1375,11 @@ public final class MetricsGraphView: NSView {
             target = stops[stops.count - 1]
         }
         setCrosshair(offset: target)
-        if let crosshairDescription {
+        if let words = description(at: target) {
             NSAccessibility.post(
                 element: self,
                 notification: .announcementRequested,
-                userInfo: [.announcement: crosshairDescription, .priority: NSAccessibilityPriorityLevel.medium.rawValue]
+                userInfo: [.announcement: words, .priority: NSAccessibilityPriorityLevel.medium.rawValue]
             )
         }
     }
@@ -1343,7 +1407,7 @@ public final class MetricsGaugeView: NSView, NSViewToolTipOwner {
     /// The secondary line drawn at the last draw: denominator and sample time (`detailText`).
     public private(set) var lastDetailText: String?
     /// The name and the figure as the last draw wrote them (`MetricsFigureLine`).
-    public private(set) var lastFigureLine: String?
+    private(set) var lastFigureLine: MetricsFigureLine?
     /// Presentation offset from UTC for the sample time (local; never sent).
     public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
 
@@ -1397,11 +1461,11 @@ public final class MetricsGaugeView: NSView, NSViewToolTipOwner {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: snapshot.state == .ok ? NSColor.labelColor : SemanticPalette.secondaryText,
         ]
-        let line = MetricsFigureLine.text(
+        let line = MetricsFigureLine(
             name: snapshot.label, figure: snapshot.displayText, width: bounds.width, attributes: attributes
         )
         lastFigureLine = line
-        (line as NSString).draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
+        line.draw(at: NSPoint(x: 0, y: bounds.maxY - 14))
         // Secondary line: the denominator and the figure's sample time (spec 5.4, 6), which the
         // suppressed fallback sentence would otherwise have carried.
         let detail = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds)

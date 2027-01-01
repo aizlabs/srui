@@ -29,7 +29,14 @@ import Testing
 struct MetricsReadoutTests {
     static let cpu = PlainGraphRenderingTests.cpu
     static let network = PlainGraphRenderingTests.network
-    var panel: MetricsReadoutPanel { .shared }
+    /// This test's own panel: whatever another test left standing has no part in it.
+    let panel = MetricsReadoutPanel()
+
+    func make(_ fixture: String) throws -> MetricsHarness {
+        let harness = try PlainGraphRenderingTests.harness(fixture)
+        try #require(harness.graph()).surroundings.panel = panel
+        return harness
+    }
 
     /// One more read of fixture 01's CPU series.
     static func append(_ value: Double, at offset: UInt64) -> [StoreOperation] {
@@ -51,19 +58,42 @@ struct MetricsReadoutTests {
         ))
     }
 
-    static func enter(_ graph: MetricsGraphView, _ point: NSPoint) throws { graph.mouseEntered(with: try event(.mouseEntered, graph, point)) }
-    static func move(_ graph: MetricsGraphView, _ point: NSPoint) throws { graph.mouseMoved(with: try event(.mouseMoved, graph, point)) }
+    static func enter(_ graph: MetricsGraphView, _ point: NSPoint) throws {
+        graph.point(at: point)
+        graph.mouseEntered(with: try event(.mouseEntered, graph, point))
+    }
+    static func move(_ graph: MetricsGraphView, _ point: NSPoint) throws {
+        graph.point(at: point)
+        graph.mouseMoved(with: try event(.mouseMoved, graph, point))
+    }
     static func exit(_ graph: MetricsGraphView) throws {
-        graph.mouseExited(with: try event(.mouseExited, graph, NSPoint(x: graph.bounds.midX, y: graph.bounds.maxY + 5)))
+        let point = NSPoint(x: graph.bounds.midX, y: graph.bounds.maxY + 5)
+        graph.point(at: point)
+        graph.mouseExited(with: try event(.mouseExited, graph, point))
     }
 
     static func middle(_ graph: MetricsGraphView) -> NSPoint { NSPoint(x: graph.plotRect.midX, y: graph.plotRect.midY) }
+
+    /// A plain graph of `harness`'s samples at `frame` of `parent`.
+    func place(_ harness: MetricsHarness, in parent: NSView, _ frame: NSRect) throws -> MetricsGraphView {
+        let graph = MetricsGraphView(frame: frame)
+        graph.surroundings = .pinned()
+        graph.surroundings.panel = panel
+        graph.utcOffsetSeconds = 0
+        graph.presentation = .plain
+        parent.addSubview(graph)
+        graph.update(snapshot: try #require(harness.graph()?.snapshot))
+        return graph
+    }
+
+    /// Everything that was put off until the present layout is done.
+    static func settle() async { await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } } }
 
     // MARK: - While the pointer is there
 
     @Test
     func theFirstPointerEventShowsTheTimeAndEverySeriesAndTheReadoutFollowsThePointer() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.network)
+        let harness = try make(Self.network)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         try Self.enter(graph, NSPoint(x: graph.plotRect.maxX, y: graph.plotRect.midY))
@@ -92,7 +122,7 @@ struct MetricsReadoutTests {
     /// The defect: the time was in the system tooltip, which every new sample took away again.
     @Test
     func theReadoutStaysThroughNewSamplesWithTheLineUnderAPointerThatRests() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         var now: TimeInterval = 100
@@ -112,7 +142,7 @@ struct MetricsReadoutTests {
                 #expect(panel.graph === graph && panel.readout == graph.readout, "read \(read): and while the axis moves")
             }
             let readout = try #require(panel.readout)
-            #expect(readout.rows.map(\.value) == [MetricsFormat.value(Double(read), unit: .percent)], "what has come under the pointer")
+            #expect(readout.rows.map(\.value) == ["\(MetricsFormat.value(Double(read), unit: .percent)) of 8 logical CPUs"], "what has come under the pointer")
             titles.insert(readout.title)
             graph.display()
             #expect(graph.lastCrosshairX == x, "the line is under the pointer")
@@ -126,13 +156,11 @@ struct MetricsReadoutTests {
     /// Every height down to the least one a plain graph has, with more rows than it could hold.
     @Test(arguments: [CGFloat(24), 32, 48, 64, 110])
     func aLowGraphCutsNoRowOfItsReadout(height: CGFloat) throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.network)
+        let harness = try make(Self.network)
         defer { harness.window.close() }
-        let graph = MetricsGraphView(frame: NSRect(x: 20, y: 20, width: 236, height: height))
-        harness.window.contentView?.addSubview(graph)
+        let content = try #require(harness.window.contentView)
+        let graph = try place(harness, in: content, NSRect(x: 20, y: 20, width: 236, height: height))
         defer { graph.removeFromSuperview() }
-        graph.presentation = .plain
-        graph.update(snapshot: try #require(harness.graph()?.snapshot))
         try Self.enter(graph, Self.middle(graph))
         #expect(panel.graph === graph && panel.readout?.rows.count == 2)
         #expect(panel.frame.height >= 3 * MetricsReadoutView.rowHeight + 2 * MetricsReadoutView.padding - 2, "a title and two rows: \(panel.frame)")
@@ -149,17 +177,25 @@ struct MetricsReadoutTests {
             ("the group is collapsed", { harness, _ in
                 _ = try harness.commit([.setProperty(id: PlainGraphRenderingTests.group, property: .visibility, value: .enumToken(.visibilityCollapsed))])
             }),
+            // `hidden` keeps the group's place (§7.4): its graph is where it was, and not seen.
+            ("the group is hidden", { harness, _ in
+                _ = try harness.commit([.setProperty(id: PlainGraphRenderingTests.group, property: .visibility, value: .enumToken(.visibilityHidden))])
+            }),
+            ("the graph is hidden", { harness, _ in
+                _ = try harness.commit([.setProperty(id: PlainGraphRenderingTests.graphID, property: .visibility, value: .enumToken(.visibilityHidden))])
+            }),
             ("the graph is deleted", { harness, _ in _ = try harness.commit([.deleteNode(id: PlainGraphRenderingTests.graphID)]) }),
             ("the window closes", { harness, _ in harness.window.close() }),
             ("a sheet comes up", { harness, _ in
                 NotificationCenter.default.post(name: NSWindow.willBeginSheetNotification, object: harness.window)
             }),
-            ("another application is the active one", { _, _ in
+            ("another application is the active one", { _, graph in
+                graph.surroundings.applicationIsActive = { false }
                 NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApplication.shared)
             }),
         ]
         for end in ends {
-            let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+            let harness = try make(Self.cpu)
             let window = harness.window
             defer { window.close() }
             let graph = try #require(harness.graph())
@@ -168,15 +204,16 @@ struct MetricsReadoutTests {
             try end.body(harness, graph)
             #expect(panel.graph == nil && panel.readout == nil && !panel.isVisible && panel.parent == nil, "\(end.name)")
             #expect(graph.crosshairOffset == nil && graph.readout == nil && graph.crosshairDescription == nil, "\(end.name): the line goes too")
+            graph.surroundings.windowIsSeen = { _ in false }
         }
     }
 
     /// Another window's end is not this graph's.
     @Test
     func anotherWindowsEndLeavesTheReadout() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
-        let other = try PlainGraphRenderingTests.harness(Self.cpu)
+        let other = try make(Self.cpu)
         let graph = try #require(harness.graph())
         try Self.enter(graph, Self.middle(graph))
         other.window.close()
@@ -187,33 +224,152 @@ struct MetricsReadoutTests {
     /// A graph scrolled away from under a pointer that rests shows nothing; back under it, it does.
     @Test
     func aGraphScrolledAwayUnderThePointerHasNoReadoutUntilItIsBack() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let content = try #require(harness.window.contentView)
         let scroll = NSScrollView(frame: NSRect(x: 10, y: 10, width: 300, height: 120))
         let document = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 900))
-        let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
-        document.addSubview(graph)
         scroll.documentView = document
         content.addSubview(scroll)
         defer { scroll.removeFromSuperview() }
-        graph.presentation = .plain
-        graph.update(snapshot: try #require(harness.graph()?.snapshot))
+        let graph = try place(harness, in: document, NSRect(x: 0, y: 0, width: 300, height: 100))
         scroll.contentView.scroll(to: .zero)
         try Self.enter(graph, Self.middle(graph))
         #expect(panel.graph === graph)
+        let offset = graph.crosshairOffset
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
         #expect(panel.graph == nil && graph.crosshairOffset == nil, "scrolled out of sight")
         scroll.contentView.scroll(to: .zero)
+        #expect(panel.graph === graph && graph.crosshairOffset == offset, "under the pointer again, with no new sample and no event")
+        // The arrow keys' reading is not left behind over what is there instead, and is back with
+        // the graph.
+        try Self.exit(graph)
+        graph.moveCrosshair(by: -1)
+        graph.moveCrosshair(by: -1)
+        #expect(panel.graph === graph && graph.crosshairOffset == 3000)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 500))
+        #expect(panel.graph == nil && graph.readout == nil)
         graph.update(snapshot: graph.snapshot)
-        #expect(panel.graph === graph, "under the pointer again")
+        #expect(panel.graph == nil, "nor does a sample bring it over other content")
+        scroll.contentView.scroll(to: .zero)
+        #expect(panel.graph === graph && graph.crosshairOffset == 3000)
+        graph.setCrosshair(offset: nil)
+    }
+
+    /// The pointer rests; what is under it changes: the graph's card moves, its window moves, a
+    /// group is hidden and shown, another window is over it. The reading is that of the place the
+    /// pointer is at now, without an event and without a new sample.
+    @Test
+    func theReadingFollowsWhatComesUnderAPointerThatRests() async throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let window = harness.window
+        let content = try #require(window.contentView)
+        let card = NSView(frame: NSRect(x: 10, y: 10, width: 300, height: 100))
+        content.addSubview(card)
+        defer { card.removeFromSuperview() }
+        let graph = try place(harness, in: card, card.bounds)
+        await Self.settle()
+        graph.point(at: Self.middle(graph))
+        #expect(panel.graph !== graph)
+        // The graph has had no event of the pointer: only the card moved, and back.
+        card.setFrameOrigin(NSPoint(x: 11, y: 10))
+        await Self.settle()
+        #expect(panel.graph === graph, "a graph that comes under the pointer reads at once")
+        let offset = try #require(graph.crosshairOffset)
+        card.setFrameOrigin(NSPoint(x: 71, y: 10))
+        await Self.settle()
+        #expect(try #require(graph.crosshairOffset) < offset, "another place of it is under the pointer now")
+        #expect(panel.readout == graph.readout)
+        card.setFrameOrigin(NSPoint(x: 400, y: 10))
+        await Self.settle()
+        #expect(panel.graph == nil && graph.crosshairOffset == nil)
+        card.setFrameOrigin(NSPoint(x: 11, y: 10))
+        await Self.settle()
+        #expect(panel.graph === graph && graph.crosshairOffset == offset)
+
+        let origin = window.frame.origin
+        window.setFrameOrigin(NSPoint(x: origin.x + 60, y: origin.y))
+        NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: window)
+        #expect(try #require(graph.crosshairOffset) < offset, "the window moved under the pointer")
+        window.setFrameOrigin(origin)
+        NotificationCenter.default.post(name: NSWindow.didMoveNotification, object: window)
+        #expect(graph.crosshairOffset == offset)
+
+        card.isHidden = true
+        #expect(panel.graph == nil)
+        card.isHidden = false
+        await Self.settle()
+        #expect(panel.graph === graph, "shown again under the pointer")
+        graph.surroundings.windowIsUnderPointer = { _, _ in false }
+        graph.update(snapshot: graph.snapshot)
+        #expect(panel.graph == nil, "another window is over the graph: a sample puts nothing over that")
+    }
+
+    /// Both kinds of reading end when the application is no longer the active one, no sample that
+    /// arrives meanwhile brings one back, and both are there again with the application.
+    @Test(arguments: [true, false])
+    func noReadingIsShownWhileAnotherApplicationIsActive(keyboard: Bool) throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        if keyboard { graph.moveCrosshair(by: -1) } else { try Self.enter(graph, Self.middle(graph)) }
+        try #require(panel.graph === graph)
+        graph.surroundings.applicationIsActive = { false }
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApplication.shared)
+        #expect(panel.graph == nil && graph.readout == nil)
+        _ = try harness.commit(Self.append(7, at: 5000))
+        #expect(panel.graph == nil && graph.readout == nil, "nor with a sample")
+        graph.surroundings.applicationIsActive = { true }
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApplication.shared)
+        #expect(panel.graph === graph)
+        if keyboard { #expect(graph.crosshairOffset == 4000) }
+    }
+
+    /// A sample the arrow keys stand at leaves the history: so does its reading.
+    @Test
+    func aSampleThatIsEvictedIsReadNoMore() throws {
+        let harness = try make(Self.cpu)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        for _ in 0..<5 { graph.moveCrosshair(by: -1) }
+        #expect(graph.crosshairOffset == 0 && panel.graph === graph, "the oldest sample")
+        _ = try harness.commit([
+            .modelDelete(id: ModelId(101), index: 0, count: 1, itemIds: []),
+            .modelInsert(id: ModelId(101), index: 4, items: [ModelItem(itemID: ItemId(5000), value: .float64(7))]),
+        ])
+        #expect(panel.graph == nil && graph.crosshairOffset == nil && graph.crosshairDescription == nil)
+        graph.moveCrosshair(by: -1)
+        #expect(graph.crosshairOffset == 5000, "the keys start from the newest again")
+        graph.setCrosshair(offset: nil)
+    }
+
+    /// A reading needs the ends of the time axis, not the plot: no move of the pointer, no frame of
+    /// motion and no commit lays the samples out for it.
+    @Test
+    func aReadingLaysOutNoPlot() throws {
+        let harness = try make(Self.network)
+        defer { harness.window.close() }
+        let graph = try #require(harness.graph())
+        let layout = try #require(graph.currentLayout())
+        let count = graph.plotLayoutCount
+        for x in stride(from: graph.plotRect.minX, through: graph.plotRect.maxX, by: 7) {
+            try Self.move(graph, NSPoint(x: x, y: graph.plotRect.midY))
+            #expect(graph.crosshairOffset == layout.offset(atX: Double(x - graph.plotRect.minX)), "the place the plot draws there")
+            graph.update(snapshot: graph.snapshot)
+            graph.animationTick()
+        }
+        graph.moveCrosshair(by: -1)
+        #expect(graph.plotLayoutCount == count)
+        graph.setCrosshair(offset: nil)
+        try Self.exit(graph)
     }
 
     // MARK: - What it never does
 
     @Test
     func theReadoutTakesNoClickNoFocusAndIsNoAccessibilityElement() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         let focused = harness.window.firstResponder
@@ -231,7 +387,7 @@ struct MetricsReadoutTests {
     /// leaves the areas AppKit put there alone.
     @Test
     func theGraphTracksThePointerInTheActiveApplicationAndRemovesNoOtherArea() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         let own = try #require(graph.trackingAreas.first { ($0.owner as? NSView) === graph })
@@ -247,7 +403,7 @@ struct MetricsReadoutTests {
     /// reading. The window stands outside every screen and behind every other window.
     @Test
     func theReadoutIsAChildOfAWindowThatIsOnScreen() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         let window = harness.window
         window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
         window.alphaValue = 0
@@ -264,6 +420,22 @@ struct MetricsReadoutTests {
         #expect(panel.parent == nil && !panel.isVisible)
         try Self.move(graph, Self.middle(graph))
         #expect(panel.parent === window && panel.isVisible, "and comes back")
+        // It stays where it is put: no sample and no frame of motion takes it off the window.
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        let attached = panel.attachCount
+        for read in 5...9 {
+            now += 1
+            _ = try harness.commit(Self.append(Double(read), at: UInt64(read) * 1000))
+            #expect(panel.parent === window && panel.isVisible && panel.graph === graph, "read \(read)")
+            while graph.isAnimating {
+                now += 0.05
+                graph.animationTick()
+                #expect(panel.parent === window && panel.isVisible && panel.graph === graph, "read \(read), in motion")
+            }
+        }
+        #expect(panel.attachCount == attached, "it was never taken off and put back")
         window.close()
         #expect(panel.parent == nil && !panel.isVisible && panel.graph == nil)
     }
@@ -272,7 +444,7 @@ struct MetricsReadoutTests {
 
     @Test
     func theArrowKeysShowTheSameReadoutAtTheSampleUntilEscapeOrTheFocusGoes() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         #expect(harness.window.makeFirstResponder(graph))
@@ -280,11 +452,11 @@ struct MetricsReadoutTests {
         graph.moveCrosshair(by: -1)
         #expect(panel.graph === graph && graph.crosshairOffset == 3000)
         #expect(panel.readout == MetricsReadout(
-            title: "08:00:03 UTC", rows: [.init(style: .forSeries(at: 0), name: "CPU busy", value: "100.0%")]
+            title: "08:00:03 UTC", rows: [.init(style: .forSeries(at: 0), name: "CPU busy", value: "100.0% of 8 logical CPUs")]
         ))
         // A sample's crosshair stays at the sample, whatever arrives.
         _ = try harness.commit(Self.append(7, at: 5000))
-        #expect(graph.crosshairOffset == 3000 && panel.readout?.rows.map(\.value) == ["100.0%"])
+        #expect(graph.crosshairOffset == 3000 && panel.readout?.rows.map(\.value) == ["100.0% of 8 logical CPUs"])
         // A pointer that passes over and leaves takes its own reading with it, not this one.
         try Self.exit(graph)
         #expect(graph.crosshairOffset == 3000 && panel.graph === graph)
@@ -292,6 +464,12 @@ struct MetricsReadoutTests {
         #expect(panel.graph == nil)
         graph.moveCrosshair(by: 1)
         #expect(panel.graph === graph)
+        // Escape over a graph that the pointer rests on: that is read again, at once.
+        graph.point(at: Self.middle(graph))
+        graph.setCrosshair(offset: nil)
+        #expect(panel.graph === graph && graph.crosshairOffset != nil)
+        graph.point(at: nil)
+        graph.moveCrosshair(by: 1)
         #expect(harness.window.makeFirstResponder(nil))
         #expect(panel.graph == nil && graph.crosshairOffset == nil, "the focus went")
     }
@@ -299,7 +477,7 @@ struct MetricsReadoutTests {
     /// One readout: the pointer's graph has it, and a keyboard reading elsewhere has it back.
     @Test
     func thePointerTakesTheReadoutFromAKeyboardReadingAndLeavesItBack() throws {
-        let (keyboard, pointer) = (try PlainGraphRenderingTests.harness(Self.cpu), try PlainGraphRenderingTests.harness(Self.network))
+        let (keyboard, pointer) = (try make(Self.cpu), try make(Self.network))
         defer { keyboard.window.close(); pointer.window.close() }
         let (read, hovered) = (try #require(keyboard.graph()), try #require(pointer.graph()))
         read.moveCrosshair(by: -1)
@@ -309,9 +487,7 @@ struct MetricsReadoutTests {
         _ = try keyboard.commit(Self.append(7, at: 5000))
         #expect(panel.graph === hovered, "a sample of the other graph takes nothing")
         try Self.exit(hovered)
-        #expect(panel.graph == nil)
-        _ = try keyboard.commit(Self.append(8, at: 6000))
-        #expect(panel.graph === read && read.crosshairOffset == 4000)
+        #expect(panel.graph === read && read.crosshairOffset == 4000, "at once")
         read.setCrosshair(offset: nil)
     }
 
@@ -319,28 +495,29 @@ struct MetricsReadoutTests {
 
     @Test
     func theTitleIsTheSamplesTimeAndAGapSaysWhyAndSinceWhen() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.cpu)
+        let harness = try make(Self.cpu)
         defer { harness.window.close() }
         let snapshot = try #require(harness.graph()?.snapshot)
         func read(_ offset: Int64, zone: Int32 = 0) -> MetricsReadout { MetricsReadout(snapshot, at: offset, utcOffsetSeconds: zone) }
         // Inside (1000, 2000] the value is the one that interval ends with, taken at 2000.
-        #expect(read(1500).title == "08:00:02 UTC" && read(1500).rows.map(\.value) == ["37.4%"])
+        #expect(read(1500).title == "08:00:02 UTC" && read(1500).rows.map(\.value) == ["37.4% of 8 logical CPUs"])
         #expect(read(1500, zone: 7200).title == "10:00:02 local (08:00:02 UTC)", "this Mac's time, named, and the window's")
-        #expect(read(500).title == "08:00:00 UTC" && read(500).rows.map(\.value) == ["warming up 1s, since 08:00:00"])
+        #expect(read(500).title == "08:00:00 UTC" && read(500).rows.map(\.value) == ["warming up 1s, since 08:00:00 UTC"])
+        #expect(read(500, zone: 7200).rows.map(\.value) == ["warming up 1s, since 08:00:00 UTC"], "a row's own time names its zone")
         #expect(read(-60_000).title == "07:59:00 UTC" && read(-60_000).rows.map(\.value) == ["no sample"], "before the recording")
     }
 
     @Test
     func seriesReadAtDifferentTimesSayTheirOwn() throws {
-        let harness = try PlainGraphRenderingTests.harness(Self.network)
+        let harness = try make(Self.network)
         defer { harness.window.close() }
         let graph = try #require(harness.graph())
         let newest = try #require(graph.snapshot?.newestOffset)
         _ = try harness.commit([.modelInsert(id: ModelId(101), index: UInt64(try #require(graph.snapshot).series[0].samples.count), items: [
             ModelItem(itemID: ItemId(newest + 1000), value: .float64(2048)),
         ])])
-        let readout = MetricsReadout(try #require(graph.snapshot), at: Int64(newest + 1000), utcOffsetSeconds: 0)
-        #expect(readout.rows.map(\.value).allSatisfy { $0.contains(" at ") }, "\(readout)")
+        let readout = MetricsReadout(try #require(graph.snapshot), at: Int64(newest + 1000), utcOffsetSeconds: 7200)
+        #expect(readout.rows.map(\.value).allSatisfy { $0.contains(" at 08:") && $0.hasSuffix(" UTC") }, "\(readout)")
         #expect(readout.rows[0].value.hasPrefix("2.0 KiB/s at ") && readout.rows[1].value.hasPrefix("512 B/s at "))
     }
 
@@ -369,6 +546,17 @@ struct MetricsReadoutTests {
         }
         let alone = MetricsReadoutPanel.frame(size: NSSize(width: 190, height: 62), point: NSPoint(x: -29_500, y: -29_500), window: NSRect(x: -30_000, y: -30_000, width: 760, height: 560), screen: nil)
         #expect(alone == NSRect(x: -29_486, y: -29_580, width: 190, height: 62), "below and right of the pointer: \(alone)")
+    }
+
+    /// A window across two displays: the readout belongs to the one the point read is on.
+    @Test
+    func theReadoutIsOnTheDisplayOfThePointRead() {
+        let (left, right) = (NSRect(x: 0, y: 0, width: 1000, height: 800), NSRect(x: 1000, y: 0, width: 1000, height: 800))
+        let visible = left.insetBy(dx: 0, dy: 20)
+        let screens = [(frame: left, visible: visible), (frame: right, visible: right)]
+        #expect(MetricsReadoutPanel.visibleFrame(at: NSPoint(x: 900, y: 400), screens: screens, otherwise: right) == visible)
+        #expect(MetricsReadoutPanel.visibleFrame(at: NSPoint(x: 1100, y: 400), screens: screens, otherwise: visible) == right)
+        #expect(MetricsReadoutPanel.visibleFrame(at: NSPoint(x: -50, y: 400), screens: screens, otherwise: right) == right, "on none: the window's")
     }
 
     @Test

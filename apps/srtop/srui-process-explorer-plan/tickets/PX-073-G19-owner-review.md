@@ -43,6 +43,7 @@ Run the repository commands recorded by PX-000, plus the ticket's verification. 
 | C | The Memory card's line is cut to `of 7.4 GiB · swap` | repaired |
 | D | The CPU card's line is cut to `of 4 logical` | repaired with C: one cause |
 | E | The process's CPU graph is scaled to its own largest value and hides its scale, so a process at 0.4% looks busy | repaired |
+| F | The cards' widths follow their figures and shift by a few points from sample to sample (found while repairing A) | repaired |
 
 Further faults of the same review are added here.
 

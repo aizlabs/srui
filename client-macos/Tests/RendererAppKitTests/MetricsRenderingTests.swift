@@ -20,6 +20,39 @@ import Testing
 
 private let ns = MetricsFixtures.namespace
 
+extension MetricsSurroundings {
+    /// A seen window of the active application, nothing over it, and no pointer, for as long as
+    /// `lives`: the test process is never the active application, and the real pointer is the
+    /// person's.
+    @MainActor
+    static func pinned(while lives: @escaping () -> Bool = { true }) -> Self {
+        var pinned = Self()
+        pinned.pointer = { nil }
+        pinned.applicationIsActive = lives
+        pinned.windowIsSeen = { _ in true }
+        pinned.windowIsUnderPointer = { _, _ in true }
+        return pinned
+    }
+}
+
+extension MetricsGraphView {
+    /// Puts the pinned pointer on `point` of the graph, without an event.
+    func point(at point: NSPoint?) {
+        let screen = point.flatMap { window?.convertPoint(toScreen: convert($0, to: nil)) }
+        surroundings.pointer = { screen }
+    }
+
+    /// Moves the pointer to `x` of the plot, or to its nearest edge.
+    func setCrosshair(atViewX x: CGFloat) {
+        let place = NSPoint(x: min(max(x, plotRect.minX), plotRect.maxX), y: plotRect.midY)
+        point(at: place)
+        mouseMoved(with: NSEvent.mouseEvent(
+            with: .mouseMoved, location: convert(place, to: nil), modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+        )!)
+    }
+}
+
 @MainActor
 final class MetricsHarness {
     let renderer = AppKitRenderer()
@@ -31,6 +64,7 @@ final class MetricsHarness {
     init(store: SemanticStore, capable: Bool) throws {
         self.store = store
         renderer.controlFactory.metricsUTCOffsetSeconds = 0
+        renderer.controlFactory.metricsSurroundings = .pinned { [weak self] in self != nil }
         if capable {
             try renderer.registerMetricsTypes(namespace: ns)
         }
@@ -319,7 +353,7 @@ struct MetricsRenderingTests {
         for _ in 0..<5 { graph.moveCrosshair(by: -1) }
         #expect(graph.crosshairDescription == "08:00:00\nCPU busy: warming up 1s, since 08:00:00", "a gap is announced, never read as zero")
         graph.setCrosshair(atViewX: graph.plotRect.maxX)
-        #expect(graph.readout?.rows.map(\.value) == ["0.0%"])
+        #expect(graph.readout?.rows.map(\.value) == ["0.0% of 8 logical CPUs"])
 
         // Unavailable state: fixture 04's gauge warms up and its series ends in a collector error.
         let network = try MetricsHarness(fixture: "04-gaps-and-staleness.json", capable: true)
@@ -542,14 +576,19 @@ struct MetricsRenderingTests {
         gauge.update(snapshot: try #require(harness.gauge()).snapshot)
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)]
         func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: attributes).width }
-        for room in stride(from: CGFloat(200), to: width("37.4%"), by: -3) {
+        for room in stride(from: CGFloat(200), through: 4, by: -2) {
             gauge.setFrameSize(NSSize(width: room, height: 48))
             try PlainGraphRenderingTests.draw(gauge)
             let line = try #require(gauge.lastFigureLine)
-            #expect(line.hasSuffix("37.4%") && width(line) <= room, "\(room) pt: \(line)")
-            #expect(line == "CPU 37.4%" || line == "37.4%" || line.contains("\u{2026} "), "a cut name says so: \(line)")
-            let long = MetricsFigureLine.text(name: "Receive, non-loopback interfaces", figure: "1.2 MiB/s", width: room + 40, attributes: attributes)
-            #expect(long.hasSuffix("1.2 MiB/s") && width(long) <= room + 40, "\(long)")
+            #expect(line.width <= room || line.text == "\u{2026}", "\(room) pt: \(line.text)")
+            #expect(line.text.hasSuffix("37.4%") || (line.text == "\u{2026}" && room < width("37.4%") * 0.66), "\(room) pt: \(line.text)")
+            if room >= width("37.4%") { #expect(line.width == width(line.text), "in its own type: \(room) pt") }
+            for figure in ["1.2 MiB/s", "12.5% (stale)"] {
+                let long = MetricsFigureLine(name: "Receive, non-loopback interfaces", figure: figure, width: room, attributes: attributes)
+                #expect(long.width <= room || long.text == "\u{2026}", "\(room) pt: \(long.text)")
+                #expect(long.text.hasSuffix(figure) || (long.text == "\u{2026}" && room < width(figure) * 0.66), "its unit and qualifier, or nothing: \(room) pt: \(long.text)")
+                if room >= width(figure) { #expect(long.width == width(long.text)) }
+            }
         }
     }
 

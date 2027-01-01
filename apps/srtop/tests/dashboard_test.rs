@@ -3208,6 +3208,113 @@ fn a_process_cpu_graph_is_scaled_to_one_cpu_and_grows_in_doublings() {
     assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0));
 }
 
+/// PX-073-G19: the scale is that of the samples the graph keeps. The timer's
+/// `stale` gap evicts the graph's oldest item while the history, which has no
+/// such gap, still holds it: when that was the one sample over one CPU, the
+/// scale comes down with it, at once, and no later sync puts it back.
+#[test]
+fn the_cpu_scale_follows_the_samples_the_graph_keeps_not_the_historys() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    let using = |n: u64, percent: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", percent),
+        ];
+        step
+    };
+    let idle = |n: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![record(1, "i", "init", 1), record(300, "w", "worker", 0)];
+        step
+    };
+    let mut h = Harness::new(
+        vec![using(0, 0), using(1, 0), using(2, 0), using(3, 201)],
+        idle,
+        true,
+    );
+    let namespace = h.view.dashboard().unwrap().namespace();
+    let axis = |h: &Harness| {
+        h.session.with_store(|store| {
+            store
+                .get_node(DRILL_GRAPH)
+                .unwrap()
+                .get_property(namespace.prop(props::PRIMARY_AXIS))
+                .cloned()
+                .unwrap()
+        })
+    };
+    let percent = |top: f64| AxisSpec::share(Unit::Percent, top).to_value(namespace);
+    h.view.set_interval_input(&h.session, "500").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(500))
+    );
+    h.select(300);
+    // As many reads as it takes for the large one to be the oldest of 900.
+    for read in 1..=902 {
+        h.refresh_at(read * 500);
+    }
+    let large = |readings: &[(u64, Reading)]| {
+        readings
+            .iter()
+            .position(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 100.0))
+    };
+    let recorded = |h: &Harness| {
+        h.view
+            .history()
+            .unwrap()
+            .get(&key(300, "w"))
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings()
+    };
+    assert_eq!(large(&recorded(&h)), Some(0), "the history's oldest");
+    assert_eq!(large(&h.drill()[0].1), Some(0), "and the graph's");
+    assert_eq!(axis(&h), percent(400.0));
+    h.at(902 * 500 + 1600);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() >= 2);
+    assert_eq!(large(&recorded(&h)), Some(0), "still the history's");
+    assert_eq!(large(&h.drill()[0].1), None, "the graph's no more");
+    assert_eq!(axis(&h), percent(100.0), "the scale went with it");
+    h.view.set_interval_input(&h.session, "250").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(250))
+    );
+    assert_eq!(large(&recorded(&h)), Some(0));
+    assert_eq!(axis(&h), percent(100.0), "nor does a sync put it back");
+}
+
+/// PX-073-G19: the cards' widths are no function of their figures: each asks
+/// for a width of its own, and says nothing of its height.
+#[test]
+fn every_card_asks_for_a_width_that_no_figure_changes() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    let hints = |h: &Harness| {
+        Panel::ALL.map(|panel| {
+            h.session.with_store(|store| {
+                store
+                    .get_node(panel.ids().column)
+                    .unwrap()
+                    .get_property(PropertyRef::PREFERRED_SIZE)
+                    .cloned()
+            })
+        })
+    };
+    let first = hints(&h);
+    for (panel, hint) in Panel::ALL.iter().zip(&first) {
+        assert!(
+            matches!(hint, Some(Value::Size(size)) if size.width >= 150.0 && size.height == 0.0),
+            "{panel:?}: {hint:?}"
+        );
+    }
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    assert_eq!(hints(&h), first);
+}
+
 /// `--prefill-history` (the fake host fixture's only): the scans it takes
 /// are one interval apart on the view's clock, and the process, the disk
 /// and the interface it selects record their own histories from the first.

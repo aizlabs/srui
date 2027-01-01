@@ -73,6 +73,9 @@ public final class ControlFactory {
     /// Presentation offset from UTC for the sample times native metrics graphs show and read aloud
     /// (PX-073). Local presentation only: the client's time zone unless a caller pins it.
     public var metricsUTCOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
+    /// The pointer, the application and the window as native metrics graphs see them, unless a
+    /// caller pins them (PX-073-G19).
+    public var metricsSurroundings = MetricsSurroundings()
 
     /// Promoted and local selection per collection node, kept across remounts (§6.3, §22.5).
     var collectionSelectionMemory: [NodeId: CollectionSelectionMemory] = [:]
@@ -178,7 +181,8 @@ public final class ControlFactory {
             case .metricsSeriesGraph:
                 let view = MetricsGraphView(frame: .zero)
                 view.utcOffsetSeconds = metricsUTCOffsetSeconds
-                // The graph's least height follows its presentation (48 full, 32 plain).
+                view.surroundings = metricsSurroundings
+                // The graph's least height follows its presentation (48 full, 37 plain).
                 view.leastHeightConstraint.isActive = true
                 result = (view, nil, nil, nil)
             }
@@ -657,6 +661,8 @@ public final class ControlFactory {
                 handle.view.isHidden = false
                 handle.view.alphaValue = 1
             }
+            // A hidden graph has no reading; AppKit tells no view that it lost its opacity.
+            MetricsReadoutPanel.refresh(in: handle.view)
             // A collapsed child collapses its Split pane; `hidden` keeps the pane's space.
             if let pane = handle.view.superview as? SplitPaneView {
                 pane.owner?.setPane(pane, collapsed: handle.view.isHidden)
@@ -1389,9 +1395,10 @@ public final class ControlFactory {
             ]
         case .preferred:
             constraints = [
-                handle.view.widthAnchor.constraint(equalToConstant: max(0, size.width)),
-                handle.view.heightAnchor.constraint(equalToConstant: max(0, size.height)),
-            ]
+                // A length of zero prefers nothing on its axis, as for a Split's pane.
+                size.width > 0 ? handle.view.widthAnchor.constraint(equalToConstant: size.width) : nil,
+                size.height > 0 ? handle.view.heightAnchor.constraint(equalToConstant: size.height) : nil,
+            ].compactMap { $0 }
             constraints.forEach { $0.priority = .defaultHigh }
         }
         // A wrapping Row reads a child's size hints by this tag (PX-070-G04): a Text's cell knows

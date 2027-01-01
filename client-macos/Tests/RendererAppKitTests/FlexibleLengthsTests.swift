@@ -38,6 +38,41 @@ struct FlexibleLengthsTests {
         #expect(Self.close(widths, [60, 20, 360, 60]), "\(widths)")
     }
 
+    /// PX-073-G19: a Text is placed at a whole point, but never outside its size hints, which Auto
+    /// Layout holds it to whatever it is placed at.
+    @Test
+    func aTextIsPlacedAtAWholePointWithinItsBounds() {
+        func placed(_ width: CGFloat, _ minimum: CGFloat, _ maximum: CGFloat = .greatestFiniteMagnitude) -> CGFloat {
+            WrappingRowView.wholePoints(width, within: Item(base: width, minimum: minimum, maximum: maximum))
+        }
+        #expect(placed(39.5, 0) == 39 && placed(39, 39) == 39 && placed(39.999, 0) == 40)
+        #expect(placed(39.5, 39.5) == 40, "the point above, where the one below is less than its minimum")
+        #expect(placed(39.5, 39.5, 39.5) == 39.5, "no whole point is within its bounds")
+        #expect(placed(39.7, 39.5, 39.8) == 39.7)
+
+        let row = WrappingRowView()
+        row.spacing = 0
+        let labels = ["96.6", "of 4"].map { text in
+            let label = SizeReportingLabel(labelWithString: text)
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            row.addArrangedSubview(label)
+            return label
+        }
+        let hints = [labels[0].widthAnchor.constraint(greaterThanOrEqualToConstant: 39.5), labels[0].widthAnchor.constraint(lessThanOrEqualToConstant: 39.5)]
+        hints.forEach { $0.identifier = ControlFactory.sizeHintIdentifier }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        host.addSubview(row)
+        NSLayoutConstraint.activate(hints + [
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor), row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.widthAnchor.constraint(equalToConstant: 300),
+        ])
+        host.layoutSubtreeIfNeeded()
+        #expect(labels[0].preferredMaxLayoutWidth == 39.5, "told the width it has")
+        let (first, second) = (labels[0].alignmentRect(forFrame: labels[0].frame), labels[1].alignmentRect(forFrame: labels[1].frame))
+        #expect(second.minX >= first.maxX - 0.01, "no overlap: \(first), \(second)")
+    }
+
     @Test
     func capsHitInSequenceAreEachFrozenAndTheRestRedistributed() {
         let widths = Self.resolve([

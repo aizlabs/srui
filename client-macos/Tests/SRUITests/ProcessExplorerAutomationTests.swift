@@ -3402,7 +3402,13 @@ extension ProcessExplorerShellTests {
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
             let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            // The test process is not the active application and its window is concealed: both are
+            // pinned, and so is the pointer. The panel is this test's own, which no graph of
+            // another suite can take between two awaits.
             let panel = MetricsReadoutPanel()
+            panel.surroundings.applicationIsActive = { true }
+            panel.surroundings.windowIsSeen = { _ in true }
+            panel.surroundings.windowIsUnderPointer = { _, _ in true }
             @MainActor func graph(_ id: NodeId) throws -> MetricsGraphView {
                 try #require(registry.view(for: id) as? MetricsGraphView, "#\(id.value) is a native graph")
             }
@@ -3424,7 +3430,8 @@ extension ProcessExplorerShellTests {
                 view.scrollToVisible(view.bounds)
                 window.contentView?.layoutSubtreeIfNeeded()
                 let plot = view.plotRect
-                let place = view.convert(NSPoint(x: plot.minX + fraction * plot.width, y: plot.midY), to: nil)
+                // Inside the graph: its right end itself is not its own.
+                let place = view.convert(NSPoint(x: min(plot.minX + fraction * plot.width, plot.maxX - 0.5), y: plot.midY), to: nil)
                 let screen = window.convertPoint(toScreen: place)
                 @MainActor func event(_ type: NSEvent.EventType) throws -> NSEvent {
                     try #require(NSEvent.enterExitEvent(
@@ -3432,14 +3439,8 @@ extension ProcessExplorerShellTests {
                         context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
                     ))
                 }
-                // The test process is not the active application and its window is concealed: both
-                // are pinned, and so is the pointer. The panel is this test's own, which no graph
-                // of another suite can take between two awaits.
-                view.surroundings.applicationIsActive = { true }
-                view.surroundings.windowIsSeen = { _ in true }
-                view.surroundings.windowIsUnderPointer = { _, _ in true }
-                view.surroundings.panel = panel
-                view.surroundings.pointer = { screen }
+                view.readoutPanel = panel
+                panel.surroundings.pointer = { screen }
                 view.mouseEntered(with: try event(.mouseEntered))
                 let newest = try #require(view.snapshot?.newestOffset)
                 #expect(panel.graph === view && panel.parent === window && panel.isVisible, "\(name): at once")
@@ -3464,7 +3465,7 @@ extension ProcessExplorerShellTests {
                 if let note = try Self.captureWindowImage(window, name: "readout-\(name)", variable: Self.readoutCaptureVariable) {
                     print("PX-073-G19 image: \(note)")
                 }
-                view.surroundings.pointer = { nil }
+                panel.surroundings.pointer = { nil }
                 view.mouseExited(with: try event(.mouseExited))
                 #expect(panel.graph == nil && panel.parent == nil && !panel.isVisible, "\(name): gone with the pointer")
             }

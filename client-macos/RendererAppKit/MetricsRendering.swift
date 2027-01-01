@@ -24,10 +24,8 @@
 //
 // Reading a graph with the pointer (PX-073-G19): while the pointer is over the graph, the
 // crosshair is the vertical line under it and a readout beside it says what the samples there are
-// (`MetricsReadoutRendering.swift`). The reading is a function of the pointer's present place on
-// the screen, or of the sample the arrow keys stand at, and of what can be seen of the graph
-// (`crosshairPlace()`): it does not depend on which events came. The crosshair stays at the
-// pointer's place, not at a sample:
+// (`MetricsReadoutRendering.swift`, whose panel decides which graph is read and where). The
+// crosshair stays at the pointer's place, not at a sample:
 // as the time axis moves on under a pointer that rests, the line stays under the pointer and the
 // readout follows what has come there. A crosshair placed with the arrow keys stays at its sample,
 // with the same readout beside it, until Escape, until the focus goes or until the sample is
@@ -381,13 +379,15 @@ public final class MetricsGraphView: NSView {
     public private(set) var readout: MetricsReadout?
     /// Where the last draw put the crosshair's line, or `nil` when it drew none.
     public private(set) var lastCrosshairX: CGFloat?
-    /// What of the world outside the graph its reading depends on; a test pins it.
-    public var surroundings = MetricsSurroundings()
-    /// The sample the arrow keys stand at. While there is one it is the reading; otherwise the
-    /// pointer's place is (`crosshairPlace()`).
-    private var keyboardSample: Int64?
-    private var crosshairX: CGFloat?
-    var panel: MetricsReadoutPanel { surroundings.panel ?? .shared }
+    /// What shows the graph's reading and decides when it has one; `nil`: the application's own.
+    public var readoutPanel: MetricsReadoutPanel? {
+        didSet { if let window { panel.follow(window) } }
+    }
+    var panel: MetricsReadoutPanel { readoutPanel ?? .shared }
+    /// Counts the replica states shown, for the panel to know when to read again.
+    private(set) var snapshotVersion = 0
+    /// Where the pointer's line stands; `nil` for a sample's, whose place is the plot's own.
+    private var pointerX: CGFloat?
     /// The legend, tick labels and trace styles of the last full draw (local presentation).
     public private(set) var lastLegend: MetricsLegendLayout?
     public private(set) var lastTickLabels: (primary: [String], secondary: [String]) = ([], [])
@@ -530,7 +530,9 @@ public final class MetricsGraphView: NSView {
         let catchesUp = advances && now - lastAdvance < Self.leastScrollInterval
         if advances { lastAdvance = now }
         self.snapshot = snapshot
+        snapshotVersion += 1
         plainLegend = nil
+        fullLegend = nil
         refreshIntrinsicLegendHeight()
         if let from = shownRight, let to = snapshot?.newestOffset, to > from,
            !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp {
@@ -543,7 +545,6 @@ public final class MetricsGraphView: NSView {
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
         rebuildAccessibilityElements()
-        refreshCrosshair()
         needsDisplay = true
     }
 
@@ -571,31 +572,12 @@ public final class MetricsGraphView: NSView {
             self.animation = nil
             stopTimer()
         }
-        // The axis moved under a pointer that rests: another sample is there now.
-        refreshCrosshair()
         needsDisplay = true
-    }
-
-    public override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        if newWindow !== window { endReading() }
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { stopTimer() }
-        MetricsReadoutPanel.follow(self)
-    }
-
-    /// The graph or a container of it was collapsed, or is shown again.
-    public override func viewDidHide() {
-        super.viewDidHide()
-        refreshCrosshair()
-    }
-
-    public override func viewDidUnhide() {
-        super.viewDidUnhide()
-        MetricsReadoutPanel.geometryDidChange()
+        if let window { panel.follow(window) } else { stopTimer() }
     }
 
     /// The plot rectangle inside the view: axes and labels sit around it, the legend above it, and
@@ -621,6 +603,20 @@ public final class MetricsGraphView: NSView {
     /// Lays the legend out for the current size: rows of swatch + label above the plot, wrapping
     /// at the view's width, at most a third of its height; overflow becomes a `+N more` item.
     public func legendLayout() -> MetricsLegendLayout {
+        if let fullLegend, fullLegend.size == bounds.size, fullLegend.presentation == presentation { return fullLegend.layout }
+        let layout = makeLegendLayout()
+        fullLegend = (bounds.size, presentation, layout)
+        return layout
+    }
+
+    /// The last legend and what it was laid out for: a drawing asks for it three times and every
+    /// reading once, and each layout measures, and cuts, every label.
+    private var fullLegend: (size: NSSize, presentation: MetricsGraphPresentation, layout: MetricsLegendLayout)?
+    /// How often a legend was laid out, its words measured.
+    private(set) var legendLayoutCount = 0
+
+    private func makeLegendLayout() -> MetricsLegendLayout {
+        legendLayoutCount += 1
         guard let snapshot, !snapshot.series.isEmpty, !isCompact, presentation == .full else {
             return MetricsLegendLayout()
         }
@@ -741,6 +737,7 @@ public final class MetricsGraphView: NSView {
     private var plainLegend: (size: NSSize, presentation: MetricsGraphPresentation, layout: MetricsPlainLegendLayout)?
 
     private func makePlainLegendLayout() -> MetricsPlainLegendLayout {
+        legendLayoutCount += 1
         guard presentation == .plain, let snapshot, snapshot.series.count > 1, !isCompact else {
             return MetricsPlainLegendLayout()
         }
@@ -911,7 +908,6 @@ public final class MetricsGraphView: NSView {
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         rebuildAccessibilityElements()
-        MetricsReadoutPanel.geometryDidChange()
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -1015,7 +1011,9 @@ public final class MetricsGraphView: NSView {
                 path.stroke()
             }
         }
-        lastCrosshairX = crosshairX
+        // A sample's line where this very layout has the sample: the axis may have moved on since
+        // it was read.
+        lastCrosshairX = crosshairOffset.flatMap { pointerX ?? plotX(of: $0, edges: (layout.leftOffset, layout.rightOffset), in: rect) }
         if let x = lastCrosshairX {
             let line = NSBezierPath()
             line.move(to: NSPoint(x: x, y: rect.minY))
@@ -1215,49 +1213,42 @@ public final class MetricsGraphView: NSView {
 
     // MARK: Crosshair, readout and keyboard (local only)
 
-    /// Stands the crosshair at a sample, as the arrow keys do; `nil` takes it from there, and the
-    /// graph reads under the pointer again where that is over it.
-    public func setCrosshair(offset: Int64?) {
-        keyboardSample = offset
-        refreshCrosshair(claimsReadout: true)
-    }
-
-    /// Where the crosshair stands now, or `nil` when there is nothing to read. A function of the
-    /// present only: of the sample the arrow keys stand at or else of the pointer's place on the
-    /// screen, and of what can be seen of the graph. Nothing that happened before is remembered,
-    /// so nothing that moves, hides or covers the graph can leave a reading behind, and nothing
-    /// that brings it back needs the pointer to move.
-    private func crosshairPlace() -> (offset: Int64, x: CGFloat, screen: NSPoint)? {
-        guard let snapshot, let window, surroundings.applicationIsActive(), surroundings.windowIsSeen(window),
-              window.attachedSheet == nil, isShown else { return nil }
-        let seen = visibleRect.intersection(bounds)
-        guard !seen.isEmpty else { return nil }
-        // First of all whether the pointer is over the graph: for most graphs of a window it is
-        // not, and a commit then measures no word of them.
-        let pointer = keyboardSample == nil ? surroundings.pointer() : nil
-        let place = pointer.map { convert(window.convertPoint(fromScreen: $0), from: nil) }
-        guard keyboardSample != nil || place.map(seen.insetBy(dx: -0.5, dy: -0.5).contains) == true else { return nil }
+    /// The reading for a pointer at `point` of the graph, which it is over: every place of the
+    /// graph reads, the headline row and the axes as the nearest of the plot. It lays out nothing.
+    func reading(under point: NSPoint) -> (offset: Int64, x: CGFloat)? {
+        guard let snapshot, !isCompact else { return nil }
         let plot = plotRect
         let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
-        guard edges.right > edges.left else { return nil }
-        if let keyboardSample {
-            let fraction = Double(keyboardSample - edges.left) / Double(edges.right - edges.left)
-            // Right of the plot while the axis still moves on to a new sample: at its edge.
-            let x = plot.minX + CGFloat(Swift.min(fraction, 1)) * plot.width
-            guard fraction >= 0, x >= seen.minX - 0.5, x <= seen.maxX + 0.5 else { return nil }
-            let y = Swift.min(Swift.max(plot.midY, seen.minY), seen.maxY)
-            return (keyboardSample, x, window.convertPoint(toScreen: convert(NSPoint(x: x, y: y), to: nil)))
-        }
-        // Over the plot, its headline row or its time axis, as far as the graph is seen.
-        guard !isCompact, plot.width > 0, let pointer, let place, place.x >= plot.minX - 0.5, place.x <= plot.maxX + 0.5,
-              surroundings.windowIsUnderPointer(window, pointer) else { return nil }
-        let x = Swift.min(Swift.max(place.x, plot.minX), plot.maxX)
-        return (MetricsPlotLayout.offset(atX: Double(x - plot.minX), width: Double(plot.width), edges: edges), x, pointer)
+        guard plot.width > 0, edges.right > edges.left else { return nil }
+        // The plot's right end, the newest sample, is no place of the graph any more but of what is
+        // beside it: the last point of the plot reads it.
+        let x = point.x >= plot.maxX - 1 ? plot.maxX : Swift.max(point.x, plot.minX)
+        return (MetricsPlotLayout.offset(atX: Double(x - plot.minX), width: Double(plot.width), edges: edges), x)
+    }
+
+    /// The line at the sample at `offset`, as far as the plot can be seen there.
+    func line(at offset: Int64) -> (x: CGFloat, line: NSRect)? {
+        guard let snapshot else { return nil }
+        let plot = plotRect
+        let edges = MetricsPlotLayout.edges(of: snapshot, rightOffset: displayedRightOffset)
+        guard let x = plotX(of: offset, edges: edges, in: plot) else { return nil }
+        // A point wide, inside the plot at either of its ends.
+        let line = NSRect(x: Swift.min(Swift.max(x - 0.5, plot.minX), plot.maxX - 1), y: plot.minY, width: 1, height: plot.height)
+            .intersection(visibleRect)
+        return line.width > 0 && line.height >= 1 ? (x, line) : nil
+    }
+
+    /// Where a plot at `plot` whose time axis ends at `edges` has `offset`: at its right end while
+    /// the axis still moves on to a new sample, nowhere once it is left of the window.
+    private func plotX(of offset: Int64, edges: (left: Int64, right: Int64), in plot: NSRect) -> CGFloat? {
+        guard edges.right > edges.left, offset >= edges.left else { return nil }
+        let fraction = Double(offset - edges.left) / Double(edges.right - edges.left)
+        return plot.minX + CGFloat(Swift.min(fraction, 1)) * plot.width
     }
 
     /// Whether the graph is neither collapsed nor hidden, itself or in something that is. A node
     /// that is `hidden` keeps its place and is drawn with no opacity (§7.4).
-    private var isShown: Bool {
+    var isShown: Bool {
         guard !isHiddenOrHasHiddenAncestor else { return false }
         var view: NSView? = self
         while let current = view {
@@ -1267,78 +1258,37 @@ public final class MetricsGraphView: NSView {
         return true
     }
 
-    /// Brings the line, the words and the readout up to date with the crosshair's present place.
-    /// It lays nothing out: every commit, frame of motion and move of the pointer asks for it.
-    /// `claimsReadout`: somebody just asked for this reading (`MetricsReadoutPanel.show`).
-    func refreshCrosshair(claimsReadout: Bool = false) {
-        // A sample that was evicted cannot be read any more.
-        if let sample = keyboardSample, !holds(sample) { keyboardSample = nil }
-        guard let snapshot, let place = crosshairPlace() else { return clearReading() }
-        let claims = claimsReadout || (readout == nil && keyboardSample == nil)
-        let reading = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: utcOffsetSeconds)
-        crosshairOffset = place.offset
-        crosshairX = place.x
-        readout = reading
-        panel.show(reading, at: place.screen, for: self, claims: claims)
-        needsDisplay = true
+    /// Whether one of `series` still has the sample at `offset`.
+    func holds(_ offset: Int64, of series: Set<ItemId>) -> Bool {
+        snapshot?.series.contains { series.contains($0.seriesID) && Self.hasSample($0, at: offset) } ?? false
     }
 
-    /// Whether `offset` is within what any series still holds.
-    private func holds(_ offset: Int64) -> Bool {
-        snapshot?.series.contains { series in
-            guard let first = series.samples.first, let last = series.samples.last else { return false }
-            return offset >= Int64(first.offset) && offset <= Int64(last.offset)
-        } ?? false
+    private static func hasSample(_ series: MetricsSeriesSnapshot, at offset: Int64) -> Bool {
+        series.sampleIndex(atOrBefore: offset).map { Int64(series.samples[$0].offset) == offset } ?? false
     }
 
-    /// Ends the reading and forgets the arrow keys' sample.
-    func endReading() {
-        keyboardSample = nil
-        clearReading()
+    /// The panel reads the graph at `place`, or no longer does.
+    func show(_ place: MetricsReadoutPanel.Place?, _ readout: MetricsReadout?) {
+        let x = place.flatMap { $0.isSample ? nil : $0.x }
+        if crosshairOffset != place?.offset || pointerX != x { needsDisplay = true }
+        (crosshairOffset, pointerX, self.readout) = (place?.offset, x, readout)
     }
 
-    private func clearReading() {
-        guard crosshairOffset != nil || readout != nil else { return }
-        crosshairOffset = nil
-        crosshairX = nil
-        readout = nil
-        needsDisplay = true
-        panel.dismiss(self)
-    }
-
-    /// The pointer did something over the graph: it reads from now on, not the arrow keys.
-    private func pointerMoved() {
-        keyboardSample = nil
-        refreshCrosshair(claimsReadout: true)
-    }
-
-    public override func mouseEntered(with event: NSEvent) {
-        pointerMoved()
-    }
-
-    public override func mouseMoved(with event: NSEvent) {
-        pointerMoved()
-    }
-
-    /// A press that began on the graph: the pointer may leave it before the button is released.
-    public override func mouseDragged(with event: NSEvent) {
-        pointerMoved()
-    }
-
-    public override func mouseExited(with event: NSEvent) {
-        refreshCrosshair()
-    }
+    public override func mouseEntered(with event: NSEvent) { panel.reconcile() }
+    public override func mouseMoved(with event: NSEvent) { panel.reconcile() }
+    public override func mouseDragged(with event: NSEvent) { panel.reconcile() }
+    public override func mouseExited(with event: NSEvent) { panel.reconcile() }
 
     /// A reading made with the arrow keys goes with the keyboard focus.
     public override func resignFirstResponder() -> Bool {
-        if keyboardSample != nil { setCrosshair(offset: nil) }
+        panel.leaveSample(of: self)
         return super.resignFirstResponder()
     }
 
     /// The crosshair's reading in full words, as the arrow keys announce it.
     public var crosshairDescription: String? { crosshairOffset.flatMap(description(at:)) }
 
-    private func description(at offset: Int64) -> String? {
+    func description(at offset: Int64) -> String? {
         guard let snapshot else { return nil }
         let time = MetricsFormat.sampleClock(
             epochUnixMs: snapshot.epochUnixMs, offset: offset, utcOffsetSeconds: utcOffsetSeconds
@@ -1363,7 +1313,7 @@ public final class MetricsGraphView: NSView {
         let stops = itemOffsets
         guard !stops.isEmpty else { return }
         let target: Int64
-        if let current = keyboardSample ?? crosshairOffset {
+        if let current = crosshairOffset ?? panel.sample(in: self) {
             if step < 0 {
                 target = stops.last { $0 < current } ?? stops[0]
             } else {
@@ -1372,7 +1322,8 @@ public final class MetricsGraphView: NSView {
         } else {
             target = stops[stops.count - 1]
         }
-        setCrosshair(offset: target)
+        let series = snapshot?.series.filter { Self.hasSample($0, at: target) }.map(\.seriesID) ?? []
+        panel.stand(at: target, of: Set(series), in: self)
         if let words = description(at: target) {
             NSAccessibility.post(
                 element: self,
@@ -1386,7 +1337,7 @@ public final class MetricsGraphView: NSView {
         switch event.keyCode {
         case 123: moveCrosshair(by: -1) // left arrow
         case 124: moveCrosshair(by: 1) // right arrow
-        case 53: setCrosshair(offset: nil) // escape
+        case 53: panel.leaveSample(of: self) // escape
         default: super.keyDown(with: event)
         }
     }

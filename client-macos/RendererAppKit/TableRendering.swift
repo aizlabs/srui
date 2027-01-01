@@ -24,8 +24,9 @@
 //   cells in place.
 // - Column widths: each column is as wide as its heading and the cells of the rows in view
 //   (the first rows before the table is laid out); a text column at most
-//   `maximumMeasuredWidth`. The first column that is not numeric takes the spare width; when
-//   every column is numeric the last one does.
+//   `maximumMeasuredWidth`. The first column that is not numeric and has a name takes the
+//   spare width, so a column of marks ahead of the names (its heading is a symbol or nothing)
+//   stays as narrow as its marks (PX-073-G20); when every column is numeric the last one does.
 // - No figure is ever cut (`TableColumnLayout.ColumnDemand`, `distribute`): a numeric column
 //   is never narrower than its heading, nor than its widest measured figure with one digit of
 //   headroom, and it gives up no width, however narrow the table. A column of dashes only is
@@ -303,11 +304,19 @@ public final class TableColumnLayout: NSObject {
         places[column.identifier].map { columns[$0].numeric } ?? false
     }
 
-    /// The column that takes the spare width: the first declared that is not numeric, else the
-    /// last.
+    /// The column that takes the spare width: the first declared that is not numeric and has a
+    /// name, else the first that is not numeric, else the last. A heading without a letter or a
+    /// digit (none, or a symbol) names nothing: such a column holds marks beside the names, and
+    /// the spare width would push the names away from them.
     public func flexibleColumn(of count: Int) -> Int? {
         guard count > 0 else { return nil }
-        return (0..<count).first { !isNumeric(column: $0) } ?? count - 1
+        let texts = (0..<count).filter { !isNumeric(column: $0) }
+        return texts.first(where: isNamed) ?? texts.first ?? count - 1
+    }
+
+    private func isNamed(column index: Int) -> Bool {
+        columns.indices.contains(index)
+            && columns[index].title.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
     }
 
     /// Whether the column a reusable cell identifier belongs to is numeric; `nil` when it is no

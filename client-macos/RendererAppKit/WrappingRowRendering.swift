@@ -246,7 +246,9 @@ public final class WrappingRowView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         setContentCompressionResistancePriority(Self.rowCompressionPriority, for: .horizontal)
         setContentCompressionResistancePriority(Self.linesCompressionPriority, for: .vertical)
-        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // It wraps in, and takes, the width it is given: a Column that fills a Split's pane is not
+        // held to its widest line by a Row in it (PX-073-G20; `SplitPaneView.fillPriority`).
+        setContentHuggingPriority(SplitPaneView.flexibleHuggingPriority, for: .horizontal)
     }
 
     @available(*, unavailable)
@@ -415,7 +417,10 @@ public final class WrappingRowView: NSView {
         // takes no spare width, and the Row of a label, a value and that bar takes none for it.
         let hints = widthHints(of: view)
         if hints.maximum < .greatestFiniteMagnitude, hints.maximum <= hints.minimum + 0.5 { return (false, false) }
-        let grows = view.contentHuggingPriority(for: .horizontal) < .defaultLow
+        // A wrapping Row hugs that little by itself: it grows where its node says so.
+        let grows = view is WrappingRowView
+            ? (growWeights.object(forKey: view)?.doubleValue ?? 0) > 0
+            : view.contentHuggingPriority(for: .horizontal) < .defaultLow
         let greedy = view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView
         let shown = !view.isHidden
         let children: [NSView]?

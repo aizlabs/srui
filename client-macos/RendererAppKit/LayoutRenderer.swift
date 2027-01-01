@@ -1341,6 +1341,28 @@ public final class LayoutRenderer {
         handle.rowBaselineConstraints = constraints
     }
 
+    /// The shown children of a Column with `grow > 0` are as high as their weights say, one to
+    /// another (PX-073-G20), where nothing else decides it: the height a Column has to spare went
+    /// to one of several children that grow alike, whichever AppKit's stack view chose. Weaker
+    /// than every hugging, so a child that has a height of its own to keep keeps it.
+    private func growShares(in stack: NSStackView) -> [NSLayoutConstraint] {
+        let growing = stack.arrangedSubviews.compactMap { child -> (view: NSView, weight: CGFloat)? in
+            guard !child.isHidden, let weight = WrappingRowView.growWeights.object(forKey: child)?.doubleValue,
+                  weight > 0, weight.isFinite else { return nil }
+            return (child, CGFloat(weight))
+        }
+        return zip(growing, growing.dropFirst()).map { first, next in
+            let share = next.view.heightAnchor.constraint(
+                equalTo: first.view.heightAnchor, multiplier: next.weight / first.weight
+            )
+            share.priority = Self.growSharePriority
+            return share
+        }
+    }
+
+    /// Below the hugging of a child that grows (249).
+    private static let growSharePriority = NSLayoutConstraint.Priority(rawValue: 248)
+
     private func reconcileFillConstraints(for handle: RenderHandle) {
         guard let stack = handle.view as? NSStackView else { return }
         reconcileRowBaseline(for: handle, stack: stack)
@@ -1402,6 +1424,7 @@ public final class LayoutRenderer {
                     rowFills.append(within)
                 }
             }
+            rowFills += growShares(in: stack)
         }
         NSLayoutConstraint.activate(splitFills + rowFills)
         handle.propertyConstraints[.paddingRole] = splitFills + rowFills

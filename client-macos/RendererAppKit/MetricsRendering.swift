@@ -382,8 +382,10 @@ public final class MetricsGraphView: NSView {
         super.init(frame: frameRect)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setContentHuggingPriority(.defaultLow, for: .horizontal)
-        setContentHuggingPriority(.defaultLow, for: .vertical)
+        // Stretched by its container from its natural height, a Split's pane included, whose fill
+        // is weaker than an ordinary view's hugging (PX-073-G20; `SplitPaneView.fillPriority`).
+        setContentHuggingPriority(SplitPaneView.flexibleHuggingPriority, for: .horizontal)
+        setContentHuggingPriority(SplitPaneView.flexibleHuggingPriority, for: .vertical)
         // The natural height yields before a window refuses to get shorter (PX-073-G16): below
         // the priority AppKit holds a window's size at (500), so in a short window a graph gives
         // its height to what must keep its own (a table's rows) down to the mount's least

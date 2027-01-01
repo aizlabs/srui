@@ -1636,6 +1636,7 @@ public actor EventOutbox {
     func commitLiveRender<T: Sendable>(
         binding: EventOutboxConnectionBinding,
         sessionIncarnation suppliedIncarnation: EventOutboxSessionIncarnation? = nil,
+        reservesRender: Bool = true,
         publish: @Sendable () -> T,
         committed: @Sendable (T) -> Bool
     ) async -> LiveRenderCommit<T>? {
@@ -1654,7 +1655,7 @@ public actor EventOutbox {
         }
 
         let result = publish()
-        guard committed(result) else {
+        guard committed(result), reservesRender else {
             return LiveRenderCommit(result: result, renderToken: nil)
         }
 

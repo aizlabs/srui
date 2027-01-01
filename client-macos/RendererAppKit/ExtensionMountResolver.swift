@@ -42,7 +42,8 @@ public enum ExtensionMountDecision: Equatable, Sendable {
 /// Owns the exact negotiated extension registry and §11.1 fallback policy.
 @MainActor
 public final class ExtensionMountResolver {
-    private var extensionKinds: [TypeRef: ExtensionControlKind] = [:]
+    /// The native kinds registered now, by the type the session assigned each.
+    private(set) var extensionKinds: [TypeRef: ExtensionControlKind] = [:]
 
     public init() {}
 

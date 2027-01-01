@@ -238,6 +238,12 @@ public final class TerminalView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
     }
 
+    /// Reports the current size again, unchanged or not: to a new connection, which knows none.
+    func reportSizeAgain() {
+        lastReportedSize = nil
+        scheduleResize()
+    }
+
     private func publishResize() {
         measureCells()
         guard !bounds.width.isNaN, !bounds.height.isNaN, bounds.width > 0, bounds.height > 0 else { return }

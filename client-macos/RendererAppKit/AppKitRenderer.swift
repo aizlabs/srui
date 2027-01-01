@@ -93,6 +93,18 @@ public final class AppKitRenderer {
         try layoutRenderer.apply(transaction: transaction, newStore: newStore)
     }
 
+    /// Renders several commits at once: the state the last of them left, `newStore` (§12.2).
+    public func apply(transactions: [Transaction], newStore: SemanticStore) throws {
+        guard let merged = RenderCoalescing.merged(transactions) else { return }
+        try layoutRenderer.apply(transaction: merged, newStore: newStore)
+    }
+
+    /// Keeps the mounted tree for a session resumed at `store`, if it shows exactly that state;
+    /// `false` when `store` must be mounted instead (§18; `LayoutRenderer.adoptMountedTree`).
+    public func adoptMountedTree(for store: SemanticStore) throws -> Bool {
+        try layoutRenderer.adoptMountedTree(for: store)
+    }
+
     public func showWindows() {
         layoutRenderer.showWindows()
     }

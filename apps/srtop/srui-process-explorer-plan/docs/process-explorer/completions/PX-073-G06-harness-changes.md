@@ -32,7 +32,7 @@ The gate harness on this branch (from `origin/main`) has the same places and is 
 
 For both files:
 
-15. A button of the page Recorded (Stop, Remove) is disabled until it has stood there for 0.6 s: after Start, after Stop and after an entry left wait until it is enabled. A menu's Start or Stop Recording and Tag are for the row the client shows selected, and may be chosen at once after selecting it. Start and Stop do only what their label said where they were chosen; what is not carried out is said in the status bar (312) for 10 s, so read the page's own words there only after that.
+15. A button of the page Recorded (Stop, Remove) is disabled until it has stood there for 0.6 s: after Start, after Stop and after an entry left wait until it is enabled. The commands for one process in the context menu and the Process menu are never disabled for the sake of the selected process, and may be chosen at once after selecting a row. Start and Stop do only what their label said where they were chosen; what is not carried out is said in the status bar (312) for 10 s, so read the page's own words there only after that.
 15a. In the context menus 441 and 446 (Terminate…), the Tag items and 624 and 626 stay enabled whichever process is selected (`window-chrome.md` section 12, R9). While the window is stale the client disables them like every control.
 16. In the key and the readout an ended recording reads `unavailable` and a stopped one `paused`; in the fallback tables likewise, with at most 60 rows a line.
 17. Tag (79), Terminate… (328) and the outcome line (88) are children 2 and 3 of the inspector, under its name and PID line. Tab order: table, Tag, Terminate…, command line, Start Recording.

@@ -493,6 +493,36 @@ mod prefill_tests {
     use crate::procfs::MonotonicClock;
     use std::time::Duration;
 
+    /// Every schedule that is not refused can be done: what is started is
+    /// listed by the scan it is started after (the pre-fill's scan `n` is the
+    /// source's `n + 1`), and ends within the pre-fill.
+    #[test]
+    fn a_prefill_that_cannot_record_what_it_was_asked_to_is_refused() {
+        let end = |scans: u32| scans * PREFILL_ENDS.1 / 100;
+        for scans in 1..=900 {
+            for count in 0..=PREFILL_RECORDINGS.len() {
+                let planned = prefill_recordings(count, scans);
+                let listed = |(pid, at): &(u32, u32)| {
+                    let mut source = HostFixtureSource::default()
+                        .with_exit(PREFILL_ENDS.0, u64::from(end(scans)));
+                    source.scans = u64::from(at + 1);
+                    let records = source.snapshot().records;
+                    records
+                        .iter()
+                        .any(|record| record.key.pid == Observed::Known(*pid))
+                };
+                match planned {
+                    Ok(planned) => {
+                        assert_eq!(planned.len(), count);
+                        assert!(planned.iter().all(listed), "{scans} scans: {planned:?}");
+                    }
+                    Err(_) => assert!(count >= 3 && scans < 4, "{count} in {scans}"),
+                }
+            }
+        }
+        assert!(prefill_recordings(3, 1).is_err());
+    }
+
     #[test]
     fn a_prefill_window_is_whole_seconds_within_the_graphs_window() {
         assert_eq!(parse_prefill_seconds("1"), Some(1));

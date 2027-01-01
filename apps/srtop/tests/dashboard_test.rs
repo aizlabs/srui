@@ -3508,4 +3508,20 @@ fn a_prefill_is_refused_with_any_real_source() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("whole seconds from 1 to 900"));
+    // So are recordings it has too few scans for (PX-073-G20).
+    let output = Command::new(env!("CARGO_BIN_EXE_srtop"))
+        .args([
+            "--socket",
+            "/nonexistent/px073g20/srtop.sock",
+            "--fake-host",
+        ])
+        .args(["--dashboard", "--process-history", "60"])
+        .args(["--prefill-history", "1", "--prefill-recordings", "3"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs a longer --prefill-history"));
 }

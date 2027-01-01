@@ -103,6 +103,12 @@ public struct ModelItem: Equatable, Sendable, CustomStringConvertible {
         "ModelItem(id: \(itemID), value: \(value), properties: \(properties.count))"
     }
 
+    /// Collects the resource hashes of the item's value and properties (§14).
+    func collectResourceHashes(into hashes: inout Set<ResourceHash>) {
+        value.collectResourceHashes(into: &hashes)
+        for value in properties.values { value.collectResourceHashes(into: &hashes) }
+    }
+
     /// `true` when the item carries one of the hierarchical shape properties (§8).
     var carriesTreeShape: Bool {
         properties[.treeDepth] != nil || properties[.descendantCount] != nil
@@ -201,6 +207,11 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
     /// for the model's lifetime: a model that never held one is a flat list of roots (§8).
     public internal(set) var treeShaped: Bool
 
+    /// Set once any item that references a resource (§14) has been written, and kept for the
+    /// model's lifetime: only such a model's items are read for the resources in use, which every
+    /// commit asks for.
+    private(set) var mayReferenceResources = false
+
     /// Constructs a new empty collection model with specified item count (§8, §13).
     public init(id: ModelId, modelType: TypeRef, itemCount: UInt64) {
         self.id = id
@@ -211,9 +222,15 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
         self.treeShaped = false
     }
 
-    private mutating func noteTreeShape(_ incoming: [ModelItem]) {
+    /// Every write of items passes here first.
+    private mutating func noteIncoming(_ incoming: [ModelItem]) {
         if !treeShaped && incoming.contains(where: { $0.carriesTreeShape }) {
             treeShaped = true
+        }
+        if !mayReferenceResources {
+            var hashes: Set<ResourceHash> = []
+            for item in incoming { item.collectResourceHashes(into: &hashes) }
+            mayReferenceResources = !hashes.isEmpty
         }
     }
 
@@ -252,7 +269,7 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
         var open: [(index: UInt64, depth: UInt64, end: UInt64)] = []
         var pos: UInt64? = nil
         var reachAtPos = -1
-        for index in items.keys.sorted() {
+        for index in cachedIndices {
             guard let item = items[index] else { continue }
             let depth: UInt64
             let descendants: UInt64
@@ -381,9 +398,18 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
         items[index]
     }
 
+    /// The cached indices in ascending order. A wholly cached model, as a metrics history always is,
+    /// holds `0..<itemCount` and needs no sort: every commit walks these several times.
+    private var cachedIndices: [UInt64] {
+        if UInt64(items.count) == itemCount, items.keys.allSatisfy({ $0 < itemCount }) {
+            return Array(0..<itemCount)
+        }
+        return items.keys.sorted()
+    }
+
     /// Returns all currently cached (index, item) pairs in ascending index order.
     public func iterCachedItems() -> [(UInt64, ModelItem)] {
-        items.keys.sorted().compactMap { idx in
+        cachedIndices.compactMap { idx in
             guard let item = items[idx] else { return nil }
             return (idx, item)
         }
@@ -394,7 +420,7 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
         var ranges: [SemanticRange] = []
         var currentRange: SemanticRange? = nil
 
-        for idx in items.keys.sorted() {
+        for idx in cachedIndices {
             if var r = currentRange {
                 if r.start + r.length == idx {
                     r.length += 1
@@ -462,7 +488,7 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
             }
         }
 
-        noteTreeShape(items)
+        noteIncoming(items)
         let n = UInt64(items.count)
         if n > 0 {
             shiftCachedIndices(fromIndex: index, delta: Int64(n))
@@ -553,7 +579,7 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
         index: UInt64?,
         items: [ModelItem]
     ) throws {
-        noteTreeShape(items)
+        noteIncoming(items)
         for (i, item) in items.enumerated() {
             if let baseIdx = index {
                 let targetIdx = baseIdx + UInt64(i)
@@ -621,7 +647,7 @@ public struct Model: Equatable, Sendable, CustomStringConvertible {
             }
         }
 
-        noteTreeShape(items)
+        noteIncoming(items)
         // Remove old cached items in [startIndex, endIndex)
         for idx in startIndex..<endIndex {
             if let old = self.items.removeValue(forKey: idx) {

@@ -108,8 +108,7 @@ public struct MetricsLedger: Equatable, Sendable {
     /// The ledger a client can reconstruct from a replica it did not watch being built: the graphs
     /// and series ids it holds. A client never learns history it was not sent (spec 10.2).
     public init(seededFrom store: SemanticStore, namespace ns: MetricsNamespace) {
-        for node in MetricsStoreAccess.nodesInIDOrder(store) {
-            guard node.nodeType == ns.seriesGraph else { continue }
+        for node in MetricsStoreAccess.nodesInIDOrder(store, ofType: ns.seriesGraph) {
             graphsCreated += 1
             if let set = node.getProperty(.modelRef)?.asUnsignedInt,
                let model = store.getModel(ModelId(set)), model.modelType == ns.seriesSet {
@@ -152,18 +151,20 @@ public enum MetricsCheckError: Error, Equatable, Sendable, CustomStringConvertib
 // MARK: - Store access helpers
 
 enum MetricsStoreAccess {
-    /// Every node of the store in ascending id order. Every node is a root or a descendant of one.
-    static func nodesInIDOrder(_ store: SemanticStore) -> [Node] {
-        var out: [Node] = []
-        out.reserveCapacity(store.nodeCount)
+    /// Every node of the store, or those of one type, in ascending id order. Every node is a root
+    /// or a descendant of one.
+    static func nodesInIDOrder(_ store: SemanticStore, ofType type: TypeRef? = nil) -> [Node] {
+        // The ids are sorted, not the nodes: this runs for every commit, and a node is far larger.
+        var ids: [UInt64] = []
+        ids.reserveCapacity(store.nodeCount)
         var pending = store.rootIDs
         while let id = pending.popLast() {
             guard let node = store.getNode(id) else { continue }
-            out.append(node)
+            if type == nil || node.nodeType == type { ids.append(id.value) }
             pending.append(contentsOf: node.orderedChildren)
         }
-        out.sort { $0.id < $1.id }
-        return out
+        ids.sort()
+        return ids.compactMap { store.getNode(NodeId($0)) }
     }
 
     /// A model's held items in index order (the whole contents of a dense model).
@@ -325,7 +326,7 @@ func checkMetricsDomain(_ value: Double, _ axis: MetricsAxis, _ rule: MetricsRul
 /// Slot -> bound series id for every graph (D4's bindings).
 private func slotBindings(_ store: SemanticStore, _ ns: MetricsNamespace) -> [ModelId: ItemId] {
     var out: [ModelId: ItemId] = [:]
-    for node in MetricsStoreAccess.nodesInIDOrder(store) where node.nodeType == ns.seriesGraph {
+    for node in MetricsStoreAccess.nodesInIDOrder(store, ofType: ns.seriesGraph) {
         guard let set = metricsUInt(node.getProperty(.modelRef)) else { continue }
         for item in MetricsStoreAccess.heldItems(store, ModelId(set)) {
             if let slot = metricsUInt(item.getProperty(ns.property(MetricsPropertyID.samplesModel))) {
@@ -700,6 +701,8 @@ private struct MetricsEndRules {
         }
 
         let nodes = MetricsStoreAccess.nodesInIDOrder(store)
+        // What S3 asks every graph: the other nodes that name a model.
+        let referencing = nodes.filter { $0.nodeType != ns.seriesGraph && $0.getProperty(.modelRef) != nil }
         var owned: [ModelId: NodeId] = [:]
         var gauges = 0
         for node in nodes {
@@ -710,11 +713,11 @@ private struct MetricsEndRules {
                     gauges += 1
                     try gauge(node)
                 case MetricsTypeID.seriesGraph:
-                    try graph(node, nodes: nodes, owned: &owned)
+                    try graph(node, referencing: referencing, owned: &owned)
                 default:
                     try fail(.S2, "\(type) is not a profile node type") as Void
                 }
-            } else if let property = node.properties.keys.sorted().first(where: { $0.namespaceID == ns.id }) {
+            } else if let property = node.properties.keys.filter({ $0.namespaceID == ns.id }).min() {
                 try fail(.S2, "profile property \(property) on a standard node \(node.id.value)") as Void
             }
         }
@@ -855,7 +858,7 @@ private struct MetricsEndRules {
         try labels(props)
     }
 
-    private func graph(_ node: Node, nodes: [Node], owned: inout [ModelId: NodeId]) throws {
+    private func graph(_ node: Node, referencing: [Node], owned: inout [ModelId: NodeId]) throws {
         typealias P = MetricsPropertyID
         let props = node.properties
         func get(_ local: UInt32) -> Value? { props[ns.property(local)] }
@@ -907,7 +910,7 @@ private struct MetricsEndRules {
             }
         }
         let mineSet = Set(mine)
-        for other in nodes where other.id != node.id && other.nodeType != ns.seriesGraph {
+        for other in referencing {
             if let model = metricsUInt(other.getProperty(.modelRef)), mineSet.contains(ModelId(model)) {
                 try fail(.S3, "a graph's models are referenced by that graph only") as Void
             }

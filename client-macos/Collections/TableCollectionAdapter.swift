@@ -374,7 +374,8 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     public func update(model: Model?, modelID: ModelId?, tableView: NSTableView) {
         let selectedItemIDs = selectedItemIDs(in: tableView)
         let previousID = self.modelID
-        let previousCount = self.model?.itemCount
+        let previous = self.model
+        let previousCount = previous?.itemCount
 
         isSuppressingSelectionEvents = true
         defer { isSuppressingSelectionEvents = false }
@@ -399,8 +400,10 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
             tableView.reloadData()
             lastRowUpdate = .fullReload
         } else {
-            lastRowUpdate = .contentReload(reloadRealizedRows(in: tableView))
+            let reloaded = reloadRealizedRows(in: tableView, changedSince: cellsMoved ? nil : previous)
+            lastRowUpdate = reloaded.isEmpty ? .none : .contentReload(reloaded)
         }
+        cellsMoved = false
 
         restoreSelection(selectedItemIDs, in: tableView)
         refreshRowAccessibility(in: tableView)
@@ -708,13 +711,23 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     /// them too, or one scrolled into view shows the item a previous commit held at that row,
     /// for example on the row a local selection just moved to by ItemId. Rows without a view are
     /// built from the current model when they appear.
-    private func reloadRealizedRows(in tableView: NSTableView) -> IndexSet {
+    ///
+    /// With `previous`, the model those views were built from, only the rows that hold another item
+    /// now, as the inline rows do (`applyRowUpdate`): a table of devices or processes changes a few
+    /// of its rows in a commit.
+    private func reloadRealizedRows(in tableView: NSTableView, changedSince previous: Model? = nil) -> IndexSet {
         var indexes = visibleRowIndexes(in: tableView)
         let rowCount = tableView.numberOfRows
         tableView.enumerateAvailableRowViews { _, row in
             if row >= 0, row < rowCount { indexes.insert(row) }
         }
         let columnIndexes = IndexSet(integersIn: 0..<tableView.numberOfColumns)
+        if let previous, let model, !indexes.isEmpty, !columnIndexes.isEmpty {
+            indexes = indexes.filteredIndexSet {
+                previous.getItemByIndex(UInt64($0)) != model.getItemByIndex(UInt64($0))
+            }
+            guard !indexes.isEmpty else { return indexes }
+        }
         if !indexes.isEmpty, !columnIndexes.isEmpty {
             tableView.reloadData(forRowIndexes: indexes, columnIndexes: columnIndexes)
         } else {

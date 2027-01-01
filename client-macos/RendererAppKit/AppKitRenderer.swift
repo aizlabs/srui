@@ -81,8 +81,19 @@ public final class AppKitRenderer {
         try layoutRenderer.validateExtensionMounts(in: store)
     }
 
-    public func attach(store: SemanticStore) throws {
-        try layoutRenderer.mount(store: store)
+    /// Mounts `store`. `owner` says whose tree it is, for `adoptMountedTree(for:owner:)`.
+    public func attach(store: SemanticStore, owner: AnyHashable? = nil) throws {
+        try layoutRenderer.mount(store: store, owner: owner)
+    }
+
+    /// Keeps the mounted tree for a session resumed at `store`, if it is `owner`'s and shows
+    /// exactly that state; `false` when `store` must be mounted instead (§18).
+    public func adoptMountedTree(for store: SemanticStore, owner: AnyHashable) throws -> Bool {
+        guard try layoutRenderer.adoptMountedTree(for: store, owner: owner) else { return false }
+        // What the adapters asked for while no connection could send it is in flight nowhere: the
+        // resumed session asks again for what is still missing (§8, §22.7).
+        clearCollectionRangeTrackers()
+        return true
     }
 
     @discardableResult
@@ -91,18 +102,6 @@ public final class AppKitRenderer {
         newStore: SemanticStore
     ) throws -> [DirtyClassification] {
         try layoutRenderer.apply(transaction: transaction, newStore: newStore)
-    }
-
-    /// Renders several commits at once: the state the last of them left, `newStore` (§12.2).
-    public func apply(transactions: [Transaction], newStore: SemanticStore) throws {
-        guard let merged = RenderCoalescing.merged(transactions) else { return }
-        try layoutRenderer.apply(transaction: merged, newStore: newStore)
-    }
-
-    /// Keeps the mounted tree for a session resumed at `store`, if it shows exactly that state;
-    /// `false` when `store` must be mounted instead (§18; `LayoutRenderer.adoptMountedTree`).
-    public func adoptMountedTree(for store: SemanticStore) throws -> Bool {
-        try layoutRenderer.adoptMountedTree(for: store)
     }
 
     public func showWindows() {

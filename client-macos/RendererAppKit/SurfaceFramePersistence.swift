@@ -76,16 +76,26 @@ public final class SurfaceFrameStore {
     }
 }
 
-/// Reports where a window is each time the user ends a move or a resize. Registered by
+/// Reports where a window is each time the user ends a move or a resize, and that it was closed
+/// (hiding or minimizing it is neither). Registered by
 /// selector, so the registration ends with this object: its owner needs no matching call, and
 /// nothing outlives a renderer whose window was closed by someone else.
 @MainActor
 final class SurfaceFrameObserver: NSObject {
     private let onUserFrame: @MainActor (NSRect) -> Void
+    private let onClose: @MainActor () -> Void
 
-    init(window: NSWindow, onUserFrame: @escaping @MainActor (NSRect) -> Void) {
+    init(
+        window: NSWindow,
+        onUserFrame: @escaping @MainActor (NSRect) -> Void,
+        onClose: @escaping @MainActor () -> Void = {}
+    ) {
         self.onUserFrame = onUserFrame
+        self.onClose = onClose
         super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowClosed(_:)), name: NSWindow.willCloseNotification, object: window
+        )
         for name in [NSWindow.didEndLiveResizeNotification, NSWindow.didMoveNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(userSetFrame(_:)), name: name, object: window)
         }
@@ -99,4 +109,6 @@ final class SurfaceFrameObserver: NSObject {
         guard let window = notification.object as? NSWindow else { return }
         onUserFrame(window.frame)
     }
+
+    @objc private func windowClosed(_ notification: Notification) { onClose() }
 }

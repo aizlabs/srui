@@ -234,6 +234,9 @@ public final class WrappingRowView: NSView {
     private var linesHeight: CGFloat = NSView.noIntrinsicMetric
     private var arrangedWidth: CGFloat = -1
     private var needsArrange = true
+    /// The children's natural sizes as `arrange` measured them, for the intrinsic width AppKit
+    /// reads later in the same constraints pass; empty at any other time.
+    private var measuredSizes: [ObjectIdentifier: NSSize] = [:]
 
     public init() {
         super.init(frame: .zero)
@@ -291,7 +294,7 @@ public final class WrappingRowView: NSView {
     public override var intrinsicContentSize: NSSize {
         // An empty child (`isEmpty`) takes no width and no gap.
         let solid = arrangedSubviews.filter { !$0.isHidden && !Self.isEmpty($0) }
-        let width = solid.map { naturalSize(of: $0).width }.reduce(0, +)
+        let width = solid.map { (measuredSizes[ObjectIdentifier($0)] ?? naturalSize(of: $0)).width }.reduce(0, +)
             + spacing * CGFloat(max(0, solid.count - 1)) + edgeInsets.left + edgeInsets.right
         singleLineWidth = width
         return NSSize(width: width, height: linesHeight)
@@ -310,12 +313,14 @@ public final class WrappingRowView: NSView {
             arrange(for: bounds.width)
         }
         super.updateConstraints()
+        measuredSizes = [:]
     }
 
     public override func layout() {
         if needsArrange || abs(bounds.width - arrangedWidth) > 0.5 {
             arrange(for: bounds.width)
         }
+        measuredSizes = [:]
         super.layout()
         let height: CGFloat
         if alignment == .fill {
@@ -635,7 +640,13 @@ public final class WrappingRowView: NSView {
         let visible = arrangedSubviews.filter { !$0.isHidden }
         // An empty child (`isEmpty`) is no width and no gap: it stays on the line it falls on.
         let solids = visible.map { !Self.isEmpty($0) }
-        let naturals = zip(visible, solids).map { view, solid in solid ? naturalSize(of: view).width : 0 }
+        measuredSizes = [:]
+        let naturals = zip(visible, solids).map { view, solid -> CGFloat in
+            guard solid else { return 0 }
+            let size = naturalSize(of: view)
+            measuredSizes[ObjectIdentifier(view)] = size
+            return size.width
+        }
         typealias Entry = (view: NSView, base: CGFloat, solid: Bool)
         /// The gaps of a line: one between each two children that are not empty.
         func gaps(_ line: [Entry]) -> CGFloat {

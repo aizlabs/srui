@@ -12,8 +12,6 @@
 //   decoded images are committed to the renderer. Failures log/drop and keep placeholders.
 // - §15 Capability negotiation: `CLIENT HELLO` / `SERVER WELCOME` establish the session; resume
 //   reuses the retained negotiated set instead of re-parsing profiles from `RESUME_OK`.
-// - §12.2 A commit is not a render frame: commits queued behind one another (a resume's replay) are
-//   applied one by one and rendered together, within a bounded delay (PX-073-G18).
 // - §18 Reconnect and resynchronization: `CLIENT RESUME` carries `last_applied_revision` and
 //   `last_acked_event_seq`. `SERVER RESYNC_REQUIRED` and a HELLO catch-up snapshot (when
 //   `WELCOME.initial_revision > 0`) replace the replica; incremental transactions never do.
@@ -150,6 +148,8 @@ private struct SessionContinuityMutationLease: Sendable {
 /// resume extension sessions. Exact binding/incarnation ownership fences every shared native,
 /// Terminal, rate-budget, and replica mutation across replacement controller instances.
 public final class SessionContinuityContext: @unchecked Sendable {
+    /// Names this saved connection's context in `MountedTreeOwner`; never reused.
+    fileprivate let id = UUID()
     private let lock = NSLock()
     private var activeOwnership: SessionContinuityOwnership?
     private var retiredOwnerships: Set<SessionContinuityOwnership> = []
@@ -422,6 +422,14 @@ private enum ProtocolPhase: Equatable {
     case failed
 }
 
+/// Whose native tree the shared renderer shows (§18): the saved connection, the server session and
+/// what was negotiated with it. A reconnect keeps the tree only when all three are its own.
+private struct MountedTreeOwner: Hashable {
+    let context: UUID
+    let sessionID: String
+    let capabilities: CapabilitySet
+}
+
 private struct RendererUpdateResult: Sendable {
     var didRender: Bool
     var resyncLaneEpoch: UInt64?
@@ -571,14 +579,6 @@ private struct SemanticAutomationSessionState: Sendable {
     var ownership: SemanticActionOwnership?
 }
 
-/// Commits the replica holds and the native tree does not show yet (§12.2).
-private struct DeferredRender {
-    var transactions: [Transaction]
-    var operationCount: Int
-    /// Uptime of the first of them, in nanoseconds.
-    let since: UInt64
-}
-
 /// Central coordinator managing client session lifecycle, message decoding, store application,
 /// outbox event dispatch, resource assembly, and UI rendering (§22, §22.2).
 public final class SessionController: @unchecked Sendable {
@@ -609,16 +609,6 @@ public final class SessionController: @unchecked Sendable {
     /// legitimate full replay is never throttled by queue depth, while still capping the per
     /// transaction task/UUID/dictionary overhead that the transport's byte gate cannot bound.
     private static let maxQueuedIngressTransactions = 2048
-    /// Commits the lane has applied and not yet rendered (§12.2), or `nil`. Written by the serial
-    /// transaction lane only; cleared by the render that shows them and by `stop()`.
-    private var deferredRender: DeferredRender?
-    /// How long a commit may wait for the ones queued behind it before the lane renders (§12.2):
-    /// a server that commits faster than this client draws still sees its window advance.
-    private static let defaultRenderCoalescingNanoseconds: UInt64 = 100_000_000
-    /// Operations held for one coalesced render. The transport's byte credit of a deferred commit
-    /// is already returned, so this is what bounds them (§26).
-    private static let maxDeferredRenderOperations = 4096
-    private var _renderCoalescingNanosecondsForTesting: UInt64?
     private var streamDecoder = SRUIMessageStreamDecoder()
     private var receiveTask: Task<Void, Never>?
     /// The handshake send is published before it can enter Transport so stop() can cancel,
@@ -634,7 +624,7 @@ public final class SessionController: @unchecked Sendable {
     private var hasMountedInitialTree = false
     /// Whether this controller's own `stop()` retired its mount. A controller started again after
     /// that mounts afresh; only a successor controller, which every reconnect makes, keeps the
-    /// tree its predecessor left (`adoptsMountedTree`, PX-073-G18).
+    /// tree its predecessor left (PX-073-G18).
     @MainActor private var retiredMount = false
     private var pendingResync = false
     /// Stages the envelopes of the snapshot the outstanding continuity decision announced; only a
@@ -3233,29 +3223,6 @@ public final class SessionController: @unchecked Sendable {
     ) async {
         defer { finishQueuedTransaction(taskID) }
         await predecessor?.value
-        await admitQueuedTransaction(
-            wireTransaction,
-            taskID: taskID,
-            lifecycleGeneration: lifecycleGeneration,
-            binding: binding
-        )
-        // A commit is deferred only for a successor to render. When this is the last one on the
-        // lane and it did not (it was dropped, or its transaction was refused), render here.
-        if !hasQueuedTransactionBehind(taskID) {
-            await renderDeferredCommits(binding: binding)
-        }
-    }
-
-    private func hasQueuedTransactionBehind(_ taskID: UUID) -> Bool {
-        withStateLock { transactionIngressOrder.last.map { $0 != taskID } ?? false }
-    }
-
-    private func admitQueuedTransaction(
-        _ wireTransaction: SRUITransaction,
-        taskID: UUID,
-        lifecycleGeneration: UInt64,
-        binding: EventOutboxConnectionBinding
-    ) async {
         guard !Task.isCancelled, ownsTransactionIngressLifecycle(lifecycleGeneration) else {
             return
         }
@@ -3288,7 +3255,7 @@ public final class SessionController: @unchecked Sendable {
               allowsDataPlane(withStateLock({ phase })) else {
             return
         }
-        await handleTransaction(wireTransaction, queuedAs: taskID)
+        await handleTransaction(wireTransaction)
     }
 
     /// The current session incarnation of the connection a queued transaction arrived on.
@@ -3340,11 +3307,6 @@ public final class SessionController: @unchecked Sendable {
             case .admitted:
                 return true
             case .wait(let nanoseconds):
-                // A deferred commit does not wait out a slow refill: it is shown first when the
-                // refill ends after the coalescing window does.
-                if deferredRenderExpires(within: nanoseconds) {
-                    await renderDeferredCommits(binding: binding)
-                }
                 try await Task.sleep(for: .nanoseconds(Int64(nanoseconds)))
             }
         }
@@ -3467,12 +3429,6 @@ public final class SessionController: @unchecked Sendable {
     }
 
     static var maxQueuedIngressTransactionsForTesting: Int { maxQueuedIngressTransactions }
-
-    /// Test seam for the render coalescing window, so a count of renders needs no clock.
-    var renderCoalescingNanosecondsForTesting: UInt64? {
-        get { withStateLock { _renderCoalescingNanosecondsForTesting } }
-        set { withStateLock { _renderCoalescingNanosecondsForTesting = newValue } }
-    }
 
     /// Awaits every transaction queued before this point.
     ///
@@ -4177,10 +4133,10 @@ public final class SessionController: @unchecked Sendable {
         }
 
         let rendererUpdate = await updateRenderer(
-            transactions: [],
+            transaction: nil,
             snapshot: snapshot,
             forceRemount: true,
-            adoptsMountedTree: await MainActor.run { !self.retiredMount },
+            adoptsMountedTree: true,
             preserveLocalTextForRemount: true,
             binding: binding,
             renderToken: renderToken,
@@ -5448,140 +5404,7 @@ public final class SessionController: @unchecked Sendable {
         }
     }
 
-    /// Whether the commit of `transaction` may leave its render to the transaction queued behind
-    /// it (§12.2: a commit is a state boundary, not a render frame; §23). Every transaction is
-    /// still decoded, validated and committed on its own, in revision order (§12.1); only the
-    /// native views skip the states between two renders. A resume's replay is such a burst.
-    ///
-    /// A structural commit never waits: it is rendered at its own boundary, with the scalar and
-    /// model commits before it. Nor does a commit past the time or operation bound.
-    private func mayDeferRender(of transaction: Transaction, queuedAs taskID: UUID?) -> Bool {
-        guard let taskID, hasQueuedTransactionBehind(taskID),
-              !transaction.operations.contains(where: {
-                  DirtyClassifier.classify($0).contains(where: \.isStructureAffecting)
-              }) else {
-            return false
-        }
-        return withStateLock {
-            let held = deferredRender?.operationCount ?? 0
-            let waited = deferredRender.map { DispatchTime.now().uptimeNanoseconds - $0.since } ?? 0
-            return waited < renderCoalescingNanoseconds
-                && held + transaction.operations.count <= Self.maxDeferredRenderOperations
-        }
-    }
-
-    /// Read under the state lock.
-    private var renderCoalescingNanoseconds: UInt64 {
-        _renderCoalescingNanosecondsForTesting ?? Self.defaultRenderCoalescingNanoseconds
-    }
-
-    private func deferredRenderExpires(within nanoseconds: UInt64) -> Bool {
-        withStateLock {
-            guard let deferredRender else { return false }
-            let waited = DispatchTime.now().uptimeNanoseconds - deferredRender.since
-            return waited.addingReportingOverflow(nanoseconds).partialValue >= renderCoalescingNanoseconds
-        }
-    }
-
-    private func deferRender(of transaction: Transaction) {
-        withStateLock {
-            var pending = deferredRender
-                ?? DeferredRender(transactions: [], operationCount: 0, since: DispatchTime.now().uptimeNanoseconds)
-            pending.transactions.append(transaction)
-            pending.operationCount += transaction.operations.count
-            deferredRender = pending
-        }
-    }
-
-    private func takeDeferredRender() -> [Transaction] {
-        withStateLock {
-            defer { deferredRender = nil }
-            return deferredRender?.transactions ?? []
-        }
-    }
-
-    /// Renders the commits that were deferred for a successor which will not render them. Nothing
-    /// is rendered for a connection that no longer owns the replica: the next resume finds the
-    /// native tree behind the replica and mounts it (`AppKitRenderer.adoptMountedTree(for:)`).
-    private func renderDeferredCommits(binding: EventOutboxConnectionBinding) async {
-        let transactions = takeDeferredRender()
-        guard !transactions.isEmpty,
-              let ownership = currentTransactionIngressOwnership(binding: binding),
-              let committed = await outbox.commitLiveRender(
-                  binding: binding,
-                  sessionIncarnation: ownership.sessionIncarnation,
-                  publish: { self.applier.currentSnapshot },
-                  committed: { _ in true }
-              ),
-              let renderToken = committed.renderToken else {
-            return
-        }
-        await renderLiveCommits(
-            transactions,
-            snapshot: committed.result,
-            binding: binding,
-            sessionIncarnation: ownership.sessionIncarnation,
-            renderToken: renderToken
-        )
-    }
-
-    /// One native render of `transactions`, which the replica has committed up to `snapshot`, and
-    /// what follows a render: the settled text edits it proves and the edits it releases.
-    private func renderLiveCommits(
-        _ transactions: [Transaction],
-        snapshot: TransactionSnapshot,
-        binding: EventOutboxConnectionBinding,
-        sessionIncarnation: EventOutboxSessionIncarnation,
-        renderToken: UUID,
-        outstandingGeneration: UInt64? = nil
-    ) async {
-        func reportSuperseded(_ context: String) async {
-            if let outstandingGeneration {
-                await failRefusedResumeDecision(outstandingGeneration, context)
-            } else {
-                await reportFailure(.superseded(context))
-            }
-        }
-        await terminalPump.prune(retainedStreamIDs: terminalNodeIDs(in: snapshot.store))
-        let update = await updateRenderer(
-            transactions: transactions,
-            snapshot: snapshot,
-            forceRemount: false,
-            binding: binding,
-            renderToken: renderToken
-        )
-        guard await outbox.completeLiveRender(
-            binding: binding,
-            sessionIncarnation: sessionIncarnation,
-            renderToken: renderToken
-        ) else {
-            await reportFailure(.superseded(
-                "live transaction render was superseded by a newer connection binding"
-            ))
-            return
-        }
-        guard update.didRender else {
-            if update.wasSuperseded {
-                await reportSuperseded("live transaction render was superseded by a newer reconnect attempt")
-            }
-            return
-        }
-        withStateLock { lastRenderedRevision = snapshot.revision.value }
-        guard await resolveRenderedTextAcknowledgements(
-            through: snapshot.revision.value,
-            binding: binding,
-            sessionIncarnation: sessionIncarnation
-        ) else {
-            await reportSuperseded("transaction acknowledgement resolution lost its connection binding")
-            return
-        }
-        await dispatchReadyTextEdits(binding: binding, sessionIncarnation: sessionIncarnation)
-    }
-
-    private func handleTransaction(
-        _ deliveredTx: SRUITransaction,
-        queuedAs taskID: UUID? = nil
-    ) async {
+    private func handleTransaction(_ deliveredTx: SRUITransaction) async {
         // A diverged replica cannot meaningfully apply anything until it resumes (§18).
         guard !isDiverged else { return }
 
@@ -5656,7 +5479,6 @@ public final class SessionController: @unchecked Sendable {
         let applyResult: Result<TransactionSnapshot, TxnError>
         let renderToken: UUID?
         let renderSessionIncarnation: EventOutboxSessionIncarnation
-        var defersRender = false
         if isResyncSnapshot {
             // A snapshot replaces the entire replica, so the supersession check and publish run
             // inside one outbox critical section. The latch remains closed until the snapshot has
@@ -5738,11 +5560,9 @@ public final class SessionController: @unchecked Sendable {
         } else {
             // Live deliveries use the same atomic bind check and reserve a MainActor render fence.
             // Rebinding either happens after this render or invalidates it before AppKit mutation.
-            defersRender = mayDeferRender(of: domainTx, queuedAs: taskID)
             guard let published = await outbox.commitLiveRender(
                 binding: connectionBinding,
                 sessionIncarnation: deliveredIncarnation,
-                reservesRender: !defersRender,
                 publish: { self.applier.applyDelivered(record: domainTx) },
                 committed: { result in
                     guard case .success = result else { return false }
@@ -5761,73 +5581,75 @@ public final class SessionController: @unchecked Sendable {
 
         switch applyResult {
         case .success(let snapshot):
-            if !isResyncSnapshot {
-                if let interceptor = liveTransactionPublishedInterceptorForTesting {
-                    await interceptor()
-                }
-                if defersRender {
-                    deferRender(of: domainTx)
-                    return
-                }
-            }
             guard let renderToken else {
                 await reportFailure(.protocolViolation(
                     "committed transaction did not produce a renderer ownership token"
                 ))
                 return
             }
-            guard isResyncSnapshot else {
-                await renderLiveCommits(
-                    takeDeferredRender() + [domainTx],
-                    snapshot: snapshot,
-                    binding: connectionBinding,
-                    sessionIncarnation: renderSessionIncarnation,
-                    renderToken: renderToken,
-                    outstandingGeneration: outstandingGeneration
-                )
-                return
+
+            if !isResyncSnapshot,
+               let interceptor = liveTransactionPublishedInterceptorForTesting {
+                await interceptor()
             }
             let terminalNodeIDs = await terminalNodeIDs(in: snapshot.store)
             await terminalPump.prune(retainedStreamIDs: terminalNodeIDs)
-            // The tree mounted below queues Terminal input through the callbacks this
-            // snapshot's incarnation owns, so the pump's sender has to be rebound before the
-            // mount: a drain still holding the previous incarnation's sender refuses the item
-            // and `drain()` discards it rather than retrying (§21).
-            //
-            // Strictly after the prune above: `attach` re-queues every retained resize and
-            // kicks a drain, so rebinding first would re-send a resize for a stream this
-            // snapshot removed, which the server answers with `UnexpectedMessage` and drops
-            // the connection.
-            if let interceptor = resyncSnapshotWillRebindTerminalPumpForTesting {
-                await interceptor()
-            }
-            guard await rebindTerminalPumpOwnership(
-                binding: connectionBinding,
-                sessionIncarnation: renderSessionIncarnation
-            ) else {
-                // A refused lease leaves the pump on the previous incarnation's sender, which
-                // `drain()` answers by discarding keystrokes. Mounting anyway would lose the
-                // input this rebind exists to authorize, so report supersession instead.
-                let context = "resync snapshot lost terminal writer ownership before mounting"
-                if let outstandingGeneration {
-                    await failRefusedResumeDecision(outstandingGeneration, context)
-                } else {
-                    await reportFailure(.superseded(context))
+            if isResyncSnapshot {
+                // The tree mounted below queues Terminal input through the callbacks this
+                // snapshot's incarnation owns, so the pump's sender has to be rebound before the
+                // mount: a drain still holding the previous incarnation's sender refuses the item
+                // and `drain()` discards it rather than retrying (§21).
+                //
+                // Strictly after the prune above: `attach` re-queues every retained resize and
+                // kicks a drain, so rebinding first would re-send a resize for a stream this
+                // snapshot removed, which the server answers with `UnexpectedMessage` and drops
+                // the connection.
+                if let interceptor = resyncSnapshotWillRebindTerminalPumpForTesting {
+                    await interceptor()
                 }
-                return
-            }
-            let rendererUpdate = await updateRenderer(
-                transactions: [],
-                snapshot: snapshot,
-                forceRemount: true,
-                discardTextEditsForResync: true,
-                binding: connectionBinding,
-                renderToken: renderToken,
-                rewireOwnershipAtMount: SemanticActionOwnership(
+                guard await rebindTerminalPumpOwnership(
                     binding: connectionBinding,
                     sessionIncarnation: renderSessionIncarnation
-                )
+                ) else {
+                    // A refused lease leaves the pump on the previous incarnation's sender, which
+                    // `drain()` answers by discarding keystrokes. Mounting anyway would lose the
+                    // input this rebind exists to authorize, so report supersession instead.
+                    let context = "resync snapshot lost terminal writer ownership before mounting"
+                    if let outstandingGeneration {
+                        await failRefusedResumeDecision(outstandingGeneration, context)
+                    } else {
+                        await reportFailure(.superseded(context))
+                    }
+                    return
+                }
+            }
+            let rendererUpdate = await updateRenderer(
+                transaction: isResyncSnapshot ? nil : domainTx,
+                snapshot: snapshot,
+                forceRemount: isResyncSnapshot,
+                discardTextEditsForResync: isResyncSnapshot,
+                binding: connectionBinding,
+                renderToken: renderToken,
+                rewireOwnershipAtMount: isResyncSnapshot
+                    ? SemanticActionOwnership(
+                        binding: connectionBinding,
+                        sessionIncarnation: renderSessionIncarnation
+                    )
+                    : nil
             )
+
+            if !isResyncSnapshot {
+                guard await outbox.completeLiveRender(
+                    binding: connectionBinding,
+                    sessionIncarnation: renderSessionIncarnation,
+                    renderToken: renderToken
+                ) else {
+                    await reportFailure(.superseded(
+                        "live transaction render was superseded by a newer connection binding"
+                    ))
+                    return
+                }
+            }
 
             guard rendererUpdate.didRender else {
                 if rendererUpdate.wasSuperseded {
@@ -5837,7 +5659,7 @@ public final class SessionController: @unchecked Sendable {
                     } else {
                         await reportFailure(.superseded(context))
                     }
-                } else {
+                } else if isResyncSnapshot {
                     guard await outbox.abortResyncRender(
                         generation: outstandingGeneration,
                         binding: connectionBinding,
@@ -5859,21 +5681,23 @@ public final class SessionController: @unchecked Sendable {
                 return
             }
 
-            // This actor hop occurs after the native remount. Old callbacks carry a lower
-            // epoch and are discarded; genuinely post-mount edits carry the new epoch and
-            // remain queued while dispatch is still closed.
-            guard await outbox.applyFullResyncTextBoundary(
-                generation: outstandingGeneration,
-                binding: connectionBinding,
-                renderToken: renderToken
-            ) else {
-                let context = "resync snapshot boundary was superseded after rendering"
-                if let outstandingGeneration {
-                    await failRefusedResumeDecision(outstandingGeneration, context)
-                } else {
-                    await reportFailure(.superseded(context))
+            if isResyncSnapshot {
+                // This actor hop occurs after the native remount. Old callbacks carry a lower
+                // epoch and are discarded; genuinely post-mount edits carry the new epoch and
+                // remain queued while dispatch is still closed.
+                guard await outbox.applyFullResyncTextBoundary(
+                    generation: outstandingGeneration,
+                    binding: connectionBinding,
+                    renderToken: renderToken
+                ) else {
+                    let context = "resync snapshot boundary was superseded after rendering"
+                    if let outstandingGeneration {
+                        await failRefusedResumeDecision(outstandingGeneration, context)
+                    } else {
+                        await reportFailure(.superseded(context))
+                    }
+                    return
                 }
-                return
             }
 
             withStateLock { lastRenderedRevision = snapshot.revision.value }
@@ -5891,15 +5715,19 @@ public final class SessionController: @unchecked Sendable {
                 return
             }
 
-            // Only now may the outbox release the reconnect latch and promote post-snapshot
-            // intent. No unresolved pre-snapshot edit is silently merged (§18.3).
-            await completeSnapshotCatchUp()
+
+            if isResyncSnapshot {
+                // Only now may the outbox release the reconnect latch and promote post-snapshot
+                // intent. No unresolved pre-snapshot edit is silently merged (§18.3).
+                await completeSnapshotCatchUp()
+            } else {
+                await dispatchReadyTextEdits(
+                    binding: connectionBinding,
+                    sessionIncarnation: renderSessionIncarnation
+                )
+            }
 
         case .failure(let err):
-            if !isResyncSnapshot {
-                // The refused transaction left the replica at the commits before it: show them.
-                await renderDeferredCommits(binding: connectionBinding)
-            }
             await handleTransactionRejection(err, isResyncSnapshot: isResyncSnapshot)
         }
     }
@@ -6186,16 +6014,24 @@ public final class SessionController: @unchecked Sendable {
         guard ownsRunningLifecycle(state.lifecycleGeneration) else { return }
         await transport.close()
     }
+
+    /// Who owns a tree this controller mounts now, or `nil` before a session is negotiated.
+    private func mountedTreeOwner() -> MountedTreeOwner? {
+        withStateLock {
+            guard let currentSessionId, let retainedCapabilities else { return nil }
+            return MountedTreeOwner(
+                context: continuityContext.id, sessionID: currentSessionId, capabilities: retainedCapabilities
+            )
+        }
+    }
+
     /// Dispatches committed store state to AppKit on the main actor (§22.2).
-    ///
-    /// `transactions` are the commits this render shows, in revision order, the last of which
-    /// produced `snapshot`; more than one when the lane coalesced them (§12.2).
     private func updateRenderer(
-        transactions: [Transaction],
+        transaction: Transaction?,
         snapshot: TransactionSnapshot,
         forceRemount: Bool,
         // A same-session resume (§18): the tree the last connection left in place is kept when it
-        // shows exactly `snapshot`, instead of being rebuilt.
+        // is this session's and shows exactly `snapshot`, instead of being rebuilt.
         adoptsMountedTree: Bool = false,
         discardTextEditsForResync: Bool = false,
         preserveLocalTextForRemount: Bool = false,
@@ -6264,23 +6100,26 @@ public final class SessionController: @unchecked Sendable {
                             self.ensureActionHandlerWired(ownership: rewireOwnershipAtMount)
                         }
                         self.nativeRenderedRevision = snapshot.revision
-                        if adoptsMountedTree, try renderer.adoptMountedTree(for: snapshot.store) {
+                        let owner = self.mountedTreeOwner()
+                        if adoptsMountedTree, !self.retiredMount, let owner,
+                           try renderer.adoptMountedTree(for: snapshot.store, owner: owner) {
                             self.hasMountedInitialTree = true
                             return RendererUpdateResult(didRender: true, resyncLaneEpoch: epoch)
                         }
                         if preserveLocalTextForRemount {
                             try renderer.layoutRenderer.mount(
                                 store: snapshot.store,
-                                preserveLocalText: true
+                                preserveLocalText: true,
+                                owner: owner
                             )
                         } else {
-                            try renderer.attach(store: snapshot.store)
+                            try renderer.attach(store: snapshot.store, owner: owner)
                         }
                         renderer.showWindows()
                         self.hasMountedInitialTree = true
-                    } else if !transactions.isEmpty {
+                    } else if let transaction {
                         self.nativeRenderedRevision = snapshot.revision
-                        try renderer.apply(transactions: transactions, newStore: snapshot.store)
+                        try renderer.apply(transaction: transaction, newStore: snapshot.store)
                     }
                     return RendererUpdateResult(didRender: true, resyncLaneEpoch: epoch)
                 } catch {
@@ -6533,7 +6372,6 @@ public final class SessionController: @unchecked Sendable {
             transactionIngressTasks.removeAll(keepingCapacity: false)
             transactionIngressOrder.removeAll(keepingCapacity: false)
             transactionIngressTail = nil
-            deferredRender = nil
             // A restarted session re-handshakes and re-mounts from scratch, so no partial frame or
             // mount state may survive.
             streamDecoder = SRUIMessageStreamDecoder()

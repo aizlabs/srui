@@ -333,6 +333,11 @@ public final class MetricsGraphView: NSView {
     public private(set) var lastGuideCount = 0
     public private(set) var lastAreaFillCount = 0
     private var animation: (from: UInt64, to: UInt64, start: TimeInterval)?
+    /// Newer samples that follow the last ones sooner than this jump to their place. A reconnect's
+    /// replay brings seconds of history in milliseconds: scrolling each in would redraw the whole
+    /// graph in every frame for states nobody can follow (PX-073-G18; §12.2).
+    static let leastScrollInterval: TimeInterval = 0.1
+    private var lastAdvance: TimeInterval = -.infinity
     private var timer: Timer?
     private var elements: [MetricsAccessibilityElement] = []
 
@@ -444,11 +449,16 @@ public final class MetricsGraphView: NSView {
     /// Shows a new replica state. Called after every commit that touches the graph's node or models.
     public func update(snapshot: MetricsGraphSnapshot?) {
         let shownRight = displayedRightOffset
+        let now = clock()
+        let advances = self.snapshot?.newestOffset.map { $0 != snapshot?.newestOffset } ?? false
+        let catchesUp = advances && now - lastAdvance < Self.leastScrollInterval
+        if advances { lastAdvance = now }
         self.snapshot = snapshot
+        plainLegend = nil
         refreshIntrinsicLegendHeight()
         if let from = shownRight, let to = snapshot?.newestOffset, to > from,
-           !reduceMotionProvider(), scrollAnimationDuration > 0 {
-            animation = (from: from, to: to, start: clock())
+           !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp {
+            animation = (from: from, to: to, start: now)
             startTimer()
         } else {
             animation = nil
@@ -592,6 +602,19 @@ public final class MetricsGraphView: NSView {
     /// side by side on one line, on a second only when they do not fit. One series has none (its
     /// figure is a Text beside the graph), and neither has a graph too short to keep its plot.
     public func plainLegendLayout() -> MetricsPlainLegendLayout {
+        if let plainLegend, plainLegend.size == bounds.size, plainLegend.presentation == presentation {
+            return plainLegend.layout
+        }
+        let layout = makePlainLegendLayout()
+        plainLegend = (bounds.size, presentation, layout)
+        return layout
+    }
+
+    /// The last headline row and what it was laid out for: one drawing asks for it six times, and
+    /// each layout measures every string.
+    private var plainLegend: (size: NSSize, presentation: MetricsGraphPresentation, layout: MetricsPlainLegendLayout)?
+
+    private func makePlainLegendLayout() -> MetricsPlainLegendLayout {
         guard presentation == .plain, let snapshot, snapshot.series.count > 1, !isCompact else {
             return MetricsPlainLegendLayout()
         }

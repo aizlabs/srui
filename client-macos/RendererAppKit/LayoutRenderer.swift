@@ -15,8 +15,8 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// is rebuilt, under its surviving parent, so no Surface window is closed or recreated by a
 /// commit, and every view outside that subtree keeps its identity, scroll position, selection and
 /// keyboard focus (`applyStructure`). A full remount (`mount(store:)`) is the attach and
-/// replacement path, and a resume's only when the mounted tree does not already show the state
-/// the session resumes at (§18; `adoptMountedTree(for:)`, `RenderCoalescing.swift`).
+/// replacement path, and a resume's only when the mounted tree is not that session's at the state
+/// it resumes at (§18; `MountedTreeAdoption.swift`).
 ///
 /// A standard Scroll keeps what it shows across a layout change (`ScrollAnchorRendering.swift`):
 /// each commit notes it before changing any view, and the window's next layout pass restores it.
@@ -63,10 +63,10 @@ public final class LayoutRenderer {
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
     private(set) var surfacesShown = false
 
-    /// The committed state the mounted tree shows and the extension types it was drawn with; `nil`
-    /// before the first mount and from the start of a mount or commit until it has succeeded, so
-    /// never set for a tree a failure left half built (PX-073-G18).
-    private var presented: (store: SemanticStore, extensionKinds: [TypeRef: ExtensionControlKind])?
+    /// What the mounted tree is a mount of (PX-073-G18, `MountedTreeAdoption.swift`); `nil` before
+    /// the first mount, from the start of a mount or commit until it has succeeded, so never set
+    /// for a tree a failure left half built, and once a Surface window was closed.
+    var mountedTree: MountedTree?
 
     /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
     /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
@@ -205,16 +205,18 @@ public final class LayoutRenderer {
     /// - Parameter promotedNodeIDs: collections whose `value` the committed transaction set or
     ///   cleared; their promoted selection is applied as a new promotion (§6.3). Every other
     ///   collection restores its selection from semantic state and local memory.
+    /// - Parameter owner: whose tree this is, for `adoptMountedTree(for:owner:)`.
     public func mount(
         store: SemanticStore,
         preserveLocalText: Bool = false,
         promotedNodeIDs: Set<NodeId> = [],
-        keepVisibleNodeIDs: Set<NodeId> = []
+        keepVisibleNodeIDs: Set<NodeId> = [],
+        owner: AnyHashable? = nil
     ) throws {
         RendererDiagnostics.log(
             "mount begin revision=\(store.revision) roots=\(store.rootIDs.count)"
         )
-        presented = nil
+        mountedTree = nil
         let remount: () throws -> Void = {
             // Window close emits end-editing synchronously. That callback must not flush
             // pending drafts before rebuild, or the new adapter reapplies the stale store string (§22.6).
@@ -259,25 +261,10 @@ public final class LayoutRenderer {
         Task {
             await controlFactory.terminalSession.syncPresentNodes(present)
         }
-        presented = (store, controlFactory.extensionMountResolver.extensionKinds)
+        mountedTree = MountedTree(
+            store: store, extensionKinds: controlFactory.extensionMountResolver.extensionKinds, owner: owner
+        )
         RendererDiagnostics.log("mount complete handles=\(registry.count)")
-    }
-
-    /// Whether the mounted tree shows exactly `store`. Comparing is cheap in the case that
-    /// matters: a store nothing has changed since shares its storage with the one presented.
-    func isPresenting(_ store: SemanticStore) -> Bool {
-        presented.map {
-            $0.extensionKinds == controlFactory.extensionMountResolver.extensionKinds && $0.store == store
-        } ?? false
-    }
-
-    /// Brings back a Surface window the user closed; one that is only minimized stays so.
-    func presentHiddenSurfaces() {
-        guard surfacesShown else { return showWindows() }
-        guard registry.surfaceHandles.contains(where: {
-            $0.window.map { !$0.isVisible && !$0.isMiniaturized } ?? false
-        }) else { return }
-        presentWindows()
     }
 
     @discardableResult
@@ -285,8 +272,8 @@ public final class LayoutRenderer {
         transaction: Transaction,
         newStore: SemanticStore
     ) throws -> [DirtyClassification] {
-        let showed = presented != nil
-        presented = nil
+        let shown = mountedTree
+        mountedTree = nil
         let classifications = DirtyClassifier.classify(transaction)
         let promotedNodeIDs = Self.promotionTargets(of: transaction, in: newStore)
         let keepVisibleNodeIDs = Self.keepVisibleTargets(of: transaction, in: newStore)
@@ -461,8 +448,9 @@ public final class LayoutRenderer {
         if structural {
             reconcileMenuBar()
         }
-        if showed {
-            presented = (newStore, controlFactory.extensionMountResolver.extensionKinds)
+        if var shown {
+            shown.store = newStore
+            mountedTree = shown
         }
 
         return classifications
@@ -1615,6 +1603,9 @@ public final class LayoutRenderer {
         frameObservers[ObjectIdentifier(window)] = SurfaceFrameObserver(window: window) { [weak self] frame in
             guard let self, !self.isPlacingWindow else { return }
             self.surfaceFrameStore?.save(frame, for: nodeID)
+        } onClose: { [weak self] in
+            // Not by this renderer, which stops observing first: a resume mounts a new window.
+            self?.mountedTree = nil
         }
     }
 

@@ -549,6 +549,25 @@ public final class TableColumnLayout: NSObject {
 
     /// How many cells were measured: a measure costs a text layout, and tests hold it down.
     private(set) var measuredCellCount = 0
+    /// The widths already measured, by font and text: most cells a commit brings say what they
+    /// said before. Emptied when it holds more than `measuredWidthLimit`.
+    private var measuredWidths: [MeasuredText: CGFloat] = [:]
+    private static let measuredWidthLimit = 2048
+    private struct MeasuredText: Hashable {
+        let numeric: Bool
+        let text: String
+    }
+
+    private func textWidth(_ text: String, numeric: Bool) -> CGFloat {
+        let key = MeasuredText(numeric: numeric, text: text)
+        if let known = measuredWidths[key] { return known }
+        measuredCellCount += 1
+        let font = numeric ? TablePresentation.numericFont : TablePresentation.textFont
+        let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        if measuredWidths.count >= Self.measuredWidthLimit { measuredWidths = [:] }
+        measuredWidths[key] = width
+        return width
+    }
 
     /// Widens the columns declared at `indexes` for the cells of `rows`; never narrows one.
     /// Returns whether one grew.
@@ -557,14 +576,10 @@ public final class TableColumnLayout: NSObject {
         var grew = false
         for index in indexes {
             var column = columns[index]
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: column.numeric ? TablePresentation.numericFont : TablePresentation.textFont,
-            ]
             for row in rows where index < row.cells.count {
                 let text = CollectionCells.cellString(from: row.cells[index])
                 guard !text.isEmpty else { continue }
-                measuredCellCount += 1
-                var width = ceil((text as NSString).size(withAttributes: attributes).width)
+                var width = textWidth(text, numeric: column.numeric)
                 if index == 0, let indentation = source.outlineIndentation { width += indentation(row.level) }
                 column.content = max(column.content, width)
                 if !TablePresentation.isBlank(text) { column.figure = max(column.figure, width) }

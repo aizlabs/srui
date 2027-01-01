@@ -6638,10 +6638,10 @@ impl ProcessView {
     /// In the dashboard's window the shell's Tag and Tag-with-descendants
     /// buttons are published enabled only while the selection is a process
     /// row this view publishes (PX-073-G15, second round): with none, the
-    /// inspector shows no button and the toolbar's, the menus' and the
-    /// context menus' items, which mirror these two, are disabled. The
-    /// handlers refuse any other request whatever the buttons say, here as in the shell,
-    /// where they stay enabled as they always were. Commits nothing when
+    /// inspector shows no button and the toolbar's, which mirror these two,
+    /// are disabled (not the menus': `chrome::is_menu_command`). The handlers
+    /// refuse any other request whatever the buttons say, here as in the
+    /// shell, where they stay enabled as they always were. Commits nothing when
     /// they already say it; returns whether it committed.
     fn sync_selection_controls(&self, session: &Session) -> Result<bool, SessionError> {
         // What both tag requests accept: a process row this view publishes

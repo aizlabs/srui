@@ -2716,7 +2716,8 @@ extension ProcessExplorerShellTests {
     /// same window:
     ///
     ///  - with nothing selected the inspector shows its title and one caption and nothing else, and
-    ///    the toolbar's Tag and Terminate… and the Process menu's items for them are not enabled;
+    ///    the toolbar's Tag and Terminate… are not enabled (the Process menu's commands for them
+    ///    are, and say in words that nothing is selected);
     ///  - a run with a settings file shows the Saved view pop-up in the toolbar, titled `Default`;
     ///  - on each of Processes, Disks and Network the tab strip and the page's first Row are one
     ///    line wherever both fit (at 1280, 1728 and 760 points wide here), the Row's content right
@@ -2939,8 +2940,9 @@ extension ProcessExplorerShellTests {
                     scroll.reflectScrolledClipView(clip)
                 }
             }
-            /// Item 9: with nothing selected the inspector is a title and one caption, and nothing
-            /// that acts on a process is enabled.
+            /// Item 9: with nothing selected the inspector is a title and one caption, and no
+            /// button that acts on a process is enabled. (A menu's command is never off for the
+            /// sake of the selection: window-chrome.md section 12, R9.)
             @MainActor func expectNothingSelected() async throws {
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "nothing selected: the inspector is a title and one caption") {
                     let tree = inspector.snapshot()
@@ -2949,7 +2951,7 @@ extension ProcessExplorerShellTests {
                         && inspectorLeaves() == [Self.windowInspectorTitleID.value, Self.windowInspectorCaptionID.value]
                 }
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… are not enabled with nothing selected") {
-                    processCommandsEnabled().allSatisfy { !$0 }
+                    processCommandsEnabled() == [false, false, false, false, true, true, true]
                 }
                 // The content's Buttons then: without the inspector's Tag and Terminate… (79, 328).
                 let unselectedButtons = try Self.contentButtons(client, in: window).sorted()

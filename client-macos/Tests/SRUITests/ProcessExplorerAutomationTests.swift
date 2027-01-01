@@ -3388,8 +3388,7 @@ extension ProcessExplorerShellTests {
     @MainActor
     func everyGraphReadsUnderThePointerAndStatesItsScaleAndNoTextIsCut() async throws {
         let capturing = ProcessInfo.processInfo.environment[Self.readoutCaptureVariable] != nil
-        // A card's width follows its figure's words, so its graph's right end moves under a
-        // pointer that rests: the pointer stands further in, where the history has to reach.
+        // Enough history for the small graphs to have a line to look at.
         let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"]
             : ["--refresh-interval-ms", "500", "--prefill-history", "300"]
         try await Self.withAutomationExplorer(
@@ -3403,6 +3402,7 @@ extension ProcessExplorerShellTests {
             let window = try #require(registry.allHandles.compactMap(\.window).first)
             SurfacePresentation.forHostApplication().present(window)
             let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            let panel = MetricsReadoutPanel()
             @MainActor func graph(_ id: NodeId) throws -> MetricsGraphView {
                 try #require(registry.view(for: id) as? MetricsGraphView, "#\(id.value) is a native graph")
             }
@@ -3425,28 +3425,38 @@ extension ProcessExplorerShellTests {
                 window.contentView?.layoutSubtreeIfNeeded()
                 let plot = view.plotRect
                 let place = view.convert(NSPoint(x: plot.minX + fraction * plot.width, y: plot.midY), to: nil)
+                let screen = window.convertPoint(toScreen: place)
                 @MainActor func event(_ type: NSEvent.EventType) throws -> NSEvent {
                     try #require(NSEvent.enterExitEvent(
                         with: type, location: place, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                         context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
                     ))
                 }
+                // The test process is not the active application and its window is concealed: both
+                // are pinned, and so is the pointer. The panel is this test's own, which no graph
+                // of another suite can take between two awaits.
+                view.surroundings.applicationIsActive = { true }
+                view.surroundings.windowIsSeen = { _ in true }
+                view.surroundings.windowIsUnderPointer = { _, _ in true }
+                view.surroundings.panel = panel
+                view.surroundings.pointer = { screen }
                 view.mouseEntered(with: try event(.mouseEntered))
-                let panel = MetricsReadoutPanel.shared
                 let newest = try #require(view.snapshot?.newestOffset)
-                #expect(panel.graph === view && panel.parent === window, "\(name): at once")
+                #expect(panel.graph === view && panel.parent === window && panel.isVisible, "\(name): at once")
+                let (attached, width) = (panel.attachCount, view.bounds.width)
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): two more samples") {
                     (view.snapshot?.newestOffset ?? 0) >= newest + 1000
                 }
+                // No event since the first: the panel never left the window, and says what has come.
                 let readout = try #require(view.readout, "\(name): still there after new samples")
-                // There is one panel, and a graph of another suite may have it between two awaits
-                // of this one: the pointer that moves has it back.
-                view.mouseMoved(with: try event(.mouseEntered))
-                #expect(panel.graph === view && panel.parent === window && panel.readout == view.readout, "\(name): in the panel")
+                #expect(panel.graph === view && panel.parent === window && panel.isVisible && panel.readout == readout, "\(name): in the panel")
+                #expect(panel.attachCount == attached, "\(name): it was never taken off the window")
+                #expect(view.bounds.width == width, "\(name): new figures move no card")
                 #expect(readout.title.hasSuffix("UTC") || readout.title.hasSuffix("UTC)"), "\(name): \(readout.title)")
                 #expect(readout.rows.count == view.snapshot?.series.count)
                 for row in readout.rows {
-                    #expect(row.value.hasSuffix("%") || row.value.hasSuffix("B") || row.value.hasSuffix("B/s"), "\(name): \(row.name) \(row.value)")
+                    let stated = row.value.range(of: #"^[0-9.]+(%| [KMGT]?i?B(/s)?)( of .+)?$"#, options: .regularExpression)
+                    #expect(stated != nil, "\(name): \(row.name) \(row.value)")
                 }
                 view.display()
                 #expect(view.lastScaleLabels?.primary?.contains(where: \.isNumber) == true, "\(name) states its scale: \(String(describing: view.lastScaleLabels))")
@@ -3454,6 +3464,7 @@ extension ProcessExplorerShellTests {
                 if let note = try Self.captureWindowImage(window, name: "readout-\(name)", variable: Self.readoutCaptureVariable) {
                     print("PX-073-G19 image: \(note)")
                 }
+                view.surroundings.pointer = { nil }
                 view.mouseExited(with: try event(.mouseExited))
                 #expect(panel.graph == nil && panel.parent == nil && !panel.isVisible, "\(name): gone with the pointer")
             }
@@ -3489,7 +3500,7 @@ extension ProcessExplorerShellTests {
                 (NSSize(width: 760, height: 600), cards), (NSSize(width: 1728, height: 1084), Array(cards.suffix(1))),
             ] {
                 try await settle(size)
-                for (id, name) in graphs { try await read(id, at: name == "process-cpu" ? 1 : 0.8, "\(Int(size.width))-\(name)") }
+                for (id, name) in graphs { try await read(id, at: 1, "\(Int(size.width))-\(name)") }
             }
             for page in Self.devicePages {
                 try await show(page.page)
@@ -3504,9 +3515,13 @@ extension ProcessExplorerShellTests {
 
             // Every Text of the window at the width of its frame needs no more height than it has.
             var cut: [String] = []
+            let content = try #require(window.contentView)
+            var laidOut: [CGFloat] = []
             for width in stride(from: CGFloat(760), through: 2560, by: 20) {
-                window.setFrame(NSRect(x: 40, y: 40, width: width, height: 900), display: false)
-                window.contentView?.layoutSubtreeIfNeeded()
+                // The content itself, so that no display clamps the width to its own.
+                content.setFrameSize(NSSize(width: width, height: content.frame.height))
+                content.layoutSubtreeIfNeeded()
+                laidOut.append(tabs.convert(tabs.bounds, to: content).width)
                 for handle in registry.allHandles {
                     guard let field = handle.view as? NSTextField, !field.isEditable, field.window === window,
                           !field.isHiddenOrHasHiddenAncestor, !field.stringValue.isEmpty, let cell = field.cell else { continue }
@@ -3515,6 +3530,7 @@ extension ProcessExplorerShellTests {
                 }
             }
             #expect(cut.isEmpty, "\(cut.count) cut, such as \(cut.prefix(5))")
+            #expect(laidOut.count == 91 && zip(laidOut, laidOut.dropFirst()).allSatisfy { $1 - $0 == 20 } && laidOut[0] > 700 && laidOut[0] <= 760, "every width was laid out: \(laidOut)")
             for width in [CGFloat(760), 900, 1145, 1280, 1728, 2560] where capturing {
                 try await settle(NSSize(width: width, height: width < 1000 ? 600 : 875))
                 _ = try Self.captureWindowImage(window, name: "window-\(Int(width))", variable: Self.readoutCaptureVariable)
@@ -4360,8 +4376,8 @@ extension ProcessExplorerShellTests {
         }
         frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
         // A graph's readout is a window of its own, over this one.
-        let readout = MetricsReadoutPanel.shared
-        if readout.parent === window, let panel = readout.contentView,
+        let readout = window.childWindows?.first { $0 is MetricsReadoutPanel }
+        if let readout, let panel = readout.contentView,
            let context = NSGraphicsContext(bitmapImageRep: bitmap) {
             // Drawn into the image itself: a view cached on its own has no transparent corners.
             context.cgContext.translateBy(x: readout.frame.minX - window.frame.minX, y: readout.frame.minY - window.frame.minY)

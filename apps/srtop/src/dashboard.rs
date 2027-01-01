@@ -231,6 +231,17 @@ pub const HISTORY_RESERVE_BYTES: usize = 458_752;
 /// The narrowest a card asks to be, in points: a layout hint (§10). Four
 /// cards and their spacing fit a 760-point window.
 const CARD_MIN_WIDTH: f64 = 150.0;
+/// The width each card asks for, in points: a layout hint (§10), and the
+/// basis the cards share their line by. It is the room a usual headline
+/// needs, and a constant: a card sized by its words would change its width,
+/// and with it its neighbours' places, with every sample.
+const fn card_width(panel: Panel) -> f64 {
+    match panel {
+        Panel::Cpu => 170.0,
+        Panel::Memory => 200.0,
+        Panel::Disk | Panel::Network => CARD_MIN_WIDTH,
+    }
+}
 /// The greatest width of the Find field, in points: a layout hint (§10).
 const FIND_FIELD_WIDTH: f64 = 200.0;
 /// The most the filter bar's fields are wide, in points: a PID, an account
@@ -1614,6 +1625,10 @@ impl Dashboard {
             operations.push(Column::op_set_minimum_size_for(
                 ids.column,
                 srui_sdk::Size::new(CARD_MIN_WIDTH, 0.0),
+            ));
+            operations.push(Column::op_set_preferred_size_for(
+                ids.column,
+                srui_sdk::Size::new(card_width(panel), 0.0),
             ));
 
             operations.push(node(
@@ -3517,10 +3532,12 @@ impl Dashboard {
                 held_figures[series.index()] = newest_reading(&want);
                 let graph = &graphs[series.index()];
                 // The CPU graph's scale is a step that holds every sample it
-                // shows: raised before a larger sample is published (a share
-                // above its range is refused), lowered once the larger ones
-                // have left the window.
-                let top = (series == ProcessSeries::CpuShare).then(|| process_cpu_top(&want));
+                // keeps (`retained`: the history may still hold one the graph
+                // has evicted): raised before a larger sample is published (a
+                // share above its range is refused), lowered once the larger
+                // ones have left the graph.
+                let top = (series == ProcessSeries::CpuShare)
+                    .then(|| process_cpu_top(retained(&want, graph.window_ms())));
                 if let Some(top) = top.filter(|top| *top > drill.cpu_top) {
                     set_process_cpu_top(m, graph, namespace, top)?;
                     drill.cpu_top = top;
@@ -3658,6 +3675,7 @@ impl Dashboard {
             return Ok(0);
         }
         let mut staged = self.clone();
+        let namespace = self.namespace();
         let profile = Arc::clone(&self.profile);
         let marked = session.transaction(|ui| {
             let marked = profile.transaction(ui, |m| {
@@ -3703,11 +3721,19 @@ impl Dashboard {
                         if m.mark_stale_if_due_after(&graph, *id, *deadline, last_success)? {
                             marked += 1;
                         }
+                        let held = held(m.store(), &graph, *id)?;
+                        // The gap may have evicted the sample the CPU scale
+                        // was raised for.
+                        if drill.shown.as_ref().is_some_and(|shown| shown.cpu == *id) {
+                            let top = process_cpu_top(&held);
+                            if top != drill.cpu_top {
+                                set_process_cpu_top(m, &graph, namespace, top)?;
+                                drill.cpu_top = top;
+                            }
+                        }
                         // Marked now, or found already marked: not due again
                         // until the history reads past the gap.
-                        if let Some((gap, Reading::Gap(GapReason::Stale))) =
-                            held(m.store(), &graph, *id)?.last().copied()
-                        {
+                        if let Some((gap, Reading::Gap(GapReason::Stale))) = held.last().copied() {
                             drill.marked.retain(|(series, _)| series != id);
                             drill.marked.push((*id, gap));
                         }

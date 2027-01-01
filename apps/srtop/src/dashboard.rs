@@ -1380,6 +1380,7 @@ impl ProcessGraphs {
         newest: &[[Option<Reading>; 2]],
         interval_ms: u64,
     ) -> [String; 2] {
+        let epoch = history.recording().epoch_unix_ms().unwrap_or(0);
         match self.subjects {
             Subjects::Selected => {
                 let summary = match (self.shown.first(), newest.first()) {
@@ -1391,15 +1392,15 @@ impl ProcessGraphs {
                             *figures,
                             interval_ms,
                         ),
-                        None => drill_idle_summary(history),
+                        None => drill_idle_summary(),
                     },
-                    _ => drill_idle_summary(history),
+                    _ => drill_idle_summary(),
                 };
                 // Both graphs say the whole sentence: each is complete alone.
                 [summary.clone(), summary]
             }
             Subjects::Recorded => ProcessSeries::ALL.map(|series| {
-                let figures: Vec<(&str, Option<Reading>)> = self
+                let figures: Vec<RecordedFigure<'_>> = self
                     .shown
                     .iter()
                     .zip(newest)
@@ -1407,10 +1408,11 @@ impl ProcessGraphs {
                         (
                             shown.labels[series.index()].as_str(),
                             newest[series.index()],
+                            history.recorded(&shown.key).map(|entry| entry.state()),
                         )
                     })
                     .collect();
-                recorded_summary(series, &figures, interval_ms)
+                recorded_summary(series, &figures, interval_ms, epoch)
             }),
         }
     }
@@ -2902,7 +2904,7 @@ impl Dashboard {
                 .and_then(|children| children.iter().position(|node| *node == line))
                 .map(|index| index + 1)
         };
-        let summary = drill_idle_summary(history);
+        let summary = drill_idle_summary();
         let spec =
             |label: &str, ids: GraphIds, child_index: Option<usize>, axis: AxisSpec| GraphSpec {
                 parent: window::HISTORY_GROUP,
@@ -2966,7 +2968,7 @@ impl Dashboard {
         let Some(epoch_unix_ms) = history.recording().epoch_unix_ms() else {
             return Ok(());
         };
-        let summaries = ProcessSeries::ALL.map(|series| recorded_summary(series, &[], 0));
+        let summaries = ProcessSeries::ALL.map(|series| recorded_summary(series, &[], 0, 0));
         let mut graphs = Vec::with_capacity(2);
         for (series, label, parent, ids) in [
             (
@@ -4934,26 +4936,30 @@ fn key_digest(key: &ProcessKey) -> u64 {
     hasher.finish()
 }
 
-fn drill_idle_summary(history: &History) -> String {
-    cut(
-        &format!(
-            "No recorded process selected: select a process to see the samples recording {} took of it",
-            history.recording().id()
-        ),
-        MAX_SUMMARY_BYTES,
-    )
+fn drill_idle_summary() -> String {
+    "No process is selected: select one to see its graphs".to_string()
 }
 
 /// The longest summary of a Recorded page graph: four labels with a figure
 /// each, and the words around them.
 pub const MAX_RECORDED_SUMMARY_BYTES: usize = 320;
 
-/// What a Recorded page graph says in words: each line's newest item.
+/// A recording's line: its label, its newest item and whether it goes on.
+type RecordedFigure<'a> = (
+    &'a str,
+    Option<Reading>,
+    Option<crate::history::RecordedState>,
+);
+
+/// What a Recorded page graph says in words: each line's newest item, or
+/// since when it has none.
 fn recorded_summary(
     series: ProcessSeries,
-    figures: &[(&str, Option<Reading>)],
+    figures: &[RecordedFigure<'_>],
     interval_ms: u64,
+    epoch_unix_ms: u64,
 ) -> String {
+    use crate::history::RecordedState;
     let what = match series {
         ProcessSeries::CpuShare => "CPU, % of one CPU",
         ProcessSeries::Resident => "Resident memory",
@@ -4963,12 +4969,15 @@ fn recorded_summary(
     }
     let lines: Vec<String> = figures
         .iter()
-        .map(|(label, reading)| {
-            let reading = reading.map_or_else(
-                || "not sampled yet".to_string(),
-                |reading| reading_text(series.unit(), reading),
-            );
-            format!("{label} {reading}")
+        .map(|(label, reading, state)| {
+            let at = |offset: u64| format_clock(epoch_unix_ms.saturating_add(offset), 0);
+            let said = match (state, reading) {
+                (Some(RecordedState::Stopped(offset)), _) => format!("stopped {} UTC", at(*offset)),
+                (Some(RecordedState::Ended(offset, _)), _) => format!("ended {} UTC", at(*offset)),
+                (_, Some(reading)) => reading_text(series.unit(), *reading),
+                (_, None) => "not sampled yet".to_string(),
+            };
+            format!("{label} {said}")
         })
         .collect();
     cut(
@@ -5060,6 +5069,16 @@ fn drill_summary(
     } else {
         ""
     };
+    // Live is not recorded (PX-073-G20), and the words say which it is.
+    let since = format_clock(epoch.saturating_add(entry.since_ms()), 0);
+    let kept = if history
+        .recorded(entry.key())
+        .is_some_and(|kept| !matches!(kept.state(), crate::history::RecordedState::Stopped(_)))
+    {
+        format!("recorded since {since} UTC")
+    } else {
+        format!("live since {since} UTC, not recorded")
+    };
     // A share is "of one CPU"; a state (paused, stale, warming up) is not
     // (checklist run 2 read "CPU paused of one CPU").
     let cpu = match figures[ProcessSeries::CpuShare.index()] {
@@ -5068,11 +5087,9 @@ fn drill_summary(
     };
     cut(
         &format!(
-            "{subject}: CPU {cpu}, resident {}{sampled}, every {}; recorded since {} UTC in recording {}{ended}",
+            "{subject}: CPU {cpu}, resident {}{sampled}, every {}; {kept}{ended}",
             figure(ProcessSeries::Resident),
             interval_text(interval_ms),
-            format_clock(epoch.saturating_add(entry.since_ms()), 0),
-            history.recording().id(),
         ),
         MAX_SUMMARY_BYTES,
     )

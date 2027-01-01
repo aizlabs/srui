@@ -5918,6 +5918,10 @@ impl ProcessView {
                 .map(crate::history::Recorded::state),
             selected
                 .and_then(|key| history.get(key))
+                .and_then(|entry| entry.ended())
+                .map(|(offset, _)| offset),
+            selected
+                .and_then(|key| history.get(key))
                 .map_or(0, |entry| entry.since_ms()),
             &offer,
             refused == Some(crate::history::StartRefusal::Full),

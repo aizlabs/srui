@@ -1776,7 +1776,7 @@ fn the_drill_down_follows_a_search_jump_at_once_even_while_paused() {
     assert!(h.drill().is_empty());
     assert!(h
         .description(DRILL_GRAPH)
-        .starts_with("No recorded process selected"));
+        .starts_with("No process is selected"));
     // Jump back to PID 300, still recorded while paused: shown again at once.
     h.view.set_pid_input(&h.session, "300").unwrap();
     h.view.go_to_pid(&h.session).unwrap();
@@ -2305,7 +2305,7 @@ fn the_drill_down_shows_only_what_was_recorded_for_the_process_key() {
     assert!(h.drill().is_empty());
     assert!(h
         .description(DRILL_GRAPH)
-        .starts_with("No recorded process selected"));
+        .starts_with("No process is selected"));
     h.select(300);
     // Recording starts with the next sample: nothing yet.
     assert!(h.drill().is_empty());
@@ -2340,7 +2340,7 @@ fn the_drill_down_shows_only_what_was_recorded_for_the_process_key() {
         "{summary}"
     );
     assert!(
-        summary.contains("recorded since 08:00:01 UTC in recording 0000d001"),
+        summary.contains("live since 08:00:01 UTC, not recorded"),
         "{summary}"
     );
     // The same instance renamed: its series keep their ids and samples, and

@@ -523,6 +523,14 @@ fn a_selected_process_is_shown_live_and_is_not_recorded() {
     assert!(e.visible(window::PAGE_RECORDED) && e.visible(RECORDED_EMPTY));
     assert!(!e.visible(RECORDED_SPLIT) && e.recorded().is_empty());
 
+    // The graphs' own words say the same.
+    let words = |e: &Explorer| e.string(DRILL_GRAPH, PropertyRef::VALUE_DESCRIPTION);
+    assert!(
+        words(&e).ends_with("live since 14:00:04 UTC, not recorded"),
+        "{}",
+        words(&e)
+    );
+
     // Another: the first one's graphs end, and coming back starts anew.
     e.select(301);
     e.scan(7);
@@ -534,6 +542,17 @@ fn a_selected_process_is_shown_live_and_is_not_recorded() {
     let history = view.history().unwrap();
     assert_eq!(history.processes().len(), 1, "one live process");
     assert!(history.recordings().is_empty());
+    drop(view);
+    // It ends: nothing of it was recorded, and "live" is no longer said.
+    e.host.end(300);
+    e.scan(9);
+    assert_eq!(
+        e.text(window::HISTORY_CAPTION),
+        "Not recorded. The process ended at 14:00:09 UTC."
+    );
+    assert!(!e.enabled(RECORD_BUTTON));
+    assert!(e.entries().is_empty());
+    assert!(words(&e).contains("exited"));
 }
 
 /// Rules 2, 3 and 5: starting keeps what the live graphs show, marks the
@@ -560,6 +579,9 @@ fn starting_keeps_the_live_graphs_marks_the_row_and_fills_the_page() {
         live,
         "nothing of the live graphs is lost"
     );
+    assert!(e
+        .string(DRILL_GRAPH, PropertyRef::VALUE_DESCRIPTION)
+        .ends_with("recorded since 14:00:01 UTC"));
     for control in RECORD_CONTROLS {
         assert_eq!(e.label(control), "Stop Recording", "{control:?}");
         assert!(e.enabled(control));
@@ -1143,13 +1165,13 @@ fn the_page_says_the_same_in_tables_and_sentences() {
             8,
             RECORDED_CPU_GRAPH,
             RECORDED_CPU_FALLBACK,
-            "CPU, % of one CPU: worker-300 paused, worker-301 ",
+            "CPU, % of one CPU: worker-300 stopped 14:00:03 UTC, worker-301 ",
         ),
         (
             9,
             RECORDED_RESIDENT_GRAPH,
             RECORDED_RESIDENT_FALLBACK,
-            "Resident memory: worker-300 paused, worker-301 1.2 MiB",
+            "Resident memory: worker-300 stopped 14:00:03 UTC, worker-301 1.2 MiB",
         ),
     ] {
         let model = match e.property(fallback, PropertyRef::MODEL_REF) {
@@ -1228,7 +1250,6 @@ fn long_and_equal_names_keep_every_recording_apart() {
     let view = lock_view(&e.view);
     let held = view.history().unwrap().recorded(&key).unwrap();
     assert_eq!(held.history().series(ProcessSeries::CpuShare).len(), 1 + 1);
-    assert!(DRILL_GRAPH.get() > 0);
 }
 
 /// The store's own rules, whatever a control offers: one that still records is

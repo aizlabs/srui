@@ -244,9 +244,11 @@ pub fn subject_parts(subject: &str) -> (&str, &str) {
     subject.split_once(" · ").unwrap_or((subject, subject))
 }
 
-/// The caption under the selected process's graphs.
+/// The caption under the selected process's graphs. `ended` is when a process
+/// that is not recorded ended.
 pub fn caption(
     state: Option<RecordedState>,
+    ended: Option<u64>,
     since_ms: u64,
     offer: &Offer,
     full: bool,
@@ -265,7 +267,10 @@ pub fn caption(
                  another."
             )
         }
-        Some(RecordedState::Stopped(_)) | None => "Live: not recorded.".to_string(),
+        Some(RecordedState::Stopped(_)) | None => match ended {
+            Some(offset) => format!("Not recorded. The process ended at {} UTC.", at(offset)),
+            None => "Live: not recorded.".to_string(),
+        },
     }
 }
 

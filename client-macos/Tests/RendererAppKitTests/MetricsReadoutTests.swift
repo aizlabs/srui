@@ -533,24 +533,28 @@ struct MetricsReadoutTests {
         graph.scrollAnimationDuration = 1_000
         try Self.enter(graph, Self.middle(graph))
         try await Self.turn()
+        /// Waits for `done`, however long a loaded machine takes to come to it.
+        func until(_ done: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(30)
+            while !done(), ContinuousClock.now < deadline { try await Self.turn() }
+        }
+        let before = panel.showCount
         _ = try harness.commit([.modelInsert(id: ModelId(101), index: 5, items: [ModelItem(itemID: ItemId(500_000), value: .float64(5))])])
         try #require(graph.isAnimating)
-        // The turn that reads the commit itself.
-        try await Self.turn()
-        var read = try #require(graph.crosshairOffset)
+        try await until { panel.showCount > before }
         for _ in 0..<3 {
             var (shows, turns, frames) = (panel.showCount, panel.turnsAsked, graph.animationFrameCount)
             for _ in 0..<10 { try await Self.turn() }
             let drawn = graph.animationFrameCount - frames
-            #expect(panel.graph === graph && panel.showCount - shows <= drawn && panel.turnsAsked - turns <= drawn,
+            // (One more: a frame just before these turns, read in the first of them.)
+            #expect(panel.graph === graph && panel.showCount - shows <= drawn + 1 && panel.turnsAsked - turns <= drawn + 1,
                     "\(panel.showCount - shows) readings and \(panel.turnsAsked - turns) turns in \(drawn) frames")
             // One frame, a good part of the way on. Nothing here asks for a reading.
-            read = try #require(graph.crosshairOffset)
+            let read = try #require(graph.crosshairOffset)
             now += 200
             (shows, turns, frames) = (panel.showCount, panel.turnsAsked, graph.animationFrameCount)
             graph.animationTick()
-            let deadline = ContinuousClock.now + .seconds(20)
-            while graph.crosshairOffset == read, ContinuousClock.now < deadline { try await Self.turn() }
+            try await until { graph.crosshairOffset != read && panel.turnsAsked > turns }
             #expect(try #require(graph.crosshairOffset) > read, "the frame was read")
             #expect(panel.showCount > shows && panel.turnsAsked > turns && graph.animationFrameCount > frames)
         }

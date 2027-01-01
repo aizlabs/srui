@@ -741,9 +741,11 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     };
     assert!(at(INSPECTOR_COMMAND) < at(window::HISTORY_GROUP));
     assert!(at(window::HISTORY_GROUP) < at(window::INSPECTOR_ACTIONS));
+    // And last its one line: what became of the process, or that this server
+    // cannot terminate (PX-073-G21); collapsed while there is neither.
     assert_eq!(
-        *inspector.last().unwrap(),
-        window::INSPECTOR_ACTIONS,
+        inspector[inspector.len() - 2..],
+        [window::INSPECTOR_ACTIONS, ACTIONS_OBSERVED],
         "{inspector:?}"
     );
     assert_eq!(

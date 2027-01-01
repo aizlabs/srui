@@ -1306,12 +1306,12 @@ fn rows() -> Vec<Row> {
         )],
     ));
 
-    // 74–75: the process action. Each Terminate… item opens the sheet,
-    // whose default button is Prepare itself.
+    // 74–75: the process action. Every Terminate… item asks the same
+    // question at once (PX-073-G21), and is enabled as Prepare is.
     rows.push(row(
         ACTION_PREPARE,
         selected.clone(),
-        click(ACTION_PREPARE),
+        click(TB_TERMINATE),
         [
             ("Toolbar: Terminate…", TB_TERMINATE),
             ("Process › Terminate…", MP_TERMINATE),
@@ -1320,25 +1320,18 @@ fn rows() -> Vec<Row> {
             ("Inspector: Terminate…", window::INSPECTOR_TERMINATE),
         ]
         .into_iter()
-        .map(|(name, item)| {
-            place(
-                name,
-                item,
-                "Terminate…",
-                vec![Do::Click(item), Do::Click(ACTION_PREPARE)],
-            )
-        })
+        .map(|(name, item)| place(name, item, "Terminate…", click(item)))
         .collect(),
     ));
     rows.push(row(
         ACTION_CANCEL,
-        vec![Do::Select(4410), Do::Click(ACTION_PREPARE)],
+        vec![Do::Select(4410), Do::Click(TB_TERMINATE)],
         click(ACTION_CANCEL),
         vec![Place {
             place: "Terminate sheet: Cancel",
             item: TERMINATE_CANCEL,
             title: Some("Cancel".to_string()),
-            steps: vec![Do::Click(TB_TERMINATE), Do::Click(TERMINATE_CANCEL)],
+            steps: vec![Do::Click(TERMINATE_CANCEL)],
         }],
     ));
 
@@ -2240,38 +2233,24 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     e.choose(TB_SAVED_VIEW, saved_item(0));
     assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(0).get()));
 
-    // Terminate…: the selected process, today's status line, Cancel and
-    // Prepare Dry Run (default). Cancel discards a prepared request.
+    // Terminate…: one question with Cancel and Terminate (PX-073-G21;
+    // `terminate_question_test.rs` has its rules). Cancel sends nothing.
     let before = e.effect();
-    e.click(TB_TERMINATE);
-    assert_eq!(presented(&e), [Sheet::Terminate]);
-    assert_eq!(
-        e.text(TERMINATE_TARGET),
-        "Dry run: terminate rdash-busy (PID 4410)?"
-    );
-    assert!(e
-        .text(window::TERMINATE_NOTE)
-        .starts_with("A dry run comes first"));
-    assert_eq!(e.label(ACTION_PREPARE), PREPARE_TITLE);
-    assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
-    // The idle status line says what the note above it says: not shown
-    // until it says more (PX-073-G15).
     assert!(e.text(ACTIONS_STATUS).contains("nothing is ever sent"));
     assert!(!e.shown(ACTIONS_STATUS));
-    e.click(ACTION_PREPARE);
-    // The status keeps its published text; the sheet does not show it
-    // while the request waits (`a_prepared_request_is_a_title_one_question_and_one_deadline`).
+    e.click(TB_TERMINATE);
+    assert_eq!(presented(&e), [Sheet::Terminate]);
+    assert_eq!(e.text(TERMINATE_TARGET), "Terminate rdash-busy (PID 4410)?");
+    assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
     assert!(e.text(ACTIONS_STATUS).starts_with("Prepared #1"));
     assert!(!e.shown(ACTIONS_STATUS));
-    // The confirmation is in the sheet, under the two status lines.
+    // The question's line is in the body, and its button in the button row,
+    // right of Cancel. The line about an outcome is the inspector's.
     let body = e.children(TERMINATE_BODY);
-    assert_eq!(body[..2], [ACTIONS_STATUS, ACTIONS_OBSERVED]);
-    assert_eq!(body.len(), 3, "a prepared request's confirmation: {body:?}");
-    // The question is in the body and its Confirm button in the button
-    // row, right of Cancel, where Prepare was (PX-073-G15): Prepare gives
-    // its place while a request waits, so Return never confirms.
-    assert_eq!(e.kind(body[2]), TypeRef::COLUMN);
-    let panel = e.children(body[2]);
+    assert_eq!(body.len(), 1, "a prepared request's confirmation: {body:?}");
+    assert_eq!(e.kind(body[0]), TypeRef::COLUMN);
+    assert_eq!(e.parent(ACTIONS_OBSERVED), Some(INSPECTOR));
+    let panel = e.children(body[0]);
     assert_eq!(panel.len(), 1);
     assert_eq!(e.kind(panel[0]), TypeRef::TEXT);
     let buttons = e.children(TERMINATE_BUTTONS);
@@ -2281,22 +2260,19 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     );
     assert_eq!(buttons.len(), 4, "{buttons:?}");
     assert_eq!(e.kind(buttons[3]), TypeRef::BUTTON);
-    assert_eq!(e.label(buttons[3]), "Confirm Dry Run");
-    // The question in the body names the process.
-    assert!(e.text(panel[0]).contains("PID 4410"));
+    assert_eq!(e.label(buttons[3]), "Terminate");
     assert_eq!(e.property(buttons[3], PropertyRef::SHORTCUT), None);
     assert!(!e.shown(ACTION_PREPARE) && e.enabled(ACTION_CANCEL));
     e.click(TERMINATE_CANCEL);
     assert!(presented(&e).is_empty());
-    assert_eq!(
-        e.children(TERMINATE_BODY).len(),
-        2,
+    assert!(
+        e.children(TERMINATE_BODY).is_empty(),
         "the request was discarded"
     );
-    assert_eq!(e.children(TERMINATE_BUTTONS).len(), 3, "and its Confirm");
+    assert_eq!(e.children(TERMINATE_BUTTONS).len(), 3, "and its button");
     assert_eq!(
         e.property(ACTION_PREPARE, PropertyRef::VISIBILITY),
-        visible()
+        collapsed()
     );
     // What stays is today's own line saying a request was cancelled, as
     // the shell's Cancel leaves it; nothing else changed.
@@ -2311,25 +2287,24 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
         [ACTIONS_STATUS.get().to_string()],
         "only the status line"
     );
-    // Confirmed in the sheet, the dry run's outcome is stated there and
-    // Cancel reads Done.
+    // Answered, the sheet closes, in a dry run too; the inspector says what
+    // came of it.
     e.click(MP_TERMINATE);
-    e.click(ACTION_PREPARE);
     let confirm = e.children(TERMINATE_BUTTONS)[3];
     e.click(confirm);
-    assert_eq!(presented(&e), [Sheet::Terminate]);
-    assert_eq!(e.label(TERMINATE_CANCEL), "Done");
-    assert_eq!(e.children(TERMINATE_BODY).len(), 2);
+    assert!(presented(&e).is_empty());
+    assert!(e.children(TERMINATE_BODY).is_empty());
     assert!(
         e.text(ACTIONS_STATUS).to_lowercase().contains("dry run"),
         "{}",
         e.text(ACTIONS_STATUS)
     );
-    e.click(TERMINATE_CANCEL);
-    assert!(presented(&e).is_empty());
-    // Opened again it reads Cancel again.
+    assert!(e.shown(ACTIONS_OBSERVED));
+    assert!(e.text(ACTIONS_OBSERVED).contains("Nothing was sent"));
+    // Asked again, it is a question again.
     e.click(window::INSPECTOR_TERMINATE);
     assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
+    assert_eq!(e.children(TERMINATE_BODY).len(), 1);
     e.click(TERMINATE_CANCEL);
 
     // Customize Layout…: a list per section, the selected row's controls,
@@ -2468,7 +2443,6 @@ fn every_line_of_a_sheet_wraps_at_the_sheets_width() {
     let mut e = Explorer::start();
     e.select_process(4410);
     e.click(TB_TERMINATE);
-    e.click(ACTION_PREPARE);
     let sheets: Vec<NodeId> = e
         .children(COLUMN)
         .into_iter()
@@ -2675,7 +2649,11 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
     shell.click(SORT_NAME);
     let mut compared = 0;
     for (index, step) in script.into_iter().enumerate() {
-        window.act(step);
+        // The window prepares as its sheet opens (PX-073-G21).
+        window.act(match step {
+            Do::Click(ACTION_PREPARE) => Do::Click(TB_TERMINATE),
+            step => step,
+        });
         shell.act(step);
         for node in shell.nodes() {
             let kind = shell.kind(node);
@@ -2697,8 +2675,7 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
                 continue;
             }
             for property in [PropertyRef::ENABLED, PropertyRef::VALUE, PropertyRef::LABEL] {
-                // The Terminate sheet's default button has the sheet's title
-                // for it.
+                // Prepare is the Terminate sheet's Ask Again (PX-073-G21).
                 // And the inspector's Tag button says Tag or Untag.
                 if (node == ACTION_PREPARE || node == TAG_TOGGLE) && property == PropertyRef::LABEL
                 {
@@ -3122,51 +3099,21 @@ fn each_about_sheet_has_a_title_and_its_done_button_at_the_right() {
     );
 }
 
-/// Item 15: while a prepared request waits the Terminate sheet shows its
-/// title, one question that names the process and one secondary line, and
-/// nothing else: no request number, and nothing said twice.
+/// PX-073-G21 (it was item 15 of PX-073-G15): the sheet opens with its
+/// question: a title that names the process, one secondary line and, in a dry
+/// run, one line that this is a test. No button or line says Prepare, dry run
+/// or a request's number, and nothing is said twice.
 #[test]
-fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
-    use srui_process_explorer::actions::DEFAULT_INTENT_LIFETIME;
-    let seconds = DEFAULT_INTENT_LIFETIME.as_secs();
-    for (mode, lifetime, title, question, deadline, confirm) in [
-        (
-            ActionMode::DryRun,
-            None,
-            "Dry run: terminate rdash-busy (PID 4410)?",
-            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
-            format!("Confirm within {seconds} s. Nothing is sent to the process."),
-            "Confirm Dry Run",
-        ),
-        (
-            ActionMode::Terminate,
-            None,
-            "Terminate rdash-busy (PID 4410)?",
-            "Send SIGTERM to rdash-busy (PID 4410), owned by UID 1001?",
-            format!(
-                "Confirm within {seconds} s. Confirm sends SIGTERM, which the process may \
-                 handle or ignore."
-            ),
-            "Terminate",
-        ),
-        // The time is the gate's own, never a literal.
-        (
-            ActionMode::DryRun,
-            Some(Duration::from_secs(45)),
-            "Dry run: terminate rdash-busy (PID 4410)?",
-            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
-            "Confirm within 45 s. Nothing is sent to the process.".to_string(),
-            "Confirm Dry Run",
-        ),
+fn the_terminate_sheet_opens_with_one_question() {
+    const TITLE: &str = "Terminate rdash-busy (PID 4410)?";
+    const LINE: &str = "Owned by srui (UID 1001). Terminate asks it to quit (SIGTERM); it may \
+         take a moment, or refuse.";
+    const TEST: &str = "This is a test: nothing is sent to the process.";
+    for (mode, expected) in [
+        (ActionMode::DryRun, vec![TITLE, LINE, TEST]),
+        (ActionMode::Terminate, vec![TITLE, LINE]),
     ] {
-        let mut gate = ActionGate::new(
-            mode,
-            Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
-        );
-        if let Some(lifetime) = lifetime {
-            gate = gate.with_lifetime(lifetime);
-        }
-        let mut e = Explorer::start_gate(true, gate);
+        let mut e = Explorer::start_with(true, mode);
         // The lines of the sheet a client lays out, top to bottom.
         let lines = |e: &Explorer| -> Vec<String> {
             e.nodes()
@@ -3180,68 +3127,75 @@ fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
         e.select_process(4410);
         e.click(TB_TERMINATE);
         assert!(e.presented(Sheet::Terminate));
-        // Before Prepare: the title and the opening line.
-        let opening = lines(&e);
-        assert_eq!(opening.len(), 2, "{opening:?}");
-        assert_eq!(opening[0], title);
-        assert_eq!(opening[1], e.text(window::TERMINATE_NOTE));
         assert_eq!(
             e.children(TERMINATE),
             [
                 TERMINATE_TARGET,
                 window::TERMINATE_NOTE,
                 TERMINATE_BODY,
-                window::TERMINATE_DEADLINE,
+                window::TERMINATE_ASIDE,
                 TERMINATE_BUTTONS,
             ]
         );
-
-        e.click(ACTION_PREPARE);
         let waiting = lines(&e);
-        assert_eq!(waiting, [title, question, deadline.as_str()], "{mode:?}");
+        assert_eq!(waiting, expected, "{mode:?}");
         for line in &waiting {
-            assert!(!line.contains('#') && !line.contains("Prepared"), "{line}");
+            assert!(!line.contains('#') && !line.contains("repare"), "{line}");
+            assert!(!line.to_lowercase().contains("dry run"), "{line}");
         }
-        assert_eq!(
-            e.property(window::TERMINATE_DEADLINE, PropertyRef::ROLE),
-            Some(Value::from(EnumToken::from(srui_sdk::TextRole::Caption)))
-        );
-        // The opening line and the status line are not shown; the status
-        // keeps its published text, which names the request.
         assert!(!e.shown(window::TERMINATE_NOTE) && !e.shown(ACTIONS_STATUS));
+        // The status keeps its published text, which names the request.
         assert!(e
             .text(ACTIONS_STATUS)
             .starts_with("Prepared #1: terminate PID 4410"));
-        // Confirm is in the button row with no shortcut; Prepare gave its
-        // place while the request waits.
+        // Cancel and Terminate, in that order. Cancel is Escape's; Terminate
+        // has no key, is marked destructive and says what it does.
         let buttons = e.shown_children(TERMINATE_BUTTONS);
         assert_eq!(buttons.len(), 3, "{buttons:?}");
         assert_eq!(buttons[..2], [TERMINATE_SPACER, TERMINATE_CANCEL]);
-        assert_eq!(e.label(buttons[2]), confirm);
+        assert_eq!(e.label(buttons[1]), "Cancel");
+        assert_eq!(e.label(buttons[2]), "Terminate");
         assert_eq!(e.property(buttons[2], PropertyRef::SHORTCUT), None);
+        assert_eq!(
+            e.property(buttons[1], PropertyRef::SHORTCUT),
+            Some(Value::from(srui_sdk::Dialog::CANCEL_SHORTCUT))
+        );
+        assert_eq!(
+            e.property(buttons[2], PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(
+                srui_sdk::ActionRole::Destructive
+            )))
+        );
+        assert_eq!(
+            e.help(buttons[2]),
+            if mode == ActionMode::Terminate {
+                "Asks rdash-busy (PID 4410) to quit."
+            } else {
+                TEST
+            }
+        );
         assert!(!e.shown(ACTION_PREPARE));
 
-        // Cancelled: the opening line is back, the deadline is gone, and
-        // the status line shows what happened to the request.
+        // Cancelled and opened again: the same question, nothing left over.
         e.click(TERMINATE_CANCEL);
+        assert!(!e.presented(Sheet::Terminate));
         e.click(TB_TERMINATE);
-        let after = lines(&e);
-        assert_eq!(after.len(), 3, "{after:?}");
-        assert_eq!(after[1], e.text(window::TERMINATE_NOTE));
-        assert!(after[2].starts_with("Cancelled #1"), "{after:?}");
-        assert!(!e.shown(window::TERMINATE_DEADLINE));
-        assert!(e.shown(ACTION_PREPARE));
+        assert_eq!(lines(&e), expected, "{mode:?}");
+        assert!(!e.shown(ACTION_PREPARE));
     }
-    // A refusal still shows the status line: a request for a process this
-    // account does not own.
+    // A process that cannot be terminated: why, and only a way out.
     let mut e = Explorer::start();
     e.select_process(1);
     e.click(TB_TERMINATE);
-    if e.enabled(ACTION_PREPARE) {
-        e.click(ACTION_PREPARE);
-    }
-    assert!(e.shown(ACTIONS_STATUS), "{}", e.text(ACTIONS_STATUS));
-    assert!(!e.shown(window::TERMINATE_DEADLINE));
+    assert!(e.presented(Sheet::Terminate));
+    assert!(e.text(TERMINATE_TARGET).starts_with("Cannot terminate "));
+    assert!(e.shown(window::TERMINATE_NOTE) && !e.shown(window::TERMINATE_ASIDE));
+    assert_eq!(
+        e.shown_children(TERMINATE_BUTTONS),
+        [TERMINATE_SPACER, TERMINATE_CANCEL]
+    );
+    assert_eq!(e.label(TERMINATE_CANCEL), "Close");
+    assert!(!e.shown(ACTIONS_STATUS));
 }
 
 /// Item 6: the sort key's heading carries the direction, from the first
@@ -3806,7 +3760,6 @@ fn a_request_for_a_process_a_filter_hides_is_withdrawn() {
     e.type_text(FILTER_INPUT, "rdash-busy");
     e.select_process(4410);
     e.click(TB_TERMINATE);
-    e.click(ACTION_PREPARE);
     assert!(e.enabled(ACTION_CANCEL), "a request waits for Confirm");
     e.alter(|snapshot| {
         for record in &mut snapshot.records {

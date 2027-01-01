@@ -769,11 +769,6 @@ pub struct ProcessView {
     /// (PX-028): set by [`crate::install_actions`]. Lock order is always this
     /// view, then the gate.
     actions: Option<crate::actions::SharedActions>,
-    /// The gate's mode, read when it is attached.
-    action_mode: Option<crate::actions::ActionMode>,
-    /// How long the action gate keeps a prepared intent, once the action
-    /// controls are attached: what the Terminate sheet says of Confirm.
-    action_lifetime: Option<Duration>,
     /// How many samples this view has applied since the first (PX-031), so
     /// the gate can tell a scan sampled after a request from one that may
     /// have been taken before it.
@@ -1166,8 +1161,6 @@ impl ProcessView {
                 confirmed_at: snapshot.sampled_at.0,
                 unconfirmed_since: HashMap::new(),
                 actions: None,
-                action_mode: None,
-                action_lifetime: None,
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1544,12 +1537,13 @@ impl ProcessView {
     ) {
         let mut view = lock_view(view);
         view.actions = Some(Arc::clone(gate));
-        // Read once: a gate's mode never changes (the Terminate sheet's
-        // wording, PX-073-G15).
-        view.action_mode = Some(crate::actions::lock_actions(gate).mode());
-        // Likewise its intent lifetime, which the sheet states.
-        view.action_lifetime = Some(crate::actions::lock_actions(gate).lifetime());
         view.sync_actions(session);
+    }
+
+    /// The action gate that follows this view, once one is attached: what
+    /// the window's Terminate… asks through (PX-073-G21).
+    pub fn action_gate(&self) -> Option<crate::actions::SharedActions> {
+        self.actions.clone()
     }
 
     /// Has the action gate observe a watched request now (PX-031): what the
@@ -5421,9 +5415,6 @@ impl ProcessView {
             history_shown: self.inspecting_history(),
             alerts: self.alerts_view.is_some(),
             explanations: self.explain_view.is_some(),
-            terminate_target: self.terminate_title(),
-            terminate_note: self.terminate_note(),
-            terminate_deadline: self.terminate_deadline(),
             inspected: self.inspector.selected_row().map(|row| row.key.clone()),
             inspector: self.inspector.summary(
                 &self.rows,
@@ -5570,67 +5561,6 @@ impl ProcessView {
             ],
             &restrictions,
         )
-    }
-
-    /// The Terminate sheet's title (PX-073-G15): what the sheet asks, of
-    /// the process the server resolved as selected.
-    fn terminate_title(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some(row) = self.inspector.selected_row() else {
-            return "No process selected".to_string();
-        };
-        let name = crate::bounded(row.display_name.as_str(), 48);
-        let pid = match &row.key.pid {
-            crate::source::Observed::Known(pid) => format!("PID {pid}"),
-            crate::source::Observed::Missing(_) => "PID unknown".to_string(),
-        };
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => format!("Terminate {name} ({pid})?"),
-            _ => format!("Dry run: terminate {name} ({pid})?"),
-        }
-    }
-
-    /// The Terminate sheet's one body line: what Prepare and Confirm do in
-    /// this instance's action mode.
-    fn terminate_note(&self) -> String {
-        use crate::actions::ActionMode;
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => "Prepare checks this process and shows the exact \
-                 request. Nothing is sent until you confirm it."
-                .to_string(),
-            Some(ActionMode::DryRun) => "A dry run comes first: it shows the signal and the \
-                 exact process it would reach. Nothing is sent."
-                .to_string(),
-            Some(ActionMode::ReadOnly) | None => {
-                "This instance is read-only: no request can be prepared.".to_string()
-            }
-        }
-    }
-
-    /// The Terminate sheet's secondary line while a prepared request waits
-    /// (PX-073-G15, second round): how long Confirm stays open, from the
-    /// gate's own intent lifetime, and what Confirm sends in this
-    /// instance's action mode.
-    fn terminate_deadline(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some((mode, lifetime)) = self.action_mode.zip(self.action_lifetime) else {
-            return String::new();
-        };
-        let within = lifetime.as_secs();
-        match mode {
-            ActionMode::Terminate => format!(
-                "Confirm within {within} s. Confirm sends SIGTERM, which the process may handle \
-                 or ignore."
-            ),
-            ActionMode::DryRun | ActionMode::ReadOnly => {
-                format!("Confirm within {within} s. Nothing is sent to the process.")
-            }
-        }
-    }
-
-    /// The action gate's mode, once the action controls are attached.
-    fn action_mode(&self) -> Option<crate::actions::ActionMode> {
-        self.action_mode
     }
 
     /// The rows of the Customize Layout sheet's three lists (PX-073-G14),
@@ -6745,6 +6675,13 @@ impl crate::actions::ActionTargets for ProcessView {
 
     fn selection_published(&self) -> bool {
         self.selection_published()
+    }
+
+    fn account_name(&self, uid: u32) -> Option<String> {
+        match self.owner.names().name(uid) {
+            crate::owner::AccountName::Named(name) => Some(name.to_string()),
+            _ => None,
+        }
     }
 
     fn scans(&self) -> u64 {

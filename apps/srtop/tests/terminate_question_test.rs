@@ -1,0 +1,961 @@
+//! PX-073-G21 acceptance through the real event path: the dashboard window's
+//! Terminate… asks one question, and every rule of PX-028 to PX-031 holds for
+//! it (window-chrome.md §5.4; D1 §§6.2, 7.2, 7.4, 7.7, 18.2, 27).
+//!
+//! The executor is the real `PidfdTerminator` over a fake kernel that
+//! numbers each process instance and records every open and every signal, so
+//! "nothing was sent" and "sent once" are observed, not inferred. Every click
+//! is a wire event the session admits, validates and dispatches.
+
+use srui_process_explorer::actions::{
+    lock_actions, ActionGate, ActionMode, ActionTargets, DryRunExecutor, ObservedOutcome, PanelIds,
+    ProcessActions, Refusal, SharedActions, SupportChain, SupportRole,
+};
+use srui_process_explorer::chrome::{
+    Sheet, CR_TERMINATE, CT_TERMINATE, MP_TERMINATE, MV_CUSTOMIZE, TB_TERMINATE, TERMINATE,
+    TERMINATE_CANCEL, TERMINATE_TARGET,
+};
+use srui_process_explorer::handle::{HandleSignal, Pidfd, PidfdSystem, ProcessHandles};
+use srui_process_explorer::on_demand::{MonotonicClock, SourceTime};
+use srui_process_explorer::owner::Accounts;
+use srui_process_explorer::refresh::{lock_view, SharedView};
+use srui_process_explorer::source::*;
+use srui_process_explorer::terminate::PidfdTerminator;
+use srui_process_explorer::window::{INSPECTOR_TERMINATE, TERMINATE_ASIDE, TERMINATE_NOTE};
+use srui_process_explorer::*;
+use srui_sdk::{
+    EnumToken, ItemId, NodeId, PropertyRef, TypeRef, Value, Visibility, ACTIVATE, ENABLED, LABEL,
+    TEXT,
+};
+use srui_semantic_tree::{Event as DomainEvent, EventValidationError};
+use srui_sessiond::{EventOutcome, Session};
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+const CLIENT: &[u8] = b"px073g21-client";
+const OTHER_CLIENT: &[u8] = b"px073g21-other-client";
+const SOURCE: &str = "px073g21-fixture-v1";
+const ME: u32 = 1000;
+const SOMEONE: u32 = 1001;
+const SIGTERM: i32 = 15;
+/// Every Terminate… of the window.
+const ITEMS: [NodeId; 5] = [
+    TB_TERMINATE,
+    MP_TERMINATE,
+    CT_TERMINATE,
+    CR_TERMINATE,
+    INSPECTOR_TERMINATE,
+];
+
+fn record(pid: u32, start: u64, name: &str, owner: u32) -> ProcessRecord {
+    ProcessRecord {
+        state: STATE_NOT_COLLECTED,
+        kind: KIND_NOT_COLLECTED,
+        lineage: Lineage::new(1, 100),
+        owner: Observed::Known(owner),
+        key: ProcessKey {
+            source: SourceId(SOURCE.into()),
+            host: Observed::Known(HostId("g21-host".into())),
+            boot: Observed::Known(BootId("g21-boot".into())),
+            pid_namespace: Observed::Known(PidNamespaceId(7)),
+            pid: Observed::Known(pid),
+            creation: CreationToken::LinuxBootTicks(start),
+            thread: None,
+        },
+        display_name: DisplayName::from(name),
+        resident: Observed::Known(4096),
+        cpu: CpuUsage::Measured(CpuInterval {
+            ticks: 1,
+            ticks_per_second: 100,
+            elapsed: Duration::from_secs(1),
+        }),
+    }
+}
+
+/// `init` (1), `worker` (4101, mine), `other` (4102, someone else's),
+/// `spare` (4103, mine) and `server` (4104, mine).
+fn host() -> Vec<ProcessRecord> {
+    vec![
+        record(1, 1, "init", ME),
+        record(4101, 500, "worker", ME),
+        record(4102, 600, "other", SOMEONE),
+        record(4103, 700, "spare", ME),
+        record(4104, 800, "server", ME),
+    ]
+}
+
+fn without(pid: u32) -> Vec<ProcessRecord> {
+    let mut records = host();
+    records.retain(|record| record.key.pid != Observed::Known(pid));
+    records
+}
+
+/// What the next scans read.
+#[derive(Clone)]
+struct Host(Arc<Mutex<Vec<ProcessRecord>>>);
+
+impl ProcessSource for Host {
+    fn status_text(&self) -> &str {
+        "Read-only · PX-073-G21 fixture"
+    }
+
+    fn accounts(&self) -> Accounts {
+        Accounts::fixed(ME, &[(ME, "alice"), (SOMEONE, "bob")])
+    }
+
+    fn snapshot(&mut self) -> ProcessSnapshot {
+        ProcessSnapshot {
+            source: SourceId(SOURCE.into()),
+            sampled_at: SnapshotTime(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)),
+            records: self.0.lock().unwrap().clone(),
+            vanished: 0,
+            threads: ThreadScan::NotProvided,
+            capped: CappedRecords::with_limit(16),
+            completeness: Completeness::Complete,
+            system: SystemSample::not_provided(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn advance(&self, by: Duration) {
+        self.0.fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
+    }
+}
+
+impl MonotonicClock for ManualClock {
+    fn now(&self) -> SourceTime {
+        SourceTime(Duration::from_nanos(self.0.load(Ordering::SeqCst)))
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The live instance under each PID, by its start time.
+    processes: HashMap<u32, u64>,
+    delivered: Vec<(u32, u64, i32)>,
+    opens: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Kernel {
+    state: Arc<Mutex<State>>,
+    available: bool,
+}
+
+impl Kernel {
+    fn new(available: bool) -> Self {
+        let mut state = State::default();
+        for record in host() {
+            if let (Observed::Known(pid), CreationToken::LinuxBootTicks(start)) =
+                (&record.key.pid, &record.key.creation)
+            {
+                state.processes.insert(*pid, *start);
+            }
+        }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            available,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FakePidfd {
+    state: Arc<Mutex<State>>,
+    pid: u32,
+    start: u64,
+}
+
+impl Pidfd for FakePidfd {
+    fn send(&self, signal: HandleSignal) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.processes.get(&self.pid) != Some(&self.start) {
+            return Err(io::Error::from_raw_os_error(3));
+        }
+        state
+            .delivered
+            .push((self.pid, self.start, signal.number()));
+        Ok(())
+    }
+}
+
+impl PidfdSystem for Kernel {
+    fn available(&self) -> bool {
+        self.available
+    }
+
+    fn open(&self, pid: u32) -> io::Result<Box<dyn Pidfd>> {
+        let mut state = self.state.lock().unwrap();
+        let Some(start) = state.processes.get(&pid).copied() else {
+            return Err(io::Error::from_raw_os_error(3));
+        };
+        state.opens += 1;
+        Ok(Box::new(FakePidfd {
+            state: Arc::clone(&self.state),
+            pid,
+            start,
+        }))
+    }
+
+    fn read_stat(&self, pid: u32) -> io::Result<Vec<u8>> {
+        let state = self.state.lock().unwrap();
+        let Some(start) = state.processes.get(&pid) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        Ok(
+            format!("{pid} (w) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 {start} 4096 10\n")
+                .into_bytes(),
+        )
+    }
+
+    fn boot_id(&self) -> io::Result<String> {
+        Ok("g21-boot".into())
+    }
+
+    fn pid_namespace(&self) -> io::Result<u64> {
+        Ok(7)
+    }
+}
+
+struct Window {
+    session: Arc<Session>,
+    view: SharedView,
+    gate: SharedActions,
+    kernel: Kernel,
+    clock: Arc<ManualClock>,
+    host: Host,
+    client: &'static [u8],
+    seq: u64,
+}
+
+/// srtop's window as `main` builds it with `--dashboard --actions terminate`
+/// over the fake kernel, the gate as `configure` leaves it.
+fn window_with(kernel: Kernel, configure: impl FnOnce(ActionGate) -> ActionGate) -> Window {
+    let clock = Arc::new(ManualClock::default());
+    let handles = ProcessHandles::new(
+        Arc::new(kernel.clone()),
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        SourceId(SOURCE.into()),
+    );
+    let gate = configure(
+        ActionGate::new(
+            ActionMode::Terminate,
+            Arc::new(PidfdTerminator::with_handles(handles)) as Arc<dyn ProcessActions>,
+        )
+        .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>)
+        .with_panel_slots(16),
+    );
+    window_of(kernel, clock, gate)
+}
+
+fn window_of(kernel: Kernel, clock: Arc<ManualClock>, gate: ActionGate) -> Window {
+    let session = Arc::new(Session::mint());
+    let mut host = Host(Arc::new(Mutex::new(host())));
+    let (view, _) = start_from_source(&session, &mut host).unwrap();
+    let view: SharedView = Arc::new(Mutex::new(view));
+    install_dashboard(&session, &view).unwrap();
+    install_sampling_handlers(&session, &view);
+    install_inspector(&session, &view, None);
+    let gate: SharedActions = Arc::new(Mutex::new(gate));
+    install_actions(&session, &view, &gate).unwrap();
+    Window {
+        session,
+        view,
+        gate,
+        kernel,
+        clock,
+        host,
+        client: CLIENT,
+        seq: 0,
+    }
+}
+
+fn window() -> Window {
+    window_with(Kernel::new(true), |gate| gate)
+}
+
+impl Window {
+    fn event(
+        &mut self,
+        node: NodeId,
+        event: TypeRef,
+        arguments: Vec<(PropertyRef, Value)>,
+    ) -> srui_protocol::Event {
+        self.seq += 1;
+        DomainEvent::new(
+            None,
+            self.seq,
+            format!("px073g21-event-{}", self.seq),
+            self.session.current_revision(),
+            node,
+            event,
+            arguments,
+        )
+        .with_client_instance_id(self.client.to_vec())
+        .to_wire()
+    }
+
+    fn deliver(&self, event: &srui_protocol::Event) -> EventOutcome {
+        self.session.process_event(event).expect("admitted")
+    }
+
+    fn try_click(&mut self, node: NodeId) -> EventOutcome {
+        let event = self.event(node, ACTIVATE, Vec::new());
+        self.deliver(&event)
+    }
+
+    fn click(&mut self, node: NodeId) {
+        let outcome = self.try_click(node);
+        assert!(
+            matches!(outcome, EventOutcome::Processed { .. }),
+            "{node:?}: {outcome:?}"
+        );
+    }
+
+    /// What a client sends when a row is clicked, or when a context menu
+    /// opens on a row that is not the selected one.
+    fn select(&mut self, pid: u32) {
+        let item = self.session.with_store(|store| {
+            let wanted = Value::UnsignedInt(u64::from(pid));
+            store
+                .get_model(MODEL)
+                .unwrap()
+                .items
+                .values()
+                .find(|item| matches!(&item.value, Value::List(cells) if cells.contains(&wanted)))
+                .map(|item| item.item_id)
+                .unwrap_or_else(|| panic!("PID {pid} is listed"))
+        });
+        self.select_item(item);
+    }
+
+    fn select_item(&mut self, item: ItemId) {
+        let event = self.event(
+            TABLE,
+            TypeRef::EVENT_SELECTION_CHANGED,
+            vec![(PropertyRef::VALUE, Value::ItemId(item))],
+        );
+        assert!(matches!(
+            self.deliver(&event),
+            EventOutcome::Processed { .. }
+        ));
+    }
+
+    /// One scan, of `records`.
+    fn sample(&mut self, records: Vec<ProcessRecord>) {
+        *self.host.0.lock().unwrap() = records;
+        lock_view(&self.view)
+            .refresh(&self.session, &mut self.host)
+            .unwrap();
+    }
+
+    /// What the refresh loop's timer does when it fires.
+    fn timer(&self) {
+        lock_view(&self.view).observe_actions(&self.session);
+    }
+
+    fn property(&self, node: NodeId, property: PropertyRef) -> Option<Value> {
+        self.session
+            .with_store(|store| store.get_node(node)?.get_property(property).cloned())
+    }
+
+    fn string(&self, node: NodeId, property: PropertyRef) -> String {
+        match self.property(node, property) {
+            Some(Value::String(text)) => text,
+            other => panic!("{node:?} {property:?}: {other:?}"),
+        }
+    }
+
+    fn help(&self, node: NodeId) -> String {
+        self.string(node, PropertyRef::ACCESSIBLE_DESCRIPTION)
+    }
+
+    fn enabled(&self, node: NodeId) -> bool {
+        self.property(node, ENABLED) != Some(Value::Bool(false))
+    }
+
+    fn is_shown(&self, node: NodeId) -> bool {
+        let hidden = [Visibility::Hidden, Visibility::Collapsed]
+            .map(|hidden| Some(Value::from(EnumToken::from(hidden))));
+        !hidden.contains(&self.property(node, PropertyRef::VISIBILITY))
+    }
+
+    fn presented(&self) -> bool {
+        let held = lock_view(&self.view)
+            .dashboard()
+            .is_some_and(|dashboard| dashboard.sheet() == Some(Sheet::Terminate));
+        assert_eq!(held, self.is_shown(TERMINATE));
+        held
+    }
+
+    fn panel(&self) -> Option<PanelIds> {
+        lock_actions(&self.gate).pending_panel()
+    }
+
+    /// Selects `pid`, chooses Terminate… and returns the question's nodes.
+    fn ask(&mut self, pid: u32) -> PanelIds {
+        self.select(pid);
+        self.click(TB_TERMINATE);
+        assert!(self.presented());
+        self.panel().expect("a question waits")
+    }
+
+    fn title(&self) -> String {
+        self.string(TERMINATE_TARGET, TEXT)
+    }
+
+    /// The sheet's reason, which is shown exactly while there is one.
+    fn note(&self) -> String {
+        let note = self.string(TERMINATE_NOTE, TEXT);
+        assert_eq!(self.is_shown(TERMINATE_NOTE), !note.is_empty());
+        note
+    }
+
+    fn aside(&self) -> String {
+        let aside = self.string(TERMINATE_ASIDE, TEXT);
+        assert_eq!(self.is_shown(TERMINATE_ASIDE), !aside.is_empty());
+        aside
+    }
+
+    /// Whether Ask Again is offered; it is never offered dead.
+    fn asks_again(&self) -> bool {
+        let offered = self.is_shown(ACTION_PREPARE);
+        assert!(!offered || self.enabled(ACTION_PREPARE), "a dead button");
+        assert_eq!(self.string(ACTION_PREPARE, LABEL), "Ask Again");
+        offered
+    }
+
+    fn sent(&self) -> Vec<(u32, u64, i32)> {
+        self.kernel.state.lock().unwrap().delivered.clone()
+    }
+
+    fn opens(&self) -> usize {
+        self.kernel.state.lock().unwrap().opens
+    }
+
+    /// The inspector's line about the last request.
+    fn outcome_line(&self) -> String {
+        let line = self.string(ACTIONS_OBSERVED, TEXT);
+        assert_eq!(self.is_shown(ACTIONS_OBSERVED), !line.is_empty());
+        line
+    }
+
+    /// The sheet says why, offers only the way out, and sent nothing.
+    fn says_only(&self, title: &str, note: &str) {
+        assert!(self.presented(), "{note}");
+        assert_eq!((self.title().as_str(), self.note().as_str()), (title, note));
+        assert_eq!(self.string(TERMINATE_CANCEL, LABEL), "Close");
+        assert!(self.panel().is_none() && !self.asks_again() && self.aside().is_empty());
+    }
+}
+
+fn gone(outcome: &EventOutcome) -> bool {
+    matches!(
+        outcome,
+        EventOutcome::Rejected {
+            error: EventValidationError::NodeNotFound(_),
+            ..
+        }
+    )
+}
+
+fn disabled(outcome: &EventOutcome) -> bool {
+    matches!(
+        outcome,
+        EventOutcome::Rejected { error, .. } if !matches!(error, EventValidationError::NodeNotFound(_))
+    )
+}
+
+/// Two clicks: Terminate… asks and sends nothing, Terminate sends one SIGTERM
+/// to that instance and closes the sheet. The same click delivered again and
+/// a second click send nothing.
+#[test]
+fn two_clicks_send_one_signal_and_a_double_confirm_sends_no_second() {
+    let mut w = window();
+    let panel = w.ask(4101);
+    assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+    assert!(w
+        .string(panel.question, TEXT)
+        .starts_with("Owned by alice (UID 1000)."));
+    assert_eq!((w.opens(), w.sent()), (0, vec![]), "asking touches nothing");
+    let confirm = w.event(panel.confirm, ACTIVATE, Vec::new());
+    let second = w.event(panel.confirm, ACTIVATE, Vec::new());
+    assert!(matches!(
+        w.deliver(&confirm),
+        EventOutcome::Processed { .. }
+    ));
+    assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
+    assert!(!w.presented(), "the sheet closed");
+    assert!(matches!(
+        w.deliver(&confirm),
+        EventOutcome::Duplicate { .. }
+    ));
+    assert!(gone(&w.deliver(&second)));
+    w.click(TERMINATE_CANCEL);
+    assert_eq!(w.sent().len(), 1);
+    assert!(!w.presented());
+}
+
+/// Every Terminate… asks about the row under the click: a context menu that
+/// opens on another row than the selected one has made it the selected one,
+/// and the question, its button and the signal are that process's.
+#[test]
+fn every_terminate_item_asks_about_the_clicked_row() {
+    for item in ITEMS {
+        let mut w = window();
+        w.select(4101);
+        // The right-click on `spare`, then the command.
+        w.select(4103);
+        w.click(item);
+        assert_eq!(w.title(), "Terminate spare (PID 4103)?", "{item:?}");
+        let confirm = w.panel().unwrap().confirm;
+        assert_eq!(w.help(confirm), "Asks spare (PID 4103) to quit.");
+        w.click(confirm);
+        assert_eq!(w.sent(), [(4103, 700, SIGTERM)], "{item:?}");
+    }
+}
+
+/// The question can be answered for 30 s and not at 30 s. Then the sheet
+/// says so, its Terminate is gone and Ask Again asks anew, for the same
+/// process, with an intent and a button of its own.
+#[test]
+fn an_expired_question_says_so_and_can_be_asked_again() {
+    let expired = "You did not answer within 30 seconds, so nothing was sent.";
+    let mut w = window();
+    let first = w.ask(4101);
+    let due = lock_view(&w.view).action_observation_due();
+    assert_eq!(
+        due,
+        Some(Duration::from_secs(30)),
+        "the loop's timer is armed"
+    );
+    w.clock.advance(Duration::from_millis(29_999));
+    w.timer();
+    assert!(w.panel().is_some() && !w.asks_again());
+    let late = w.event(first.confirm, ACTIVATE, Vec::new());
+    w.clock.advance(Duration::from_millis(1));
+    w.timer();
+    assert!(w.presented() && w.panel().is_none());
+    assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+    assert_eq!(w.note(), expired);
+    assert!(w.asks_again());
+    assert_eq!(w.string(TERMINATE_CANCEL, LABEL), "Cancel");
+    assert!(gone(&w.deliver(&late)), "the old button is no button");
+    assert_eq!(lock_view(&w.view).action_observation_due(), None);
+
+    w.click(ACTION_PREPARE);
+    let second = w.panel().expect("asked again");
+    assert_ne!(first, second);
+    assert!(w.note().is_empty() && !w.asks_again());
+    assert_eq!(w.opens(), 0);
+    w.click(second.confirm);
+    assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
+
+    // A click that beats the timer is refused all the same.
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.clock.advance(Duration::from_secs(30));
+    w.click(panel.confirm);
+    assert_eq!((w.opens(), w.sent()), (0, vec![]));
+    assert_eq!(w.note(), expired);
+    assert!(w.presented() && w.asks_again());
+}
+
+/// Ask Again names the expired question's process or is not offered: not
+/// after another row was selected, not while updates are paused, and not
+/// after the process ended. Its node does nothing where it is not offered.
+#[test]
+fn ask_again_is_offered_only_for_the_same_process() {
+    let expire = |w: &mut Window| {
+        w.ask(4101);
+        w.clock.advance(Duration::from_secs(30));
+        w.timer();
+        assert!(w.asks_again());
+    };
+    let mut w = window();
+    expire(&mut w);
+    w.select(4103);
+    assert!(!w.asks_again(), "another row is selected");
+    assert_eq!(w.string(TERMINATE_CANCEL, LABEL), "Close");
+    w.click(ACTION_PREPARE);
+    assert!(w.panel().is_none(), "nothing is asked about the other row");
+    assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+    w.select(4101);
+    assert!(w.asks_again());
+
+    w.click(SAMPLING_PAUSE);
+    assert!(!w.asks_again(), "paused");
+    assert!(!w.enabled(ACTION_PREPARE));
+
+    let mut w = window();
+    expire(&mut w);
+    w.sample(without(4101));
+    assert!(!w.asks_again(), "ended");
+
+    // No question was asked, and none expired: the node asks nothing.
+    let mut w = window();
+    w.select(4101);
+    w.click(ACTION_PREPARE);
+    assert!(w.panel().is_none() && !w.presented());
+}
+
+/// Selecting another row while the question waits withdraws it, and
+/// selecting the first one again does not bring it back.
+#[test]
+fn a_selection_change_withdraws_the_question() {
+    let mut w = window();
+    let panel = w.ask(4101);
+    let confirm = w.event(panel.confirm, ACTIVATE, Vec::new());
+    w.select(4103);
+    w.says_only(
+        "Cannot terminate worker (PID 4101)",
+        "This process is no longer the selected one, so nothing was sent.",
+    );
+    w.select(4101);
+    assert!(w.panel().is_none() && !w.asks_again());
+    assert!(gone(&w.deliver(&confirm)));
+    assert_eq!((w.opens(), w.sent()), (0, vec![]));
+    w.click(TERMINATE_CANCEL);
+    assert!(!w.presented());
+}
+
+/// The process exits, or another one takes its PID, while the question
+/// waits: the sheet says so and nothing is sent, least of all to the
+/// newcomer.
+#[test]
+fn a_process_that_ended_or_was_replaced_withdraws_the_question() {
+    for (records, note) in [
+        (without(4101), "This process has ended."),
+        (
+            {
+                let mut records = without(4101);
+                records.push(record(4101, 9_999, "newcomer", ME));
+                records
+            },
+            "This process has ended, and another one now uses its PID.",
+        ),
+    ] {
+        let mut w = window();
+        let panel = w.ask(4101);
+        let confirm = w.event(panel.confirm, ACTIVATE, Vec::new());
+        w.sample(records);
+        w.says_only("Cannot terminate worker (PID 4101)", note);
+        assert!(gone(&w.deliver(&confirm)));
+        assert_eq!((w.opens(), w.sent()), (0, vec![]));
+    }
+    // The PID changes hands after the last scan: refused once it is opened,
+    // the sheet stays and says so.
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.kernel.state.lock().unwrap().processes.insert(4101, 9_999);
+    w.click(panel.confirm);
+    w.says_only(
+        "Cannot terminate worker (PID 4101)",
+        "This process has ended, and another one now uses its PID.",
+    );
+    assert_eq!(w.sent(), []);
+    // Or it ends: nothing can be opened.
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.kernel.state.lock().unwrap().processes.remove(&4101);
+    w.click(panel.confirm);
+    assert!(
+        w.presented() && w.note().ends_with("nothing was sent."),
+        "{}",
+        w.note()
+    );
+    assert!(w.outcome_line().is_empty(), "no outcome of nothing");
+}
+
+/// Updates pause while the question waits: Terminate is disabled and the
+/// sheet says what to do, the process still named; updates resume and the
+/// first scan that confirms it enables Terminate again. The question still
+/// expires while paused, by the timer alone.
+#[test]
+fn a_pause_holds_the_question_and_says_why() {
+    let why = "Resume updates to terminate a process.";
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.click(SAMPLING_PAUSE);
+    assert!(w.presented() && w.panel() == Some(panel));
+    assert!(!w.enabled(panel.confirm));
+    assert_eq!(
+        (w.aside().as_str(), w.help(panel.confirm).as_str()),
+        (why, why)
+    );
+    assert!(disabled(&w.try_click(panel.confirm)));
+    assert_eq!(w.opens(), 0);
+    w.click(SAMPLING_PAUSE);
+    assert!(!w.enabled(panel.confirm), "no scan since the pause");
+    assert_eq!(w.aside(), "Wait for the first update after resuming.");
+    w.sample(host());
+    assert!(w.enabled(panel.confirm) && w.aside().is_empty());
+    w.click(panel.confirm);
+    assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
+
+    let mut w = window();
+    w.ask(4101);
+    w.click(SAMPLING_PAUSE);
+    w.clock.advance(Duration::from_secs(30));
+    w.timer();
+    w.says_only(
+        "Terminate worker (PID 4101)?",
+        "You did not answer within 30 seconds, so nothing was sent.",
+    );
+}
+
+/// A second client sees the same sheet. Its Terminate… replaces nothing, and
+/// its answer to the first one's question is refused and sends nothing.
+#[test]
+fn a_second_client_cannot_answer_or_replace_the_question() {
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.client = OTHER_CLIENT;
+    for item in ITEMS {
+        w.click(item);
+        assert_eq!(w.panel(), Some(panel), "{item:?}");
+    }
+    w.click(panel.confirm);
+    assert_eq!((w.opens(), w.sent()), (0, vec![]));
+    w.says_only(
+        "Cannot terminate worker (PID 4101)",
+        "Another window asked this question, so nothing was sent from this one.",
+    );
+    // Its own question is its own to answer.
+    w.click(TERMINATE_CANCEL);
+    let own = w.ask(4101);
+    w.click(own.confirm);
+    assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
+}
+
+/// Scans that still list the process leave its question as it was: a client
+/// that was away for them answers it all the same (on the wire,
+/// `actions_wire_test.rs`).
+#[test]
+fn the_question_outlives_scans_that_confirm_its_process() {
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.clock.advance(Duration::from_secs(20));
+    w.sample(host());
+    assert!(w.presented() && w.panel() == Some(panel));
+    w.click(panel.confirm);
+    assert_eq!(w.sent(), [(4101, 500, SIGTERM)]);
+}
+
+/// A process that cannot be terminated: the sheet opens with the reason and
+/// the way out, and no handle is opened.
+#[test]
+fn a_process_that_cannot_be_terminated_says_why_and_offers_only_close() {
+    struct Serving;
+    impl SupportChain for Serving {
+        fn protects(&self, _: &ProcessKey, pid: u32) -> Result<(), Refusal> {
+            match pid {
+                4104 => Err(Refusal::SupportChain {
+                    pid,
+                    role: SupportRole::ThisServer,
+                }),
+                _ => Ok(()),
+            }
+        }
+    }
+    for (pid, name, note) in [
+        (
+            1,
+            "init",
+            "PID 1 is protected: every other process depends on it.",
+        ),
+        (
+            4102,
+            "other",
+            "This process belongs to another user (UID 1001); this server only terminates those of its own account (UID 1000).",
+        ),
+        (4103, "spare", "PID 4103 is protected on this server."),
+        (
+            4104,
+            "server",
+            "This is srtop itself, which shows you this window.",
+        ),
+    ] {
+        let mut w = window_with(Kernel::new(true), |gate| {
+            gate.with_protected_pids([1, 4103])
+                .with_support_chain(Arc::new(Serving))
+        });
+        w.select(pid);
+        w.click(TB_TERMINATE);
+        w.says_only(&format!("Cannot terminate {name} (PID {pid})"), note);
+        assert_eq!((w.opens(), w.sent()), (0, vec![]));
+        w.click(TERMINATE_CANCEL);
+        assert!(!w.presented());
+    }
+}
+
+/// A disabled Terminate… says why in its help, which a client shows at the
+/// pointer and reads to assistive technology: every one of the five the
+/// same, and a click on it is refused.
+#[test]
+fn a_disabled_terminate_says_why() {
+    let says = |w: &mut Window, why: &str| {
+        for item in ITEMS {
+            assert!(!w.enabled(item), "{item:?}: {why}");
+            assert_eq!(w.help(item), why, "{item:?}");
+            assert!(disabled(&w.try_click(item)), "{item:?}: {why}");
+        }
+        assert!(!w.presented() && w.panel().is_none());
+    };
+    let mut w = window();
+    says(&mut w, "Select a process to terminate it.");
+    w.select(4101);
+    for item in ITEMS {
+        assert!(w.enabled(item));
+        assert_eq!(
+            w.help(item),
+            "Asks you to confirm first, then asks the selected process to quit."
+        );
+    }
+    w.click(SAMPLING_PAUSE);
+    says(&mut w, "Resume updates to terminate a process.");
+    w.click(SAMPLING_PAUSE);
+    says(&mut w, "Wait for the first update after resuming.");
+    w.sample(host());
+    assert!(ITEMS.iter().all(|item| w.enabled(*item)));
+    w.sample(without(4101));
+    says(&mut w, "This process has ended.");
+
+    // A host without PID file descriptors: the window also says it in the
+    // inspector, and everything else of it works.
+    let why = "Terminating a process needs Linux 5.3 or later on this server.";
+    let mut w = window_with(Kernel::new(false), |gate| gate);
+    w.select(4101);
+    says(&mut w, why);
+    assert_eq!(w.outcome_line(), why);
+    w.sample(host());
+    w.click(SAMPLING_PAUSE);
+    says(&mut w, why);
+
+    let read_only = ActionGate::new(ActionMode::ReadOnly, Arc::new(DryRunExecutor::default()));
+    let mut w = window_of(Kernel::new(true), Arc::default(), read_only);
+    w.select(4101);
+    says(
+        &mut w,
+        "This server is read-only and terminates no process.",
+    );
+}
+
+/// What became of the process is one plain line in the inspector: asked,
+/// then ended or still running. It stays while that process, or nothing, is
+/// selected and goes when another is selected once it is known.
+#[test]
+fn the_inspector_says_what_became_of_the_process() {
+    let mut w = window();
+    let panel = w.ask(4101);
+    assert!(w.outcome_line().is_empty());
+    w.click(panel.confirm);
+    assert_eq!(w.outcome_line(), "worker (PID 4101) was asked to quit.");
+    // Selecting another process before the outcome is known keeps the line.
+    w.select(4103);
+    assert_eq!(w.outcome_line(), "worker (PID 4101) was asked to quit.");
+    w.select(4101);
+    w.sample(without(4101));
+    w.sample(without(4101));
+    assert!(matches!(
+        lock_actions(&w.gate).observed(),
+        Some(ObservedOutcome::ExitedAfterRequest { .. })
+    ));
+    assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
+    w.sample(without(4101));
+    assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
+    w.select(4103);
+    assert_eq!(w.outcome_line(), "");
+
+    let mut w = window();
+    let panel = w.ask(4101);
+    w.click(panel.confirm);
+    w.sample(host());
+    w.sample(host());
+    w.clock.advance(Duration::from_secs(10));
+    w.timer();
+    assert_eq!(
+        w.outcome_line(),
+        "worker (PID 4101) is still running 10 seconds after it was asked to quit."
+    );
+    assert_eq!(w.sent().len(), 1, "nothing else is ever sent");
+    // The next question starts without it.
+    w.click(TB_TERMINATE);
+    assert_eq!(w.outcome_line(), "");
+}
+
+/// A dry run is the same two clicks with one line more, and reaches no
+/// process.
+#[test]
+fn a_test_run_is_the_same_question_and_sends_nothing() {
+    let clock = Arc::new(ManualClock::default());
+    let gate = ActionGate::new(ActionMode::DryRun, Arc::new(DryRunExecutor::default()))
+        .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>)
+        .with_panel_slots(4);
+    let mut w = window_of(Kernel::new(true), clock, gate);
+    let panel = w.ask(4101);
+    assert_eq!(w.title(), "Terminate worker (PID 4101)?");
+    assert_eq!(w.string(panel.confirm, LABEL), "Terminate");
+    assert_eq!(w.aside(), "This is a test: nothing is sent to the process.");
+    w.click(panel.confirm);
+    assert!(!w.presented());
+    assert_eq!((w.opens(), w.sent()), (0, vec![]));
+    assert_eq!(
+        w.outcome_line(),
+        "Test: worker (PID 4101) would have been asked to quit. Nothing was sent."
+    );
+    w.select(4103);
+    assert_eq!(w.outcome_line(), "");
+}
+
+/// One sheet at a time: while another is presented, Terminate… asks nothing,
+/// so no question waits that nobody sees.
+#[test]
+fn no_question_waits_behind_another_sheet() {
+    let mut w = window();
+    w.select(4101);
+    w.click(MV_CUSTOMIZE);
+    w.click(MP_TERMINATE);
+    assert!(w.panel().is_none() && !w.presented());
+}
+
+/// The refresh loop withdraws an expired question by its own timer: with one
+/// scan a minute, none of them says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_refresh_loop_expires_the_question_between_scans() {
+    use srui_process_explorer::on_demand::SuspendAwareClock;
+    use tokio_util::sync::CancellationToken;
+    let mut w = window_with(Kernel::new(true), |gate| {
+        gate.with_clock(Arc::new(SuspendAwareClock::new()) as Arc<dyn MonotonicClock>)
+            .with_lifetime(Duration::from_millis(1_500))
+    });
+    let stop = CancellationToken::new();
+    let polling = tokio::spawn(srui_process_explorer::refresh::poll(
+        Arc::clone(&w.view),
+        w.host.clone(),
+        Arc::clone(&w.session),
+        Duration::from_secs(60),
+        stop.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let scans = ActionTargets::scans(&*lock_view(&w.view));
+    w.ask(4101);
+    let expired = tokio::time::timeout(Duration::from_secs(10), async {
+        while w.panel().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(expired.is_ok(), "the question expired");
+    assert_eq!(ActionTargets::scans(&*lock_view(&w.view)), scans, "no scan");
+    assert!(w.presented() && w.asks_again());
+    stop.cancel();
+    polling.await.unwrap();
+}

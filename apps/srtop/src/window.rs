@@ -134,7 +134,7 @@ const _: () = assert!(
 /// label beside each compact meter's value, the CPU card's headline row,
 /// the process inspector's title, subtitle and label/value rows, the
 /// current value beside each history graph's caption, and the Terminate
-/// sheet's one body line; then the second round's ([`METER_GROUP_GRAPHS`]
+/// sheet's reason; then the second round's ([`METER_GROUP_GRAPHS`]
 /// on).
 pub const METER_CPU_LABEL: NodeId = NodeId::new(479);
 pub const METER_MEMORY_LABEL: NodeId = NodeId::new(480);
@@ -165,7 +165,8 @@ pub const HISTORY_CPU_VALUE: NodeId = NodeId::new(510);
 pub const HISTORY_RESIDENT_ROW: NodeId = NodeId::new(511);
 pub const HISTORY_RESIDENT_SPACER: NodeId = NodeId::new(512);
 pub const HISTORY_RESIDENT_VALUE: NodeId = NodeId::new(513);
-/// The Terminate sheet's one body line.
+/// The Terminate sheet's reason: why nothing can be, or was, sent. Collapsed
+/// while its question waits (PX-073-G21).
 pub const TERMINATE_NOTE: NodeId = NodeId::new(514);
 /// The visual pass's second round. Each compact meter is a `Row` of its
 /// label, its value and its bar, a tight step apart, in a meter line whose
@@ -204,9 +205,9 @@ pub const NETWORK_FIELD_LABELS: [&str; 5] =
     ["Index", "Link", "Received total", "Sent total", "Measured"];
 const ABOUT_EXTRA_BASE: u64 = 563;
 const NODES_PER_ABOUT_EXTRA: u64 = 3;
-/// The Terminate sheet's secondary line while a prepared request waits: how
-/// long Confirm stays open and what it sends.
-pub const TERMINATE_DEADLINE: NodeId = NodeId::new(575);
+/// The Terminate sheet's line under the question: that this is a test, or
+/// why Terminate waits (PX-073-G21). Collapsed otherwise.
+pub const TERMINATE_ASIDE: NodeId = NodeId::new(575);
 /// The Swap meter's bar, shown while the meter layout shows Swap as a bar
 /// and the host has swap configured.
 pub const METER_SWAP_BAR: NodeId = NodeId::new(576);
@@ -222,8 +223,8 @@ const _: () = assert!(
             + 4
             + 3 * (DISK_FIELD_LABELS.len() + NETWORK_FIELD_LABELS.len()) as u64
             == ABOUT_EXTRA_BASE
-        && ABOUT_EXTRA_BASE + 4 * NODES_PER_ABOUT_EXTRA == TERMINATE_DEADLINE.get()
-        && TERMINATE_DEADLINE.get() + 1 == METER_SWAP_BAR.get()
+        && ABOUT_EXTRA_BASE + 4 * NODES_PER_ABOUT_EXTRA == TERMINATE_ASIDE.get()
+        && TERMINATE_ASIDE.get() + 1 == METER_SWAP_BAR.get()
 );
 
 /// What the second round adds to a device page: the first `Row` that holds
@@ -850,14 +851,6 @@ pub struct Chrome {
     /// have a tab only then.
     pub alerts: bool,
     pub explanations: bool,
-    /// The process the Terminate sheet is about: the selected one's name
-    /// and PID, or that none is selected.
-    pub terminate_target: String,
-    /// The Terminate sheet's one body line: what Prepare does.
-    pub terminate_note: String,
-    /// The Terminate sheet's secondary line while a prepared request waits:
-    /// how long Confirm stays open and what it sends.
-    pub terminate_deadline: String,
     /// The rows of the Customize Layout sheet's lists, every section's in
     /// its layout's order: the item's name, whether it is shown, and a
     /// meter's style.

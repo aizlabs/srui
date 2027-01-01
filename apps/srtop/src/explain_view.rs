@@ -145,7 +145,7 @@ pub const GUIDE_STEPS: [[&str; 3]; 7] = [
     [
         "6",
         "Optional, only where srtop runs with --actions: select a worker and use the action controls as for any process.",
-        "The ordinary Prepare and Confirm, checked on the server; this guide prepares, confirms and sends nothing itself.",
+        "The ordinary request and its confirmation, checked on the server; this guide prepares, confirms and sends nothing itself.",
     ],
     [
         "7",

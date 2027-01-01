@@ -767,3 +767,47 @@ fn a_connected_transport_is_refused_only_while_it_is_connected() {
     drop(helper);
     println!("PX-030 wire: helper PID {pid} refused as a connected transport, prepared once it disconnected");
 }
+
+/// PX-073-G21: the connection is lost while the window's Terminate sheet asks.
+/// The same client instance, back, is given the same question and its answer
+/// counts once; the button it answered is then gone.
+#[test]
+fn the_windows_question_survives_a_reconnect() {
+    use srui_process_explorer::chrome::{TB_TERMINATE, TERMINATE, TERMINATE_TARGET};
+    use srui_sdk::{EnumToken, Visibility};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let _server = Server::start(
+        &socket,
+        &["--fake-host", "--dashboard", "--actions", "dry-run"],
+    );
+    let presented = |client: &Client| {
+        client.property(TERMINATE, PropertyRef::VISIBILITY)
+            == Some(Value::from(EnumToken::from(Visibility::Visible)))
+    };
+    let mut client = Client::hello(&socket);
+    client.select(4410);
+    assert_eq!(client.click(TB_TERMINATE).status, processed());
+    let asked = client.panel(0).expect("one click asks");
+    assert!(presented(&client));
+    drop(client);
+
+    let mut client = Client::hello(&socket);
+    assert!(presented(&client));
+    assert_eq!(client.panel(0), Some(asked), "the same question");
+    assert_eq!(
+        client.property(TERMINATE_TARGET, TEXT),
+        Some(Value::from("Terminate rdash-busy (PID 4410)?"))
+    );
+    // Event sequence numbers and IDs belong to the client instance, not to
+    // its connection (§18.2).
+    client.next_seq = 100;
+    assert!(client.enabled(asked.confirm));
+    let answer = client.click_event(asked.confirm);
+    assert_eq!(client.deliver(&answer).status, processed());
+    assert!(!presented(&client) && client.panel(0).is_none());
+    assert!(client.status().starts_with("Dry run #1 requested"));
+    let again = client.deliver(&answer);
+    assert_eq!(again.status, EventAckStatus::Duplicate as i32);
+    assert_eq!(client.click(asked.confirm).status, rejected());
+}

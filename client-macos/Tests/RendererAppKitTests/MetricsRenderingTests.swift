@@ -517,7 +517,9 @@ struct MetricsRenderingTests {
         gauge.display()
         let okDetail = try #require(gauge.lastDetailText)
         #expect(okDetail.hasPrefix("of 8 logical CPUs, sampled "), "\(okDetail)")
-        #expect(gauge.toolTip == "CPU 37.4%\n\(okDetail)")
+        #expect(gauge.fullReading == "CPU 37.4%\n\(okDetail)")
+        #expect(gauge.view(gauge, stringForToolTip: 0, point: .zero, userData: nil) == gauge.fullReading)
+        #expect(gauge.toolTip == nil, "asked for when it is shown, not set again with every sample")
 
         let fixture = try MetricsFixtures.load("04-gaps-and-staleness.json")
         var store = try MetricsFixtures.capableSetupState("04-gaps-and-staleness.json").0
@@ -527,9 +529,28 @@ struct MetricsRenderingTests {
         staleGauge.display()
         #expect(staleGauge.snapshot?.displayText == "12.5% (stale)")
         #expect(staleGauge.lastDetailText == "of 8 logical CPUs, last good value sampled 08:00:04")
-        #expect(staleGauge.toolTip == "CPU 12.5% (stale)\nof 8 logical CPUs, last good value sampled 08:00:04")
+        #expect(staleGauge.fullReading == "CPU 12.5% (stale)\nof 8 logical CPUs, last good value sampled 08:00:04")
         #expect(staleGauge.accessibilityValue() as? String == staleGauge.snapshot?.summary, "the A2 value stays the server's summary")
         #expect(ok.sent == 0 && stale.sent == 0)
+    }
+
+    /// PX-073-G19: a figure is never shown without its unit, whatever room its name leaves it.
+    @Test("A narrow gauge and a compact graph shorten a name, never the figure")
+    func aNarrowFigureLineShortensTheNameNeverTheFigure() throws {
+        let harness = try MetricsHarness(fixture: "07-unsupported-client-fallback.json", capable: true)
+        let gauge = MetricsGaugeView(frame: NSRect(x: 0, y: 0, width: 200, height: 48))
+        gauge.update(snapshot: try #require(harness.gauge()).snapshot)
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)]
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: attributes).width }
+        for room in stride(from: CGFloat(200), to: width("37.4%"), by: -3) {
+            gauge.setFrameSize(NSSize(width: room, height: 48))
+            try PlainGraphRenderingTests.draw(gauge)
+            let line = try #require(gauge.lastFigureLine)
+            #expect(line.hasSuffix("37.4%") && width(line) <= room, "\(room) pt: \(line)")
+            #expect(line == "CPU 37.4%" || line == "37.4%" || line.contains("\u{2026} "), "a cut name says so: \(line)")
+            let long = MetricsFigureLine.text(name: "Receive, non-loopback interfaces", figure: "1.2 MiB/s", width: room + 40, attributes: attributes)
+            #expect(long.hasSuffix("1.2 MiB/s") && width(long) <= room + 40, "\(long)")
+        }
     }
 
     @Test("During the scroll animation the new interval value is drawn up to the moving right edge")

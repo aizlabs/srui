@@ -182,6 +182,23 @@ public struct MetricsPlainLegendLayout: Equatable, Sendable {
     public var height: CGFloat = 0
 }
 
+/// One line of a name and a figure, as a compact graph and a gauge draw it (PX-073-G19): where
+/// the two do not fit the name is cut with `…`, then left out; the figure keeps its unit.
+enum MetricsFigureLine {
+    static func text(name: String, figure: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> String {
+        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= width }
+        let whole = "\(name) \(figure)"
+        guard !fits(whole) else { return whole }
+        var characters = Array(name)
+        while characters.count > 1 {
+            characters.removeLast()
+            let line = "\(String(characters))\u{2026} \(figure)"
+            if fits(line) { return line }
+        }
+        return figure
+    }
+}
+
 /// The words at the two ends of a graph's time axis.
 public struct MetricsTimeAxisLabels: Equatable, Sendable {
     /// The window's length: `15 min ago`.
@@ -1103,7 +1120,8 @@ public final class MetricsGraphView: NSView {
                 case .gap(_, let reason): return reason.word
                 }
             } ?? "no samples"
-            ("\(series.label) \(newest)" as NSString).draw(at: NSPoint(x: 12, y: y), withAttributes: attributes)
+            let line = MetricsFigureLine.text(name: series.label, figure: newest, width: bounds.width - 12, attributes: attributes)
+            (line as NSString).draw(at: NSPoint(x: 12, y: y), withAttributes: attributes)
             y -= 14
         }
     }
@@ -1312,7 +1330,7 @@ public final class MetricsGraphView: NSView {
 
 /// The native `Gauge`: a segmented level for a `share` gauge with a figure, a number otherwise.
 @MainActor
-public final class MetricsGaugeView: NSView {
+public final class MetricsGaugeView: NSView, NSViewToolTipOwner {
     public static let segments = 10
     public static let compactWidth: CGFloat = 120
 
@@ -1322,10 +1340,10 @@ public final class MetricsGaugeView: NSView {
     public private(set) var lastFilledSegments: Double?
     /// The secondary line drawn at the last draw: denominator and sample time (`detailText`).
     public private(set) var lastDetailText: String?
+    /// The name and the figure as the last draw wrote them (`MetricsFigureLine`).
+    public private(set) var lastFigureLine: String?
     /// Presentation offset from UTC for the sample time (local; never sent).
-    public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds() {
-        didSet { refreshToolTip() }
-    }
+    public var utcOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1346,19 +1364,27 @@ public final class MetricsGaugeView: NSView {
         self.snapshot = snapshot
         setAccessibilityLabel(snapshot?.label)
         setAccessibilityValue(snapshot?.summary)
-        refreshToolTip()
         needsDisplay = true
     }
 
     /// The figure with its denominator and sample time, also when compact mode or a narrow view
     /// cuts the drawn lines short. The accessibility value stays the server's summary (A2).
-    private func refreshToolTip() {
-        guard let snapshot else {
-            toolTip = nil
-            return
-        }
+    public var fullReading: String? {
+        guard let snapshot else { return nil }
         let first = "\(snapshot.label) \(snapshot.displayText)"
-        toolTip = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds).map { "\(first)\n\($0)" } ?? first
+        return snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds).map { "\(first)\n\($0)" } ?? first
+    }
+
+    /// The gauge's tooltip is asked for when it is shown (PX-073-G19): set with every sample, as
+    /// `toolTip` was, its words took it away again before the pointer had rested.
+    public func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        fullReading ?? ""
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        removeAllToolTips()
+        addToolTip(bounds, owner: self, userData: nil)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -1369,15 +1395,22 @@ public final class MetricsGaugeView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: snapshot.state == .ok ? NSColor.labelColor : SemanticPalette.secondaryText,
         ]
-        let text = "\(snapshot.label) \(snapshot.displayText)" as NSString
-        text.draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
+        let line = MetricsFigureLine.text(
+            name: snapshot.label, figure: snapshot.displayText, width: bounds.width, attributes: attributes
+        )
+        lastFigureLine = line
+        (line as NSString).draw(at: NSPoint(x: 0, y: bounds.maxY - 14), withAttributes: attributes)
         // Secondary line: the denominator and the figure's sample time (spec 5.4, 6), which the
         // suppressed fallback sentence would otherwise have carried.
         let detail = snapshot.detailText(utcOffsetSeconds: utcOffsetSeconds)
         lastDetailText = nil
         if let detail {
             lastDetailText = detail
+            // One line, cut with `…` where it does not fit: wrapped, its last words would be gone.
+            let cut = NSMutableParagraphStyle()
+            cut.lineBreakMode = .byTruncatingTail
             let detailAttributes: [NSAttributedString.Key: Any] = [
+                .paragraphStyle: cut,
                 .font: NSFont.systemFont(ofSize: 10),
                 .foregroundColor: SemanticPalette.secondaryText,
             ]

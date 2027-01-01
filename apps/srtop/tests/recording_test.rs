@@ -2393,6 +2393,10 @@ fn a_refused_publication_of_a_recording_is_tried_again_while_paused() {
             marked && e.recorded().len() == 1 && e.visible(RECORDED_SPLIT)
         };
         assert!(!shown(&e), "{refused}: refused");
+        // Nothing but the commit of the cells writes their headings.
+        let marked = !e.marked(MODEL).is_empty();
+        let heading = Value::from(if marked { MARK_HEADING } else { "" });
+        assert_eq!(e.headings(TABLE)[1], heading, "{refused}");
         e.tick(3 * SECOND);
         assert!(!shown(&e), "{refused}: refused again");
         e.refuse.0.lock().unwrap().clear();

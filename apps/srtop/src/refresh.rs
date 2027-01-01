@@ -2076,8 +2076,8 @@ impl ProcessView {
         // Then the rows that changed place, each moved under its own item ID
         // (PX-009), and only then what really appeared, ended or changed; in
         // the tree, one index-range unit (PX-018).
-        plan.extend(self.heading_effects(session));
-        plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+        let rows = self.plan_headed_rows(session, self.sort, &target, batch, max_ops, max_bytes);
+        plan.extend(rows);
         // The rows reach the client once every entry before this one has.
         let rows_end = plan.len();
         #[cfg(test)]
@@ -2376,7 +2376,7 @@ impl ProcessView {
         let (batch, max_ops, max_bytes) = self.planning_limits(session);
         // Both collections' headings follow the one layout, whichever is
         // shown, so switching views never re-lays out a column (PX-018).
-        let (table, tree) = self.window_headings(session, &layout).unzip();
+        let (table, tree) = self.window_headings(&layout, self.sort).unzip();
         let mut plan = vec![
             Planned::new(Effect::Columns(layout.clone(), self.marks(), table)),
             Planned::new(Effect::TreeColumns(layout.clone(), self.marks(), tree)),
@@ -2391,7 +2391,7 @@ impl ProcessView {
                 plan.push(Planned::new(Effect::ChooserEnabled { node, enabled }));
             }
         }
-        plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+        plan.extend(self.plan_rows(&self.rows, &target, batch, max_ops, max_bytes));
         let bytes: usize = plan.iter().map(|planned| planned.bytes).sum();
         if plan.len() <= max_ops && bytes <= max_bytes {
             let last = plan.len() - 1;
@@ -2421,32 +2421,31 @@ impl ProcessView {
         outcome.map(|()| result)
     }
 
-    /// The table's and the tree's headings for `layout` as the dashboard's
-    /// window words them ([`crate::chrome::headings`]), with the heading of
-    /// the recording marks and of the tags while there are any; `None` in the
-    /// shell, whose own they are.
+    /// The table's and the tree's headings for `layout` and the order `sort`
+    /// as the dashboard's window words them ([`crate::chrome::headings`]), with
+    /// the heading of the recording marks and of the tags while there are any;
+    /// `None` in the shell, whose own they are.
     fn window_headings(
         &self,
-        session: &Session,
         layout: &ColumnLayout,
+        sort: Option<SortOrder>,
     ) -> Option<(Vec<Value>, Vec<Value>)> {
         self.dashboard.as_ref()?;
-        let model = crate::chrome::Model {
-            columns: layout.fields().to_vec(),
-            ..self.chrome_model()
-        };
-        let table = session.with_store(|store| crate::chrome::headings(store, &model));
+        let recorded = self.history.as_ref().is_some_and(|history| {
+            let mut recordings = history.recordings().iter();
+            recordings.any(crate::history::Recorded::is_recording)
+        });
+        let tagged = self.tags.tagged() > 0;
+        let table = crate::chrome::headings(layout.fields(), sort, recorded, tagged);
         let mut tree = table.clone();
         tree.push(Value::from(crate::tree::PARENT_HEADING));
         Some((table, tree))
     }
 
-    /// The headings that rows about to be planned need and the store has not:
-    /// the first mark or tag brings its column's heading, and the last one
-    /// takes it away, in the transaction of the cells, so no client shows one
-    /// without the other. Followed by the rows.
-    fn heading_effects(&self, session: &Session) -> Vec<Planned> {
-        let Some((table, tree)) = self.window_headings(session, &self.columns) else {
+    /// The headings the store has not, of rows about to be planned in the order
+    /// `sort`.
+    fn heading_effects(&self, session: &Session, sort: Option<SortOrder>) -> Vec<Planned> {
+        let Some((table, tree)) = self.window_headings(&self.columns, sort) else {
             return Vec::new();
         };
         let (layout, marks) = (&self.columns, self.marks());
@@ -2467,9 +2466,79 @@ impl ProcessView {
                 plan.push(Planned::new(effect));
             }
         });
-        for planned in &mut plan {
-            planned.joins_next = true;
+        plan
+    }
+
+    /// [`Self::plan_rows`] with the headings those rows need, which nothing
+    /// else writes in the window: the first mark or tag brings its column's
+    /// heading and the last one takes it away in the transaction that changes
+    /// the cell, and a sort's arrow moves in the one that begins to reorder the
+    /// rows. So the table's marks and tags come first, in place, and the first
+    /// of the other row operations goes with them; the tree is one unit anyway.
+    /// The room the headings take is left out of what those are planned for.
+    fn plan_headed_rows(
+        &self,
+        session: &Session,
+        sort: Option<SortOrder>,
+        target: &[Row],
+        batch: usize,
+        max_ops: usize,
+        max_bytes: usize,
+    ) -> Vec<Planned> {
+        let mut plan = self.heading_effects(session, sort);
+        if plan.is_empty() {
+            return self.plan_rows(&self.rows, target, batch, max_ops, max_bytes);
         }
+        let mut from = std::borrow::Cow::Borrowed(self.rows.as_slice());
+        if self.mode == ViewMode::Table {
+            let wanted: HashMap<ItemId, &Row> =
+                target.iter().map(|row| (row.item_id, row)).collect();
+            let worn = |row: &Row| (row.recorded == Some(true), row.tagged);
+            let worn_now = |row: &Row| {
+                wanted
+                    .get(&row.item_id)
+                    .map_or((false, false), |row| worn(row))
+            };
+            if from.iter().any(|row| worn(row) != worn_now(row)) {
+                let marked: Vec<Row> = from
+                    .iter()
+                    .filter_map(|row| match wanted.get(&row.item_id) {
+                        _ if worn(row) == worn_now(row) => Some(row.clone()),
+                        Some(wanted) => Some((*wanted).clone()),
+                        None => None,
+                    })
+                    .collect();
+                plan.extend(diff(&from, &marked, batch, max_bytes));
+                from = marked.into();
+            }
+        }
+        let size = |unit: &[Planned]| {
+            let ops: usize = unit.iter().map(Planned::operations).sum();
+            (ops, unit.iter().map(|planned| planned.bytes).sum::<usize>())
+        };
+        let (ops, bytes) = size(&plan);
+        // What a unit beside the headings may be: a move is two operations.
+        let (left_ops, left_bytes) = (max_ops.saturating_sub(ops), max_bytes.saturating_sub(bytes));
+        let beside = left_ops >= 2 && left_bytes >= max_bytes / 2;
+        let rows = if beside {
+            self.plan_rows(&from, target, batch, left_ops, left_bytes)
+        } else {
+            self.plan_rows(&from, target, batch, max_ops, max_bytes)
+        };
+        let unit = rows
+            .iter()
+            .position(|planned| !planned.joins_next)
+            .map_or(0, |last| last + 1);
+        let first = size(&rows[..unit]);
+        let fits = |(ops, bytes): (usize, usize)| ops <= max_ops && bytes <= max_bytes;
+        // A store whose transactions hold fewer takes them one after another.
+        let alone = fits((ops, bytes));
+        let joined = unit > 0 && fits((ops + first.0, bytes + first.1));
+        let last = plan.len() - 1;
+        for (index, planned) in plan.iter_mut().enumerate() {
+            planned.joins_next = if index == last { joined } else { alone };
+        }
+        plan.extend(rows);
         plan
     }
 
@@ -3110,8 +3179,15 @@ impl ProcessView {
                 true
             }
             None => {
-                plan.extend(self.heading_effects(session));
-                plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+                // The order this very plan announces, which its rows are in.
+                let announced = plan.iter().find_map(|planned| match &planned.effect {
+                    Effect::SortLabel { activates, .. } => *activates,
+                    _ => None,
+                });
+                let sort = announced.or(self.sort);
+                plan.extend(
+                    self.plan_headed_rows(session, sort, &target, batch, max_ops, max_bytes),
+                );
                 false
             }
         };
@@ -4153,11 +4229,12 @@ impl ProcessView {
         self.disclosure.reveal(rows, item)
     }
 
-    /// The row operations that turn the published rows into `target` in the
-    /// shown view: moves and a diff in the table (PX-009), one index-range
+    /// The row operations that turn `from`, which are or stand for the published
+    /// rows, into `target` in the shown view: moves and a diff in the table (PX-009), one index-range
     /// unit in the tree (PX-018).
     fn plan_rows(
         &self,
+        from: &[Row],
         target: &[Row],
         batch: usize,
         max_ops: usize,
@@ -4165,12 +4242,12 @@ impl ProcessView {
     ) -> Vec<Planned> {
         match self.mode {
             ViewMode::Table => {
-                let moved = plan_moves(&self.rows, target, batch, max_ops, max_bytes);
+                let moved = plan_moves(from, target, batch, max_ops, max_bytes);
                 let mut plan = moved.plan;
                 plan.extend(diff(&moved.rows, target, batch, max_bytes));
                 plan
             }
-            ViewMode::Tree => plan_tree(&self.rows, target, batch, max_ops, max_bytes),
+            ViewMode::Tree => plan_tree(from, target, batch, max_ops, max_bytes),
         }
     }
 
@@ -6046,15 +6123,7 @@ impl ProcessView {
                 OwnerChoice::AllVisible => Some(crate::chrome::SCOPE_ALL),
                 _ => None,
             },
-            columns: self.columns.fields().to_vec(),
             tree: self.mode == ViewMode::Tree,
-            any_tagged: self.tags.tagged() > 0,
-            any_recorded: self.history.as_ref().is_some_and(|history| {
-                history
-                    .recordings()
-                    .iter()
-                    .any(crate::history::Recorded::is_recording)
-            }),
             terminates_none: self
                 .actions
                 .as_ref()
@@ -12205,6 +12274,97 @@ mod tests {
             view.item_ids(),
             target.iter().map(|row| row.item_id).collect::<Vec<_>>()
         );
+    }
+
+    /// PX-073-G20: a large reorder at the moment the last recording ends. The
+    /// headings take their room from the unit they travel with, whatever a
+    /// transaction holds, and the mark that leaves travels with them.
+    #[test]
+    fn the_headings_fit_beside_the_rows_they_are_of() {
+        let limit = MAX_TRANSACTION_PAYLOAD_BYTES;
+        for (mode, most) in (1..=12)
+            .map(|most| (ViewMode::Table, most))
+            .chain((1..=24).map(|most| (ViewMode::Tree, most)))
+        {
+            let session = srui_sessiond::Session::mint();
+            let (mut view, _) = ProcessView::start(&session, &mut Numbered(40)).unwrap();
+            let window = HistoryConfig::new(Duration::from_secs(900)).unwrap();
+            view.enable_history(&session, window).unwrap();
+            view.install_dashboard(&session).unwrap();
+            view.set_view(&session, Some(mode == ViewMode::Tree))
+                .unwrap();
+            let (item, key) = (view.rows[7].item_id, view.rows[7].key.clone());
+            view.select_item(&session, b"client", Some(item)).unwrap();
+            let now = session.current_revision();
+            let at = CommandOf::Inspector;
+            assert!(view
+                .request_recording(&session, b"client", now, at)
+                .unwrap());
+            let held = |session: &srui_sessiond::Session| {
+                session.with_store(|store| {
+                    let columns = store
+                        .get_node(mode.node())
+                        .unwrap()
+                        .get_property(COLUMNS)
+                        .cloned();
+                    let Some(Value::List(columns)) = columns else {
+                        panic!("no headings")
+                    };
+                    columns.contains(&Value::from(crate::recorded::MARK_HEADING))
+                })
+            };
+            assert!(held(&session), "Rec");
+            let history = view.history.as_mut().unwrap();
+            assert!(history.stop(Duration::from_secs(1), &key, true));
+            let mut target = view.rows.clone();
+            target.reverse();
+            for row in &mut target {
+                row.set_recorded(false, &view.columns);
+            }
+            let plan = view.plan_headed_rows(&session, view.sort, &target, 3, most, limit);
+            let rows = view.plan_rows(&view.rows, &target, 3, most, limit);
+            let units = |plan: &[Planned]| -> Vec<usize> {
+                plan.split_inclusive(|planned| !planned.joins_next)
+                    .map(|unit| unit.iter().map(Planned::operations).sum())
+                    .collect()
+            };
+            // A tree is one unit, and with less than that it cannot be changed.
+            let least = units(&rows).into_iter().max().unwrap();
+            if mode == ViewMode::Tree && least > most {
+                continue;
+            }
+            let what = format!("{mode:?} in {most} operations: {:?}", units(&plan));
+            assert!(units(&plan).iter().all(|unit| *unit <= most), "{what}");
+            // The two headings and the cell, and in a tree everything.
+            let headed = plan
+                .split_inclusive(|planned| !planned.joins_next)
+                .next()
+                .unwrap();
+            let clears = |planned: &Planned| {
+                let rows = match &planned.effect {
+                    Effect::Update(rows) | Effect::TreeInsert(_, rows) => rows,
+                    _ => return false,
+                };
+                rows.iter().any(|row| row.key == key)
+            };
+            let room = if mode == ViewMode::Table {
+                3
+            } else {
+                least + 2
+            };
+            assert_eq!(headed.iter().any(clears), most >= room, "{what}");
+            if mode == ViewMode::Table {
+                // And the first move, which is two more.
+                let moves = headed.iter().any(|planned| planned.moving);
+                assert_eq!(moves, most >= room + 2, "{what}");
+            }
+            let (_, outcome) = commit(&session, &plan, most, limit, &mut view.published());
+            outcome.unwrap();
+            assert!(!held(&session));
+            let order = |rows: &[Row]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+            assert_eq!(order(&view.rows), order(&target), "{what}");
+            assert!(view.rows.iter().all(|row| row.recorded == Some(false)));
+        }
     }
 
     /// PX-009: one row that changes place moves alone, inside one transaction,

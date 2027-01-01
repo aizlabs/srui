@@ -13,8 +13,8 @@
  "entries": [
   {
    "feature_id": "SRUI-PX073G18-001",
-   "feature": "A same-session resume at exactly the committed state the window shows, with the same extension types, keeps the native tree: window, views, scroll positions, selection and focus. Values a user changed while no event could be sent go back to the committed ones, a Terminal reports its size to the new connection, and a closed window is shown again. Any other state, and a tree a failed render left, is mounted",
-   "scope": "client-macos/RendererAppKit/RenderCoalescing.swift LayoutRenderer.adoptMountedTree(for:); client-macos/RendererAppKit/LayoutRenderer.swift presented; client-macos/Session/SessionController.swift renderCommittedSnapshotBeforeResumeIfNeeded",
+   "feature": "A same-session resume at exactly the committed state the window shows keeps the native tree: windows, views, scroll positions, selection and focus. The tree must be this session's (the same saved connection, session and negotiation), drawn with the same extension types, with no window of it closed. Controls a user changed while no event could be sent show what a mount shows, a Terminal reports its size to the new connection, and a page scrolled to meanwhile is requested. Any other tree, and one a failed render left, is mounted",
+   "scope": "client-macos/RendererAppKit/MountedTreeAdoption.swift; client-macos/RendererAppKit/LayoutRenderer.swift mountedTree; client-macos/RendererAppKit/AppKitRenderer.swift adoptMountedTree(for:owner:); client-macos/Session/SessionController.swift MountedTreeOwner, renderCommittedSnapshotBeforeResumeIfNeeded",
    "source_refs": [
     "D1",
     "DB"
@@ -27,8 +27,8 @@
   },
   {
    "feature_id": "SRUI-PX073G18-002",
-   "feature": "Commits queued behind one another are committed one by one in revision order and rendered together, which shows what rendering each would show. A structural commit is rendered at its own boundary",
-   "scope": "client-macos/Session/SessionController.swift mayDeferRender, renderLiveCommits; client-macos/RendererAppKit/RenderCoalescing.swift RenderCoalescing.merged",
+   "feature": "A commit is rendered on its own, in revision order, and costs what it changed: a table reloads the realized rows that hold another item and measures each text once, a wrapping row measures a child once a pass, the mounted handles and wholly cached models are walked without sorting, and only models that ever held a resource reference are read for one",
+   "scope": "client-macos/RendererAppKit/RenderRegistry.swift; client-macos/RendererAppKit/TableRendering.swift textWidth; client-macos/RendererAppKit/WrappingRowRendering.swift measuredSizes; client-macos/Collections/TableCollectionAdapter.swift reloadRealizedRows; client-macos/SemanticModel/Model.swift cachedIndices, mayReferenceResources; client-macos/Metrics/MetricsTransactionCheck.swift nodesInIDOrder",
    "source_refs": [
     "D1",
     "DB"
@@ -41,8 +41,8 @@
   },
   {
    "feature_id": "SRUI-PX073G18-003",
-   "feature": "A committed state waits at most 100 ms for a render and at most 4,096 operations are held; a commit is shown before a longer rate-limit wait and when the transaction behind it is refused or dropped",
-   "scope": "client-macos/Session/SessionController.swift mayDeferRender, renderDeferredCommits, waitForTransactionAdmission",
+   "feature": "A metrics graph scrolls a new sample in only when it follows the last one by at least 0.1 s: a replayed history is drawn where it ends, once per update and not in every animation frame. Its headline row is laid out once for a state and size",
+   "scope": "client-macos/RendererAppKit/MetricsRendering.swift MetricsGraphView.update, leastScrollInterval, plainLegendLayout",
    "source_refs": [
     "D1",
     "DB"

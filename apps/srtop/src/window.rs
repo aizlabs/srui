@@ -11,9 +11,9 @@
 //!    node;
 //! 3. the **pages** ([`PAGES`], `Tabs`): Processes, Disks and Network, each a
 //!    `Split` of its table and its inspector under one row (the Find row or
-//!    the table's status line); a History page that has a tab only while
-//!    History is chosen, and Alerts and Explanations pages that have one
-//!    only where srtop was started with them;
+//!    the table's status line); the Recorded page ([`crate::recorded`],
+//!    PX-073-G20), and Alerts and Explanations pages that have a tab only
+//!    where srtop was started with them;
 //! 4. the **status bar** ([`STATUS_BAR`]).
 //!
 //! The server sends no geometry: every size here is a layout hint (§10).
@@ -60,10 +60,9 @@ pub const PAGES: NodeId = NodeId::new(260);
 pub const PAGE_PROCESSES: NodeId = NodeId::new(261);
 pub const PAGE_DISKS: NodeId = NodeId::new(262);
 pub const PAGE_NETWORK: NodeId = NodeId::new(263);
-/// The History page (PX-091's view): a page with a tab only while History
-/// is chosen. Its recorded-time and comparison buttons act on the tables
-/// beside them.
-pub const PAGE_HISTORY: NodeId = NodeId::new(264);
+/// The Recorded page (PX-073-G20): the recordings the user started. It
+/// replaces the History page PX-073-G14 had in this place.
+pub const PAGE_RECORDED: NodeId = NodeId::new(264);
 /// The Alerts (PX-093) and Explanations (PX-096) pages: read-only lists,
 /// with a tab only where srtop was started with them.
 pub const PAGE_ALERTS: NodeId = NodeId::new(265);
@@ -86,8 +85,9 @@ pub const FILTER_BAR_DONE: NodeId = NodeId::new(273);
 pub const PROCESS_SPLIT: NodeId = NodeId::new(274);
 pub const PROCESS_LIST: NodeId = NodeId::new(275);
 pub const PROCESS_INSPECTOR: NodeId = NodeId::new(276);
-/// The inspector's History group: two graphs on one time axis, each under
-/// its own label, and one caption (recording start, retention).
+/// The inspector's graphs of the selected process: their title with the
+/// recording control at its right (PX-073-G20), two graphs on one time axis,
+/// each under its own label, and one caption (not recorded, or since when).
 pub const HISTORY_GROUP: NodeId = NodeId::new(277);
 pub const HISTORY_HEADING: NodeId = NodeId::new(278);
 pub const HISTORY_CPU_LABEL: NodeId = NodeId::new(279);
@@ -473,8 +473,8 @@ pub enum Page {
     Processes,
     Disks,
     Network,
-    /// PX-091's recorded samples: has a tab only while History is chosen.
-    History,
+    /// The processes the user recorded (PX-073-G20).
+    Recorded,
     /// PX-093's threshold alerts, where srtop was started with rules.
     Alerts,
     /// PX-096's explanations, where srtop was started with them.
@@ -486,7 +486,7 @@ impl Page {
         Self::Processes,
         Self::Disks,
         Self::Network,
-        Self::History,
+        Self::Recorded,
         Self::Alerts,
         Self::Explanations,
     ];
@@ -496,7 +496,7 @@ impl Page {
             Self::Processes => PAGE_PROCESSES,
             Self::Disks => PAGE_DISKS,
             Self::Network => PAGE_NETWORK,
-            Self::History => PAGE_HISTORY,
+            Self::Recorded => PAGE_RECORDED,
             Self::Alerts => PAGE_ALERTS,
             Self::Explanations => PAGE_EXPLANATIONS,
         }
@@ -508,7 +508,7 @@ impl Page {
             Self::Processes => "Processes",
             Self::Disks => "Disks",
             Self::Network => "Network",
-            Self::History => "History",
+            Self::Recorded => "Recorded",
             Self::Alerts => "Alerts",
             Self::Explanations => "Explanations",
         }
@@ -535,8 +535,8 @@ pub const GRAPH_BAND_DESCRIPTION: &str = "One card per shown graph, in the panel
      button that opens what its figures mean. Times are UTC, the server's clock.";
 pub const PAGES_DESCRIPTION: &str = "Processes shows the process table or tree and the \
      selected process; Disks the block devices and the selected device; Network the \
-     interfaces and the selected interface. Each page keeps its selection and scroll position \
-     while another is shown.";
+     interfaces and the selected interface; Recorded the processes you recorded. Each page keeps \
+     its selection and scroll position while another is shown.";
 pub const FILTER_BAR_DESCRIPTION: &str = "Go to PID selects a shown process by its PID. User \
      and PIDs filter the process list on the server; while either is set and this bar is \
      hidden, the status bar names the filter.";
@@ -547,7 +547,10 @@ pub const FILTER_BAR_DONE_LABEL: &str = "Done";
 pub const STATUS_BAR_DESCRIPTION: &str = "Left: what the shown page lists, what is selected \
      and which filter is active. Right: when the figures were last sampled (UTC, the server's \
      clock), how often, and from which source.";
-pub const HISTORY_HEADING_TEXT: &str = "History";
+/// The title above the selected process's graphs, and the caption under
+/// them, where srtop keeps no process history.
+pub const HISTORY_HEADING_TEXT: &str = "Graphs";
+pub const HISTORY_OFF: &str = "Process history is off.";
 pub const HISTORY_CPU_TEXT: &str = "CPU, % of one CPU";
 pub const HISTORY_RESIDENT_TEXT: &str = "Resident memory";
 
@@ -823,9 +826,9 @@ pub struct Chrome {
     /// Whether the summary reports a collector error: before the dashboard
     /// has taken a scan, only it knows of one.
     pub collector_error: bool,
-    /// The caption under the history graphs and the History group's help.
-    pub history_caption: String,
-    pub history_help: String,
+    /// The recordings, the recording control and the caption under the
+    /// selected process's graphs; `None` where srtop keeps no history.
+    pub recorded: Option<crate::recorded::RecordedView>,
     /// The Disks and the Network page's summary line: how many devices are
     /// listed, how many the host total counts and what the rates were
     /// measured over.
@@ -844,8 +847,6 @@ pub struct Chrome {
     /// The device the server resolved as selected in each table, whose
     /// figures an inspector states when no device shows series there.
     pub selected_devices: [Option<crate::dashboard::DeviceRef>; 2],
-    /// Whether History is chosen: its page has a tab only then.
-    pub history_shown: bool,
     /// Whether the alerts and the explanations are installed: their pages
     /// have a tab only then.
     pub alerts: bool,

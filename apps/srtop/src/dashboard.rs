@@ -110,8 +110,13 @@ pub const DRILL_FALLBACK: NodeId = NodeId::new(181);
 /// [`crate::window`] (230–330) and [`chrome::NODE_COUNT`] of
 /// [`crate::chrome`] (332 on): the toolbar, the menus and the sheets.
 /// `the_dashboard_adds_exactly_its_node_count` measures it on the store.
-pub const NODE_COUNT: usize =
-    20 + 2 + 19 + window::NODE_COUNT + chrome::NODE_COUNT + window::VISUAL_NODE_COUNT;
+pub const NODE_COUNT: usize = 20
+    + 2
+    + 19
+    + window::NODE_COUNT
+    + chrome::NODE_COUNT
+    + window::VISUAL_NODE_COUNT
+    + crate::recorded::NODE_COUNT;
 /// The panel layout controls (PX-073-G03): a `Column` of one `Row` per panel
 /// (its Show/Hide, Move earlier and Move later buttons), in panel order,
 /// then Restore default panels. Not shown since PX-073-G14
@@ -159,7 +164,8 @@ pub fn is_dashboard_node(node: NodeId) -> bool {
     ((PANEL_BASE..=DRILL_FALLBACK.get()).contains(&id) && !retired_toggle)
         || (PANEL_LAYOUT.get()..=PANELS_HIDDEN.get()).contains(&id)
         || (window::FIRST_NODE.get()..=window::LAST_NODE.get()).contains(&id)
-        || (chrome::FIRST_NODE.get()..=chrome::LAST_NODE.get()).contains(&id)
+        || chrome::NODES.contains(&node)
+        || (crate::recorded::FIRST_NODE.get()..=crate::recorded::LAST_NODE.get()).contains(&id)
         || (window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get()).contains(&id)
 }
 
@@ -195,14 +201,18 @@ pub const FIRST_MODEL: u64 = 16;
 /// Models per graph.
 pub const MODELS_PER_GRAPH: u64 = 20;
 /// Graphs this dashboard creates in a session, of the profile's sixteen:
-/// the four cards, the inspector's CPU and resident-memory history, and the
-/// Disks and Network inspectors' activity. None is ever removed.
-pub const GRAPHS: u64 = 8;
+/// the four cards, the inspector's CPU and resident-memory history, the
+/// Disks and Network inspectors' activity, and the Recorded page's two
+/// (PX-073-G20). None is ever removed.
+pub const GRAPHS: u64 = 10;
 /// The graph slots (each [`MODELS_PER_GRAPH`] models from [`FIRST_MODEL`])
 /// after the four cards'.
 const DRILL_SLOT: u64 = 4;
 const DRILL_RESIDENT_SLOT: u64 = 5;
 const DEVICE_SLOT_BASE: u64 = 6;
+const RECORDED_SLOT: u64 = 8;
+const RECORDED_RESIDENT_SLOT: u64 = 9;
+const _: () = assert!(RECORDED_RESIDENT_SLOT + 1 == GRAPHS);
 
 /// The most disks or interfaces a saved panel layout may name per panel
 /// (the settings format's bound, PX-073-G03). The window shows one at a
@@ -280,6 +290,9 @@ pub const FALLBACK_TABLE_MIN_ROWS: u32 = 8;
 /// layout hint on the fallback `Table` (§10); a client with the profile
 /// suppresses the fallback and never lays it out.
 pub const FALLBACK_TABLE_MIN_HEIGHT: f64 = 28.0 + FALLBACK_TABLE_MIN_ROWS as f64 * 26.0 + 2.0;
+/// The height the Recorded page's two fallback tables keep, in points: a
+/// header and three rows each, since the two share one page and grow with it.
+const RECORDED_FALLBACK_MIN_HEIGHT: f64 = 28.0 + 3.0 * 26.0 + 2.0;
 /// The time zone of the fallback tables' Time cells and the panels' own
 /// sentences (`last read 08:00:01 UTC`): the server writes every time in
 /// UTC, and the fallback's label says so, since its 8-byte Time cell cannot
@@ -1016,36 +1029,73 @@ impl PanelState {
     }
 }
 
-/// The process the drill-down shows.
+/// A process two graphs show, one series in each.
 #[derive(Debug, Clone)]
 struct Shown {
     key: ProcessKey,
     subject_label: String,
+    /// The labels of its two series.
+    labels: [String; 2],
     cpu: SeriesId,
     resident: SeriesId,
-}
-
-#[derive(Debug, Clone)]
-struct Drill {
-    /// The CPU history graph.
-    graph: SeriesGraph,
-    /// The resident-memory history graph: the second graph on the same
-    /// timeline and window, so the two share one time axis and neither
-    /// plot has two value axes (window-chrome.md decision D6).
-    resident_graph: SeriesGraph,
-    shown: Option<Shown>,
-    summary: String,
-    /// The `(series, offset)` of each `stale` gap the timer wrote in the
-    /// graph that the history has not read past yet (at most the two shown
-    /// series): carried through every sync, and its series not due again.
-    marked: Vec<(SeriesId, u64)>,
     /// The newest CPU and resident items the two graphs hold: what the
-    /// inspector's values follow, so a value never reads as current beside a
+    /// window's values follow, so a value never reads as current beside a
     /// graph that ends in a gap.
     figures: [Option<Reading>; 2],
+}
+
+impl Shown {
+    fn id(&self, series: ProcessSeries) -> SeriesId {
+        match series {
+            ProcessSeries::CpuShare => self.cpu,
+            ProcessSeries::Resident => self.resident,
+        }
+    }
+}
+
+/// Whose histories a pair of graphs shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subjects {
+    /// The selected process's, in its inspector: the drill-down.
+    Selected,
+    /// Every recording's, on the Recorded page (PX-073-G20).
+    Recorded,
+}
+
+/// One series of a process graph to write: whether its label changed, and
+/// every item it should hold.
+type SeriesWrite = (ProcessSeries, SeriesId, bool, Vec<(u64, Reading)>);
+
+/// Two graphs of processes' histories on one time axis, each with one value
+/// axis (window-chrome.md decision D6): CPU share, and resident memory.
+#[derive(Debug, Clone)]
+struct ProcessGraphs {
+    subjects: Subjects,
+    graph: SeriesGraph,
+    resident_graph: SeriesGraph,
+    shown: Vec<Shown>,
+    /// The two graphs' summaries as published.
+    summaries: [String; 2],
+    /// The `(series, offset)` of each `stale` gap the timer wrote in a
+    /// graph that the history has not read past yet (at most the shown
+    /// series): carried through every sync, and its series not due again.
+    marked: Vec<(SeriesId, u64)>,
     /// The top of the CPU graph's value axis as published, percent of one
     /// CPU ([`process_cpu_top`]).
     cpu_top: f64,
+}
+
+/// A process as its graphs should show it.
+struct Wanted<'a> {
+    key: &'a ProcessKey,
+    subject_label: String,
+    labels: [String; 2],
+    series_keys: [String; 2],
+    entry: &'a crate::history::ProcessHistory,
+    /// The gap its lines end in once it takes no more samples: nothing is
+    /// read from there on, so no value is, and a graph of such lines alone
+    /// dates its right edge instead of calling it now.
+    closed: Option<(u64, GapReason)>,
 }
 
 /// The inspector's target as the drill-down needs it: its whole key and how
@@ -1068,7 +1118,10 @@ pub struct Dashboard {
     epoch_unix_ms: u64,
     interval_ms: u64,
     panels: Vec<PanelState>,
-    drill: Option<Drill>,
+    drill: Option<ProcessGraphs>,
+    /// The Recorded page's two graphs (PX-073-G20), with the process
+    /// history.
+    recorded: Option<ProcessGraphs>,
     /// Set by a pause: the next accepted read of every rate series is a new
     /// baseline, never a mean across the pause (metrics-profile.md §5.2).
     rebaseline: bool,
@@ -1110,13 +1163,11 @@ pub struct Dashboard {
     /// Whether a request was confirmed since the Terminate sheet opened:
     /// its Cancel then reads Done.
     terminate_done: bool,
-    /// Whether the History page had a tab at the last publication.
-    history_shown: bool,
     /// The window texts and states as published ([`Self::publish_window`]).
     window: std::collections::BTreeMap<(NodeId, PropertyRef), Value>,
 }
 
-impl Drill {
+impl ProcessGraphs {
     /// The graph that carries `series`.
     fn graph_of(&self, series: ProcessSeries) -> &SeriesGraph {
         match series {
@@ -1125,13 +1176,320 @@ impl Drill {
         }
     }
 
-    /// The graph that carries the series `id` of `shown`.
-    fn graph_of_id(&self, shown: &Shown, id: SeriesId) -> &SeriesGraph {
-        if id == shown.resident {
-            &self.resident_graph
-        } else {
-            &self.graph
+    /// The history `key`'s lines are of.
+    fn entry<'h>(
+        &self,
+        history: &'h History,
+        key: &ProcessKey,
+    ) -> Option<&'h crate::history::ProcessHistory> {
+        match self.subjects {
+            Subjects::Selected => history.get(key),
+            Subjects::Recorded => history.recorded(key).map(|recorded| recorded.history()),
         }
+    }
+
+    fn drop_series(&self, m: &mut MetricsTxn<'_>, shown: &Shown) -> Result<(), StoreError> {
+        for series in ProcessSeries::ALL {
+            m.remove_series(self.graph_of(series), shown.id(series))?;
+        }
+        Ok(())
+    }
+
+    /// Shows exactly the samples the histories of `wanted` hold, one series
+    /// per process in each graph and in `wanted`'s order: a process that is
+    /// not wanted loses its series, a new one gets series of its own (new
+    /// series ids, metrics-profile.md §5.6: another subject is another
+    /// series), and one that is shown appends what was recorded since, or is
+    /// rebuilt by delete-then-insert where its history is another
+    /// (PX-090's reuse plan). Returns the newest item of every series.
+    fn sync(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        wanted: &[Wanted<'_>],
+        interval_ms: u64,
+        namespace: MetricsNamespace,
+    ) -> Result<Vec<[Option<Reading>; 2]>, StoreError> {
+        let mut kept = Vec::with_capacity(wanted.len());
+        for shown in std::mem::take(&mut self.shown) {
+            if wanted.iter().any(|wanted| *wanted.key == shown.key) {
+                kept.push(shown);
+            } else {
+                self.drop_series(m, &shown)?;
+            }
+        }
+        // A new process's series follows the others. Should the order ever
+        // be another one, every series is made again: a series' place is its
+        // colour and its place in the key.
+        if !kept
+            .iter()
+            .zip(wanted)
+            .all(|(shown, wanted)| shown.key == *wanted.key)
+        {
+            for shown in std::mem::take(&mut kept) {
+                self.drop_series(m, &shown)?;
+            }
+        }
+        self.marked.retain(|(id, _)| {
+            kept.iter()
+                .any(|shown| shown.cpu == *id || shown.resident == *id)
+        });
+        let mut newest = Vec::with_capacity(wanted.len());
+        // What each series should hold, and whether its label changed.
+        let mut writes: Vec<SeriesWrite> = Vec::with_capacity(2 * wanted.len());
+        for (index, wanted) in wanted.iter().enumerate() {
+            let mut relabelled = [false; 2];
+            if let Some(shown) = kept.get_mut(index) {
+                // The label is the current row's (PX-090 hand-off (a)).
+                for series in ProcessSeries::ALL {
+                    let at = series.index();
+                    relabelled[at] = shown.labels[at] != wanted.labels[at];
+                    if relabelled[at] || shown.subject_label != wanted.subject_label {
+                        let graph = self.graph_of(series);
+                        let mut spec = drill_spec_of(m.store(), graph, shown.id(series))?;
+                        spec.label.clone_from(&wanted.labels[at]);
+                        spec.subject_label.clone_from(&wanted.subject_label);
+                        update_descriptor(m, graph, shown.id(series), &spec)?;
+                    }
+                }
+                shown.labels.clone_from(&wanted.labels);
+                shown.subject_label.clone_from(&wanted.subject_label);
+            } else {
+                let subject_key = format!("process:{:016x}", key_digest(wanted.key));
+                let spec = |series: ProcessSeries| SeriesSpec {
+                    key: wanted.series_keys[series.index()].clone(),
+                    label: wanted.labels[series.index()].clone(),
+                    axis: SeriesAxis::Primary,
+                    kind: match series {
+                        ProcessSeries::CpuShare => SampleKind::Interval,
+                        ProcessSeries::Resident => SampleKind::Instant,
+                    },
+                    interval_ms,
+                    subject_key: subject_key.clone(),
+                    subject_label: wanted.subject_label.clone(),
+                    unit: series.unit(),
+                    denominator: match series {
+                        ProcessSeries::CpuShare => Some("of one CPU".to_string()),
+                        ProcessSeries::Resident => None,
+                    },
+                };
+                let cpu = m.add_series(&self.graph, spec(ProcessSeries::CpuShare))?;
+                let resident = m.add_series(&self.resident_graph, spec(ProcessSeries::Resident))?;
+                kept.push(Shown {
+                    key: wanted.key.clone(),
+                    subject_label: wanted.subject_label.clone(),
+                    labels: wanted.labels.clone(),
+                    cpu,
+                    resident,
+                    figures: [None; 2],
+                });
+            }
+            let shown = &mut kept[index];
+            let mut ends = [None; 2];
+            for series in ProcessSeries::ALL {
+                let id = shown.id(series);
+                let mut want: Vec<(u64, Reading)> = wanted
+                    .entry
+                    .series(series)
+                    .iter()
+                    .map(|(offset, reading)| (offset, publishable(reading)))
+                    .collect();
+                // A `stale` gap the timer wrote is not in the history until
+                // its next read, so a sync that brings no read (an interval
+                // change, a selection, a pause) carries it through: the graph
+                // never drops it and never shows the old figures again
+                // during a stall, whatever the interval became (the host
+                // panels keep theirs too). The history's next read past the
+                // gap writes its own `stale` gap by the same rule, so the gap
+                // is then forgotten and the graph is the history's again
+                // (Codex review of PR #139). `marked` names exactly the gaps
+                // the graph holds that the history does not.
+                if let Some(position) = self.marked.iter().position(|(series, _)| *series == id) {
+                    let gap = self.marked[position].1;
+                    let read_since = want.iter().any(|(offset, reading)| {
+                        *offset == gap
+                            || (*offset > gap && *reading != Reading::Gap(GapReason::Paused))
+                    });
+                    if read_since {
+                        self.marked.swap_remove(position);
+                    } else {
+                        let at = want.partition_point(|(offset, _)| *offset < gap);
+                        want.insert(at, (gap, Reading::Gap(GapReason::Stale)));
+                    }
+                }
+                if let (Some((end, reason)), Some((last, reading))) = (wanted.closed, want.last()) {
+                    if *reading != Reading::Gap(reason) {
+                        want.push((end.max(last + 1), Reading::Gap(reason)));
+                    }
+                }
+                ends[series.index()] = want.last().map(|(_, reading)| *reading);
+                shown.figures[series.index()] = newest_reading(&want);
+                writes.push((series, id, relabelled[series.index()], want));
+            }
+            newest.push(ends);
+        }
+        self.shown = kept;
+        // The CPU graph's scale is a step that holds every sample it shows:
+        // raised before a larger sample is published (a share above its
+        // range is refused), lowered once the larger ones have left.
+        let top = writes
+            .iter()
+            .filter(|(series, ..)| *series == ProcessSeries::CpuShare)
+            .map(|(_, _, _, want)| process_cpu_top(want))
+            .fold(ONE_CPU_PERCENT, f64::max);
+        if top > self.cpu_top {
+            set_process_cpu_top(m, &self.graph, namespace, top)?;
+            self.cpu_top = top;
+        }
+        for (series, id, relabelled, want) in &writes {
+            let graph = self.graph_of(*series);
+            if *relabelled {
+                // The fallback rows name their series: all of them by its
+                // new label.
+                m.replace_series(graph, *id, retained(want, graph.window_ms()))?;
+            } else {
+                mirror(m, graph, *id, want)?;
+            }
+        }
+        if top < self.cpu_top {
+            set_process_cpu_top(m, &self.graph, namespace, top)?;
+            self.cpu_top = top;
+        }
+        Ok(newest)
+    }
+
+    /// Publishes the two graphs' summaries where they changed.
+    fn summarize(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        summaries: [String; 2],
+    ) -> Result<(), StoreError> {
+        for (series, summary) in ProcessSeries::ALL.into_iter().zip(summaries) {
+            if summary != self.summaries[series.index()] {
+                m.set_value_description(self.graph_of(series), summary.clone())?;
+                self.summaries[series.index()] = summary;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the two graphs say in words, `newest` being each shown series'
+    /// newest item.
+    fn summaries(
+        &self,
+        history: &History,
+        newest: &[[Option<Reading>; 2]],
+        interval_ms: u64,
+    ) -> [String; 2] {
+        match self.subjects {
+            Subjects::Selected => {
+                let summary = match (self.shown.first(), newest.first()) {
+                    (Some(shown), Some(figures)) => match history.get(&shown.key) {
+                        Some(entry) => drill_summary(
+                            history,
+                            &shown.subject_label,
+                            entry,
+                            *figures,
+                            interval_ms,
+                        ),
+                        None => drill_idle_summary(history),
+                    },
+                    _ => drill_idle_summary(history),
+                };
+                // Both graphs say the whole sentence: each is complete alone.
+                [summary.clone(), summary]
+            }
+            Subjects::Recorded => ProcessSeries::ALL.map(|series| {
+                let figures: Vec<(&str, Option<Reading>)> = self
+                    .shown
+                    .iter()
+                    .zip(newest)
+                    .map(|(shown, newest)| {
+                        (
+                            shown.labels[series.index()].as_str(),
+                            newest[series.index()],
+                        )
+                    })
+                    .collect();
+                recorded_summary(series, &figures, interval_ms)
+            }),
+        }
+    }
+
+    /// The `stale` deadlines of the shown series on the history's timeline.
+    fn stale_deadlines(&self, history: &History, interval_ms: u64) -> Vec<(SeriesId, u64)> {
+        self.shown
+            .iter()
+            .filter_map(|shown| {
+                // A recording the user stopped is not read and never stale.
+                if self.subjects == Subjects::Recorded && !history.is_recording(&shown.key) {
+                    return None;
+                }
+                Some((shown, self.entry(history, &shown.key)?))
+            })
+            .flat_map(|(shown, entry)| {
+                ProcessSeries::ALL.into_iter().filter_map(move |series| {
+                    entry
+                        .stale_deadline(series, interval_ms)
+                        .map(|deadline| (shown.id(series), deadline))
+                })
+            })
+            .filter(|(id, _)| self.marked.iter().all(|(series, _)| series != id))
+            .collect()
+    }
+
+    /// Writes the `stale` gaps `due`, at their deadlines; returns how many.
+    fn mark_stale(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        history: &History,
+        due: &[(SeriesId, u64)],
+        interval_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let mut marked = 0;
+        for (id, deadline) in due {
+            let Some((index, series)) = self.shown.iter().enumerate().find_map(|(index, shown)| {
+                ProcessSeries::ALL
+                    .into_iter()
+                    .find(|series| shown.id(*series) == *id)
+                    .map(|series| (index, series))
+            }) else {
+                continue;
+            };
+            let last_success = self
+                .entry(history, &self.shown[index].key)
+                .and_then(|entry| entry.series(series).last_success());
+            let graph = self.graph_of(series).clone();
+            if m.mark_stale_if_due_after(&graph, *id, *deadline, last_success)? {
+                marked += 1;
+            }
+            // Marked now, or found already marked: not due again until the
+            // history reads past the gap.
+            if let Some((gap, Reading::Gap(GapReason::Stale))) =
+                held(m.store(), &graph, *id)?.last().copied()
+            {
+                self.marked.retain(|(series, _)| series != id);
+                self.marked.push((*id, gap));
+                self.shown[index].figures[series.index()] = Some(Reading::Gap(GapReason::Stale));
+            }
+        }
+        // The summaries follow the stale gaps the graphs now hold, as the
+        // host panels' do (Codex review of PR #139).
+        if marked > 0 {
+            let mut newest = Vec::with_capacity(self.shown.len());
+            for shown in &self.shown {
+                let mut ends = [None; 2];
+                for series in ProcessSeries::ALL {
+                    ends[series.index()] =
+                        held(m.store(), self.graph_of(series), shown.id(series))?
+                            .last()
+                            .map(|(_, reading)| *reading);
+                }
+                newest.push(ends);
+            }
+            let summaries = self.summaries(history, &newest, interval_ms);
+            self.summarize(m, summaries)?;
+        }
+        Ok(marked)
     }
 }
 
@@ -1218,6 +1576,7 @@ impl Dashboard {
             interval_ms: interval_ms(interval),
             panels: Vec::with_capacity(Panel::ALL.len()),
             drill: None,
+            recorded: None,
             rebaseline: false,
             freshness: Freshness::default(),
             order: Panel::ALL,
@@ -1240,7 +1599,6 @@ impl Dashboard {
             selected: None,
             customize: Vec::new(),
             terminate_done: false,
-            history_shown: false,
             window: std::collections::BTreeMap::new(),
         };
         let mut staged = dashboard.clone();
@@ -1293,8 +1651,39 @@ impl Dashboard {
     pub fn drill_key(&self) -> Option<&ProcessKey> {
         self.drill
             .as_ref()
-            .and_then(|drill| drill.shown.as_ref())
+            .and_then(|drill| drill.shown.first())
             .map(|shown| &shown.key)
+    }
+
+    /// The Recorded page's two graphs, CPU then resident memory, while the
+    /// process history is on.
+    pub fn recorded_graphs(&self) -> Option<[&SeriesGraph; 2]> {
+        self.recorded
+            .as_ref()
+            .map(|recorded| [&recorded.graph, &recorded.resident_graph])
+    }
+
+    /// The newest CPU share and resident memory of a recording as the
+    /// Recorded page's graphs hold them, in words where they are not current.
+    pub fn recorded_figures(&self, key: &ProcessKey) -> [String; 2] {
+        let figures = self
+            .recorded
+            .iter()
+            .flat_map(|recorded| &recorded.shown)
+            .find(|shown| &shown.key == key)
+            .map(|shown| shown.figures);
+        ProcessSeries::ALL.map(|series| {
+            let reading = self
+                .freshness
+                .outage
+                .map(Reading::Gap)
+                .or(figures.and_then(|figures| figures[series.index()]));
+            match reading {
+                Some(Reading::Sample(value)) => format_value(series.unit(), value),
+                Some(Reading::Gap(reason)) => window::capitalized(reason.word()),
+                None => window::capitalized(window::NOT_SAMPLED),
+            }
+        })
     }
 
     fn offset(&self, now: Duration) -> u64 {
@@ -1992,6 +2381,7 @@ impl Dashboard {
             operations.push(text(value, row, TextRole::Body));
         }
         operations.push(caption(window::HISTORY_CAPTION, window::HISTORY_GROUP, ""));
+        // Filled, with the line of their title, by `recorded`, below.
         operations.push(node(
             window::INSPECTOR_ACTIONS,
             TypeRef::ROW,
@@ -2164,11 +2554,9 @@ impl Dashboard {
                 srui_sdk::Size::new(0.0, PROCESS_TABLE_MIN_HEIGHT),
             ));
         }
-        // History, Alerts and Explanations: pages that have a tab only
-        // while there is something on them (the Live/History view while
-        // History is chosen; the alerts and the explanations where srtop
-        // was started with them). Each holds its view's own nodes.
-        for page in [Page::History, Page::Alerts, Page::Explanations] {
+        // Recorded (PX-073-G20), Alerts and Explanations: pages that have a
+        // tab where srtop was started with what they show.
+        for page in [Page::Recorded, Page::Alerts, Page::Explanations] {
             operations.push(node(
                 page.node(),
                 TypeRef::COLUMN,
@@ -2332,8 +2720,24 @@ impl Dashboard {
             ));
         }
 
+        operations.extend(crate::recorded::create_operations());
+        operations.push(Operation::set_property(
+            window::PAGE_RECORDED,
+            PropertyRef::ACCESSIBLE_DESCRIPTION,
+            crate::recorded::PAGE_DESCRIPTION,
+        ));
+
         for operation in &operations {
             ui.apply_op(operation)?;
+        }
+        // Follow selected process is not part of this window (PX-073-G20):
+        // its controls are deleted, so nothing can turn it on unseen.
+        for control in [
+            crate::FOLLOW_TOGGLE,
+            crate::FOLLOW_STATUS,
+            crate::FOLLOW_ROW,
+        ] {
+            ui.apply_op(&Operation::delete_node(control))?;
         }
         // Everything else the shell's column still holds is a command row
         // or a status line the toolbar, the menus and the sheets replace:
@@ -2351,7 +2755,10 @@ impl Dashboard {
                 ]
                 .contains(node)
         };
-        for node in shell.iter().filter(|node| !placed(node)) {
+        for node in shell
+            .iter()
+            .filter(|node| !placed(node) && **node != crate::FOLLOW_ROW)
+        {
             ui.apply_op(&move_to(*node, window::PARKED))?;
         }
         let layout = PanelLayout::default();
@@ -2368,7 +2775,10 @@ impl Dashboard {
                 ui.apply_op(&Operation::clear_property(control, PropertyRef::SHORTCUT))?;
             }
         }
-        for operation in chrome::create_operations() {
+        for operation in chrome::create_operations()
+            .into_iter()
+            .chain(crate::recorded::create_menu_items())
+        {
             ui.apply_op(&operation)?;
         }
         // The fields keep their node, handler and text: the filter field is
@@ -2456,6 +2866,7 @@ impl Dashboard {
             }
             if let Some(history) = history {
                 self.create_drill(m, history)?;
+                self.create_recorded(m, history)?;
             }
             Ok(())
         })
@@ -2531,13 +2942,87 @@ impl Dashboard {
             AxisSpec::zero_based(Unit::Bytes),
         ))?;
         hint_fallback_height(m, window::DRILL_RESIDENT_FALLBACK)?;
-        self.drill = Some(Drill {
+        self.drill = Some(ProcessGraphs {
+            subjects: Subjects::Selected,
             graph,
             resident_graph,
-            shown: None,
-            summary,
+            shown: Vec::new(),
+            summaries: [summary.clone(), summary],
             marked: Vec::new(),
-            figures: [None; 2],
+            cpu_top: ONE_CPU_PERCENT,
+        });
+        Ok(())
+    }
+
+    /// Creates the Recorded page's two graphs (PX-073-G20), each under its
+    /// heading, on the history recording's own timeline and window, and empty:
+    /// every recording is one series of each.
+    fn create_recorded(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        history: &History,
+    ) -> Result<(), StoreError> {
+        use crate::recorded as page;
+        let Some(epoch_unix_ms) = history.recording().epoch_unix_ms() else {
+            return Ok(());
+        };
+        let summaries = ProcessSeries::ALL.map(|series| recorded_summary(series, &[], 0));
+        let mut graphs = Vec::with_capacity(2);
+        for (series, label, parent, ids) in [
+            (
+                ProcessSeries::CpuShare,
+                "CPU of the recorded processes",
+                page::RECORDED_CPU_BODY,
+                GraphIds::sequential(
+                    page::RECORDED_CPU_GRAPH,
+                    page::RECORDED_CPU_FALLBACK,
+                    FIRST_MODEL + RECORDED_SLOT * MODELS_PER_GRAPH,
+                ),
+            ),
+            (
+                ProcessSeries::Resident,
+                "Resident memory of the recorded processes",
+                page::RECORDED_RESIDENT_BODY,
+                GraphIds::sequential(
+                    page::RECORDED_RESIDENT_GRAPH,
+                    page::RECORDED_RESIDENT_FALLBACK,
+                    FIRST_MODEL + RECORDED_RESIDENT_SLOT * MODELS_PER_GRAPH,
+                ),
+            ),
+        ] {
+            let fallback = ids.fallback_node;
+            graphs.push(m.create_graph(GraphSpec {
+                parent,
+                child_index: None,
+                ids,
+                label: label.to_string(),
+                value_description: summaries[series.index()].clone(),
+                fallback_label: format!("{label}, samples, {FALLBACK_TIME_ZONE_NOTE}"),
+                epoch_unix_ms,
+                window_ms: history.window_ms(),
+                primary_axis: match series {
+                    ProcessSeries::CpuShare => process_cpu_axis(ONE_CPU_PERCENT),
+                    ProcessSeries::Resident => AxisSpec::zero_based(Unit::Bytes),
+                },
+                secondary_axis: None,
+                utc_offset_seconds: 0,
+            })?);
+            // The fallback tables, which scroll by themselves, keep a few
+            // rows each.
+            m.apply(Column::op_set_minimum_size_for(
+                fallback,
+                srui_sdk::Size::new(0.0, RECORDED_FALLBACK_MIN_HEIGHT),
+            ))?;
+        }
+        let resident_graph = graphs.pop().expect("two graphs");
+        let graph = graphs.pop().expect("two graphs");
+        self.recorded = Some(ProcessGraphs {
+            subjects: Subjects::Recorded,
+            graph,
+            resident_graph,
+            shown: Vec::new(),
+            summaries,
+            marked: Vec::new(),
             cpu_top: ONE_CPU_PERCENT,
         });
         Ok(())
@@ -2555,7 +3040,12 @@ impl Dashboard {
         }
         let mut staged = self.clone();
         let profile = Arc::clone(&self.profile);
-        session.transaction(|ui| profile.transaction(ui, |m| staged.create_drill(m, history)))?;
+        session.transaction(|ui| {
+            profile.transaction(ui, |m| {
+                staged.create_drill(m, history)?;
+                staged.create_recorded(m, history)
+            })
+        })?;
         *self = staged;
         Ok(())
     }
@@ -3259,10 +3749,10 @@ impl Dashboard {
                 update_descriptor(m, graph, tracked.id, &tracked.spec)?;
             }
         }
-        if let Some(drill) = &self.drill {
-            if let Some(shown) = &drill.shown {
-                for id in [shown.cpu, shown.resident] {
-                    let graph = drill.graph_of_id(shown, id);
+        for graphs in self.drill.iter().chain(&self.recorded) {
+            for shown in &graphs.shown {
+                for series in ProcessSeries::ALL {
+                    let (graph, id) = (graphs.graph_of(series), shown.id(series));
                     let mut spec = drill_spec_of(m.store(), graph, id)?;
                     spec.interval_ms = interval_ms;
                     update_descriptor(m, graph, id, &spec)?;
@@ -3398,11 +3888,8 @@ impl Dashboard {
         Ok(())
     }
 
-    /// Shows exactly the samples the history recorded for the target's whole
-    /// `ProcessKey`: a new target replaces the series (new series ids,
-    /// metrics-profile.md §5.6: another subject is another series), the same
-    /// target appends what was recorded since, and anything else rebuilds the
-    /// series by delete-then-insert (PX-090's reuse plan).
+    /// Brings the two pairs of process graphs up to the history: the
+    /// selected process's, of its whole `ProcessKey`, and the recordings'.
     fn sync_drill(
         &mut self,
         m: &mut MetricsTxn<'_>,
@@ -3410,144 +3897,54 @@ impl Dashboard {
         history: Option<&History>,
         target: Option<DrillTarget<'_>>,
     ) -> Result<(), StoreError> {
-        let namespace = self.namespace();
-        let Some(drill) = &mut self.drill else {
-            return Ok(());
-        };
         let Some(history) = history else {
             return Ok(());
         };
         let interval_ms = interval_ms(interval);
-        let recorded =
-            target.and_then(|target| history.get(target.key).map(|entry| (target, entry)));
-        let same = matches!((&drill.shown, recorded), (Some(shown), Some((target, _))) if shown.key == *target.key);
-        if !same {
-            if let Some(shown) = drill.shown.take() {
-                m.remove_series(&drill.graph, shown.cpu)?;
-                m.remove_series(&drill.resident_graph, shown.resident)?;
-                // Another process, or none: its scale starts again.
-                if drill.cpu_top != ONE_CPU_PERCENT {
-                    set_process_cpu_top(m, &drill.graph, namespace, ONE_CPU_PERCENT)?;
-                    drill.cpu_top = ONE_CPU_PERCENT;
-                }
-            }
-            if let Some((target, _)) = recorded {
-                let subject_key = format!("process:{:016x}", key_digest(target.key));
-                let subject_label = drill_subject(target.subject);
-                let [cpu, resident] =
-                    [ProcessSeries::CpuShare, ProcessSeries::Resident].map(|series| SeriesSpec {
-                        key: match series {
-                            ProcessSeries::CpuShare => "process/cpu".to_string(),
-                            ProcessSeries::Resident => "process/resident".to_string(),
-                        },
-                        label: series.label().to_string(),
-                        // Each graph has one value axis (decision D6).
-                        axis: SeriesAxis::Primary,
-                        kind: match series {
-                            ProcessSeries::CpuShare => SampleKind::Interval,
-                            ProcessSeries::Resident => SampleKind::Instant,
-                        },
-                        interval_ms,
-                        subject_key: subject_key.clone(),
-                        subject_label: subject_label.clone(),
-                        unit: series.unit(),
-                        denominator: match series {
-                            ProcessSeries::CpuShare => Some("of one CPU".to_string()),
-                            ProcessSeries::Resident => None,
-                        },
-                    });
-                let cpu = m.add_series(&drill.graph, cpu)?;
-                let resident = m.add_series(&drill.resident_graph, resident)?;
-                drill.marked.clear();
-                drill.shown = Some(Shown {
-                    key: target.key.clone(),
-                    subject_label,
-                    cpu,
-                    resident,
-                });
-            }
+        let namespace = self.namespace();
+        if let Some(drill) = &mut self.drill {
+            let wanted: Vec<Wanted<'_>> = target
+                .and_then(|target| history.get(target.key).map(|entry| (target, entry)))
+                .map(|(target, entry)| Wanted {
+                    key: target.key,
+                    subject_label: drill_subject(target.subject),
+                    labels: ProcessSeries::ALL.map(|series| series.label().to_string()),
+                    series_keys: ["process/cpu", "process/resident"].map(str::to_string),
+                    entry,
+                    closed: None,
+                })
+                .into_iter()
+                .collect();
+            let newest = drill.sync(m, &wanted, interval_ms, namespace)?;
+            let summaries = drill.summaries(history, &newest, interval_ms);
+            drill.summarize(m, summaries)?;
         }
-        let graphs = [drill.graph.clone(), drill.resident_graph.clone()];
-        let carried = if let (Some(shown), Some((target, entry))) = (&mut drill.shown, recorded) {
-            // The label is the current row's (PX-090 hand-off (a)).
-            let subject_label = drill_subject(target.subject);
-            if subject_label != shown.subject_label {
-                for (id, graph) in [shown.cpu, shown.resident].into_iter().zip(&graphs) {
-                    let mut spec = drill_spec_of(m.store(), graph, id)?;
-                    spec.subject_label = subject_label.clone();
-                    update_descriptor(m, graph, id, &spec)?;
-                }
-                shown.subject_label = subject_label;
-            }
-            let mut figures = [None; 2];
-            let mut held_figures = [None; 2];
-            for (id, series) in [
-                (shown.cpu, ProcessSeries::CpuShare),
-                (shown.resident, ProcessSeries::Resident),
-            ] {
-                let mut want: Vec<(u64, Reading)> = entry
-                    .series(series)
-                    .iter()
-                    .map(|(offset, reading)| (offset, publishable(reading)))
-                    .collect();
-                // A `stale` gap the timer wrote is not in the history until
-                // its next read, so a sync that brings no read (an interval
-                // change, a selection, a pause) carries it through: the graph
-                // never drops it and never shows the old figures again
-                // during a stall, whatever the interval became (the host
-                // panels keep theirs too). The history's next read past the
-                // gap writes its own `stale` gap by the same rule, so the gap
-                // is then forgotten and the graph is the history's again
-                // (Codex review of PR #139). `drill.marked` names exactly
-                // the gaps the graph holds that the history does not.
-                if let Some(position) = drill.marked.iter().position(|(series, _)| *series == id) {
-                    let gap = drill.marked[position].1;
-                    let read_since = want.iter().any(|(offset, reading)| {
-                        *offset == gap
-                            || (*offset > gap && *reading != Reading::Gap(GapReason::Paused))
-                    });
-                    if read_since {
-                        drill.marked.swap_remove(position);
-                    } else {
-                        let at = want.partition_point(|(offset, _)| *offset < gap);
-                        want.insert(at, (gap, Reading::Gap(GapReason::Stale)));
-                    }
-                }
-                figures[series.index()] = want.last().map(|(_, reading)| *reading);
-                held_figures[series.index()] = newest_reading(&want);
-                let graph = &graphs[series.index()];
-                // The CPU graph's scale is a step that holds every sample it
-                // shows: raised before a larger sample is published (a share
-                // above its range is refused), lowered once the larger ones
-                // have left the window.
-                let top = (series == ProcessSeries::CpuShare).then(|| process_cpu_top(&want));
-                if let Some(top) = top.filter(|top| *top > drill.cpu_top) {
-                    set_process_cpu_top(m, graph, namespace, top)?;
-                    drill.cpu_top = top;
-                }
-                mirror(m, graph, id, &want)?;
-                if let Some(top) = top.filter(|top| *top < drill.cpu_top) {
-                    set_process_cpu_top(m, graph, namespace, top)?;
-                    drill.cpu_top = top;
-                }
-            }
-            drill.figures = held_figures;
-            Some(figures)
-        } else {
-            drill.figures = [None; 2];
-            None
-        };
-        let summary = match (&drill.shown, recorded, carried) {
-            (Some(shown), Some((_, entry)), Some(figures)) => {
-                drill_summary(history, &shown.subject_label, entry, figures, interval_ms)
-            }
-            _ => drill_idle_summary(history),
-        };
-        if summary != drill.summary {
-            // Both graphs say the whole sentence: each is complete alone.
-            m.set_value_description(&drill.graph, summary.clone())?;
-            m.set_value_description(&drill.resident_graph, summary.clone())?;
-            drill.summary = summary;
+        if let Some(recorded) = &mut self.recorded {
+            use crate::history::RecordedState;
+            let labels = recorded_labels(history.recordings());
+            let wanted: Vec<Wanted<'_>> = history
+                .recordings()
+                .iter()
+                .zip(labels)
+                .map(|(entry, label)| Wanted {
+                    key: entry.key(),
+                    subject_label: drill_subject(entry.history().subject()),
+                    labels: [label.clone(), label],
+                    series_keys: ["cpu", "resident"]
+                        .map(|series| format!("recorded/{}/{series}", entry.slot() + 1)),
+                    entry: entry.history(),
+                    closed: match entry.state() {
+                        RecordedState::Recording => None,
+                        RecordedState::Stopped(at) => Some((at, GapReason::Paused)),
+                        // No feed any more: the profile's word for one that
+                        // stopped.
+                        RecordedState::Ended(at, _) => Some((at, GapReason::Stale)),
+                    },
+                })
+                .collect();
+            let newest = recorded.sync(m, &wanted, interval_ms, namespace)?;
+            let summaries = recorded.summaries(history, &newest, interval_ms);
+            recorded.summarize(m, summaries)?;
         }
         Ok(())
     }
@@ -3591,27 +3988,14 @@ impl Dashboard {
     }
 
     fn drill_deadlines(&self, history: Option<&History>) -> Vec<(SeriesId, u64)> {
-        let (Some(drill), Some(history)) = (&self.drill, history) else {
+        let Some(history) = history else {
             return Vec::new();
         };
-        let Some(shown) = &drill.shown else {
-            return Vec::new();
-        };
-        let Some(entry) = history.get(&shown.key) else {
-            return Vec::new();
-        };
-        [
-            (shown.cpu, ProcessSeries::CpuShare),
-            (shown.resident, ProcessSeries::Resident),
-        ]
-        .into_iter()
-        .filter_map(|(id, series)| {
-            entry
-                .stale_deadline(series, self.interval_ms)
-                .map(|deadline| (id, deadline))
-        })
-        .filter(|(id, _)| drill.marked.iter().all(|(series, _)| series != id))
-        .collect()
+        self.drill
+            .iter()
+            .chain(&self.recorded)
+            .flat_map(|graphs| graphs.stale_deadlines(history, self.interval_ms))
+            .collect()
     }
 
     /// Writes the `stale` gaps due by `now`, at their deadlines, in one
@@ -3681,67 +4065,9 @@ impl Dashboard {
                         refresh_device_summary(m, state, epoch, interval_ms)?;
                     }
                 }
-                if let (Some(drill), Some(history)) = (&mut staged.drill, history) {
-                    let before = marked;
-                    for (id, deadline) in &drill_due {
-                        let last_success = drill
-                            .shown
-                            .as_ref()
-                            .and_then(|shown| history.get(&shown.key))
-                            .and_then(|entry| {
-                                let series = if *id == drill.shown.as_ref()?.cpu {
-                                    ProcessSeries::CpuShare
-                                } else {
-                                    ProcessSeries::Resident
-                                };
-                                entry.series(series).last_success()
-                            });
-                        let graph = match &drill.shown {
-                            Some(shown) => drill.graph_of_id(shown, *id).clone(),
-                            None => drill.graph.clone(),
-                        };
-                        if m.mark_stale_if_due_after(&graph, *id, *deadline, last_success)? {
-                            marked += 1;
-                        }
-                        // Marked now, or found already marked: not due again
-                        // until the history reads past the gap.
-                        if let Some((gap, Reading::Gap(GapReason::Stale))) =
-                            held(m.store(), &graph, *id)?.last().copied()
-                        {
-                            drill.marked.retain(|(series, _)| series != id);
-                            drill.marked.push((*id, gap));
-                        }
-                    }
-                    // The graph's summary follows the stale gaps it now
-                    // holds, as the host panels' do (Codex review of PR #139).
-                    if marked > before {
-                        if let Some((shown, entry)) = drill
-                            .shown
-                            .as_ref()
-                            .and_then(|shown| history.get(&shown.key).map(|entry| (shown, entry)))
-                        {
-                            let newest = |series: ProcessSeries, id| {
-                                held(m.store(), drill.graph_of(series), id)
-                                    .map(|items| items.last().map(|(_, reading)| *reading))
-                            };
-                            let figures = [
-                                newest(ProcessSeries::CpuShare, shown.cpu)?,
-                                newest(ProcessSeries::Resident, shown.resident)?,
-                            ];
-                            drill.figures = figures;
-                            let summary = drill_summary(
-                                history,
-                                &shown.subject_label,
-                                entry,
-                                figures,
-                                interval_ms,
-                            );
-                            if summary != drill.summary {
-                                m.set_value_description(&drill.graph, summary.clone())?;
-                                m.set_value_description(&drill.resident_graph, summary.clone())?;
-                                drill.summary = summary;
-                            }
-                        }
+                if let Some(history) = history {
+                    for graphs in staged.drill.iter_mut().chain(&mut staged.recorded) {
+                        marked += graphs.mark_stale(m, history, &drill_due, interval_ms)?;
                     }
                 }
                 Ok(marked)
@@ -3776,7 +4102,8 @@ impl Dashboard {
             .chain(
                 self.drill
                     .iter()
-                    .flat_map(|drill| [&drill.graph, &drill.resident_graph]),
+                    .chain(&self.recorded)
+                    .flat_map(|graphs| [&graphs.graph, &graphs.resident_graph]),
             );
         for graph in graphs {
             let ids = graph.ids();
@@ -4617,6 +4944,91 @@ fn drill_idle_summary(history: &History) -> String {
     )
 }
 
+/// The longest summary of a Recorded page graph: four labels with a figure
+/// each, and the words around them.
+pub const MAX_RECORDED_SUMMARY_BYTES: usize = 320;
+
+/// What a Recorded page graph says in words: each line's newest item.
+fn recorded_summary(
+    series: ProcessSeries,
+    figures: &[(&str, Option<Reading>)],
+    interval_ms: u64,
+) -> String {
+    let what = match series {
+        ProcessSeries::CpuShare => "CPU, % of one CPU",
+        ProcessSeries::Resident => "Resident memory",
+    };
+    if figures.is_empty() {
+        return format!("{what}: no process is recorded");
+    }
+    let lines: Vec<String> = figures
+        .iter()
+        .map(|(label, reading)| {
+            let reading = reading.map_or_else(
+                || "not sampled yet".to_string(),
+                |reading| reading_text(series.unit(), reading),
+            );
+            format!("{label} {reading}")
+        })
+        .collect();
+    cut(
+        &format!(
+            "{what}: {}; every {}",
+            lines.join(", "),
+            interval_text(interval_ms)
+        ),
+        MAX_RECORDED_SUMMARY_BYTES,
+    )
+}
+
+/// The label of each recording's two lines: its process's name, with the PID
+/// where another recorded process has the same name, and a tag where even
+/// that is the same (a reused PID), so no two read alike (D1).
+fn recorded_labels(recordings: &[crate::history::Recorded]) -> Vec<String> {
+    let parts: Vec<(&str, &str)> = recordings
+        .iter()
+        .map(|recorded| crate::recorded::subject_parts(recorded.history().subject()))
+        .collect();
+    let bounded = |name: &str, tag: &str| {
+        let room = MAX_SERIES_LABEL_BYTES - tag.len();
+        format!("{}{tag}", cut(name, room))
+    };
+    let plain: Vec<String> = parts.iter().map(|(_, name)| bounded(name, "")).collect();
+    let mut taken = HashSet::new();
+    parts
+        .iter()
+        .zip(&plain)
+        .zip(recordings)
+        .map(|(((process, name), own), recorded)| {
+            let cell = series_cell(own);
+            let alone = plain
+                .iter()
+                .filter(|other| series_cell(other) == cell)
+                .count()
+                == 1;
+            let named = if alone {
+                own.clone()
+            } else {
+                let number = process.rsplit(' ').next().unwrap_or_default();
+                bounded(name, &format!(" {}", cut(number, 10)))
+            };
+            let label = if taken.contains(&series_cell(&named)) {
+                // At most four recordings, each in a place of its own: one
+                // of these tags is free whatever the processes are called.
+                (0..)
+                    .map(|step| recorded.slot() + 1 + step * crate::history::MAX_RECORDINGS)
+                    .map(|tag| bounded(name, &format!(" ~{tag}")))
+                    .find(|label| !taken.contains(&series_cell(label)))
+                    .unwrap_or(named)
+            } else {
+                named
+            };
+            taken.insert(series_cell(&label));
+            label
+        })
+        .collect()
+}
+
 /// The drill-down's summary: `figures` are the newest CPU and resident items
 /// the graph shows (the history's, or a stale gap the timer wrote), and the
 /// time is the newest real read of the history, never a gap the server wrote.
@@ -5086,16 +5498,6 @@ impl Dashboard {
             WindowChange::Select(item) => staged.selected = item,
             WindowChange::TerminateDone => staged.terminate_done = true,
         }
-        // History has a tab only while it is chosen: choosing it shows its
-        // page, and leaving it shows the processes again.
-        if chrome.history_shown != staged.history_shown {
-            staged.history_shown = chrome.history_shown;
-            staged.page = if chrome.history_shown {
-                Page::History
-            } else {
-                Page::Processes
-            };
-        }
         if !staged.has_tab(staged.page, chrome) {
             staged.page = Page::Processes;
         }
@@ -5113,7 +5515,13 @@ impl Dashboard {
         let model = staged.commands(chrome);
         let commands = session
             .with_store(|store| chrome::operations(store, &chrome::targets(store, &model), None));
-        if operations.is_empty() && ordered && list.is_empty() && commands.is_empty() {
+        let entries = crate::recorded::entry_order(chrome.recorded.as_ref());
+        let listed = session.with_store(|store| {
+            store
+                .children_of(crate::recorded::RECORDED_ENTRIES)
+                .is_some_and(|children| children == entries.as_slice())
+        });
+        if operations.is_empty() && ordered && listed && list.is_empty() && commands.is_empty() {
             // Nothing a client holds changes, but the window's own state
             // may have: the Customize Layout sheet's selected row, when the
             // row chosen looks like the one chosen before (two hidden
@@ -5134,6 +5542,7 @@ impl Dashboard {
                     ui.promote_selection(chrome::CUSTOMIZE_TABLE, item.item())?;
                 }
             }
+            place(ui, crate::recorded::RECORDED_ENTRIES, &entries)?;
             place(ui, window::METER_LINE, &order)
         })?;
         staged.customize = rows;
@@ -5178,10 +5587,9 @@ impl Dashboard {
         let figures = self
             .drill
             .as_ref()
-            .filter(|drill| {
-                drill.shown.as_ref().map(|shown| &shown.key) == inspected && inspected.is_some()
-            })
-            .map(|drill| drill.figures);
+            .and_then(|drill| drill.shown.first())
+            .filter(|shown| Some(&shown.key) == inspected)
+            .map(|shown| shown.figures);
         [ProcessSeries::CpuShare, ProcessSeries::Resident].map(|series| {
             self.freshness
                 .outage
@@ -5212,7 +5620,7 @@ impl Dashboard {
     fn has_tab(&self, page: Page, chrome: &Chrome) -> bool {
         match page {
             Page::Processes | Page::Disks | Page::Network => true,
-            Page::History => chrome.history_shown,
+            Page::Recorded => chrome.recorded.is_some(),
             Page::Alerts => chrome.alerts,
             Page::Explanations => chrome.explanations,
         }
@@ -5520,7 +5928,7 @@ impl Dashboard {
             }),
         ));
         // A page has a tab before it is selected.
-        for page in [Page::History, Page::Alerts, Page::Explanations] {
+        for page in [Page::Recorded, Page::Alerts, Page::Explanations] {
             targets.push((
                 page.node(),
                 PropertyRef::VISIBILITY,
@@ -5532,12 +5940,28 @@ impl Dashboard {
             PropertyRef::VALUE,
             Value::ItemId(ItemId::new(self.page.node().get())),
         ));
-        targets.push(text(window::HISTORY_CAPTION, &chrome.history_caption));
-        targets.push((
-            window::HISTORY_GROUP,
-            PropertyRef::ACCESSIBLE_DESCRIPTION,
-            Value::String(chrome.history_help.clone()),
+        let recorded = chrome.recorded.as_ref();
+        targets.push(text(
+            window::HISTORY_CAPTION,
+            recorded.map_or(window::HISTORY_OFF, |view| &view.caption),
         ));
+        targets.push(text(
+            window::HISTORY_HEADING,
+            recorded.map_or(window::HISTORY_HEADING_TEXT, |view| &view.title),
+        ));
+        for (property, words) in [
+            (
+                PropertyRef::LABEL,
+                recorded.map_or(window::HISTORY_HEADING_TEXT, |view| &view.title),
+            ),
+            (
+                PropertyRef::ACCESSIBLE_DESCRIPTION,
+                recorded.map_or(crate::history::OFF_LINE, |view| &view.help),
+            ),
+        ] {
+            targets.push((window::HISTORY_GROUP, property, Value::from(words)));
+        }
+        targets.extend(crate::recorded::targets(recorded));
 
         // The Disks and Network pages: the status line and the inspector of
         // the device whose series the page's graph shows.
@@ -5612,9 +6036,10 @@ impl Dashboard {
         let left = match self.page {
             Page::Disks => listed(0, "device", "devices"),
             Page::Network => listed(1, "interface", "interfaces"),
-            Page::Processes | Page::History | Page::Alerts | Page::Explanations => {
-                chrome.processes_status.clone()
-            }
+            Page::Recorded => recorded.map_or_else(String::new, |view| {
+                crate::recorded::page_status(view.entries.len(), view.recording())
+            }),
+            Page::Processes | Page::Alerts | Page::Explanations => chrome.processes_status.clone(),
         };
         targets.push(text(window::STATUS_LEFT, &left));
         // The right side also says how long the host has been up, while
@@ -6037,26 +6462,12 @@ mod tests {
             .publish_drill(&session, interval, Some(&history), target(&alpha))
             .unwrap();
         let graph = dashboard.drill_graph().unwrap().clone();
-        let alpha_series = dashboard
-            .drill
-            .as_ref()
-            .unwrap()
-            .shown
-            .as_ref()
-            .unwrap()
-            .cpu;
+        let alpha_series = dashboard.drill.as_ref().unwrap().shown[0].cpu;
         dashboard
             .publish_drill(&session, interval, Some(&history), target(&beta))
             .unwrap();
         assert_eq!(dashboard.drill_key(), Some(&beta));
-        let beta_series = dashboard
-            .drill
-            .as_ref()
-            .unwrap()
-            .shown
-            .as_ref()
-            .unwrap()
-            .cpu;
+        let beta_series = dashboard.drill.as_ref().unwrap().shown[0].cpu;
         assert_ne!(
             alpha_series, beta_series,
             "another instance is another series"

@@ -339,6 +339,7 @@ mod tests {
             value: srui_sdk::Value::UnsignedInt(id),
             display_name: record.display_name,
             tagged: false,
+            recorded: None,
         }
     }
 

@@ -319,7 +319,7 @@ pub fn summaries(history: &History) -> Vec<Summary> {
             });
         }
     }
-    for process in history.processes() {
+    for process in history.observed() {
         for (kind, series) in Kind::PROCESS.into_iter().zip(ProcessSeries::ALL) {
             if let Some((finding, observations, began_before_window)) =
                 evaluate(kind, process.series(series))

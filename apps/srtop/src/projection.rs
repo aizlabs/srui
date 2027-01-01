@@ -3,7 +3,7 @@
 //! PX-005 and PX-006 metric cells, PX-042 catalogued columns, PX-068 chosen
 //! columns, PX-018 lineage and tree places, PX-019 thread rows, PX-020 the tag
 //! cell).
-use crate::catalogue::{ColumnLayout, PROCESS_LIST};
+use crate::catalogue::{ColumnLayout, ProcessField, PROCESS_LIST};
 use crate::sort::SortValues;
 use crate::source::{
     BootId, DisplayName, HostId, Lineage, Observed, PidNamespaceId, ProcessKey, ProcessRecord,
@@ -37,6 +37,10 @@ use std::io;
 /// [`crate::tags::TAGGED_CELL`] while `tagged`, and empty otherwise. It is not
 /// a catalogued column: no sort, filter or chooser reads it, and only the
 /// view's tag set decides it, never anything a scan read.
+///
+/// In the dashboard's window `value` also holds the recording mark right
+/// before the name ([`mark_position`]; PX-073-G20): [`crate::recorded::MARK_CELL`]
+/// while `recorded` is `Some(true)`, and empty while it is `Some(false)`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Row {
     pub(crate) key: ProcessKey,
@@ -62,6 +66,10 @@ pub(crate) struct Row {
     /// on the rows a publication chooses, from the view's tag set; a
     /// projected row starts untagged.
     pub(crate) tagged: bool,
+    /// Whether the process is being recorded, where the published value has
+    /// the recording mark (PX-073-G20); `None` where it has none. Set, like
+    /// `tagged`, only on the rows a publication chooses.
+    pub(crate) recorded: Option<bool>,
 }
 
 impl Row {
@@ -104,7 +112,8 @@ impl Row {
     /// cell after the chosen columns (PX-020), and a tree row's parent cell
     /// last (PX-018).
     pub(crate) fn laid_out(&self, layout: &ColumnLayout) -> Self {
-        let value = match (&self.tree, lay_out(&self.cells, layout, self.tagged)) {
+        let value = lay_out(&self.cells, layout, self.tagged, self.recorded);
+        let value = match (&self.tree, value) {
             (Some(place), Value::List(mut cells)) => {
                 cells.push(place.parent_cell());
                 Value::List(cells)
@@ -120,25 +129,64 @@ impl Row {
     /// This row as a table row: no tree place, and no parent cell (PX-018).
     pub(crate) fn flat(&self, layout: &ColumnLayout) -> Self {
         Self {
-            value: lay_out(&self.cells, layout, self.tagged),
+            value: lay_out(&self.cells, layout, self.tagged, self.recorded),
             tree: None,
             ..self.clone()
         }
     }
 
     /// Marks this row tagged or untagged (PX-020), rewriting only its tag
-    /// cell, which sits right after the `layout` columns of its value.
+    /// cell, which sits right after the `layout` columns of its value and the
+    /// recording mark among them.
     pub(crate) fn set_tagged(&mut self, tagged: bool, layout: &ColumnLayout) {
         if self.tagged == tagged {
             return;
         }
         self.tagged = tagged;
         if let Value::List(cells) = &mut self.value {
-            if let Some(cell) = cells.get_mut(layout.fields().len()) {
+            let marks = usize::from(self.recorded.is_some());
+            if let Some(cell) = cells.get_mut(layout.fields().len() + marks) {
                 *cell = tag_cell(tagged);
             }
         }
     }
+
+    /// Gives this row its recording mark, or the empty place of one
+    /// (PX-073-G20), rewriting only that cell.
+    pub(crate) fn set_recorded(&mut self, recorded: bool, layout: &ColumnLayout) {
+        let held = self.recorded.replace(recorded);
+        if held == Some(recorded) {
+            return;
+        }
+        if let Value::List(cells) = &mut self.value {
+            let at = mark_position(layout);
+            match cells.get_mut(at) {
+                Some(cell) if held.is_some() => *cell = mark_cell(recorded),
+                _ => cells.insert(at.min(cells.len()), mark_cell(recorded)),
+            }
+        }
+    }
+}
+
+/// Where the recording mark stands among the published cells of `layout`:
+/// right before the name, or after the chosen columns where the name is
+/// hidden (PX-073-G20).
+pub(crate) fn mark_position(layout: &ColumnLayout) -> usize {
+    layout
+        .position(ProcessField::Name)
+        .unwrap_or(layout.fields().len())
+}
+
+/// The recording mark of a row whose process is being recorded or not.
+fn mark_cell(recorded: bool) -> Value {
+    Value::String(
+        if recorded {
+            crate::recorded::MARK_CELL
+        } else {
+            ""
+        }
+        .into(),
+    )
 }
 
 /// The tag cell of a row that is `tagged` or not (PX-020).
@@ -147,17 +195,25 @@ pub(crate) fn tag_cell(tagged: bool) -> Value {
 }
 
 /// The published value of a row whose catalogued cells are `cells`: one cell
-/// per visible column, in the layout's order (PX-068), then the tag cell
+/// per visible column, in the layout's order (PX-068), with the recording
+/// mark before the name where there is one (PX-073-G20), then the tag cell
 /// (PX-020).
-pub(crate) fn lay_out(cells: &[Value], layout: &ColumnLayout, tagged: bool) -> Value {
-    Value::List(
-        layout
-            .fields()
-            .iter()
-            .map(|field| cells[field.index()].clone())
-            .chain(std::iter::once(tag_cell(tagged)))
-            .collect(),
-    )
+pub(crate) fn lay_out(
+    cells: &[Value],
+    layout: &ColumnLayout,
+    tagged: bool,
+    recorded: Option<bool>,
+) -> Value {
+    let mut laid: Vec<Value> = layout
+        .fields()
+        .iter()
+        .map(|field| cells[field.index()].clone())
+        .chain(std::iter::once(tag_cell(tagged)))
+        .collect();
+    if let Some(recorded) = recorded {
+        laid.insert(mark_position(layout), mark_cell(recorded));
+    }
+    Value::List(laid)
 }
 
 /// The global identity of the scanned source — host, boot and PID namespace —
@@ -368,7 +424,7 @@ impl SessionItemIds {
                 Ok(Row {
                     key,
                     item_id,
-                    value: lay_out(&cells, layout, false),
+                    value: lay_out(&cells, layout, false, None),
                     cells,
                     sort,
                     display_name: record.display_name.clone(),
@@ -377,6 +433,7 @@ impl SessionItemIds {
                     kind: record.kind.clone(),
                     tree: None,
                     tagged: false,
+                    recorded: None,
                 })
             })
             .collect()

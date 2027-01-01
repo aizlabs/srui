@@ -1709,12 +1709,6 @@ const COMMAND_BUTTON_CONSTANTS: &[&str] = &[
     "MV_INTERVAL_OTHER",
     "INTERVAL_OK",
     "INTERVAL_CANCEL",
-    "MV_HISTORY_OLDEST",
-    "MV_HISTORY_EARLIER",
-    "MV_HISTORY_LATER",
-    "MV_HISTORY_NEWEST",
-    "MV_COMPARE_MARK",
-    "MV_COMPARE_CLEAR",
     "MV_COLUMNS_RESTORE",
     "MV_METERS_HIDE",
     "MV_METERS_RESTORE",
@@ -1724,6 +1718,22 @@ const COMMAND_BUTTON_CONSTANTS: &[&str] = &[
     "MP_FILTER_BAR",
     "MV_DISKS",
     "MV_NETWORK",
+    // PX-073-G20: the recording control, a Stop and a Remove per place on the
+    // Recorded page, and the command that shows that page. They start, stop
+    // and forget srtop's own samples of a process.
+    "RECORD_BUTTON",
+    "MP_RECORD",
+    "CT_RECORD",
+    "CR_RECORD",
+    "RECORDED_STOP_1",
+    "RECORDED_STOP_2",
+    "RECORDED_STOP_3",
+    "RECORDED_STOP_4",
+    "RECORDED_REMOVE_1",
+    "RECORDED_REMOVE_2",
+    "RECORDED_REMOVE_3",
+    "RECORDED_REMOVE_4",
+    "MV_RECORDED",
     "MP_FIND_NEXT",
     "MP_FIND_PREVIOUS",
     "TB_TAG",
@@ -1767,12 +1777,9 @@ const COMMAND_CHECK_CONSTANTS: &[&str] = &[
     "MV_INTERVAL_10000",
     "MV_INTERVAL_30000",
     "MV_INTERVAL_60000",
-    "MV_LIVE",
-    "MV_HISTORY",
     "MV_MINE",
     "MV_ALL",
     "MV_TREE",
-    "MV_FOLLOW",
     "MV_USER_THREADS",
     "MV_KERNEL_THREADS",
     "MV_SORT_PID",
@@ -1808,12 +1815,10 @@ const COMMAND_CHECK_CONSTANTS: &[&str] = &[
 
 /// The window's choice controls (PX-073-G14), whose `SELECTION_CHANGED`
 /// handlers read one `ItemId` and keep it only when it is one of the
-/// control's own fixed alternatives: Live or History, my processes or all
-/// users, a saved view slot the server listed, a list of the Customize
+/// control's own fixed alternatives: my processes or all users, a saved view slot the server listed, a list of the Customize
 /// Layout sheet, one of that list's rows, a meter's bar or text. None names
 /// a process, a PID or a row of the process list.
 const COMMAND_CHOICE_CONSTANTS: &[&str] = &[
-    "TB_MODE",
     "TB_SCOPE",
     "CUSTOMIZE_SECTION",
     "CUSTOMIZE_TABLE",
@@ -3045,7 +3050,7 @@ fn the_source_audit_reports_every_known_bypass() {
         ),
         (
             "a toolbar choice under a value change",
-            "session.on(TB_MODE, VALUE_CHANGED, |_, _| {});",
+            "session.on(TB_SCOPE, VALUE_CHANGED, |_, _| {});",
             "handler",
         ),
         (

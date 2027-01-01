@@ -80,8 +80,9 @@ use srui_process_explorer::{
     alerts::{parse_rules, Rule, ALERT_RULE_OPTION, MAX_ALERT_RULES},
     history::{HistoryConfig, HISTORY_OPTION},
     hostfixture::{
-        parse_prefill_seconds, prefill_scans, AheadClock, PREFILL_DISK, PREFILL_INTERFACE,
-        PREFILL_OPTION, PREFILL_PID,
+        parse_prefill_seconds, prefill_recordings as prefill_recordings_of, prefill_scans,
+        AheadClock, HostFixtureSource, PREFILL_DISK, PREFILL_ENDS, PREFILL_INTERFACE,
+        PREFILL_OPTION, PREFILL_PID, PREFILL_RECORDINGS, PREFILL_RECORDINGS_OPTION,
     },
     initialize, install_actions, install_alerts, install_column_handlers, install_dashboard,
     install_explanations, install_filter_handlers, install_follow_handlers, install_history_view,
@@ -181,6 +182,9 @@ struct Features<'a> {
     /// The seconds of history to pre-fill before the socket is served
     /// (`--prefill-history`): the fake host fixture's only.
     prefill: Option<u32>,
+    /// How many of the fixture's processes that pre-fill records
+    /// (`--prefill-recordings`).
+    prefill_recordings: usize,
 }
 
 /// Publishes the first snapshot and starts the refresh loop for one source.
@@ -203,6 +207,7 @@ where
         alerts,
         explanations,
         prefill,
+        prefill_recordings,
     } = *features;
     // The sampling controls state the interval the loop polls at from the
     // first transaction (PX-015).
@@ -240,8 +245,11 @@ where
     // refresh loop below; they start no timer of their own (PX-015).
     install_sampling_handlers(session, &view);
     // Follow selected process keeps the followed row in view through the
-    // table's `keep_visible` hint (PX-017, PX-017-G01).
-    install_follow_handlers(session, &view);
+    // table's `keep_visible` hint (PX-017, PX-017-G01). The dashboard's
+    // window does not have it (PX-073-G20).
+    if !dashboard {
+        install_follow_handlers(session, &view);
+    }
     // The view switch moves the same rows into the process tree, whose
     // disclosure stays the client's (PX-018).
     install_view_handlers(session, &view);
@@ -286,8 +294,10 @@ where
         install_actions(session, &view, &Arc::new(Mutex::new(gate)))?;
     }
     // The Live/History view (PX-091) comes with the process history, after
-    // the action controls, which History disables.
-    if history.is_some() {
+    // the action controls, which History disables. The dashboard's window has
+    // the Recorded page instead (PX-073-G20), and no mode takes its process
+    // actions off.
+    if history.is_some() && !dashboard {
         install_history_view(session, &view)?;
     }
     // The threshold alerts list (PX-093): read-only, no handler.
@@ -307,9 +317,9 @@ where
             session,
             &mut source,
             &|step| clock.advance(step),
-            prefill_scans(seconds, interval),
-            interval,
+            (prefill_scans(seconds, interval), interval),
             (PREFILL_PID, PREFILL_DISK, PREFILL_INTERFACE),
+            &prefill_recordings_of(prefill_recordings, prefill_scans(seconds, interval)),
         )?;
         // From here on time passes as it does.
         clock.run();
@@ -318,6 +328,26 @@ where
     let shutdown = shutdown.child_token();
     connections.spawn(poll(view, source, session, interval, shutdown));
     Ok(())
+}
+
+/// The host fixture, in which the recorded process that ends does so where
+/// the pre-fill has it end.
+fn host_fixture(prefill: Option<u32>, interval: Duration, recordings: usize) -> HostFixtureSource {
+    let source = HostFixtureSource::default();
+    let (pid, percent) = PREFILL_ENDS;
+    match prefill {
+        Some(seconds)
+            if PREFILL_RECORDINGS[..recordings]
+                .iter()
+                .any(|(recorded, _)| *recorded == pid) =>
+        {
+            source.with_exit(
+                pid,
+                u64::from(prefill_scans(seconds, interval) * percent / 100),
+            )
+        }
+        _ => source,
+    }
 }
 
 #[tokio::main]
@@ -330,7 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              | --live-source | --procfs | --scale-source COUNT] \
              [--refresh-interval-ms MS | --scale-interval-ms MS] [--journal-capacity N] \
              [--settings-path PATH | --no-settings] [--process-history SECONDS] [--dashboard] \
-             [--prefill-history SECONDS] \
+             [--prefill-history SECONDS [--prefill-recordings COUNT]] \
              [--alert-rule RULE]... [--explanations] [--guided-demo] \
              [--actions read-only|dry-run|terminate [--protect-pid PID]...]"
             .into());
@@ -345,6 +375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history = None;
     let mut dashboard = false;
     let mut prefill = None;
+    let mut prefill_recordings = None;
     let mut explanations = false;
     let mut guided_demo = false;
     let mut alert_rules: Vec<String> = Vec::new();
@@ -422,6 +453,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(parse_prefill_seconds)
                     .ok_or("--prefill-history SECONDS must be whole seconds from 1 to 900")?;
                 prefill = Some(seconds);
+            }
+            Some(PREFILL_RECORDINGS_OPTION) if prefill_recordings.is_none() => {
+                let count = args
+                    .next()
+                    .ok_or("missing --prefill-recordings COUNT")?
+                    .to_str()
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .filter(|count| (1..=PREFILL_RECORDINGS.len()).contains(count))
+                    .ok_or("--prefill-recordings COUNT must be from 1 to 4")?;
+                prefill_recordings = Some(count);
             }
             Some("--explanations") if !explanations => explanations = true,
             Some("--guided-demo") if !guided_demo => guided_demo = true,
@@ -505,6 +546,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if prefill.is_some() && (collection != Collection::Host || !dashboard) {
         return Err(PREFILL_REFUSAL.into());
     }
+    if prefill_recordings.is_some() && (prefill.is_none() || history.is_none()) {
+        return Err("--prefill-recordings needs --prefill-history and --process-history".into());
+    }
+    let prefill_recordings = prefill_recordings.unwrap_or(0);
     // The explanations read the process history (PX-096).
     if (explanations || guided_demo) && history.is_none() {
         return Err("--explanations and --guided-demo need --process-history".into());
@@ -557,6 +602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alerts: &alert_rules,
         explanations,
         prefill,
+        prefill_recordings,
     };
     let uid = effective_uid();
     require_unprivileged_uid(uid, "srtop")?;
@@ -643,7 +689,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // PX-073-G16: a deterministic host with disks and interfaces.
         Collection::Host => collect(
             &session,
-            srui_process_explorer::hostfixture::HostFixtureSource::default(),
+            host_fixture(prefill, interval, prefill_recordings),
             interval,
             &features,
             &shutdown,

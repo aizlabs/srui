@@ -242,7 +242,7 @@ fn the_window_opens_by_cpu_and_takes_that_order_with_the_first_shares() {
         let mut source = Busy::new(2);
         let e = Explorer::start(&mut source, true, settings);
         assert_eq!(e.sort(), Some(SortOrder::BUSIEST_FIRST));
-        assert_eq!(e.headings()[3], "CPU ↓");
+        assert_eq!(e.headings()[4], "CPU ↓");
         assert_eq!(e.label(SORT_CPU), "Sort by CPU ↓");
         assert_eq!(e.label(SORT_PID), "Sort by PID");
         assert!(ascending(&e.pids()), "nothing is measured yet");

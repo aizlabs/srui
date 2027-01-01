@@ -38,6 +38,9 @@ use srui_process_explorer::history::{
 use srui_process_explorer::network::{Identity, InterfaceKey, NETWORK_MODEL, NETWORK_TABLE};
 use srui_process_explorer::panel_layout::PanelAction;
 use srui_process_explorer::procfs::MonotonicClock;
+use srui_process_explorer::recorded::{
+    RECORDED_CPU_FALLBACK, RECORDED_CPU_GRAPH, RECORDED_RESIDENT_FALLBACK, RECORDED_RESIDENT_GRAPH,
+};
 use srui_process_explorer::refresh::ProcessView;
 use srui_process_explorer::source::{
     BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken, DiskActivity,
@@ -418,6 +421,10 @@ fn first_model(graph: NodeId) -> u64 {
         .iter()
         .position(|node| *node == graph)
         .map(|slot| 4 + slot as u64);
+    let recorded = [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH]
+        .iter()
+        .position(|node| *node == graph)
+        .map(|slot| 8 + slot as u64);
     let device = [Panel::Disk, Panel::Network]
         .iter()
         .position(|panel| device_graph(*panel).0 == graph)
@@ -425,6 +432,7 @@ fn first_model(graph: NodeId) -> u64 {
     let slot = card
         .or(history)
         .or(device)
+        .or(recorded)
         .unwrap_or_else(|| panic!("{graph} is a graph"));
     assert!(slot < GRAPHS);
     FIRST_MODEL + slot * MODELS_PER_GRAPH
@@ -786,7 +794,7 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
         assert_eq!(
             store.children_of(window::HISTORY_GROUP).unwrap(),
             [
-                window::HISTORY_HEADING,
+                srui_process_explorer::recorded::HISTORY_HEADER,
                 window::HISTORY_CPU_ROW,
                 DRILL_GRAPH,
                 window::HISTORY_RESIDENT_ROW,
@@ -2437,7 +2445,7 @@ fn the_drill_down_never_takes_one_instance_for_another_under_the_same_pid() {
                 .unwrap()
                 .items
                 .values()
-                .find(|item| matches!(&item.value, Value::List(cells) if cells[1] == Value::String(name.into())))
+                .find(|item| matches!(&item.value, Value::List(cells) if cells[2] == Value::String(name.into())))
                 .map(|item| item.item_id)
                 .unwrap()
         })
@@ -2640,6 +2648,92 @@ fn steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded
     }
 }
 
+/// Seven processes whose shares and memory change every second.
+fn crowded(n: u64) -> Step {
+    let mut step = wide(n);
+    step.records = (0..7)
+        .map(|index| {
+            let pid = 300 + index;
+            let mut record = record(
+                pid,
+                "w",
+                &format!("recorded-{pid}"),
+                10 + (n * 7 + u64::from(pid)) % 80,
+            );
+            record.resident = Observed::Known((20 << 20) + (n % 97 + u64::from(pid)) * 40_961);
+            record
+        })
+        .collect();
+    step
+}
+
+/// dashboard.md §7, amended 2027-01-01 (PX-073-G20): with four recordings and
+/// a fifth process selected, in the widest window it reaches, the dashboard's
+/// transactions stay within the steady-state bound, the process graphs within
+/// their reserve, and the store within its memory bound.
+#[test]
+fn four_recordings_and_a_selected_process_stay_within_every_bound() {
+    use srui_process_explorer::history::{MAX_HISTORY_BYTES, MAX_RECORDINGS_BYTES};
+    let mut h = Harness::new(vec![crowded(0)], crowded, true);
+    h.select_device(DISK_TABLE, DISK_MODEL, "sda");
+    h.select_device(NETWORK_TABLE, NETWORK_MODEL, "eth0");
+    for pid in 300..304 {
+        h.select(pid);
+        let revision = h.session.current_revision();
+        assert!(h.view.request_recording(&h.session, revision).unwrap());
+    }
+    h.select(304);
+    let warm = 905;
+    for second in 1..=warm {
+        h.refresh_at(second * SECOND);
+    }
+    let measured = 30;
+    let revision = h.session.current_revision();
+    for second in warm + 1..=warm + measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (bytes, transactions, _, _) = traffic_since(&h.session, revision);
+    assert_eq!(transactions, 2 * measured as usize);
+    let per_second = bytes / measured as usize;
+    let mut series = h.drill();
+    for graph in [RECORDED_CPU_GRAPH, RECORDED_RESIDENT_GRAPH] {
+        let recorded = h.series(graph);
+        assert_eq!(recorded.len(), 4);
+        series.extend(recorded);
+    }
+    assert_eq!(series.len(), 10);
+    assert!(series.iter().all(|(_, items)| items.len() == 900));
+    let graphs = dashboard_snapshot_bytes(&h.session, true);
+    let rest = dashboard_snapshot_bytes(&h.session, false);
+    let held = h.view.history().unwrap().bytes();
+    println!(
+        "PX-073-G20 four recordings and a selected process: {per_second} B/s (bound \
+         {STEADY_STATE_BOUND}); process graphs {graphs} (reserve {HISTORY_RESERVE_BYTES}), \
+         the rest {rest} (reserve {DASHBOARD_RESERVE_BYTES}); store {held} (bound \
+         {MAX_RECORDINGS_BYTES}, R1's {MAX_HISTORY_BYTES})"
+    );
+    assert!(per_second <= STEADY_STATE_BOUND, "{per_second}");
+    assert!(graphs <= HISTORY_RESERVE_BYTES, "{graphs}");
+    assert!(rest <= DASHBOARD_RESERVE_BYTES, "{rest}");
+    assert!(held <= MAX_RECORDINGS_BYTES, "{held}");
+    // Stopped recordings cost no traffic while they are held: what a sample
+    // sends is what the others changed.
+    h.at((warm + measured) * SECOND + 1);
+    for slot in 0..4 {
+        assert!(h.view.stop_recording(&h.session, slot).unwrap());
+    }
+    let revision = h.session.current_revision();
+    for second in warm + measured + 1..=warm + 2 * measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (stopped, _, _, _) = traffic_since(&h.session, revision);
+    assert!(
+        stopped / (measured as usize) < per_second - 800,
+        "{} of {per_second}",
+        stopped / measured as usize
+    );
+}
+
 /// dashboard.md §7: the snapshot reserves cover the widest dashboard the
 /// store can hold. The window shows one device per panel, but the server
 /// API still bounds a panel at [`MAX_EXPANDED_DEVICES`] devices, so the
@@ -2708,14 +2802,22 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
         .expect("a fresh client attaches")
         .snapshot
         .expect("a catch-up snapshot");
-    // The two history graphs' models and nodes (PX-073-G16).
-    let drill_models = FIRST_MODEL + 4 * MODELS_PER_GRAPH..FIRST_MODEL + 6 * MODELS_PER_GRAPH;
+    // The processes' four graphs' models and nodes: the selected one's
+    // (PX-073-G16) and the recordings' (PX-073-G20).
+    let slots = |from: u64| {
+        FIRST_MODEL + from * MODELS_PER_GRAPH..FIRST_MODEL + (from + 2) * MODELS_PER_GRAPH
+    };
+    let is_drill_model = |id: &u64| slots(4).contains(id) || slots(8).contains(id);
     let is_drill_node = |id: NodeId| {
         [
             DRILL_GRAPH,
             DRILL_FALLBACK,
             DRILL_RESIDENT_GRAPH,
             DRILL_RESIDENT_FALLBACK,
+            RECORDED_CPU_GRAPH,
+            RECORDED_CPU_FALLBACK,
+            RECORDED_RESIDENT_GRAPH,
+            RECORDED_RESIDENT_FALLBACK,
         ]
         .contains(&id)
     };
@@ -2751,11 +2853,10 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
                 _ => None,
             };
             if drill {
-                model.is_some_and(|id| drill_models.contains(&id))
-                    || node.is_some_and(is_drill_node)
+                model.is_some_and(|id| is_drill_model(&id)) || node.is_some_and(is_drill_node)
             } else {
                 model.is_some_and(|id| {
-                    (is_dashboard_model(ModelId::new(id)) && !drill_models.contains(&id))
+                    (is_dashboard_model(ModelId::new(id)) && !is_drill_model(&id))
                         // The Customize Layout sheet's list is the window's too.
                         || id == srui_process_explorer::chrome::CUSTOMIZE_MODEL.get()
                 }) || node.is_some_and(|id| is_dashboard_node(id) && !is_drill_node(id))
@@ -2793,7 +2894,9 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
             device_graph(Panel::Network),
         ])
         .collect();
-    assert_eq!(graphs.len() as u64, GRAPHS);
+    // And the Recorded page's two, whose tables share the page and grow with
+    // it (`recording_test.rs`).
+    assert_eq!(graphs.len() as u64 + 2, GRAPHS);
     let property = |node: NodeId, property: PropertyRef| {
         h.session.with_store(|store| {
             store
@@ -3118,9 +3221,9 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
             &h.session,
             &mut h.source,
             &|step| *clock.0.lock().unwrap() += step,
-            scans,
-            Duration::from_millis(SECOND),
+            (scans, Duration::from_millis(SECOND)),
             (300, "sda", "eth0"),
+            &[],
         )
         .unwrap();
     let span = |items: &[(u64, Reading)]| items.last().unwrap().0 - items.first().unwrap().0;

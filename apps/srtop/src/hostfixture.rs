@@ -105,6 +105,27 @@ pub const PREFILL_PID: u32 = 4410;
 pub const PREFILL_DISK: &str = "nvme0n1";
 pub const PREFILL_INTERFACE: &str = "ens5";
 
+/// The option that has a pre-fill also record this many of
+/// [`PREFILL_RECORDINGS`] (PX-073-G20), so the Recorded page can be looked at
+/// without waiting a quarter of an hour for its lines. Only with
+/// [`PREFILL_OPTION`].
+pub const PREFILL_RECORDINGS_OPTION: &str = "--prefill-recordings";
+/// The processes a pre-fill records, in the order it starts them, each with
+/// the percentage of the pre-fill at which it is started.
+pub const PREFILL_RECORDINGS: [(u32, u32); 4] = [(4410, 0), (4416, 20), (4332, 30), (4421, 55)];
+/// The recorded process that ends, and at which percentage.
+pub const PREFILL_ENDS: (u32, u32) = (4332, 85);
+
+/// The recordings a pre-fill of `scans` scans starts when asked for `count`:
+/// each PID and the scan it is started at.
+pub fn prefill_recordings(count: usize, scans: u32) -> Vec<(u32, u32)> {
+    PREFILL_RECORDINGS
+        .into_iter()
+        .take(count)
+        .map(|(pid, percent)| (pid, scans * percent / 100))
+        .collect()
+}
+
 /// The seconds `text` names for [`PREFILL_OPTION`]: whole seconds from 1 to
 /// [`MAX_PREFILL_SECONDS`], never clamped.
 pub fn parse_prefill_seconds(text: &str) -> Option<u32> {
@@ -181,6 +202,8 @@ impl crate::procfs::MonotonicClock for AheadClock {
 #[derive(Debug, Default)]
 pub struct HostFixtureSource {
     scans: u64,
+    /// A process that is gone from this scan on, and that scan.
+    ends: Option<(u32, u64)>,
 }
 
 impl HostFixtureSource {
@@ -188,6 +211,14 @@ impl HostFixtureSource {
     /// The account every fixture process but PID 1's belongs to.
     pub const CURRENT_UID: u32 = 1001;
     pub const ACCOUNT_NAMES: [(u32, &'static str); 2] = [(0, "root"), (Self::CURRENT_UID, "srui")];
+
+    /// This host, whose process `pid` ends before scan `scan`.
+    pub fn with_exit(self, pid: u32, scan: u64) -> Self {
+        Self {
+            ends: Some((pid, scan)),
+            ..self
+        }
+    }
 
     /// A slow triangle wave in `0..=amplitude` with a period of 20 scans.
     fn wave(scan: u64, amplitude: u64) -> u64 {
@@ -405,7 +436,13 @@ impl ProcessSource for HostFixtureSource {
             sampled_at: SnapshotTime(
                 SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_590_420 + scan),
             ),
-            records: Self::records(scan),
+            records: {
+                let mut records = Self::records(scan);
+                if let Some((pid, _)) = self.ends.filter(|(_, at)| scan >= *at) {
+                    records.retain(|record| record.key.pid != Observed::Known(pid));
+                }
+                records
+            },
             vanished: 0,
             threads: ThreadScan::NotProvided,
             capped: CappedRecords::none(),

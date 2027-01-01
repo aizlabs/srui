@@ -80,6 +80,19 @@
 //!   in [`History::bytes`] and in the admission check, so a full store
 //!   refuses admission exactly as before and nothing is ever evicted for
 //!   byte pressure.
+//! * **Recordings started by hand** (PX-073-G20; [`History::by_hand`]). In
+//!   the dashboard's window the user says what is kept. The store then holds
+//!   the *live* history of the selected process alone, from the first sample
+//!   after its selection until another is selected, and at most
+//!   [`MAX_RECORDINGS`] *recordings* ([`Recorded`]) the user started. A
+//!   recording goes on whatever is selected; [`History::stop`] and an
+//!   established exit end it, and from then on it is kept whole and takes
+//!   nothing more until the user removes it or its end is older than the
+//!   window. No recording is ever dropped to make room: a fifth is refused
+//!   ([`StartRefusal::Full`]). [`History::start`] makes the live history the
+//!   recording's beginning, and continues a stopped recording of the same
+//!   instance after a `paused` gap. Everything else above holds as it is;
+//!   the byte bound is [`MAX_RECORDINGS_BYTES`], which holds five histories.
 //! * **Privacy.** The store keeps a key, a subject (PID or TID and the
 //!   sanitized process name, at most [`MAX_SUBJECT_BYTES`]) and numbers.
 //!   Arguments, environment, command text and trace payloads never enter it,
@@ -124,6 +137,14 @@ pub const MAX_HISTORY_SAMPLES: usize = MAX_SAMPLES_PER_SERIES as usize;
 /// leaves room for ordinary keys and subjects and refuses a history whose key
 /// alone would not fit.
 pub const MAX_HISTORY_BYTES: usize = 256 * 1024;
+/// The most recordings the user may hold at once, stopped and ended ones
+/// included (PX-073-G20).
+pub const MAX_RECORDINGS: usize = MAX_HISTORY_PROCESSES;
+/// Everything a [`History`] whose recordings are started by hand owns: the
+/// live history and [`MAX_RECORDINGS`] recordings, each about 50 KiB with its
+/// run-state log, and no host summary (dashboard.md section 7, amended
+/// 2027-01-01).
+pub const MAX_RECORDINGS_BYTES: usize = 320 * 1024;
 /// The longest subject a history keeps (a PID or TID and the process name).
 pub const MAX_SUBJECT_BYTES: usize = 160;
 /// The most refusals the store remembers for the inspector line.
@@ -410,6 +431,14 @@ impl Series {
         }
     }
 
+    /// This series in an allocation of its own, preallocated at the bound (a
+    /// plain clone would be as short as its items and grow).
+    fn continued(&self) -> Self {
+        let mut items = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
+        items.extend(self.items.iter().copied());
+        Self { items, ..*self }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -682,6 +711,13 @@ impl RunStateLog {
         }
     }
 
+    /// This log in an allocation of its own, preallocated at the bound.
+    fn continued(&self) -> Self {
+        let mut items = VecDeque::with_capacity(MAX_HISTORY_SAMPLES);
+        items.extend(self.items.iter().copied());
+        Self { items, ..*self }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -927,15 +963,97 @@ pub struct ProcessHistory {
 }
 
 impl ProcessHistory {
-    fn new(watched: &Watched, now: u64) -> Self {
+    fn new(key: &ProcessKey, subject: &str, now: u64) -> Self {
         Self {
-            key: watched.key.clone(),
-            subject: cut(&watched.subject, MAX_SUBJECT_BYTES),
+            key: key.clone(),
+            subject: cut(subject, MAX_SUBJECT_BYTES),
             since_ms: now,
             ended: None,
             track: Track::new(),
             state: RunStateLog::new(),
         }
+    }
+
+    /// A copy that goes on by itself, its allocations at their bounds: the
+    /// live history of a selected process whose recording was stopped.
+    fn continued(&self) -> Self {
+        Self {
+            track: Track {
+                series: [
+                    self.track.series[0].continued(),
+                    self.track.series[1].continued(),
+                ],
+                ..self.track
+            },
+            state: self.state.continued(),
+            ..self.clone()
+        }
+    }
+
+    /// Takes one sample's `observation` at `now`: a read, a gap, or the
+    /// established exit that ends this history. Returns false when a read
+    /// was not after everything kept and recorded nothing.
+    fn observe(
+        &mut self,
+        observation: Option<Observation>,
+        now: u64,
+        interval_ms: u64,
+        window_ms: u64,
+    ) -> bool {
+        if self.ended.is_some() {
+            return true;
+        }
+        let gap = |reason| {
+            (
+                [Reading::Gap(reason), Reading::Gap(reason)],
+                RunState::Gap(reason),
+            )
+        };
+        let (readings, state) = match observation {
+            Some(Observation::Read {
+                cpu,
+                resident,
+                state,
+            }) => ([cpu, resident], state),
+            Some(Observation::Left(departure)) if departure.exited() => {
+                self.ended = Some((now, departure));
+                return true;
+            }
+            Some(Observation::Missing(reason)) => gap(reason),
+            // Not established as an exit: unknown, not ended.
+            Some(Observation::Left(_)) | None => gap(GapReason::Unavailable),
+        };
+        self.record(now, interval_ms, readings, state, window_ms)
+    }
+
+    /// Adds what `later`, a live history of the same instance that began
+    /// after this one's last item, holds: after a `paused` gap from
+    /// `stopped` on, the time nothing was recorded. A live history that was
+    /// running already when this one stopped has no such gap.
+    fn append(&mut self, later: &ProcessHistory, stopped: u64, window_ms: u64) {
+        for (series, more) in self.track.series.iter_mut().zip(&later.track.series) {
+            let last = series.last().map_or(0, |(at, _)| at);
+            let gap = (last + 1).max(stopped);
+            if later.since_ms > stopped && more.first().is_none_or(|(first, _)| first > gap) {
+                series.push(gap, Reading::Gap(GapReason::Paused), window_ms);
+            }
+            for (at, reading) in more.iter() {
+                // What both hold is refused as not after the newest item.
+                series.push(at, reading, window_ms);
+            }
+        }
+        let last = self.state.last().map_or(0, |(at, _)| at);
+        let gap = (last + 1).max(stopped);
+        if later.since_ms > stopped && later.state.first().is_none_or(|(first, _)| first > gap) {
+            self.state
+                .push(gap, RunState::Gap(GapReason::Paused), window_ms);
+        }
+        for (at, state) in later.state.iter() {
+            self.state.push(at, state, window_ms);
+        }
+        self.track.last_read = self.track.last_read.max(later.track.last_read);
+        self.track.last_interval_ms = later.track.last_interval_ms;
+        self.subject.clone_from(&later.subject);
     }
 
     /// Its run-state change log (PX-092-G01).
@@ -1085,6 +1203,73 @@ impl ProcessHistory {
     }
 }
 
+/// One recording the user started (PX-073-G20).
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    /// Its place among [`MAX_RECORDINGS`], its own while it is held.
+    slot: usize,
+    history: ProcessHistory,
+    /// Where the user stopped it.
+    stopped: Option<u64>,
+}
+
+/// Whether a recording still takes samples, and if not, since when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedState {
+    Recording,
+    /// The user stopped it at this offset.
+    Stopped(u64),
+    /// A scan at this offset established that its process left.
+    Ended(u64, Departure),
+}
+
+impl Recorded {
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn key(&self) -> &ProcessKey {
+        &self.history.key
+    }
+
+    pub fn history(&self) -> &ProcessHistory {
+        &self.history
+    }
+
+    pub fn state(&self) -> RecordedState {
+        match (self.stopped, self.history.ended) {
+            (Some(at), _) => RecordedState::Stopped(at),
+            (None, Some((at, departure))) => RecordedState::Ended(at, departure),
+            (None, None) => RecordedState::Recording,
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.state() == RecordedState::Recording
+    }
+
+    fn end(&self) -> Option<u64> {
+        match self.state() {
+            RecordedState::Recording => None,
+            RecordedState::Stopped(at) | RecordedState::Ended(at, _) => Some(at),
+        }
+    }
+}
+
+/// Why a recording of a process was not started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartRefusal {
+    /// It is being recorded.
+    Recording,
+    /// It left: only a running process can be recorded.
+    Ended,
+    /// [`MAX_RECORDINGS`] recordings are held, and none is ever dropped to
+    /// make room.
+    Full,
+    /// Its history would take the store past [`MAX_RECORDINGS_BYTES`].
+    Memory,
+}
+
 /// Counts of what the store did, for tests and evidence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryCounters {
@@ -1111,6 +1296,11 @@ pub struct History {
     /// The refused keys' digests (a key itself could be what did not fit).
     refused: Vec<(u64, Refusal)>,
     counters: HistoryCounters,
+    /// Whether the user starts the recordings (PX-073-G20): `processes` is
+    /// then the selected process's live history alone.
+    by_hand: bool,
+    /// The recordings the user started, in the order they were started.
+    recordings: Vec<Recorded>,
 }
 
 impl History {
@@ -1122,6 +1312,151 @@ impl History {
             host: Some(Track::new()),
             refused: Vec::with_capacity(MAX_REFUSED),
             counters: HistoryCounters::default(),
+            by_hand: false,
+            recordings: Vec::new(),
+        }
+    }
+
+    /// Has the user start the recordings (PX-073-G20, see the module rules):
+    /// what the dashboard's window does. Without a host summary, which its
+    /// cards keep.
+    pub fn by_hand(mut self) -> Self {
+        self.by_hand = true;
+        self.recordings.reserve_exact(MAX_RECORDINGS);
+        self.without_host_summary()
+    }
+
+    pub fn is_by_hand(&self) -> bool {
+        self.by_hand
+    }
+
+    /// The recordings held, in the order they were started.
+    pub fn recordings(&self) -> &[Recorded] {
+        &self.recordings
+    }
+
+    /// The recording of exactly this process instance, whatever its state.
+    pub fn recorded(&self, key: &ProcessKey) -> Option<&Recorded> {
+        self.recordings.iter().find(|entry| entry.key() == key)
+    }
+
+    /// Whether this process instance is being recorded now.
+    pub fn is_recording(&self, key: &ProcessKey) -> bool {
+        self.recorded(key).is_some_and(Recorded::is_recording)
+    }
+
+    /// Every history that takes samples or ended with its process: the
+    /// watched processes', and the recordings the user did not stop.
+    pub fn observed(&self) -> impl Iterator<Item = &ProcessHistory> {
+        self.processes.iter().chain(
+            self.recordings
+                .iter()
+                .filter(|entry| entry.stopped.is_none())
+                .map(Recorded::history),
+        )
+    }
+
+    /// Why a recording of `key` cannot be started now, if it cannot.
+    pub fn start_refusal(&self, key: &ProcessKey) -> Option<StartRefusal> {
+        let live = self.processes.iter().find(|entry| &entry.key == key);
+        match self.recorded(key).map(Recorded::state) {
+            Some(RecordedState::Recording) => Some(StartRefusal::Recording),
+            Some(RecordedState::Ended(..)) => Some(StartRefusal::Ended),
+            _ if live.is_some_and(|live| live.ended.is_some()) => Some(StartRefusal::Ended),
+            Some(RecordedState::Stopped(_)) => None,
+            None if self.recordings.len() >= MAX_RECORDINGS => Some(StartRefusal::Full),
+            None if live.is_none() && self.refusal(key).is_some() => Some(StartRefusal::Memory),
+            None => None,
+        }
+    }
+
+    /// Starts recording `key` at `now`. What its live history already holds
+    /// is the recording's beginning; a stopped recording of the same instance
+    /// goes on. Nothing is dropped to make room. `subject` names it when it
+    /// has no live history yet.
+    pub fn start(
+        &mut self,
+        now: Duration,
+        key: &ProcessKey,
+        subject: &str,
+    ) -> Result<(), StartRefusal> {
+        if let Some(refusal) = self.start_refusal(key) {
+            return Err(refusal);
+        }
+        let now = self.recording.offset_ms(now);
+        let window_ms = self.window_ms();
+        let live = self
+            .processes
+            .iter()
+            .position(|entry| &entry.key == key)
+            .map(|index| self.processes.remove(index));
+        if let Some(entry) = self.recordings.iter_mut().find(|entry| entry.key() == key) {
+            let stopped = entry.stopped.take().unwrap_or(now);
+            match &live {
+                Some(live) => entry.history.append(live, stopped, window_ms),
+                None => entry.history.pause(stopped, window_ms),
+            }
+            entry.history.expire(now, window_ms);
+            return Ok(());
+        }
+        let history = match live {
+            Some(live) => live,
+            None => {
+                let entry = ProcessHistory::new(key, subject, now);
+                if self.bytes() + entry.heap_bytes() > self.byte_limit() {
+                    return Err(StartRefusal::Memory);
+                }
+                entry
+            }
+        };
+        let slot = (0..MAX_RECORDINGS)
+            .find(|slot| self.recordings.iter().all(|entry| entry.slot != *slot))
+            .ok_or(StartRefusal::Full)?;
+        self.recordings.push(Recorded {
+            slot,
+            history,
+            stopped: None,
+        });
+        self.counters.started += 1;
+        Ok(())
+    }
+
+    /// Stops the recording of `key` at `now`: it takes nothing more and is
+    /// kept whole. While its process is still `selected`, the live history
+    /// goes on from where the recording was. Returns whether it was being
+    /// recorded.
+    pub fn stop(&mut self, now: Duration, key: &ProcessKey, selected: bool) -> bool {
+        let now = self.recording.offset_ms(now);
+        let Some(entry) = self
+            .recordings
+            .iter_mut()
+            .find(|entry| entry.key() == key && entry.is_recording())
+        else {
+            return false;
+        };
+        entry.stopped = Some(now);
+        if selected {
+            let live = entry.history.continued();
+            self.processes.clear();
+            self.processes.push(live);
+        }
+        true
+    }
+
+    /// Removes the stopped or ended recording in `slot`. One that still
+    /// records is refused: it is stopped first. Returns whether one went.
+    pub fn remove(&mut self, slot: usize) -> bool {
+        let before = self.recordings.len();
+        self.recordings
+            .retain(|entry| entry.slot != slot || entry.is_recording());
+        self.recordings.len() < before
+    }
+
+    fn byte_limit(&self) -> usize {
+        if self.by_hand {
+            MAX_RECORDINGS_BYTES
+        } else {
+            MAX_HISTORY_BYTES
         }
     }
 
@@ -1142,9 +1477,11 @@ impl History {
         &self.processes
     }
 
-    /// The history of exactly this process instance.
+    /// The history of exactly this process instance: what its graphs show.
+    /// A recording the user stopped is no longer it; its process's live
+    /// history is.
     pub fn get(&self, key: &ProcessKey) -> Option<&ProcessHistory> {
-        self.processes.iter().find(|entry| &entry.key == key)
+        self.observed().find(|entry| &entry.key == key)
     }
 
     /// The host summary's series, or `None` when this store keeps no host
@@ -1190,6 +1527,12 @@ impl History {
                 .iter()
                 .map(ProcessHistory::heap_bytes)
                 .sum::<usize>()
+            + self.recordings.capacity() * size_of::<Recorded>()
+            + self
+                .recordings
+                .iter()
+                .map(|entry| entry.history.heap_bytes())
+                .sum::<usize>()
             + self.host.as_ref().map_or(0, Track::heap_bytes)
             + self.refused.capacity() * size_of::<(u64, Refusal)>()
     }
@@ -1214,40 +1557,32 @@ impl History {
                 self.counters.not_after += 1;
             }
         }
+        let observation = |key: &ProcessKey| watched.iter().find(|watched| &watched.key == key);
         for entry in &mut self.processes {
-            let observation = watched
-                .iter()
-                .find(|watched| watched.key == entry.key)
-                .map(|watched| watched.observation);
-            if entry.ended.is_none() {
-                let gap = |reason| {
-                    Some((
-                        [Reading::Gap(reason), Reading::Gap(reason)],
-                        RunState::Gap(reason),
-                    ))
-                };
-                let read = match observation {
-                    Some(Observation::Read {
-                        cpu,
-                        resident,
-                        state,
-                    }) => Some(([cpu, resident], state)),
-                    Some(Observation::Left(departure)) if departure.exited() => {
-                        entry.ended = Some((now, departure));
-                        None
-                    }
-                    Some(Observation::Missing(reason)) => gap(reason),
-                    // Not established as an exit: unknown, not ended.
-                    Some(Observation::Left(_)) | None => gap(GapReason::Unavailable),
-                };
-                if let Some((readings, state)) = read {
-                    if !entry.record(now, interval_ms, readings, state, window_ms) {
-                        self.counters.not_after += 1;
-                    }
-                }
+            let observed = observation(&entry.key).map(|watched| watched.observation);
+            if !entry.observe(observed, now, interval_ms, window_ms) {
+                self.counters.not_after += 1;
             }
             entry.expire(now, window_ms);
         }
+        for entry in &mut self.recordings {
+            if !entry.is_recording() {
+                continue;
+            }
+            let watched = observation(entry.key());
+            // It is called what its process is called now.
+            if let Some(watched) = watched.filter(|now| now.subject != entry.history.subject) {
+                entry.history.subject = cut(&watched.subject, MAX_SUBJECT_BYTES);
+            }
+            let observed = watched.map(|watched| watched.observation);
+            if !entry.history.observe(observed, now, interval_ms, window_ms) {
+                self.counters.not_after += 1;
+            }
+            if entry.is_recording() {
+                entry.history.expire(now, window_ms);
+            }
+        }
+        self.expire_recordings(now);
         if let Some(track) = &mut self.host {
             track.expire(now, window_ms, None);
         }
@@ -1261,11 +1596,36 @@ impl History {
         if let Some(track) = &mut self.host {
             track.pause(now, window_ms);
         }
-        for entry in &mut self.processes {
+        for entry in self.processes.iter_mut().chain(
+            self.recordings
+                .iter_mut()
+                .filter(|entry| entry.is_recording())
+                .map(|entry| &mut entry.history),
+        ) {
             if entry.ended.is_none() {
                 entry.pause(now, window_ms);
             }
         }
+    }
+
+    /// Drops the recordings whose end is older than the window at `now`: what
+    /// a command asks before it counts the places taken, since no sample
+    /// passes while the view is paused.
+    pub fn expire_ended(&mut self, now: Duration) {
+        let now = self.recording.offset_ms(now);
+        self.expire_recordings(now);
+    }
+
+    /// Drops every recording whose end is older than the window at `now`: a
+    /// stopped or ended recording is kept whole until then, so nothing of it
+    /// ages away while it is compared.
+    fn expire_recordings(&mut self, now: u64) {
+        let window_ms = self.window_ms();
+        self.recordings.retain(|entry| {
+            entry
+                .end()
+                .is_none_or(|end| end.saturating_add(window_ms) >= now)
+        });
     }
 
     /// Drops what is older than the window at `now`, without a sample; a gap
@@ -1276,9 +1636,15 @@ impl History {
         if let Some(track) = &mut self.host {
             track.expire(now, window_ms, None);
         }
-        for entry in &mut self.processes {
+        for entry in self.processes.iter_mut().chain(
+            self.recordings
+                .iter_mut()
+                .filter(|entry| entry.is_recording())
+                .map(|entry| &mut entry.history),
+        ) {
             entry.expire(now, window_ms);
         }
+        self.expire_recordings(now);
     }
 
     /// Drops the histories no longer watched and admits the newly watched,
@@ -1290,6 +1656,7 @@ impl History {
         self.counters.dropped_unwatched += (before - self.processes.len()) as u64;
         self.refused.clear();
         for candidate in watched {
+            // What is being recorded needs no history of its own beside it.
             if self.get(&candidate.key).is_some() || self.refusal(&candidate.key).is_some() {
                 continue;
             }
@@ -1300,8 +1667,8 @@ impl History {
             let refusal = if self.processes.len() >= MAX_HISTORY_PROCESSES {
                 Some(Refusal::ProcessLimit)
             } else {
-                let entry = ProcessHistory::new(candidate, now);
-                if self.bytes() + entry.heap_bytes() > MAX_HISTORY_BYTES {
+                let entry = ProcessHistory::new(&candidate.key, &candidate.subject, now);
+                if self.bytes() + entry.heap_bytes() > self.byte_limit() {
                     Some(Refusal::ByteBudget)
                 } else {
                     self.processes.push(entry);
@@ -1470,6 +1837,9 @@ pub fn line(history: Option<&History>, target: Option<LineTarget<'_>>, paused: b
     let Some(history) = history else {
         return OFF_LINE.to_string();
     };
+    if history.by_hand {
+        return by_hand_line(history);
+    }
     let recording = history.recording();
     let window = window_text(history.window_ms());
     let header = format!(
@@ -1553,6 +1923,18 @@ pub fn line(history: Option<&History>, target: Option<LineTarget<'_>>, paused: b
     cut(
         &format!("{header} · {}: {body}", target.subject),
         MAX_HISTORY_LINE_BYTES,
+    )
+}
+
+/// [`line`] where the user starts the recordings: what the graphs of the
+/// selected process are and what Start Recording does, for its help.
+fn by_hand_line(history: &History) -> String {
+    format!(
+        "CPU share and resident memory of the selected process, live from when it was selected; \
+         selecting another process ends them. Start Recording keeps what they show and goes on \
+         whatever is selected, also while no window is connected, for the last {}. Nothing is \
+         written to disk.",
+        window_text(history.window_ms())
     )
 }
 

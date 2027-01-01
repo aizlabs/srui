@@ -14,14 +14,13 @@
 //! always had. [`targets`] reads those nodes from the store and says what
 //! each toolbar item, menu item and sheet control shows: `enabled` and the
 //! help text are the shell control's own, a check mark is its state, and an
-//! item whose shell control does not exist (no `--actions`, no saved views,
-//! no process history) is collapsed, never created or deleted. [`apply`]
+//! item whose shell control does not exist (no `--actions`, no saved views) is collapsed, never created or deleted. [`apply`]
 //! commits the difference from what the store holds, so it can run after any
 //! publication, any number of times.
 //!
 //! lc-debt: the parked shell controls stay in the published tree only as the
 //! source this module mirrors; to delete them, have each owner (`refresh`,
-//! `meters`, `saved_views`, `actions`, `history_view`) publish these nodes
+//! `meters`, `saved_views`, `actions`) publish these nodes
 //! from its own control view instead of the shell's.
 //!
 //! A shortcut belongs to one node of the window (§7.7), so each command's
@@ -47,8 +46,9 @@ use crate::catalogue::ProcessField;
 pub const TOOLBAR: NodeId = NodeId::new(331);
 pub const TB_PAUSE: NodeId = NodeId::new(332);
 pub const TB_REFRESH: NodeId = NodeId::new(333);
-/// Live or History: a two-segment `ChoiceGroup`.
-pub const TB_MODE: NodeId = NodeId::new(334);
+// 334 was the Live | History choice, 356 to 366 its menu items and 372
+// Follow Selected Process: PX-073-G20 took them out of this window, and
+// their IDs are never reused (§6.2).
 /// My processes or All users: a two-segment `ChoiceGroup`.
 pub const TB_SCOPE: NodeId = NodeId::new(335);
 pub const TB_SPACER: NodeId = NodeId::new(336);
@@ -73,24 +73,11 @@ pub const MV_INTERVAL_30000: NodeId = NodeId::new(352);
 pub const MV_INTERVAL_60000: NodeId = NodeId::new(353);
 pub const MV_INTERVAL_SEPARATOR: NodeId = NodeId::new(354);
 pub const MV_INTERVAL_OTHER: NodeId = NodeId::new(355);
-pub const MV_SEPARATOR_1: NodeId = NodeId::new(356);
-pub const MV_LIVE: NodeId = NodeId::new(357);
-pub const MV_HISTORY: NodeId = NodeId::new(358);
-/// History's recorded-time and comparison commands, also on its page.
-pub const MV_HISTORY_TIME: NodeId = NodeId::new(359);
-pub const MV_HISTORY_OLDEST: NodeId = NodeId::new(360);
-pub const MV_HISTORY_EARLIER: NodeId = NodeId::new(361);
-pub const MV_HISTORY_LATER: NodeId = NodeId::new(362);
-pub const MV_HISTORY_NEWEST: NodeId = NodeId::new(363);
-pub const MV_HISTORY_SEPARATOR: NodeId = NodeId::new(364);
-pub const MV_COMPARE_MARK: NodeId = NodeId::new(365);
-pub const MV_COMPARE_CLEAR: NodeId = NodeId::new(366);
 pub const MV_SEPARATOR_2: NodeId = NodeId::new(367);
 pub const MV_MINE: NodeId = NodeId::new(368);
 pub const MV_ALL: NodeId = NodeId::new(369);
 pub const MV_SEPARATOR_3: NodeId = NodeId::new(370);
 pub const MV_TREE: NodeId = NodeId::new(371);
-pub const MV_FOLLOW: NodeId = NodeId::new(372);
 pub const MV_USER_THREADS: NodeId = NodeId::new(373);
 pub const MV_KERNEL_THREADS: NodeId = NodeId::new(374);
 pub const MV_SEPARATOR_4: NodeId = NodeId::new(375);
@@ -217,11 +204,10 @@ pub const VIEW_NAME_HEADING: NodeId = NodeId::new(477);
 pub const INTERVAL_HEADING: NodeId = NodeId::new(478);
 
 /// Every node of this module, in ID order.
-pub const NODES: [NodeId; 148] = [
+pub const NODES: [NodeId; 135] = [
     TOOLBAR,
     TB_PAUSE,
     TB_REFRESH,
-    TB_MODE,
     TB_SCOPE,
     TB_SPACER,
     TB_TAG,
@@ -243,23 +229,11 @@ pub const NODES: [NodeId; 148] = [
     MV_INTERVAL_60000,
     MV_INTERVAL_SEPARATOR,
     MV_INTERVAL_OTHER,
-    MV_SEPARATOR_1,
-    MV_LIVE,
-    MV_HISTORY,
-    MV_HISTORY_TIME,
-    MV_HISTORY_OLDEST,
-    MV_HISTORY_EARLIER,
-    MV_HISTORY_LATER,
-    MV_HISTORY_NEWEST,
-    MV_HISTORY_SEPARATOR,
-    MV_COMPARE_MARK,
-    MV_COMPARE_CLEAR,
     MV_SEPARATOR_2,
     MV_MINE,
     MV_ALL,
     MV_SEPARATOR_3,
     MV_TREE,
-    MV_FOLLOW,
     MV_USER_THREADS,
     MV_KERNEL_THREADS,
     MV_SEPARATOR_4,
@@ -371,10 +345,9 @@ pub const NODES: [NodeId; 148] = [
 /// The first and last node of this module's range, and how many it holds.
 pub const FIRST_NODE: NodeId = TOOLBAR;
 pub const LAST_NODE: NodeId = INTERVAL_HEADING;
-pub const NODE_COUNT: usize = (LAST_NODE.get() - FIRST_NODE.get() + 1) as usize;
+pub const NODE_COUNT: usize = NODES.len();
 const _: () = assert!(
     FIRST_NODE.get() == window::LAST_NODE.get() + 1
-        && NODES.len() == NODE_COUNT
         && LAST_NODE.get() < crate::actions::PANEL_RANGE_START
 );
 
@@ -420,9 +393,10 @@ pub const SAVED_ITEMS: [NodeId; 8] = [
 
 /// Each command shortcut with the item that holds it in this window and the
 /// shell control that holds it without one (`crate::KEYBOARD_SHORTCUTS`,
-/// `dashboard::DEVICE_TABLE_SHORTCUTS`). ⌥⌘I and ⌥⌘N were the device
+/// `dashboard::DEVICE_TABLE_SHORTCUTS`; but ⇧⌘F, Follow selected process's,
+/// which this window does not have). ⌥⌘I and ⌥⌘N were the device
 /// tables' focus shortcuts; here they show the table's page.
-pub const SHORTCUTS: [(NodeId, NodeId, &str); 16] = [
+pub const SHORTCUTS: [(NodeId, NodeId, &str); 15] = [
     (MV_PAUSE, crate::SAMPLING_PAUSE, "primary+alt+p"),
     (MV_REFRESH, crate::SAMPLING_REFRESH, "primary+r"),
     (MV_ALL, crate::OWNER_ALL, "primary+alt+u"),
@@ -433,7 +407,6 @@ pub const SHORTCUTS: [(NodeId, NodeId, &str); 16] = [
     (MV_SORT_RESIDENT, crate::SORT_RESIDENT, "primary+3"),
     (MV_SORT_CPU, crate::SORT_CPU, "primary+4"),
     (MV_COLUMNS_RESTORE, crate::COLUMNS_RESTORE, "primary+alt+r"),
-    (MV_FOLLOW, crate::FOLLOW_TOGGLE, "primary+shift+f"),
     (MV_TREE, crate::VIEW_TOGGLE, "primary+t"),
     (MP_TAG, crate::TAG_TOGGLE, "primary+shift+t"),
     (
@@ -682,8 +655,6 @@ impl Action {
 }
 
 /// The choices of the two-segment controls and of the bar-or-text choice.
-pub const MODE_LIVE: ItemId = ItemId::new(1);
-pub const MODE_HISTORY: ItemId = ItemId::new(2);
 pub const SCOPE_MINE: ItemId = ItemId::new(1);
 pub const SCOPE_ALL: ItemId = ItemId::new(2);
 pub const STYLE_BAR: ItemId = ItemId::new(1);
@@ -721,9 +692,6 @@ const CUSTOMIZE_DESCRIPTION: &str = "Chooses which meters, graphs and process co
 const TERMINATE_DESCRIPTION: &str = "Prepares a request for the process selected in the \
      table and shows exactly what it would do before anything is sent. Cancel discards a \
      prepared request.";
-const MODE_DESCRIPTION: &str = "Live shows the latest scan. History shows what the process \
-     history recorded at a chosen time, on its own page; every process action is off while it \
-     is shown.";
 const SCOPE_DESCRIPTION: &str = "My processes shows only the processes of the account this \
      server runs as. All users shows every process this server can see.";
 const SAVED_VIEW_DESCRIPTION: &str = "Applies a saved view: its columns, sort, filters, table \
@@ -773,7 +741,7 @@ pub fn create_operations() -> Vec<Operation> {
     // A toolbar item's importance is its place in the overflow order
     // (PX-073-G15): where the toolbar is too narrow, Tag, Terminate… and the
     // saved view pop-up go to the overflow menu first, and Pause, Refresh,
-    // Live | History and the two toggles stay; the filter field stays as a
+    // and the two toggles stay; the filter field stays as a
     // search field does.
     let kept = (
         PropertyRef::ROLE,
@@ -802,18 +770,6 @@ pub fn create_operations() -> Vec<Operation> {
         TypeRef::BUTTON,
         TOOLBAR,
         vec![label("Refresh"), icon(Icon::Refresh), kept.clone()],
-    );
-    node(
-        TB_MODE,
-        TypeRef::CHOICE_GROUP,
-        TOOLBAR,
-        vec![
-            label("Live or History"),
-            help(MODE_DESCRIPTION),
-            choices(&[(MODE_LIVE, "Live"), (MODE_HISTORY, "History")]),
-            (PropertyRef::VALUE, Value::ItemId(MODE_LIVE)),
-            kept.clone(),
-        ],
     );
     node(
         TB_SCOPE,
@@ -910,41 +866,6 @@ pub fn create_operations() -> Vec<Operation> {
         MV_INTERVAL,
         command("Other…"),
     );
-    node(MV_SEPARATOR_1, TypeRef::SEPARATOR, MENU_VIEW, Vec::new());
-    node(MV_LIVE, TypeRef::TOGGLE, MENU_VIEW, check("Live"));
-    node(MV_HISTORY, TypeRef::TOGGLE, MENU_VIEW, check("History"));
-    node(
-        MV_HISTORY_TIME,
-        TypeRef::MENU,
-        MENU_VIEW,
-        command("History Time"),
-    );
-    for (item, title) in [
-        (MV_HISTORY_OLDEST, "Oldest Sample"),
-        (MV_HISTORY_EARLIER, "Earlier Sample"),
-        (MV_HISTORY_LATER, "Later Sample"),
-        (MV_HISTORY_NEWEST, "Newest Sample"),
-    ] {
-        node(item, TypeRef::BUTTON, MV_HISTORY_TIME, command(title));
-    }
-    node(
-        MV_HISTORY_SEPARATOR,
-        TypeRef::SEPARATOR,
-        MV_HISTORY_TIME,
-        Vec::new(),
-    );
-    node(
-        MV_COMPARE_MARK,
-        TypeRef::BUTTON,
-        MV_HISTORY_TIME,
-        command("Compare from This Time"),
-    );
-    node(
-        MV_COMPARE_CLEAR,
-        TypeRef::BUTTON,
-        MV_HISTORY_TIME,
-        command("Clear Comparison"),
-    );
     node(MV_SEPARATOR_2, TypeRef::SEPARATOR, MENU_VIEW, Vec::new());
     node(
         MV_MINE,
@@ -959,12 +880,6 @@ pub fn create_operations() -> Vec<Operation> {
         TypeRef::TOGGLE,
         MENU_VIEW,
         check("As Process Tree"),
-    );
-    node(
-        MV_FOLLOW,
-        TypeRef::TOGGLE,
-        MENU_VIEW,
-        check("Follow Selected Process"),
     );
     node(
         MV_USER_THREADS,
@@ -1073,6 +988,12 @@ pub fn create_operations() -> Vec<Operation> {
         TypeRef::BUTTON,
         MENU_VIEW,
         command("Show Network"),
+    );
+    node(
+        crate::recorded::MV_RECORDED,
+        TypeRef::BUTTON,
+        MENU_VIEW,
+        command("Show Recorded"),
     );
     node(MV_SEPARATOR_7, TypeRef::SEPARATOR, MENU_VIEW, Vec::new());
     node(MV_SAVED, TypeRef::MENU, MENU_VIEW, command("Saved Views"));
@@ -1500,21 +1421,14 @@ pub const GRAPH_ITEMS: [(NodeId, Panel); 4] = [
 /// Each item that only follows one shell control: the item, the control
 /// whose `enabled` and help it takes and without which it is collapsed.
 /// Items with a state of their own are added to these in [`targets`].
-pub const FOLLOWERS: [(NodeId, NodeId); 35] = [
+pub const FOLLOWERS: [(NodeId, NodeId); 28] = [
     (TB_PAUSE, crate::SAMPLING_PAUSE),
     (MV_PAUSE, crate::SAMPLING_PAUSE),
     (TB_REFRESH, crate::SAMPLING_REFRESH),
     (MV_REFRESH, crate::SAMPLING_REFRESH),
     (MV_INTERVAL_OTHER, crate::INTERVAL_APPLY),
     (INTERVAL_OK, crate::INTERVAL_APPLY),
-    (MV_HISTORY_OLDEST, crate::history_view::HISTORY_OLDEST),
-    (MV_HISTORY_EARLIER, crate::history_view::HISTORY_EARLIER),
-    (MV_HISTORY_LATER, crate::history_view::HISTORY_LATER),
-    (MV_HISTORY_NEWEST, crate::history_view::HISTORY_NEWEST),
-    (MV_COMPARE_MARK, crate::history_view::COMPARE_MARK),
-    (MV_COMPARE_CLEAR, crate::history_view::COMPARE_CLEAR),
     (MV_TREE, crate::VIEW_TOGGLE),
-    (MV_FOLLOW, crate::FOLLOW_TOGGLE),
     (MV_USER_THREADS, crate::USER_THREADS_TOGGLE),
     (MV_KERNEL_THREADS, crate::KERNEL_THREADS_TOGGLE),
     (MV_SORT_PID, crate::SORT_PID),
@@ -1556,8 +1470,6 @@ pub struct Model {
     pub interval_ms: u64,
     /// Whose processes are listed, when it is one of the two segments.
     pub scope: Option<ItemId>,
-    /// Whether History is chosen; `None` without the Live/History view.
-    pub history: Option<bool>,
     /// The Customize Layout sheet's list and its selected row.
     pub section: Section,
     pub selected: Option<Item>,
@@ -1569,6 +1481,8 @@ pub struct Model {
     pub tree: bool,
     /// Whether any process is tagged.
     pub any_tagged: bool,
+    /// Whether any process is being recorded (PX-073-G20).
+    pub any_recorded: bool,
 }
 
 /// One property a chrome node should hold: `None` is no such property.
@@ -1681,27 +1595,6 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
         targets.push(check(item, model.interval_ms == preset));
     }
 
-    // Live or History.
-    let modes = [
-        crate::history_view::HISTORY_LIVE,
-        crate::history_view::HISTORY_SHOW,
-    ];
-    let has_history = model.history.is_some() && shell.exists(modes[0]);
-    let mode_enabled = modes.into_iter().any(|node| shell.enabled(node));
-    let in_history = model.history == Some(true);
-    for item in [TB_MODE, MV_LIVE, MV_HISTORY, MV_HISTORY_TIME] {
-        targets.push(shown(item, has_history));
-    }
-    for item in [TB_MODE, MV_LIVE, MV_HISTORY] {
-        targets.push(enabled(item, mode_enabled));
-    }
-    targets.push(choice(
-        TB_MODE,
-        Some(if in_history { MODE_HISTORY } else { MODE_LIVE }),
-    ));
-    targets.push(check(MV_LIVE, has_history && !in_history));
-    targets.push(check(MV_HISTORY, in_history));
-
     // Whose processes.
     let scope_enabled = shell.enabled(crate::OWNER_MINE) || shell.enabled(crate::OWNER_ALL);
     for item in [TB_SCOPE, MV_MINE, MV_ALL] {
@@ -1714,7 +1607,6 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
     // The checkboxes.
     for (item, source) in [
         (MV_TREE, crate::VIEW_TOGGLE),
-        (MV_FOLLOW, crate::FOLLOW_TOGGLE),
         (MV_USER_THREADS, crate::USER_THREADS_TOGGLE),
         (MV_KERNEL_THREADS, crate::KERNEL_THREADS_TOGGLE),
     ] {
@@ -1827,6 +1719,21 @@ pub fn targets(store: &SemanticStore, model: &Model) -> Vec<Target> {
             })
         })
         .collect();
+    // The recording mark's column, before the name: named, like the tag
+    // column, only while something is in it.
+    let mark = model
+        .columns
+        .iter()
+        .position(|field| *field == ProcessField::Name)
+        .unwrap_or(headings.len());
+    headings.insert(
+        mark,
+        Value::from(if model.any_recorded {
+            crate::recorded::MARK_HEADING
+        } else {
+            ""
+        }),
+    );
     headings.push(Value::from(if model.any_tagged {
         crate::tags::TAG_HEADING
     } else {
@@ -2093,9 +2000,10 @@ mod tests {
 
     #[test]
     fn the_nodes_are_one_range_and_every_follower_is_one_of_them() {
-        for (index, node) in NODES.iter().enumerate() {
-            assert_eq!(node.get(), FIRST_NODE.get() + index as u64);
+        for pair in NODES.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
         }
+        assert_eq!((NODES[0], NODES[NODE_COUNT - 1]), (FIRST_NODE, LAST_NODE));
         let mut items = BTreeSet::new();
         for (item, _) in FOLLOWERS.into_iter().chain(SAVED_FOLLOWERS) {
             assert!(
@@ -2128,6 +2036,8 @@ mod tests {
         }
         let mut shells: BTreeSet<&str> = crate::KEYBOARD_SHORTCUTS
             .iter()
+            // The one shell command this window does not have (PX-073-G20).
+            .filter(|(node, _)| *node != crate::FOLLOW_TOGGLE)
             .map(|(_, shortcut)| *shortcut)
             .collect();
         shells.extend(["primary+alt+i", "primary+alt+n"]);

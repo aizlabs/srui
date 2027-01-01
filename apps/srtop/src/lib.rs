@@ -53,6 +53,7 @@ pub mod owner;
 pub mod panel_layout;
 pub mod procfs;
 mod projection;
+pub mod recorded;
 pub mod refresh;
 pub mod sampling;
 pub mod saved_views;
@@ -919,17 +920,17 @@ fn change_window(view: &refresh::SharedView, session: &Session, change: dashboar
 /// the server holds, which puts a refused or repeated change back (§6.3).
 /// What is read from an event is what the shell's own handlers read: a
 /// boolean, a choice of the control's own, or nothing. A choice names a
-/// fixed alternative (Live or History, mine or all, a list of the Customize
+/// fixed alternative (mine or all, a list of the Customize
 /// Layout sheet, one of its rows), never a PID, a row of the process list
 /// or a path; no handler touches a process.
 fn install_window_commands(session: &Session, view: &refresh::SharedView) {
     use catalogue::ProcessField;
     use chrome::*;
     use dashboard::{Panel, WindowChange};
-    use history_view::{Mode, Step};
     use meters::{Meter, MeterAction};
     use owner::OwnerChoice;
     use panel_layout::PanelAction;
+    use recorded::*;
     use window::{Page, INSPECTOR_TERMINATE};
 
     // A command: the shell control's dispatch function.
@@ -1068,59 +1069,60 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
         }),
     );
 
-    // Live or History, and History's recorded time.
+    // The recording control of the selected process, in its four places, and
+    // the Recorded page's buttons (PX-073-G20). Each click names only its
+    // control, fixed here; of the event only the revision it was made at is
+    // read, and no process is touched.
+    session.on(RECORD_BUTTON, ACTIVATE, command(record_requested));
+    session.on(MP_RECORD, ACTIVATE, command(record_requested));
+    session.on(CT_RECORD, ACTIVATE, command(record_requested));
+    session.on(CR_RECORD, ACTIVATE, command(record_requested));
     session.on(
-        TB_MODE,
-        SELECTION_CHANGED,
-        stated(TB_MODE, |view, session, event| match selected_item(event) {
-            Some(MODE_LIVE) => history_mode(view, session, Mode::Live),
-            Some(MODE_HISTORY) => history_mode(view, session, Mode::History),
-            _ => {}
+        RECORDED_STOP_1,
+        ACTIVATE,
+        command(|view, session, _| recording_stopped(view, session, 0)),
+    );
+    session.on(
+        RECORDED_STOP_2,
+        ACTIVATE,
+        command(|view, session, _| recording_stopped(view, session, 1)),
+    );
+    session.on(
+        RECORDED_STOP_3,
+        ACTIVATE,
+        command(|view, session, _| recording_stopped(view, session, 2)),
+    );
+    session.on(
+        RECORDED_STOP_4,
+        ACTIVATE,
+        command(|view, session, _| recording_stopped(view, session, 3)),
+    );
+    session.on(
+        RECORDED_REMOVE_1,
+        ACTIVATE,
+        command(|view, session, _| recording_removed(view, session, 0)),
+    );
+    session.on(
+        RECORDED_REMOVE_2,
+        ACTIVATE,
+        command(|view, session, _| recording_removed(view, session, 1)),
+    );
+    session.on(
+        RECORDED_REMOVE_3,
+        ACTIVATE,
+        command(|view, session, _| recording_removed(view, session, 2)),
+    );
+    session.on(
+        RECORDED_REMOVE_4,
+        ACTIVATE,
+        command(|view, session, _| recording_removed(view, session, 3)),
+    );
+    session.on(
+        MV_RECORDED,
+        ACTIVATE,
+        command(|view, session, _| {
+            change_window(view, session, WindowChange::ShowPage(Page::Recorded))
         }),
-    );
-    session.on(
-        MV_LIVE,
-        VALUE_CHANGED,
-        stated(MV_LIVE, |view, session, _| {
-            history_mode(view, session, Mode::Live)
-        }),
-    );
-    session.on(
-        MV_HISTORY,
-        VALUE_CHANGED,
-        stated(MV_HISTORY, |view, session, _| {
-            history_mode(view, session, Mode::History)
-        }),
-    );
-    session.on(
-        MV_HISTORY_OLDEST,
-        ACTIVATE,
-        command(|view, session, _| history_step(view, session, Step::Oldest)),
-    );
-    session.on(
-        MV_HISTORY_EARLIER,
-        ACTIVATE,
-        command(|view, session, _| history_step(view, session, Step::Earlier)),
-    );
-    session.on(
-        MV_HISTORY_LATER,
-        ACTIVATE,
-        command(|view, session, _| history_step(view, session, Step::Later)),
-    );
-    session.on(
-        MV_HISTORY_NEWEST,
-        ACTIVATE,
-        command(|view, session, _| history_step(view, session, Step::Newest)),
-    );
-    session.on(
-        MV_COMPARE_MARK,
-        ACTIVATE,
-        command(|view, session, _| history_compare(view, session, true)),
-    );
-    session.on(
-        MV_COMPARE_CLEAR,
-        ACTIVATE,
-        command(|view, session, _| history_compare(view, session, false)),
     );
 
     // Whose processes.
@@ -1156,13 +1158,6 @@ fn install_window_commands(session: &Session, view: &refresh::SharedView) {
         VALUE_CHANGED,
         stated(MV_TREE, |view, session, event| {
             refresh::view_toggled(view, session, event)
-        }),
-    );
-    session.on(
-        MV_FOLLOW,
-        VALUE_CHANGED,
-        stated(MV_FOLLOW, |view, session, event| {
-            refresh::follow_toggled(view, session, event)
         }),
     );
     session.on(
@@ -1628,30 +1623,26 @@ fn interval_preset(view: &refresh::SharedView, session: &Session, milliseconds: 
     }
 }
 
-/// Live or History, as the Live and History buttons choose it.
-fn history_mode(view: &refresh::SharedView, session: &Session, mode: history_view::Mode) {
-    if let Err(error) = refresh::lock_view(view).choose_history_mode(session, mode) {
-        eprintln!("srtop: history view not published: {error}");
+/// One activation of the recording control: on the button above the selected
+/// process's graphs, in the Process menu or in a row's context menu.
+fn record_requested(view: &refresh::SharedView, session: &Session, event: &srui_protocol::Event) {
+    let observed = event.observed_revision;
+    if let Err(error) = refresh::lock_view(view).request_recording(session, observed) {
+        eprintln!("srtop: recording not published: {error}");
     }
 }
 
-/// One step of History's recorded time, as its time buttons take it.
-fn history_step(view: &refresh::SharedView, session: &Session, step: history_view::Step) {
-    if let Err(error) = refresh::lock_view(view).step_history(session, step) {
-        eprintln!("srtop: history view not published: {error}");
+/// Stop, on one of the Recorded page's entries.
+fn recording_stopped(view: &refresh::SharedView, session: &Session, slot: usize) {
+    if let Err(error) = refresh::lock_view(view).stop_recording(session, slot) {
+        eprintln!("srtop: recording not published: {error}");
     }
 }
 
-/// Compare from this time, or Clear comparison.
-fn history_compare(view: &refresh::SharedView, session: &Session, mark: bool) {
-    let mut view = refresh::lock_view(view);
-    let published = if mark {
-        view.mark_comparison(session)
-    } else {
-        view.clear_comparison(session)
-    };
-    if let Err(error) = published {
-        eprintln!("srtop: history comparison not published: {error}");
+/// Remove, on one of the Recorded page's entries.
+fn recording_removed(view: &refresh::SharedView, session: &Session, slot: usize) {
+    if let Err(error) = refresh::lock_view(view).remove_recording(session, slot) {
+        eprintln!("srtop: recording not published: {error}");
     }
 }
 

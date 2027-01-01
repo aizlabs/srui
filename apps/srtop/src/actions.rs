@@ -2181,6 +2181,7 @@ impl ActionGate {
                     None => question::TEST_LINE.into(),
                 },
                 leave: question::CANCEL.into(),
+                asking: true,
                 ..SheetView::default()
             },
             (_, None) if self.expired() => {
@@ -2517,6 +2518,7 @@ impl ActionGate {
                     aside: text(window::TERMINATE_ASIDE, TEXT),
                     leave: text(chrome::TERMINATE_CANCEL, LABEL),
                     ask_again: property(ACTION_PREPARE, VISIBILITY) == Some(shown_as(true)),
+                    asking: property(chrome::TERMINATE_BODY, VISIBILITY) == Some(shown_as(true)),
                 }),
             }
         });
@@ -2679,6 +2681,9 @@ fn set_sheet(
     }
     if was.map(|sheet| sheet.ask_again) != Some(now.ask_again) {
         ui.set(ACTION_PREPARE, VISIBILITY, shown_as(now.ask_again))?;
+    }
+    if was.map(|sheet| sheet.asking) != Some(now.asking) {
+        ui.set(chrome::TERMINATE_BODY, VISIBILITY, shown_as(now.asking))?;
     }
     Ok(())
 }

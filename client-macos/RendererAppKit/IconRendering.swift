@@ -99,8 +99,23 @@ extension ControlFactory {
         handle.icon != nil || handle.shellPlacement == .toolbarItem
     }
 
+    /// Whether `handle` is a titled Button its server published as not enabled: its tooltip is
+    /// then its `accessible_description` (§22.8, "secondary accessibility description or tooltip
+    /// text"), where a server says why it cannot be used (PX-073-G21). An enabled one's title says
+    /// enough, and a menu item and an icon show theirs always.
+    func explainsItselfWhileDisabled(_ handle: RenderHandle) -> Bool {
+        handle.nodeType == .button && !handle.publishedEnabled && !namesItselfByToolTip(handle)
+    }
+
+    /// Whether `handle` is a Button whose role is the destructive action (§7.5).
+    func isDestructive(_ handle: RenderHandle) -> Bool {
+        handle.nodeType == .button
+            && handle.roleToken.flatMap(StandardActionRole.init(enumToken:)) == .destructive
+    }
+
     /// What a Button or Toggle draws: its title, or its icon in place of the title, with the bezel
-    /// its placement calls for. Called when `label`, `icon` or `role` changes; the control is
+    /// its placement calls for. Called when `label`, `icon` or `role` changes, and when `enabled` does for a
+    /// destructive action (its title's colour, PX-073-G21); the control is
     /// restyled, never replaced.
     func refreshButtonFace(of handle: RenderHandle) {
         guard handle.nodeType == .button || handle.nodeType == .toggle,
@@ -111,6 +126,17 @@ extension ControlFactory {
         // cell reports as its accessibility title (§22.8).
         button.title = handle.accessibilityMetadata.label ?? defaultLabel(for: handle.nodeType)
         button.cell?.setAccessibilityLabel(image == nil ? nil : handle.accessibilityMetadata.label)
+        if image == nil, !inToolbar, isDestructive(handle), button.isEnabled {
+            // A push button ignores `contentTintColor`, so its title says it in red, as the
+            // destructive button of a system alert does. Not enabled, it dims like any other.
+            let centered = NSMutableParagraphStyle()
+            centered.alignment = .center
+            button.attributedTitle = NSAttributedString(string: button.title, attributes: [
+                .foregroundColor: NSColor.systemRed,
+                .font: button.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                .paragraphStyle: centered,
+            ])
+        }
 
         var drawsCheckbox = false
         if handle.nodeType == .toggle {

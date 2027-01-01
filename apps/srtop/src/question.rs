@@ -60,6 +60,8 @@ pub struct SheetView {
     pub leave: String,
     /// Whether Ask Again is offered.
     pub ask_again: bool,
+    /// Whether the question waits: its line takes no room otherwise.
+    pub asking: bool,
 }
 
 /// The question's one secondary line: whose process it is and what

@@ -36,6 +36,57 @@ struct ControlFactoryPropertyTests {
         #expect((handle.view as? NSButton)?.title == "Button")
     }
 
+    /// PX-073-G21: a titled Button that is not enabled says why where the pointer rests and to
+    /// assistive technology; enabled, its title says enough.
+    @Test
+    func aDisabledButtonShowsItsDescriptionAsItsToolTip() throws {
+        let factory = ControlFactory()
+        let reason = "Resume updates to terminate a process."
+        let handle = try factory.makeHandle(for: Node(id: 1, nodeType: .button, properties: [
+            .label: .string("Terminate…"), .enabled: .bool(false), .accessibleDescription: .string(reason),
+        ]))
+        let button = try #require(handle.view as? NSButton)
+        #expect(button.toolTip == reason)
+        #expect(button.accessibilityHelp() == reason)
+        #expect(!button.isEnabled && button.title == "Terminate…")
+
+        factory.apply(property: .accessibleDescription, value: .string("This process has ended."), to: handle)
+        #expect(button.toolTip == "This process has ended.")
+
+        factory.apply(property: .enabled, value: .bool(true), to: handle)
+        #expect(button.toolTip == nil)
+        #expect(button.accessibilityHelp() == "This process has ended.")
+
+        factory.apply(property: .enabled, value: .bool(false), to: handle)
+        factory.apply(property: .accessibleDescription, value: nil, to: handle)
+        #expect(button.toolTip == nil, "nothing to say")
+    }
+
+    /// PX-073-G21: the destructive action's title is red while it can be used, its title, size and
+    /// name unchanged, and plain again when it cannot be or is no longer destructive.
+    @Test
+    func aDestructiveButtonsTitleIsRedWhileItIsEnabled() throws {
+        let factory = ControlFactory()
+        let handle = try factory.makeHandle(for: Node(id: 1, nodeType: .button, properties: [.label: .string("Terminate")]))
+        let button = try #require(handle.view as? NSButton)
+        func color() -> NSColor? {
+            button.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        }
+        let plain = button.intrinsicContentSize
+        #expect(color() != .systemRed)
+        factory.apply(property: .role, value: .enumToken(.actionRoleDestructive), to: handle)
+        #expect(color() == .systemRed && button.title == "Terminate" && button.hasDestructiveAction)
+        #expect(button.intrinsicContentSize == plain)
+        factory.apply(property: .label, value: .string("Delete"), to: handle)
+        #expect(color() == .systemRed && button.title == "Delete")
+        factory.apply(property: .enabled, value: .bool(false), to: handle)
+        #expect(color() != .systemRed)
+        factory.apply(property: .enabled, value: .bool(true), to: handle)
+        #expect(color() == .systemRed)
+        factory.apply(property: .role, value: nil, to: handle)
+        #expect(color() != .systemRed && !button.hasDestructiveAction)
+    }
+
     @Test
     func surfaceLabelSetAndClearUpdatesWindowTitle() throws {
         let factory = ControlFactory()
@@ -511,6 +562,7 @@ struct ControlFactoryPropertyTests {
 
         factory.apply(property: .role, value: .enumToken(.actionRoleDestructive), to: handle)
         #expect(button.contentTintColor == .systemRed)
+        #expect(button.hasDestructiveAction)
         #expect(button.keyEquivalent == "")
 
         factory.apply(property: .role, value: .enumToken(.actionRoleQuiet), to: handle)

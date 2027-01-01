@@ -745,7 +745,10 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     // cannot terminate (PX-073-G21); collapsed while there is neither.
     assert_eq!(
         inspector[inspector.len() - 2..],
-        [window::INSPECTOR_ACTIONS, ACTIONS_OBSERVED],
+        [
+            window::INSPECTOR_ACTIONS,
+            srui_process_explorer::ACTIONS_OBSERVED
+        ],
         "{inspector:?}"
     );
     assert_eq!(

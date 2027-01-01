@@ -13,7 +13,7 @@ use srui_process_explorer::actions::{
 };
 use srui_process_explorer::chrome::{
     Sheet, CR_TERMINATE, CT_TERMINATE, MP_TERMINATE, MV_CUSTOMIZE, TB_TERMINATE, TERMINATE,
-    TERMINATE_CANCEL, TERMINATE_TARGET,
+    TERMINATE_BODY, TERMINATE_CANCEL, TERMINATE_TARGET,
 };
 use srui_process_explorer::handle::{HandleSignal, Pidfd, PidfdSystem, ProcessHandles};
 use srui_process_explorer::on_demand::{MonotonicClock, SourceTime};
@@ -453,6 +453,10 @@ impl Window {
         assert_eq!((self.title().as_str(), self.note().as_str()), (title, note));
         assert_eq!(self.string(TERMINATE_CANCEL, LABEL), "Close");
         assert!(self.panel().is_none() && !self.asks_again() && self.aside().is_empty());
+        assert!(
+            !self.is_shown(TERMINATE_BODY),
+            "an empty line takes no room"
+        );
     }
 }
 
@@ -870,6 +874,10 @@ fn the_inspector_says_what_became_of_the_process() {
     ));
     assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
     w.sample(without(4101));
+    assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
+    // The row left and took the selection with it: the line is what is left.
+    let cleared = w.event(TABLE, TypeRef::EVENT_SELECTION_CHANGED, Vec::new());
+    w.deliver(&cleared);
     assert_eq!(w.outcome_line(), "worker (PID 4101) has ended.");
     w.select(4103);
     assert_eq!(w.outcome_line(), "");

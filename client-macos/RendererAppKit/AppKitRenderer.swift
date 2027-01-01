@@ -81,8 +81,19 @@ public final class AppKitRenderer {
         try layoutRenderer.validateExtensionMounts(in: store)
     }
 
-    public func attach(store: SemanticStore) throws {
-        try layoutRenderer.mount(store: store)
+    /// Mounts `store`. `owner` says whose tree it is, for `adoptMountedTree(for:owner:)`.
+    public func attach(store: SemanticStore, owner: AnyHashable? = nil) throws {
+        try layoutRenderer.mount(store: store, owner: owner)
+    }
+
+    /// Keeps the mounted tree for a session resumed at `store`, if it is `owner`'s and shows
+    /// exactly that state; `false` when `store` must be mounted instead (§18).
+    public func adoptMountedTree(for store: SemanticStore, owner: AnyHashable) throws -> Bool {
+        guard try layoutRenderer.adoptMountedTree(for: store, owner: owner) else { return false }
+        // What the adapters asked for while no connection could send it is in flight nowhere: the
+        // resumed session asks again for what is still missing (§8, §22.7).
+        clearCollectionRangeTrackers()
+        return true
     }
 
     @discardableResult

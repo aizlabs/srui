@@ -91,6 +91,15 @@ public final class NativeTextEditorAdapter: NSObject, NSTextFieldDelegate, NSTex
         }
     }
 
+    /// Whether the control and its session state are those of an editor rebuilt for `value`. They
+    /// are not after an edit was canceled: the session forgets the text, and the control keeps it
+    /// (§18.3, §22.6). Nor are they for a value that is not a string: the rebuilt one drops the
+    /// user's text (`applyAuthoritative`).
+    func isAsRemounted(for value: Value?) -> Bool {
+        if let value, value.asString == nil { return false }
+        return session?.isAsRemounted(nodeID: nodeID, showing: currentString, published: value?.asString ?? "") ?? false
+    }
+
     public func applyReadOnly(_ readOnly: Bool) {
         self.readOnly = readOnly
         applyEditability()

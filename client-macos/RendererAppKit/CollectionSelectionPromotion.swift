@@ -62,6 +62,32 @@ extension ControlFactory {
         }
     }
 
+    /// Whether `handle` has the selection, or waits for the promoted item, as a remount would leave
+    /// it (`applyPromotedSelection` with no operation on `value`). It does not once rows went out of
+    /// the view that are part of the selection: a local collapse hid them, or their items left the
+    /// replica. The view forgets those, and the remembered selection does not.
+    func showsRememberedSelection(in handle: RenderHandle, for node: Node) -> Bool {
+        let selected: IndexSet, mode: StandardSelectionMode, pending: CollectionPromotion?, row: (ItemId) -> Int?
+        if let adapter = handle.modelAdapter as? TableCollectionAdapter, let table = tableView(in: handle) {
+            (selected, mode, pending) = (table.selectedRowIndexes, adapter.selectionMode, adapter.pendingPromotion)
+            row = adapter.row(of:)
+        } else if let adapter = handle.modelAdapter as? OutlineCollectionAdapter, let outline = outlineView(in: handle) {
+            (selected, mode, pending) = (outline.selectedRowIndexes, adapter.selectionMode, adapter.pendingPromotion)
+            row = adapter.row(of:)
+        } else {
+            return true
+        }
+        guard mode != .none else { return true }
+        let memory = collectionSelectionMemory[node.id] ?? CollectionSelectionMemory()
+        guard memory.promoted == node.promotedSelection else { return false }
+        // A remount waits for a promoted item that has no row, and does not reveal it: one still to
+        // be revealed would open the parents the user collapsed.
+        let awaited = memory.local == nil ? memory.promoted.flatMap { row($0) == nil ? $0 : nil } : nil
+        let remembered = memory.local ?? memory.promoted.map { [$0] } ?? []
+        return selected == IndexSet(remembered.compactMap(row))
+            && pending == awaited.map { CollectionPromotion(itemID: $0, reveal: false) }
+    }
+
     /// Drops selection and disclosure memory for collections no longer rendered.
     public func pruneCollectionSelectionMemory(keeping present: Set<NodeId>) {
         collectionSelectionMemory = collectionSelectionMemory.filter { present.contains($0.key) }

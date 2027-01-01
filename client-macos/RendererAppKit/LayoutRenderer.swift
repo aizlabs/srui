@@ -14,8 +14,9 @@ public enum LayoutRendererError: Error, Equatable, Sendable {
 /// applied in place too (PX-073-G11; §23's structure-affecting class): only the subtree it names
 /// is rebuilt, under its surviving parent, so no Surface window is closed or recreated by a
 /// commit, and every view outside that subtree keeps its identity, scroll position, selection and
-/// keyboard focus (`applyStructure`). A full remount (`mount(store:)`) is the attach, resume and
-/// replacement path only (§18).
+/// keyboard focus (`applyStructure`). A full remount (`mount(store:)`) is the attach and
+/// replacement path, and a resume's only when the mounted tree is not that session's at the state
+/// it resumes at, or lacks what only a mount restores (§18; `MountedTreeAdoption.swift`).
 ///
 /// A standard Scroll keeps what it shows across a layout change (`ScrollAnchorRendering.swift`):
 /// each commit notes it before changing any view, and the window's next layout pass restores it.
@@ -61,6 +62,11 @@ public final class LayoutRenderer {
 
     /// Whether surfaces have been ordered on screen, so a remount can restore visibility.
     private(set) var surfacesShown = false
+
+    /// What the mounted tree is a mount of (PX-073-G18, `MountedTreeAdoption.swift`); `nil` before
+    /// the first mount, from the start of a mount or commit until it has succeeded, so never set
+    /// for a tree a failure left half built, and once a Surface window was closed.
+    var mountedTree: MountedTree?
 
     /// Whether the commit being applied changed a Dialog's `visibility`. Dialogs are presented
     /// and dismissed once the whole commit is applied, so a sheet is sized from its committed
@@ -199,15 +205,18 @@ public final class LayoutRenderer {
     /// - Parameter promotedNodeIDs: collections whose `value` the committed transaction set or
     ///   cleared; their promoted selection is applied as a new promotion (§6.3). Every other
     ///   collection restores its selection from semantic state and local memory.
+    /// - Parameter owner: whose tree this is, for `adoptMountedTree(for:owner:)`.
     public func mount(
         store: SemanticStore,
         preserveLocalText: Bool = false,
         promotedNodeIDs: Set<NodeId> = [],
-        keepVisibleNodeIDs: Set<NodeId> = []
+        keepVisibleNodeIDs: Set<NodeId> = [],
+        owner: AnyHashable? = nil
     ) throws {
         RendererDiagnostics.log(
             "mount begin revision=\(store.revision) roots=\(store.rootIDs.count)"
         )
+        mountedTree = nil
         let remount: () throws -> Void = {
             // Window close emits end-editing synchronously. That callback must not flush
             // pending drafts before rebuild, or the new adapter reapplies the stale store string (§22.6).
@@ -252,6 +261,9 @@ public final class LayoutRenderer {
         Task {
             await controlFactory.terminalSession.syncPresentNodes(present)
         }
+        mountedTree = MountedTree(
+            store: store, extensionKinds: controlFactory.extensionMountResolver.extensionKinds, owner: owner
+        )
         RendererDiagnostics.log("mount complete handles=\(registry.count)")
     }
 
@@ -260,6 +272,8 @@ public final class LayoutRenderer {
         transaction: Transaction,
         newStore: SemanticStore
     ) throws -> [DirtyClassification] {
+        let shown = mountedTree
+        mountedTree = nil
         let classifications = DirtyClassifier.classify(transaction)
         let promotedNodeIDs = Self.promotionTargets(of: transaction, in: newStore)
         let keepVisibleNodeIDs = Self.keepVisibleTargets(of: transaction, in: newStore)
@@ -433,6 +447,10 @@ public final class LayoutRenderer {
         // only if the list of the window that owns it did.
         if structural {
             reconcileMenuBar()
+        }
+        if var shown {
+            shown.store = newStore
+            mountedTree = shown
         }
 
         return classifications
@@ -1230,7 +1248,7 @@ public final class LayoutRenderer {
         ])
     }
 
-    private func apply(
+    func apply(
         property: PropertyRef,
         nodeID: NodeId,
         store: SemanticStore
@@ -1585,6 +1603,9 @@ public final class LayoutRenderer {
         frameObservers[ObjectIdentifier(window)] = SurfaceFrameObserver(window: window) { [weak self] frame in
             guard let self, !self.isPlacingWindow else { return }
             self.surfaceFrameStore?.save(frame, for: nodeID)
+        } onClose: { [weak self] in
+            // Not by this renderer, which stops observing first: a resume mounts a new window.
+            self?.mountedTree = nil
         }
     }
 

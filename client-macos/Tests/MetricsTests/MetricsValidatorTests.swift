@@ -203,6 +203,20 @@ struct MetricsValidatorTests {
         #expect(ruleOf(store, insert(cpuDescriptor(9, slot: 102, unit: "percent"))) == nil)
     }
 
+    @Test("A graph's models are referenced by that graph only (S3), wherever the other node stands")
+    func anotherNodeMayNotNameAGraphsModel() throws {
+        let (store, _) = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json")
+        let root = try #require(store.rootIDs.first)
+        for (id, model) in [(UInt64(7), UInt64(100)), (9000, 101), (9000, 118)] where store.getNode(NodeId(id)) == nil {
+            func table(_ model: UInt64) -> StoreOperation {
+                .createNode(id: NodeId(id), nodeType: .table, parentID: root, properties: [
+                    Property(property: .modelRef, value: .unsignedInt(model))])
+            }
+            #expect(ruleOf(store, [table(model)]) == .S3, "node \(id) names model \(model)")
+            #expect(ruleOf(store, [table(119)]) == nil, "the fallback's own model is not the graph's")
+        }
+    }
+
     @Test("A rebound slot keeps no sample of its previous series (D4 interpretation of PX-072)")
     func reboundSlotKeepsNoOldSample() throws {
         let (store, _) = try MetricsFixtures.capableSetupState("01-negotiated-cpu-graph.json")

@@ -93,6 +93,11 @@ public final class TextEditingSession {
         var localValue: String = ""
         var deferredAuthoritative: String?
         var composing: Bool = false
+
+        /// The user's text has not been settled by the server yet.
+        var hasLocalWork: Bool {
+            pendingValue != nil || unassignedFlushedEditSeq != nil || assignedEventId != nil
+        }
     }
 
     private var nodes: [NodeId: NodeState] = [:]
@@ -538,10 +543,7 @@ public final class TextEditingSession {
             return .keepLocal
         }
 
-        let hasLocalWork = state.pendingValue != nil
-            || state.unassignedFlushedEditSeq != nil
-            || state.assignedEventId != nil
-        if preservingLocalTextAcrossRemount, hasLocalWork, state.lastKnownAuthoritative == published {
+        if preservingLocalTextAcrossRemount, state.hasLocalWork, state.lastKnownAuthoritative == published {
             nodes[nodeID] = state
             return .keepLocal
         }
@@ -577,6 +579,17 @@ public final class TextEditingSession {
             onAssignedIdentityRevoked?(revokedEventId)
         }
         return deferNativeReplacement ? .deferred : .apply
+    }
+
+    /// Whether an editor that shows `shown` is as `applyPublishedValue` would leave it, rebuilt
+    /// under `withPreservedLocalText`: with the local text while that is still the user's work, else
+    /// with `published`. A canceled edit leaves its value in `lastFlushedValue`, which would hold
+    /// back the same text typed again, also where the editor shows `published` by now.
+    public func isAsRemounted(nodeID: NodeId, showing shown: String, published: String) -> Bool {
+        guard let state = nodes[nodeID], state.lastKnownAuthoritative == published else { return false }
+        return state.hasLocalWork
+            ? shown == state.localValue
+            : shown == published && state.lastFlushedValue == published
     }
 
     /// Retires protocol-visible local work when an editor property is present with the wrong

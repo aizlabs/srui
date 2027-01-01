@@ -42,7 +42,7 @@ public final class DialogSheetController: NSObject {
     ) {
         self.nodeID = nodeID
         let frame = NSRect(x: 0, y: 0, width: 420, height: 120)
-        let sheet = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
+        let sheet = KeyViewLoopWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
         // RenderHandle keeps the controller, which keeps the window; AppKit must not release it.
         sheet.isReleasedWhenClosed = false
         // Tab order follows the dialog's content, as in a Surface window (§22.5).

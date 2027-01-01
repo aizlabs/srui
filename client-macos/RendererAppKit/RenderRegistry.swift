@@ -8,7 +8,11 @@ public enum RenderRegistryError: Error, Equatable, Sendable {
 /// Main-actor registry from semantic node identity to retained native representation.
 @MainActor
 public final class RenderRegistry {
-    private var handles: [NodeId: RenderHandle] = [:]
+    private var handles: [NodeId: RenderHandle] = [:] {
+        didSet { handlesInOrder = nil }
+    }
+    /// `allHandles`, until a handle is added or removed: every commit walks them several times.
+    private var handlesInOrder: [RenderHandle]?
     /// The Surface nodes among `handles`, so reading the windows does not scan every handle.
     private var surfaceIDs: Set<NodeId> = []
 
@@ -23,7 +27,10 @@ public final class RenderRegistry {
     }
 
     public var allHandles: [RenderHandle] {
-        handles.values.sorted { $0.nodeID < $1.nodeID }
+        if let handlesInOrder { return handlesInOrder }
+        let sorted = handles.values.sorted { $0.nodeID < $1.nodeID }
+        handlesInOrder = sorted
+        return sorted
     }
 
     /// The nodes that have a handle.

@@ -3092,10 +3092,34 @@ Apply the standing completion contract. Record evidence in `docs/process-explore
 
 ---
 
+#### PX-073-G18 — Show current figures sooner after a short connection cut
+
+**Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** none
+**Dependencies:** PX-073-G17
+**Read:** D1 §§12.1, 12.2, 18, 22.5, 23, 26; dashboard.md section 11; PX-022, PX-073-G07, PX-073-G11 and PX-073-G12 completion notes
+
+##### Build
+
+After a 10 s cut the redesigned window needs 1.6 s from ready to current figures in the debug client, and 0.8 s from the first server frame to ready; E4(c) of the R-Dashboard gate fails by 0.3 s. Measure what the time is spent on, by part, in the debug and the release client, and remove the largest causes in the generic client, with no rule for any application. A same-session resume at exactly the state the window shows keeps its native tree when the tree is this session's (D1 §§18, 22.5): the same saved connection, session, negotiation and extension types, and no window of it closed; any other resume mounts it as before. Every commit is still decoded, validated, committed and rendered on its own, in revision order, as a live one is (D1 §§12.1, 12.2, 23): what one commit costs goes down because its work covers what it changed and no more.
+
+##### Out of scope
+
+No protocol, registry or design change, no change to any limit, gate criterion or existing test, no srtop change, no change to SSH connection setup, no faster first mount.
+
+##### Verification / acceptance criteria
+
+Tests that count work, not time: a resume at the shown state keeps the window and every view, and sixty replayed commits are rendered one by one in order. A tree that shows another state, belongs to another connection, session or negotiation, was drawn with other extension types, was left by a failed render or had a window closed is not kept; a control the user changed while no event could be sent shows what a mount shows, a Terminal reports its size to the new connection, and a page scrolled to meanwhile is requested. A commit reloads the table rows that changed, measures a cell's text once and a row's child once a pass, and scrolls no replayed sample in. Random chains of commits through `TransactionApplier` leave the views, selection, scroll position, pending ranges, focus and accessibility notifications that rebuilding every row and line after each commit leaves. The E4 short cut measured before and after in the same local rehearsal, debug and release, with what is left named: about 0.5 s or less from ready to current in the debug client with the metrics profile at 35 ms.
+
+##### Handoff and completion
+
+Apply the standing completion contract. Record evidence in `docs/process-explorer/completions/PX-073-G18.md`, update the individual feature ledger, and commit only this bounded change after required checks pass. A gate remains open if a required behavior or native test is missing.
+
+---
+
 #### PX-073-G06 — Close the R-Dashboard gate: the person's keyboard and VoiceOver runs, the rerun, and the default decision
 
 **Phase:** G · **Scope size:** S · **Status:** planned · **Gate:** R-Dashboard
-**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17
+**Dependencies:** PX-073-G02, PX-022-G03, PX-031-G01, PX-073-G05, PX-070-G03, PX-070-G04, PX-073-G07, PX-073-G08, PX-073-G09, PX-073-G13, PX-016-G02, PX-073-G14, PX-073-G15, PX-073-G10, PX-073-G11, PX-073-G12, PX-016-G03, PX-073-G16, PX-073-G17, PX-073-G18
 **Read:** dashboard.md §11; PX-073-G02 completion note and apps/srtop/rdash/
 
 ##### Build

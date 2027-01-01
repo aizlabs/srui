@@ -1092,13 +1092,8 @@ public struct SemanticStore: Equatable, Sendable {
                 value.collectResourceHashes(into: &hashes)
             }
         }
-        for model in models.values {
-            for (_, item) in model.iterCachedItems() {
-                item.value.collectResourceHashes(into: &hashes)
-                for (_, value) in item.properties {
-                    value.collectResourceHashes(into: &hashes)
-                }
-            }
+        for model in models.values where model.mayReferenceResources {
+            for item in model.items.values { item.collectResourceHashes(into: &hashes) }
         }
         return hashes
     }

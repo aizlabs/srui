@@ -312,7 +312,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
         // The range follows the drawn geometry: values inside the window and the values at the
         // edges where a segment is clipped, never a raw value outside the window.
         func shownValues(_ axis: MetricsSeriesAxis) -> [Double] {
-            zip(graph.series, traces).filter { $0.0.axis == axis }.flatMap { $0.1.segments.joined().map(\.value) }
+            zip(graph.series, traces).filter { $0.0.axis == axis }.flatMap { $0.1.segments.flatMap { $0.map(\.value) } }
         }
         let primaryRange = MetricsAxisRange.choose(for: graph.primaryAxis, shown: shownValues(.primary))
         let secondaryRange = graph.secondaryAxis.map { MetricsAxisRange.choose(for: $0, shown: shownValues(.secondary)) }

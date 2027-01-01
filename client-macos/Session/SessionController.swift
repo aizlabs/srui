@@ -148,6 +148,8 @@ private struct SessionContinuityMutationLease: Sendable {
 /// resume extension sessions. Exact binding/incarnation ownership fences every shared native,
 /// Terminal, rate-budget, and replica mutation across replacement controller instances.
 public final class SessionContinuityContext: @unchecked Sendable {
+    /// Names this saved connection's context in `MountedTreeOwner`; never reused.
+    fileprivate let id = UUID()
     private let lock = NSLock()
     private var activeOwnership: SessionContinuityOwnership?
     private var retiredOwnerships: Set<SessionContinuityOwnership> = []
@@ -420,6 +422,14 @@ private enum ProtocolPhase: Equatable {
     case failed
 }
 
+/// Whose native tree the shared renderer shows (§18): the saved connection, the server session and
+/// what was negotiated with it. A reconnect keeps the tree only when all three are its own.
+private struct MountedTreeOwner: Hashable {
+    let context: UUID
+    let sessionID: String
+    let capabilities: CapabilitySet
+}
+
 private struct RendererUpdateResult: Sendable {
     var didRender: Bool
     var resyncLaneEpoch: UInt64?
@@ -612,6 +622,10 @@ public final class SessionController: @unchecked Sendable {
     /// Allows only the synchronous native flush staged by terminal suspension.
     private var isFlushingTextForDisconnect = false
     private var hasMountedInitialTree = false
+    /// Whether this controller's own `stop()` retired its mount. A controller started again after
+    /// that mounts afresh; only a successor controller, which every reconnect makes, keeps the
+    /// tree its predecessor left (PX-073-G18).
+    @MainActor private var retiredMount = false
     private var pendingResync = false
     /// Stages the envelopes of the snapshot the outstanding continuity decision announced; only a
     /// split snapshot (`snapshot_parts > 1`) is staged here (PX-004-G01 extension; §12.1, §26).
@@ -4122,6 +4136,7 @@ public final class SessionController: @unchecked Sendable {
             transaction: nil,
             snapshot: snapshot,
             forceRemount: true,
+            adoptsMountedTree: true,
             preserveLocalTextForRemount: true,
             binding: binding,
             renderToken: renderToken,
@@ -5999,11 +6014,25 @@ public final class SessionController: @unchecked Sendable {
         guard ownsRunningLifecycle(state.lifecycleGeneration) else { return }
         await transport.close()
     }
+
+    /// Who owns a tree this controller mounts now, or `nil` before a session is negotiated.
+    private func mountedTreeOwner() -> MountedTreeOwner? {
+        withStateLock {
+            guard let currentSessionId, let retainedCapabilities else { return nil }
+            return MountedTreeOwner(
+                context: continuityContext.id, sessionID: currentSessionId, capabilities: retainedCapabilities
+            )
+        }
+    }
+
     /// Dispatches committed store state to AppKit on the main actor (§22.2).
     private func updateRenderer(
         transaction: Transaction?,
         snapshot: TransactionSnapshot,
         forceRemount: Bool,
+        // A same-session resume (§18): the tree the last connection left in place is kept when it
+        // is this session's and shows exactly `snapshot`, instead of being rebuilt.
+        adoptsMountedTree: Bool = false,
         discardTextEditsForResync: Bool = false,
         preserveLocalTextForRemount: Bool = false,
         binding: EventOutboxConnectionBinding,
@@ -6071,13 +6100,20 @@ public final class SessionController: @unchecked Sendable {
                             self.ensureActionHandlerWired(ownership: rewireOwnershipAtMount)
                         }
                         self.nativeRenderedRevision = snapshot.revision
+                        let owner = self.mountedTreeOwner()
+                        if adoptsMountedTree, !self.retiredMount, let owner,
+                           try renderer.adoptMountedTree(for: snapshot.store, owner: owner) {
+                            self.hasMountedInitialTree = true
+                            return RendererUpdateResult(didRender: true, resyncLaneEpoch: epoch)
+                        }
                         if preserveLocalTextForRemount {
                             try renderer.layoutRenderer.mount(
                                 store: snapshot.store,
-                                preserveLocalText: true
+                                preserveLocalText: true,
+                                owner: owner
                             )
                         } else {
-                            try renderer.attach(store: snapshot.store)
+                            try renderer.attach(store: snapshot.store, owner: owner)
                         }
                         renderer.showWindows()
                         self.hasMountedInitialTree = true
@@ -6311,6 +6347,7 @@ public final class SessionController: @unchecked Sendable {
                     return
                 }
                 self.hasMountedInitialTree = false
+                self.retiredMount = true
             }
         }
         if let connectionBinding = stoppedState.connectionBinding {

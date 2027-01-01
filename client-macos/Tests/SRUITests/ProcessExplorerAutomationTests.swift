@@ -1621,8 +1621,9 @@ extension ProcessExplorerShellTests {
                 }?.nodeID.value
             }
             @MainActor func keyViews() throws -> [NSView] {
-                // As the user has it: AppKit keeps the loop, nothing is recalculated here.
+                // As Tab finds it: the window rebuilds the loop first (`KeyViewLoopWindow`, PX-073-G18).
                 window.contentView?.superview?.layoutSubtreeIfNeeded()
+                window.recalculateKeyViewLoop()
                 let start = try #require(registry.view(for: Self.windowGraphsToggleID))
                 var views: [NSView] = [start]
                 var visited: Set<ObjectIdentifier> = [ObjectIdentifier(start)]

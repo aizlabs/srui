@@ -303,9 +303,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
     public init(graph: MetricsGraphSnapshot, width: Double, height: Double, rightOffset: UInt64? = nil) {
         self.width = Swift.max(0, width)
         self.height = Swift.max(0, height)
-        let newest = graph.newestOffset ?? 0
-        let right = Int64(Swift.min(rightOffset ?? newest, newest))
-        let left = right - Int64(graph.windowMs)
+        let (left, right) = Self.edges(of: graph, rightOffset: rightOffset)
         self.leftOffset = left
         self.rightOffset = right
         let traces = graph.series.map { Self.trace($0, left: left, right: right) }
@@ -458,9 +456,21 @@ public struct MetricsPlotLayout: Equatable, Sendable {
 
     /// The offset under a local crosshair at `x` (nothing is sent).
     public func offset(atX x: Double) -> Int64 {
-        let span = Double(rightOffset - leftOffset)
-        guard width > 0 else { return rightOffset }
-        return leftOffset + Int64((Swift.min(Swift.max(0, x), width) / width * span).rounded())
+        Self.offset(atX: x, width: width, edges: (leftOffset, rightOffset))
+    }
+
+    /// The offsets at a plot's two edges, without laying anything out: all a crosshair needs of
+    /// the time axis (PX-073-G19).
+    public static func edges(of graph: MetricsGraphSnapshot, rightOffset: UInt64? = nil) -> (left: Int64, right: Int64) {
+        let newest = graph.newestOffset ?? 0
+        let right = Int64(Swift.min(rightOffset ?? newest, newest))
+        return (right - Int64(graph.windowMs), right)
+    }
+
+    /// The offset at `x` of a plot `width` wide whose time axis ends at `edges`.
+    public static func offset(atX x: Double, width: Double, edges: (left: Int64, right: Int64)) -> Int64 {
+        guard width > 0 else { return edges.right }
+        return edges.left + Int64((Swift.min(Swift.max(0, x), width) / width * Double(edges.right - edges.left)).rounded())
     }
 }
 

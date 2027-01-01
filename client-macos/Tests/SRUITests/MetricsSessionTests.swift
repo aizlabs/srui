@@ -513,6 +513,10 @@ struct MetricsSessionTests {
         let window = try #require(run.renderer.registry.handle(for: NodeId(1))?.window)
         let graph = try #require(run.renderer.registry.handle(for: NodeId(10))?.view as? MetricsGraphView)
         graph.displayCadenceHz = cadence
+        graph.surroundings.applicationIsActive = { true }
+        graph.surroundings.windowIsSeen = { _ in true }
+        graph.surroundings.windowIsUnderPointer = { _, _ in true }
+        graph.surroundings.panel = MetricsReadoutPanel()
         try await Task.sleep(for: .milliseconds(200))
         let clientAfterMount = await run.capture.frames.count
         let serverAfterMount = run.serverFrames.count
@@ -538,7 +542,13 @@ struct MetricsSessionTests {
             window.setContentSize(sizes[read % sizes.count])
             window.contentView?.layoutSubtreeIfNeeded()
             graph.display()
-            graph.setCrosshair(atViewX: graph.plotRect.midX)
+            let pointer = window.convertPoint(toScreen: graph.convert(NSPoint(x: graph.plotRect.midX, y: graph.plotRect.midY), to: nil))
+            graph.surroundings.pointer = { pointer }
+            graph.mouseMoved(with: try #require(NSEvent.mouseEvent(
+                with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0
+            )))
+            #expect(graph.isCompact || graph.readout != nil)
             graph.moveCrosshair(by: -1)
             localChanges += 1
         }

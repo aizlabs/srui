@@ -177,11 +177,13 @@ struct PlainGraphGuideAndHeadroomTests {
         #expect(stated(72, .operationsPerSecond) == "80 ops/s")
         #expect(MetricsGraphView.scaleText(100, unit: .percent) == "100%")
         #expect(MetricsGraphView.scaleText(7.4 * 1024 * 1024 * 1024, unit: .bytes) == "7.4 GiB")
-        for unit in [MetricsUnit.bytes, .bytesPerSecond, .percent, .count, .operationsPerSecond] {
-            for exponent in stride(from: -2.0, through: 12, by: 0.037) {
+        for unit in [MetricsUnit.bytes, .bytesPerSecond, .percent, .count, .operationsPerSecond, .seconds] {
+            for exponent in stride(from: -12.0, through: 12, by: 0.037) {
                 let value = pow(10, exponent)
                 let bound = MetricsGraphView.niceBound(atLeast: value, unit: unit)
                 #expect(bound >= value * (1 - 1e-9), "\(value) \(unit) -> \(bound)")
+                let figure = MetricsGraphView.scaleText(bound, unit: unit)
+                #expect(Double(figure.prefix { $0.isNumber || $0 == "." }) ?? 0 > 0, "never stated as nothing: \(value) -> \(figure)")
                 if value >= 1024 { #expect(bound <= value * 1.34, "\(value) \(unit) -> \(bound)") }
             }
         }
@@ -223,6 +225,15 @@ struct PlainGraphGuideAndHeadroomTests {
             }
             if cpu.lastTimeAxisLabels != nil { #expect(cpu.lastScaleLabels != nil, "the scale before the time axis: \(height) pt") }
         }
+        // With a headline row too, at every height a mounted graph can have: the row is there where
+        // it takes nothing from the scale, and a little more height never takes the scale away.
+        for height in stride(from: MetricsGraphView.plainLeastHeight, through: 150, by: 1) {
+            network.setFrameSize(NSSize(width: 236, height: height))
+            _ = try Self.render(network, on: SemanticPalette.cardBackground, in: appearance)
+            #expect(network.lastScaleLabels?.primary != nil, "two series at \(height) pt")
+            #expect(network.plotRect.height >= MetricsGraphView.plainPlotHeight - 1, "a plot at \(height) pt: \(network.plotRect)")
+        }
+        #expect(network.lastPlainLegend?.entries.count == 2)
         // The full chart states its scale on its value axis.
         let full = try Self.graph(PlainGraphRenderingTests.cpu, .full)
         _ = try Self.render(full, on: SemanticPalette.cardBackground, in: appearance)

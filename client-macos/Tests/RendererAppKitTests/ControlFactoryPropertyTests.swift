@@ -479,6 +479,19 @@ struct ControlFactoryPropertyTests {
         #expect(sizeMetadata(for: property, in: handle) == nil)
     }
 
+    /// A preferred length of zero prefers nothing on its axis: a card that states a width keeps the
+    /// height of its content.
+    @Test
+    func aPreferredLengthOfZeroIsNoHint() throws {
+        let factory = ControlFactory()
+        let handle = try factory.makeHandle(for: Node(id: 1, nodeType: .column))
+        factory.apply(property: .preferredSize, value: .size(Size(width: 170, height: 0)), to: handle)
+        let hints = try #require(handle.propertyConstraints[.preferredSize])
+        #expect(hints.map(\.constant) == [170] && hints.first?.firstAttribute == .width && hints.first?.isActive == true)
+        factory.apply(property: .preferredSize, value: .size(Size(width: 0, height: 0)), to: handle)
+        #expect(handle.propertyConstraints[.preferredSize]?.isEmpty == true && hints.first?.isActive == false)
+    }
+
     @Test(arguments: [
         (EnumToken.textRoleTitle, CGFloat(24)),
         (.textRoleHeading, CGFloat(18)),

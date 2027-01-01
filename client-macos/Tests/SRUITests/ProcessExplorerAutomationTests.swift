@@ -67,7 +67,7 @@ extension ProcessExplorerShellTests {
             let pauseButton = try #require(client.renderer.registry.view(for: pause.id) as? NSButton)
 
             var origins: [String] = []
-            var nativeRevisions: [Int: ClosedRange<UInt64>] = [:]
+            var nativeRevisions: [Int: UInt64] = [:]
             var automatedEvents: [Int: (handle: SemanticNodeHandle, event: Event)] = [:]
             var retention: [String] = []
 
@@ -99,10 +99,9 @@ extension ProcessExplorerShellTests {
             }
             @MainActor func clickNatively(expecting label: String) async throws {
                 try await whileSettlementIsHeld("native") {
-                    let low = client.applier.currentSnapshot.revision.value
+                    // What the button showed, which the replica can be ahead of (§12.2).
+                    nativeRevisions[origins.count] = client.controller.nativeRenderedRevisionForTesting.value
                     NativeActivation.click(pauseButton)
-                    let high = client.applier.currentSnapshot.revision.value
-                    nativeRevisions[origins.count] = low...high
                 }
                 origins.append("native")
                 try await client.waitForLabel(Self.automationPauseID, label)
@@ -150,8 +149,8 @@ extension ProcessExplorerShellTests {
             #expect(events.map(\.wire.eventSeq) == Array(firstSeq..<(firstSeq + 4)),
                     "native and automated events share one contiguous event_seq space")
             for (index, event) in events.enumerated() {
-                if let range = nativeRevisions[index] {
-                    #expect(range.contains(event.wire.observedRevision), "native observed_revision \(event.wire.observedRevision) in \(range)")
+                if let rendered = nativeRevisions[index] {
+                    #expect(event.wire.observedRevision == rendered, "native observed_revision")
                 }
                 if let automated = automatedEvents[index] {
                     #expect(event.wire.observedRevision == automated.handle.observedRevision.value)

@@ -1733,6 +1733,10 @@ extension ProcessExplorerShellTests {
                     tabs.shownPageID == page.page
                         && client.applier.currentSnapshot.store.getNode(Self.windowPagesID)?.properties[.value] == .itemID(ItemId(page.page.value))
                 }
+                // AppKit joins the page put in place to the loop at the window's next update, not at once.
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "AppKit's key-view loop reaches the \(page.name) page") {
+                    ((try? keyViews()) ?? []).contains { nodeID(of: $0) == page.table.value }
+                }
                 try expectOrder([[Self.windowPagesID.value], [page.table.value]], in: try keyViewLoop(page.name), page.name)
                 // A device's inspector holds values and a graph: nothing to stop at, selected or not.
                 let native = try #require((registry.view(for: page.table) as? NSScrollView)?.documentView as? NSTableView)

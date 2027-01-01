@@ -550,10 +550,11 @@ public final class TableColumnLayout: NSObject {
     /// How many cells were measured: a measure costs a text layout, and tests hold it down.
     private(set) var measuredCellCount = 0
     /// The widths already measured, by font and text: most cells a commit brings say what they
-    /// said before. Emptied when it holds more than `measuredWidthLimit`.
-    private var measuredWidths: [MeasuredText: CGFloat] = [:]
-    private static let measuredWidthLimit = 2048
-    private struct MeasuredText: Hashable {
+    /// said before. It keeps no text longer than `measuredTextLimit` UTF-8 bytes, and is emptied
+    /// when it holds `measuredWidthLimit`.
+    private(set) var measuredWidths: [MeasuredText: CGFloat] = [:]
+    static let measuredWidthLimit = 2048, measuredTextLimit = 256
+    struct MeasuredText: Hashable {
         let numeric: Bool
         let text: String
     }
@@ -564,6 +565,7 @@ public final class TableColumnLayout: NSObject {
         measuredCellCount += 1
         let font = numeric ? TablePresentation.numericFont : TablePresentation.textFont
         let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        guard text.utf8.count <= Self.measuredTextLimit else { return width }
         if measuredWidths.count >= Self.measuredWidthLimit { measuredWidths = [:] }
         measuredWidths[key] = width
         return width

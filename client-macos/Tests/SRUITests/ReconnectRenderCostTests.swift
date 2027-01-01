@@ -158,6 +158,18 @@ struct ReconnectRenderCostTests {
         }
     }
 
+    @Test("another session of the same connection is mounted again, however equal the replica")
+    func anotherSessionsTreeIsNotAdopted() async throws {
+        let entry = Entry()
+        defer { close(entry.renderer) }
+        try await firstConnection(entry, sessionID: "another session")
+        let view = try #require(entry.renderer.registry.view(for: Self.text))
+        try await connected(entry, resuming: Self.sessionID) { controller, server in
+            try await accept(controller, on: server)
+            #expect(entry.renderer.registry.view(for: Self.text) !== view)
+        }
+    }
+
     @Test("a session that resumes with another negotiation is mounted again")
     func anotherNegotiationIsMounted() async throws {
         let entry = Entry()

@@ -254,6 +254,34 @@ struct CommitRenderCostTests {
         #expect(layout.measuredCellCount == measured + 1)
         try commit(applier, shown, [.modelUpdate(id: Self.model, index: nil, items: [Self.item(1, "row 1")])])
         #expect(layout.measuredCellCount == measured + 1)
+        // The same digits in a text column and in a numeric one are as wide as their own font.
+        try commit(applier, shown, [.modelInsert(id: Self.model, index: 0, items: [Self.item(1_111_111, "1111111")])])
+        #expect(layout.numericColumns == [false, true])
+        #expect(layout.measuredCellCount == measured + 3)
+    }
+
+    @Test("the widths kept are bounded: no long text, and no more than the limit")
+    func theKeptWidthsAreBounded() throws {
+        let applier = try applier()
+        let shown = try Shown(applier.store)
+        defer { shown.renderer.layoutRenderer.closeForTesting() }
+        let layout = try #require(shown.native as? ColumnPresentingTable).columnLayout
+        func kept(_ length: Int) -> Bool { layout.measuredWidths.keys.contains { $0.text.utf8.count == length } }
+        for length in [TableColumnLayout.measuredTextLimit, TableColumnLayout.measuredTextLimit + 1] {
+            let text = String(repeating: "x", count: length)
+            try commit(applier, shown, [.modelUpdate(id: Self.model, index: nil, items: [Self.item(1, text)])])
+            #expect(kept(length) == (length <= TableColumnLayout.measuredTextLimit))
+        }
+        // The widest is measured whether it is kept or not.
+        #expect(shown.native.tableColumns[0].width > 400)
+        var step = 0, most = 0
+        let measured = layout.measuredCellCount
+        while layout.measuredCellCount - measured <= TableColumnLayout.measuredWidthLimit {
+            try commit(applier, shown, [.modelUpdate(id: Self.model, index: nil, items: (1...100).map { Self.item($0, "\(step) \($0)") })])
+            step += 1
+            most = max(most, layout.measuredWidths.count)
+        }
+        #expect(most <= TableColumnLayout.measuredWidthLimit && most > TableColumnLayout.measuredWidthLimit / 2)
     }
 
     @Test("a row measures a child once in a constraints pass, and again when its content changes")
@@ -284,8 +312,12 @@ struct CommitRenderCostTests {
         WrappingRowView.contentDidChange(in: child)
         window.updateConstraintsIfNeeded()
         #expect(child.fittings == 1)
-        window.layoutIfNeeded()
         // Outside the pass it is measured as it is now, not as it was.
+        child.width = 80
+        #expect(row.singleLineNaturalWidth == 80)
+        // Lines broken in the layout pass, for a new width, leave nothing behind either.
+        window.setContentSize(NSSize(width: 200, height: 100))
+        window.layoutIfNeeded()
         child.width = 90
         #expect(row.singleLineNaturalWidth == 90)
     }

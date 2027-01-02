@@ -539,7 +539,8 @@ struct FigurePartsRenderingTests {
     /// frame, and has it when it comes into sight.
     @Test
     func aGraphNobodySeesTakesNoFrames() throws {
-        let harness = try Self.harness(4, size: NSSize(width: 760, height: 330))
+        let size = NSSize(width: 760, height: 300)
+        let harness = try Self.harness(4, size: size)
         defer { harness.window.close() }
         let graphs = try Self.graphs(harness, 4)
         let mounted = ProcessInfo.processInfo.systemUptime
@@ -552,14 +553,23 @@ struct FigurePartsRenderingTests {
         func moving() -> [[Bool]] { graphs.map { $0.map(\.isAnimating) } }
         func show(_ id: NodeId, _ on: Bool) throws {
             _ = try harness.commit([.setProperty(id: id, property: .visibility, value: .enumToken(on ? .visibilityVisible : .visibilityCollapsed))])
-            harness.place(NSSize(width: 760, height: 330))
+            harness.place(size)
         }
         _ = try harness.commit([.modelDelete(id: Row(1).samples(0), index: 0, count: 300, itemIds: [])])
         try goOn()
         #expect(moving() == [[true, true], [false, true], [true, true], [false, false]], "what is seen, and has a line")
-        // What is hidden in the middle of a motion stops.
+        // What is scrolled out of sight in the middle of its motion is at its end with its next
+        // frame, and so is what is hidden; what is still seen goes on.
+        let scroll = try Self.scroll(harness), document = try #require(scroll.documentView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        for graph in graphs.joined() { graph.animationTick() }
+        #expect(moving() == [[false, false], [false, true], [true, true], [false, false]])
+        #expect(graphs[0].allSatisfy { $0.displayedRightOffset == 2_060_000 && $0.timer == nil }, "its newest sample, however soon it is back")
         try show(Self.figure, false)
-        #expect(graphs.joined().allSatisfy { !$0.isAnimating && $0.timer == nil })
+        for graph in graphs.joined() { graph.animationTick() }
+        #expect(graphs.joined().allSatisfy { !$0.isAnimating && $0.timer == nil && $0.displayedRightOffset == 2_060_000 })
+        scroll.contentView.scroll(to: .zero)
         let frames = graphs.joined().map(\.animationFrameCount)
         try goOn()
         #expect(graphs.joined().allSatisfy { !$0.isAnimating && $0.timer == nil }, "a page that is not in front")

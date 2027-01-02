@@ -662,7 +662,8 @@ public final class MetricsGraphView: NSView {
             return
         }
         animationFrameCount += 1
-        let progress = (clock() - animation.start) / scrollAnimationDuration
+        // Once nobody sees it (hidden, or scrolled out of sight) it is where it was going.
+        let progress = isSeen ? (clock() - animation.start) / scrollAnimationDuration : 1
         if progress >= 1 {
             finishMotion()
         } else {
@@ -677,15 +678,6 @@ public final class MetricsGraphView: NSView {
         if let window { return panel.follow(window) }
         // Nobody sees the rest of a motion out of a window, and the graph may come back into one
         // with no newer sample to follow (a container laid out anew).
-        standStill()
-    }
-
-    public override func viewDidHide() {
-        super.viewDidHide()
-        standStill()
-    }
-
-    private func standStill() {
         guard isAnimating else { return }
         finishMotion()
         placeCrosshair()

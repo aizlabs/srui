@@ -55,10 +55,10 @@ public struct MetricsReadout: Equatable, Sendable {
     /// The reading of `snapshot` at `offset`. The time is that of the samples: every value covers
     /// the offset, and when all of them were taken at one time the title is that time. When they
     /// were not (each series keeps its own), or nothing but gaps is there, the title is the time
-    /// under the crosshair and each value says its own. A graph that `isPart` of a figure has no
-    /// sample after the end of a line.
-    init(_ snapshot: MetricsGraphSnapshot, at offset: Int64, utcOffsetSeconds: Int32, isPart: Bool = false) {
-        let indices = snapshot.series.map { $0.sampleIndex(readAt: offset, endsWithItsLine: isPart) }
+    /// under the crosshair and each value says its own. In a part of a figure whose time axis
+    /// is `figure` a series has a sample where something of it is drawn.
+    init(_ snapshot: MetricsGraphSnapshot, at offset: Int64, utcOffsetSeconds: Int32, figure: ClosedRange<Int64>? = nil) {
+        let indices = snapshot.series.map { $0.sampleIndex(readAt: offset, in: figure) }
         let taken = Set(zip(snapshot.series, indices).compactMap { series, index -> UInt64? in
             guard let index, case .value(let at, _) = series.samples[index] else { return nil }
             return at
@@ -300,7 +300,7 @@ public final class MetricsReadoutPanel: NSPanel {
         showCount += 1
         if graph !== place.graph { graph?.show(nil, nil) }
         graph = place.graph
-        let readout = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: place.graph.utcOffsetSeconds, isPart: place.graph.isPart)
+        let readout = MetricsReadout(snapshot, at: place.offset, utcOffsetSeconds: place.graph.utcOffsetSeconds, figure: place.graph.figureBounds)
         place.graph.show(place, readout)
         appearance = place.graph.effectiveAppearance
         content.greatestSize = (screen ?? window.frame).size

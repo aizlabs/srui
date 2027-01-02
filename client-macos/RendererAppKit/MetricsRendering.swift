@@ -62,7 +62,8 @@
 // its scale nor a time axis; every part of one figure with the same timeline (`epoch_unix_ms` and
 // `window_ms`) ends at the newest value of any of them, so that one instant is at one place in all
 // (`axisEnd`, still a sample's time and never a client clock). A series that is over therefore
-// simply ends: no band is drawn for a gap nothing follows, and a readout there says `no sample`.
+// simply ends: nothing is drawn before its first value or after its last one, no band for a gap
+// there either, and a readout there says `no sample` (`MetricsSeriesSnapshot.line`).
 // A graph that cannot be seen, or has nothing to draw, does not move: it stands at its newest
 // sample at once, without a frame.
 //
@@ -395,6 +396,12 @@ public final class MetricsGraphView: NSView {
             placeCrosshair()
             needsDisplay = true
         }
+    }
+    /// The time axis of the figure the graph is a part of, where its motion ends.
+    var figureBounds: ClosedRange<Int64>? {
+        guard isPart, let snapshot else { return nil }
+        let edges = MetricsPlotLayout.edges(of: snapshot, axisEnd: axisEnd)
+        return edges.left...edges.right
     }
     /// Where the time axis ends.
     private var newestOffset: UInt64? { axisEnd ?? snapshot?.newestOffset }
@@ -1136,7 +1143,7 @@ public final class MetricsGraphView: NSView {
             let color = style.color
             let map = series.axis == .secondary ? secondaryMap : primaryMap
             func drawnY(_ y: Double) -> CGFloat { map.offset + map.scale * CGFloat(y) }
-            for gap in series.gaps where !(isPart && gap.isOngoing) {
+            for gap in series.gaps where !isPart || gap.isInLine {
                 let span = NSRect(x: rect.minX + gap.startX, y: rect.minY, width: Swift.max(1, gap.endX - gap.startX), height: rect.height)
                 color.withAlphaComponent(0.08).setFill()
                 span.fill()
@@ -1472,7 +1479,7 @@ public final class MetricsGraphView: NSView {
             epochUnixMs: snapshot.epochUnixMs, offset: offset, utcOffsetSeconds: utcOffsetSeconds
         ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
-            guard let index = series.sampleIndex(readAt: offset, endsWithItsLine: isPart) else {
+            guard let index = series.sampleIndex(readAt: offset, in: figureBounds) else {
                 return "\(MetricsAccessibility.seriesLabel(series)): no sample"
             }
             let text = MetricsAccessibility.itemText(series, at: index, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: utcOffsetSeconds)
@@ -1481,13 +1488,12 @@ public final class MetricsGraphView: NSView {
         return ([time] + lines).joined(separator: "\n")
     }
 
-    /// Every item offset of every series, ascending (the stops of keyboard navigation). In a part of
-    /// a figure the gap nothing follows is none: it is not drawn.
+    /// Every item offset of every series, ascending (the stops of keyboard navigation); in a part of
+    /// a figure of those that are drawn.
     private var itemOffsets: [Int64] {
-        Array(Set(snapshot?.series.flatMap { series -> [Int64] in
-            var samples = series.samples[...]
-            if isPart, case .gap? = samples.last { samples = samples.dropLast() }
-            return samples.map { Int64($0.offset) }
+        let figure = figureBounds
+        return Array(Set(snapshot?.series.flatMap { series in
+            series.samples.map { Int64($0.offset) }.filter { figure == nil || series.sampleIndex(readAt: $0, in: figure) != nil }
         } ?? [])).sorted()
     }
 

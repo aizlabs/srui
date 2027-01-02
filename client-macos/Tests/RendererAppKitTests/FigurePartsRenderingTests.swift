@@ -173,6 +173,8 @@ struct FigurePartsRenderingTests {
         let harness = try MetricsHarness(store: store, capable: true)
         SurfacePresentation.forHostApplication().present(harness.window)
         harness.place(size)
+        // Whatever the system says of motion: what moves here is the tests' own.
+        for handle in harness.renderer.registry.allHandles { (handle.view as? MetricsGraphView)?.reduceMotionProvider = { false } }
         return harness
     }
 
@@ -411,7 +413,7 @@ struct FigurePartsRenderingTests {
         }
         #expect(try colours(from: 0.9, to: 0.99).count == 1 && colours(from: 0.9, to: 0.99) == colours(from: 0.01, to: 0.1))
         _ = try harness.commit([Self.append(Row(1), 0, at: 300, newest: 1_901_000, [.unsignedInt(GapReason.paused.rawValue)])])
-        #expect(graph.currentLayout()?.series[0].gaps.map(\.isOngoing) == [true])
+        #expect(graph.currentLayout()?.series[0].gaps.map(\.isInLine) == [false])
         #expect(try colours(from: 0.9, to: 0.99) == colours(from: 0.01, to: 0.1), "a gap nothing follows is not shaded")
         _ = try harness.commit([Self.append(Row(1), 0, at: 301, newest: 1_990_000, [.float64(10)])])
         #expect(try colours(from: 0.91, to: 0.97) != colours(from: 0.01, to: 0.1), "one in the middle is")
@@ -441,8 +443,8 @@ struct FigurePartsRenderingTests {
         defer { harness.window.close() }
         let over = try Self.graphs(harness, 2)[1][0]
         func read(_ offset: Int64, isPart: Bool) throws -> String {
-            let snapshot = try #require(over.snapshot)
-            return try #require(MetricsReadout(snapshot, at: offset, utcOffsetSeconds: 0, isPart: isPart).rows.first).value
+            let snapshot = try #require(over.snapshot), figure = isPart ? try #require(over.figureBounds) : nil
+            return try #require(MetricsReadout(snapshot, at: offset, utcOffsetSeconds: 0, figure: figure).rows.first).value
         }
         for offset in [Int64(1_900_001), 1_902_000, 1_903_000] {
             #expect(try read(offset, isPart: true) == "no sample")
@@ -456,8 +458,13 @@ struct FigurePartsRenderingTests {
             return try #require(over.readout?.rows.first).value
         }
         #expect(try pointed(1_895_000).hasSuffix("%") && pointed(1_903_500) == "no sample")
-        _ = try harness.commit([Self.append(Row(1), 0, at: 300, newest: 1_901_000, [.unsignedInt(GapReason.collectorError.rawValue)])])
-        #expect(try pointed(1_895_000).hasSuffix("%") && pointed(1_903_500) == "no sample" && pointed(1_990_000) == "no sample")
+        // It ends with one gap after another: from the last value on, before the first gap too.
+        for (index, reason) in [GapReason.collectorError, .stale, .collectorError].enumerated() {
+            _ = try harness.commit([Self.append(Row(1), 0, at: 300 + UInt64(index), newest: 1_910_000 + UInt64(index) * 20_000, [.unsignedInt(reason.rawValue)])])
+            for offset in [Int64(1_904_000), 1_915_000, 1_935_000, 1_990_000] { #expect(try pointed(offset) == "no sample") }
+            #expect(try pointed(1_895_000).hasSuffix("%") && read(1_904_000, isPart: true) == "no sample")
+            #expect(over.currentLayout()?.series[0].gaps.contains(where: \.isInLine) == false, "and none of them is drawn")
+        }
         #expect(try read(1_990_000, isPart: false) != "no sample", "a gap lasts in every other graph")
         #expect(over.description(at: 1_990_000)?.hasSuffix(": no sample") == true)
         over.point(at: nil)
@@ -467,6 +474,45 @@ struct FigurePartsRenderingTests {
             #expect(over.crosshairOffset == 1_900_000, "the keys stop at what is drawn")
         }
         harness.panel.leaveSample(of: over)
+    }
+
+    /// The arrow keys stop at what the figure draws: from the first value of a line, whatever gap is
+    /// before it, or from the axis's left end, to the last one, whatever is after it and where the
+    /// axis ends before that.
+    @Test
+    func theKeysStopAtWhatIsDrawnOnly() throws {
+        let harness = try Self.harness(2, size: NSSize(width: 1280, height: 852))
+        defer { harness.window.close() }
+        let graphs = try Self.graphs(harness, 2).joined().map { $0 }
+        func replace(_ row: Int, _ items: [(UInt64, Value)]) -> [Op] {
+            [0, 1].flatMap { column -> [Op] in [
+                .modelDelete(id: Row(row).samples(column), index: 0, count: UInt64(graphs[row * 2].snapshot?.series.first?.samples.count ?? 0), itemIds: []),
+                .modelInsert(id: Row(row).samples(column), index: 0, items: items.map { ModelItem(itemID: ItemId($0.0), value: $0.1) }),
+            ] }
+        }
+        func gap(_ reason: GapReason) -> Value { .unsignedInt(reason.rawValue) }
+        // What repeated failures leave: the axis ends at 5,000,000, and three gaps are after it.
+        _ = try harness.commit(
+            replace(0, [(4_000_000, .float64(10)), (4_990_000, .float64(20)), (5_000_000, .float64(30)),
+                        (5_001_000, gap(.collectorError)), (5_003_000, gap(.stale)), (5_004_000, gap(.collectorError))])
+                + replace(1, [(4_500_000, gap(.warmingUp)), (4_510_000, .float64(1)), (4_520_000, gap(.paused)), (4_600_000, .float64(2)), (4_601_000, gap(.denied))])
+        )
+        #expect(graphs[0].figureBounds == 4_100_000...5_000_000)
+        for graph in graphs { while graph.isAnimating { graph.clock = { .infinity }; graph.animationTick() } }
+        func stops(_ graph: MetricsGraphView) -> [Int64] {
+            defer { harness.panel.leaveSample(of: graph) }
+            var stops: [Int64] = []
+            for _ in 0..<8 {
+                graph.moveCrosshair(by: -1)
+                guard let at = graph.crosshairOffset, stops.first != at else { break }
+                stops.insert(at, at: 0)
+                #expect(graph.description(at: at)?.hasSuffix("no sample") == false)
+            }
+            return stops
+        }
+        #expect(stops(graphs[0]) == [4_990_000, 5_000_000], "what is left of the axis is not drawn either")
+        #expect(stops(graphs[2]) == [4_510_000, 4_520_000, 4_600_000], "a gap inside the line is")
+        #expect(graphs[2].currentLayout()?.series[0].gaps.map(\.isInLine) == [false, true, false])
     }
 
     /// The axis ends at the newest value of any line, whatever gaps there are after it, and goes on

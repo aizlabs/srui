@@ -79,19 +79,23 @@ public struct MetricsSeriesSnapshot: Equatable, Sendable {
         return next
     }
 
+    /// The offsets of the first and the last value: what a part of a figure draws of the series
+    /// (PX-073-G20), the gaps between them included, and nothing before or after. `nil` without a
+    /// value.
+    public var line: ClosedRange<Int64>? {
+        func isValue(_ sample: MetricsSample) -> Bool { if case .value = sample { true } else { false } }
+        guard let first = samples.first(where: isValue), let last = samples.last(where: isValue) else { return nil }
+        return Int64(clamping: first.offset)...Int64(clamping: last.offset)
+    }
+
     /// Index of the item read at `offset` of a time axis that may go on past this series' end
     /// (PX-073-G20): the one that covers it, but none where the series is over. Its newest value
     /// covers no more than the three intervals after which one that goes on would be stale
-    /// (spec 5.7): where its line has ended it has no value. In a part of a figure
-    /// (`endsWithItsLine`) nothing is drawn after the newest value, nor for a gap nothing follows,
-    /// and nothing is read there.
-    public func sampleIndex(readAt offset: Int64, endsWithItsLine: Bool = false) -> Int? {
-        if endsWithItsLine {
-            switch samples.last {
-            case .value(let newest, _)?: guard offset <= Int64(clamping: newest) else { return nil }
-            case .gap(let began, _)?: guard offset < Int64(clamping: began) else { return nil }
-            case nil: return nil
-            }
+    /// (spec 5.7): where its line has ended it has no value. In a part of a figure whose time axis
+    /// is `figure` there is one where something is drawn, and only there (`line`).
+    public func sampleIndex(readAt offset: Int64, in figure: ClosedRange<Int64>? = nil) -> Int? {
+        if let figure {
+            guard figure.contains(offset), line?.contains(offset) == true else { return nil }
         } else if intervalMs > 0, case .value(let newest, _)? = samples.last,
            offset > Int64(clamping: newest) + 3 * Int64(clamping: intervalMs) {
             return nil
@@ -118,9 +122,7 @@ public struct MetricsGraphSnapshot: Equatable, Sendable {
 
     /// The newest offset at which any series has a value: where the last line ends.
     public var newestValueOffset: UInt64? {
-        series.compactMap { series in
-            series.samples.last { if case .value = $0 { true } else { false } }?.offset
-        }.max()
+        series.compactMap(\.line?.upperBound).max().map(UInt64.init)
     }
 
     /// Reads a graph node; `nil` when it is not a well-formed graph of this namespace (a capable
@@ -271,8 +273,8 @@ public struct MetricsGapSpan: Equatable, Sendable {
     public var startX: Double
     public var endX: Double
     public var reason: GapReason
-    /// Whether no item follows the gap.
-    public var isOngoing = false
+    /// Whether the series has a value before the gap and one after it.
+    public var isInLine = false
 }
 
 public struct MetricsPlotSeries: Equatable, Sendable {
@@ -361,7 +363,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                 segments: trace.segments.map { segment in
                     Self.decimate(segment.map { MetricsPlotPoint(x: x($0.offset), y: range.fraction($0.value) * plotHeight) })
                 },
-                gaps: trace.gaps.map { MetricsGapSpan(startX: x($0.start), endX: x($0.end), reason: $0.reason, isOngoing: $0.ongoing) }
+                gaps: trace.gaps.map { MetricsGapSpan(startX: x($0.start), endX: x($0.end), reason: $0.reason, isInLine: $0.inLine) }
             )
         }
     }
@@ -376,7 +378,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
     struct Trace {
         /// Polylines; consecutive ones are separated by at least one gap.
         var segments: [[TracePoint]] = []
-        var gaps: [(start: Int64, end: Int64, reason: GapReason, ongoing: Bool)] = []
+        var gaps: [(start: Int64, end: Int64, reason: GapReason, inLine: Bool)] = []
     }
 
     /// The part of `series`' trace inside the window [left, right]: the clip shared by both edges.
@@ -440,7 +442,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                     trace.segments.append(current)
                     current = []
                 }
-                trace.gaps.append((start: Swift.max(left, offset), end: Swift.min(next ?? right, right), reason: reason, ongoing: next == nil))
+                trace.gaps.append((start: Swift.max(left, offset), end: Swift.min(next ?? right, right), reason: reason, inLine: series.line?.contains(offset) == true))
             }
         }
         if !current.isEmpty { trace.segments.append(current) }

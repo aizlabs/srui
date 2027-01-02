@@ -282,6 +282,28 @@ struct TableColumnPresentationTests {
         }
     }
 
+    /// Another layout in which the column of marks stands elsewhere, with nothing in it: its own
+    /// width goes with it, and not that of the column whose place it takes.
+    @Test(arguments: [TypeRef.table, .tree])
+    func anUnnamedColumnKeepsItsWidthInAnotherLayout(nodeType: TypeRef) throws {
+        func item(_ i: UInt64, _ cells: [String]) -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([.unsignedInt(4400 + i)] + cells.map { .string($0) }))
+        }
+        var store = try Self.store(nodeType, columns: ["PID", "Rec", "Name", "Tag"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<20).map { item($0, ["\u{1F534}", "process-\($0)", "Tagged"]) })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 1, by: 23)
+        Self.resizeByHand(harness, column: 2, by: 60)
+        Self.resizeByHand(harness, column: 3, by: 41)
+        let (marks, names, tags) = (harness.widths[1], harness.widths[2], harness.widths[3])
+        try #require(harness.columnLayout.userSized && Set([marks, names, tags]).count == 3)
+        for titles in [["PID", "", "Name", ""], ["PID", "Resident", "", ""], ["PID", "Resident", "Rec", "Tag"]] {
+            try harness.commit([.setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))])
+        }
+        #expect(harness.widths[2] == marks && harness.widths[3] == tags, "\(harness.widths) for \(marks), \(names), \(tags)")
+    }
+
     /// The pairing by itself: by name, then by place between the same neighbours, with the work of
     /// one walk. The widest table would otherwise hold the main thread for minutes.
     @Test
@@ -298,6 +320,8 @@ struct TableColumnPresentationTests {
         #expect(paired(["PID", "Resident", "", "Name"], with: ["PID", "", "Name"]) == [0, nil, 1, 2], "one that came")
         #expect(paired(["PID", "", "Name"], with: ["PID", "Resident", "", "Name"]) == [0, 2, 3], "one that went")
         #expect(paired(["PID", "CPU", "", "Name"], with: ["PID", "", "Name", "CPU"]) == [0, 3, 1, 2], "one that moved with its neighbour")
+        #expect(paired(["PID", "Resident", "", ""], with: ["PID", "", "Name", ""]) == [0, 2, 1, 3], "the unnamed ones moved up, another one is named")
+        #expect(paired(["PID", "", "Name", ""], with: ["PID", "Resident", "", ""]) == [0, 2, 1, 3], "and back")
         #expect(paired(["", "", "A"], with: []) == [nil, nil, nil])
         let many = [String](repeating: "", count: 20_000)
         let clock = ContinuousClock()

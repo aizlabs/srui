@@ -187,11 +187,12 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
     /// place.
     ///
     /// First the columns that keep their heading: one inserted among them must not take over the
-    /// next one. Then those that stand between the same two of them, in their order: as many as
-    /// before are the same ones, whatever their headings say now, and where one came or went it is
-    /// the one that is unlike the others, named among unnamed ones or the other way round. Last, a
-    /// column without a heading that stands where none was is the next one that is missing: it
-    /// moved. The work is linear in the number of columns.
+    /// next one. Where there are as many without a heading as before, those are the same ones in
+    /// their order, wherever they stand now. Then those that stand between the same two of the
+    /// first, in their order: as many as before are the same ones, whatever their headings say
+    /// now, and where one came or went it is the one that is unlike the others, named among
+    /// unnamed ones or the other way round. Last, a column without a heading that stands where
+    /// none was is the next one that is missing. The work is linear in the number of columns.
     public static func pairedColumns(
         _ new: [NSUserInterfaceItemIdentifier?], with old: [NSUserInterfaceItemIdentifier?]
     ) -> [Int?] {
@@ -199,16 +200,27 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
         var paired = new.map { name in name.flatMap { places[$0] } }
         // The columns between two that kept their heading, by the place of the one before them.
         let kept = Set(paired.compactMap { $0 })
+        let unnamed = (new: new.indices.filter { new[$0] == nil }, old: old.indices.filter { old[$0] == nil })
+        let moved = unnamed.new.count == unnamed.old.count
+        if moved { for (index, place) in zip(unnamed.new, unnamed.old) { paired[index] = place } }
         var gone: [Int: [Int]] = [:], come: [Int: [Int]] = [:]
         var before = -1
         for place in old.indices {
-            if kept.contains(place) { before = place } else { gone[before, default: []].append(place) }
+            if kept.contains(place) {
+                before = place
+            } else if old[place] != nil || !moved {
+                gone[before, default: []].append(place)
+            }
         }
         before = -1
         for index in new.indices {
-            if let place = paired[index] { before = place } else { come[before, default: []].append(index) }
+            if let place = paired[index] {
+                if new[index] != nil { before = place }
+            } else {
+                come[before, default: []].append(index)
+            }
         }
-        var moved = Set(old.indices.filter { old[$0] == nil })
+        var missing = moved ? [] : Set(unnamed.old)
         for (before, indexes) in come {
             let places = gone[before] ?? []
             var surplus = abs(indexes.count - places.count)
@@ -217,7 +229,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
                 let alike = (new[indexes[index]] == nil) == (old[places[place]] == nil)
                 if alike || surplus == 0 {
                     paired[indexes[index]] = places[place]
-                    moved.remove(places[place])
+                    missing.remove(places[place])
                     (index, place) = (index + 1, place + 1)
                 } else {
                     surplus -= 1
@@ -225,7 +237,7 @@ public final class TableCollectionAdapter: NSObject, NSTableViewDataSource, NSTa
                 }
             }
         }
-        var left = moved.sorted()[...]
+        var left = missing.sorted()[...]
         for index in new.indices where new[index] == nil && paired[index] == nil && !left.isEmpty {
             paired[index] = left.removeFirst()
         }

@@ -63,6 +63,8 @@
 // `window_ms`) ends at the newest value of any of them, so that one instant is at one place in all
 // (`axisEnd`, still a sample's time and never a client clock). A series that is over therefore
 // simply ends: no band is drawn for a gap nothing follows, and a readout there says `no sample`.
+// A graph that cannot be seen, or has nothing to draw, does not move: it stands at its newest
+// sample at once, without a frame.
 //
 // The time-axis ends never show this Mac's local clock unlabelled, in either presentation. The
 // left end is the window's length (`15 min ago`). The right end is `now` while the graph is
@@ -596,6 +598,12 @@ public final class MetricsGraphView: NSView {
         needsDisplay = true
     }
 
+    /// Whether anybody can see the graph move: it is shown, a part of it at least is in sight, and
+    /// it has something to draw.
+    private var isSeen: Bool {
+        isShown && visibleRect.intersects(bounds) && snapshot?.series.contains { !$0.samples.isEmpty } == true
+    }
+
     /// Moves the right edge on from `shownRight` to the newest offset: in a scroll, or at once.
     private func advance(from shownRight: UInt64?, isNewer: Bool = true) {
         if let animation, animation.to == newestOffset, !reduceMotionProvider() {
@@ -607,7 +615,7 @@ public final class MetricsGraphView: NSView {
         let catchesUp = isNewer && now - lastAdvance < Self.leastScrollInterval
         if isNewer { lastAdvance = now }
         if let from = shownRight, let to = newestOffset, to > from,
-           !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp, scrollDistance(to - from) >= leastScrollDistance {
+           !reduceMotionProvider(), scrollAnimationDuration > 0, !catchesUp, scrollDistance(to - from) >= leastScrollDistance, isSeen {
             animation = (from: from, to: to, start: now, shown: from)
             startTimer()
         } else {
@@ -662,6 +670,15 @@ public final class MetricsGraphView: NSView {
         if let window { return panel.follow(window) }
         // Nobody sees the rest of a motion out of a window, and the graph may come back into one
         // with no newer sample to follow (a container laid out anew).
+        standStill()
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        standStill()
+    }
+
+    private func standStill() {
         guard isAnimating else { return }
         finishMotion()
         placeCrosshair()

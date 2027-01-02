@@ -8,7 +8,7 @@
 //  - Graphs in a de-emphasized group of a de-emphasized group are parts of one figure: each draws
 //    its lines edge to edge and states neither a scale nor a time axis, and all of one timeline end
 //    at the newest value of any of them. A series that is over simply ends, and nothing is read
-//    where nothing is drawn.
+//    where nothing is drawn. A graph nobody can see, or with nothing in it, takes no frames.
 //  - Rows that grow share the height of the Scroll they are in; from their least height on they
 //    scroll, and what stands over and under the Scroll does not.
 //  - The columns of the rows, the headings and the axis stay in line at every width, whatever the
@@ -486,6 +486,42 @@ struct FigurePartsRenderingTests {
         _ = try harness.commit([Self.append(Row(0), 1, at: 303, newest: 2_200_000, [.float64(50)])])
         for graph in graphs { while graph.isAnimating { graph.animationTick() } }
         #expect(ends() == [2_200_000])
+    }
+
+    /// A graph that is hidden, scrolled out of sight or empty goes to its newest sample without a
+    /// frame, and has it when it comes into sight.
+    @Test
+    func aGraphNobodySeesTakesNoFrames() throws {
+        let harness = try Self.harness(4, size: NSSize(width: 760, height: 330))
+        defer { harness.window.close() }
+        let graphs = try Self.graphs(harness, 4)
+        let mounted = ProcessInfo.processInfo.systemUptime
+        var at: UInt64 = 300
+        func goOn() throws {
+            for graph in graphs.joined() { graph.clock = { [now = mounted + Double(at)] in now } }
+            _ = try harness.commit([Self.append(Row(0), 0, at: at, newest: 2_000_000 + (at - 299) * 60_000, [.float64(50)])])
+            at += 1
+        }
+        func moving() -> [[Bool]] { graphs.map { $0.map(\.isAnimating) } }
+        func show(_ id: NodeId, _ on: Bool) throws {
+            _ = try harness.commit([.setProperty(id: id, property: .visibility, value: .enumToken(on ? .visibilityVisible : .visibilityCollapsed))])
+            harness.place(NSSize(width: 760, height: 330))
+        }
+        _ = try harness.commit([.modelDelete(id: Row(1).samples(0), index: 0, count: 300, itemIds: [])])
+        try goOn()
+        #expect(moving() == [[true, true], [false, true], [true, true], [false, false]], "what is seen, and has a line")
+        // What is hidden in the middle of a motion stops.
+        try show(Self.figure, false)
+        #expect(graphs.joined().allSatisfy { !$0.isAnimating && $0.timer == nil })
+        let frames = graphs.joined().map(\.animationFrameCount)
+        try goOn()
+        #expect(graphs.joined().allSatisfy { !$0.isAnimating && $0.timer == nil }, "a page that is not in front")
+        #expect(graphs.joined().map(\.animationFrameCount) == frames)
+        try show(Self.figure, true)
+        #expect(graphs.joined().allSatisfy { $0.displayedRightOffset == 2_120_000 }, "at its newest sample at once")
+        try goOn()
+        #expect(graphs[0][0].isAnimating)
+        for graph in graphs.joined() { while graph.isAnimating { graph.clock = { .infinity }; graph.animationTick() } }
     }
 
     // MARK: - Texts and focus

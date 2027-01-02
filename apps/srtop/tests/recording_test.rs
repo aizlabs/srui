@@ -2289,6 +2289,84 @@ fn another_interval_leaves_an_average_as_it_is() {
     assert_eq!(over(&e), "average 18% · peak 90%", "ten seconds of them");
 }
 
+/// What a graph is drawn to and the Text over it change in one commit, as the
+/// scale grows and as a peak leaves the window: no client ever shows one of
+/// them without the other.
+#[test]
+fn a_scale_and_its_text_change_in_one_commit() {
+    /// What every commit leaves the scales of the two graphs of the first
+    /// place at, by axis and by Text.
+    #[derive(Debug)]
+    struct Scales {
+        axis: PropertyRef,
+        seen: Mutex<Vec<[(f64, String); 2]>>,
+    }
+    impl CommitValidator for Scales {
+        fn check(
+            &self,
+            _: &SemanticStore,
+            _: &[Operation],
+            after: &SemanticStore,
+        ) -> Result<(), StoreError> {
+            use srui_sdk::metrics::props;
+            let ids = recorded::entry(0);
+            let scales = [ids.cpu, ids.resident].map(|cell| {
+                let held = |node, property| after.get_node(node).unwrap().get_property(property);
+                let top = match held(cell.graph, self.axis) {
+                    Some(Value::Record(axis)) => axis
+                        .properties
+                        .iter()
+                        .find(|held| held.property.local_id == props::RANGE_MAX)
+                        .map_or(0.0, |held| held.value.as_float64().unwrap()),
+                    other => panic!("{other:?}"),
+                };
+                let text = held(cell.top, TEXT).and_then(Value::as_string);
+                (top, text.unwrap().to_string())
+            });
+            let mut seen = self.seen.lock().unwrap();
+            if seen.last() != Some(&scales) {
+                seen.push(scales);
+            }
+            Ok(())
+        }
+    }
+    const MIB: u64 = 1 << 20;
+    // The peak leaves with a sample, and with the gap that no sample came.
+    for stale in [false, true] {
+        let mut e = Explorer::with_window(10);
+        e.host.ticks.insert(300, 40);
+        e.host.resident.insert(300, 2 * MIB);
+        e.record(300);
+        e.scans(1..=2);
+        let namespace = lock_view(&e.view).dashboard().unwrap().namespace();
+        let scales = Arc::new(Scales {
+            axis: namespace.prop(srui_sdk::metrics::props::PRIMARY_AXIS),
+            seen: Mutex::default(),
+        });
+        e.session
+            .add_commit_validator(Arc::clone(&scales) as Arc<dyn CommitValidator>);
+        e.host.ticks.insert(300, 250);
+        e.host.resident.insert(300, 88 * MIB);
+        e.scan(3);
+        e.host.ticks.insert(300, 40);
+        e.host.resident.insert(300, 2 * MIB);
+        e.scans(4..=11);
+        if stale {
+            e.tick(15 * SECOND);
+        } else {
+            e.scans(12..=14);
+        }
+        let small = [(100.0, "100%"), (2.5 * MIB as f64, "2.5 MiB")];
+        let large = [(400.0, "400%"), (100.0 * MIB as f64, "100 MiB")];
+        let said = scales.seen.lock().unwrap().clone();
+        let said: Vec<[(f64, &str); 2]> = said
+            .iter()
+            .map(|scales| [0, 1].map(|at| (scales[at].0, &*scales[at].1)))
+            .collect();
+        assert_eq!(said, [small, large, small], "stale: {stale}");
+    }
+}
+
 /// The time axis ends now while something is read, and where the last line ends
 /// once nothing is recorded any more.
 #[test]

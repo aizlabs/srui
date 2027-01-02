@@ -1201,8 +1201,11 @@ pub struct Dashboard {
     /// The rows of the Customize Layout sheet's list as published.
     customize: Vec<(Item, [String; 3])>,
     /// The window texts and states as published ([`Self::publish_window`]).
-    window: std::collections::BTreeMap<(NodeId, PropertyRef), Value>,
+    window: WindowState,
 }
+
+/// What the window's texts and states are as published.
+type WindowState = std::collections::BTreeMap<(NodeId, PropertyRef), Value>;
 
 impl ProcessGraphs {
     /// The graph that carries `series`.
@@ -1410,6 +1413,41 @@ impl ProcessGraphs {
             if self.tops[at].is_none_or(|held| change(top, held)) {
                 set_process_top(m, self.graph_of(series), namespace, series.unit(), top)?;
                 self.tops[at] = Some(top);
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of a graph's top line, as the Text over a recording's graph
+    /// says it: empty while nothing is drawn to it.
+    fn scale_text(&self, series: ProcessSeries) -> String {
+        let at = series.index();
+        let drawn = self.shown.iter().any(|shown| shown.tops[at].is_some());
+        let top = self.tops[at].filter(|_| drawn);
+        top.map(|top| scale_text(series.unit(), top))
+            .unwrap_or_default()
+    }
+
+    /// Has the Texts over the two graphs of place `slot` of the Recorded page
+    /// say what the graphs are drawn to, in the commit that changes it.
+    /// `window` is what the window's texts say as published.
+    fn state_scales(
+        &self,
+        m: &mut MetricsTxn<'_>,
+        slot: usize,
+        window: &mut WindowState,
+    ) -> Result<(), StoreError> {
+        let ids = crate::recorded::entry(slot);
+        for (series, cell) in ProcessSeries::ALL.into_iter().zip([ids.cpu, ids.resident]) {
+            let property = (cell.top, PropertyRef::TEXT);
+            let words = Value::String(self.scale_text(series));
+            if window.get(&property) != Some(&words) {
+                m.apply(Operation::set_property(
+                    property.0,
+                    property.1,
+                    words.clone(),
+                ))?;
+                window.insert(property, words);
             }
         }
         Ok(())
@@ -1693,7 +1731,7 @@ impl Dashboard {
             section: Section::default(),
             selected: None,
             customize: Vec::new(),
-            window: std::collections::BTreeMap::new(),
+            window: WindowState::new(),
         };
         let mut staged = dashboard.clone();
         session.transaction(|ui| staged.create(ui, history))?;
@@ -1789,10 +1827,7 @@ impl Dashboard {
                 summary: shown.spans[at]
                     .map(|span| span_text(series, span).join(" · "))
                     .unwrap_or_default(),
-                top: graphs.tops[at]
-                    .filter(|_| shown.tops[at].is_some())
-                    .map(|top| scale_text(series.unit(), top))
-                    .unwrap_or_default(),
+                top: graphs.scale_text(series),
             }
         })
     }
@@ -4078,6 +4113,7 @@ impl Dashboard {
                 .into_iter()
                 .collect();
             let newest = graphs.sync(m, &wanted, interval_ms, namespace)?;
+            graphs.state_scales(m, slot, &mut self.window)?;
             let summaries = graphs.summaries(history, &newest, interval_ms);
             graphs.summarize(m, summaries)?;
         }
@@ -4217,6 +4253,9 @@ impl Dashboard {
                     for graphs in staged.drill.iter_mut().chain(&mut staged.recorded) {
                         marked +=
                             graphs.mark_stale(m, history, &drill_due, interval_ms, namespace)?;
+                        if let Subjects::Recorded(slot) = graphs.subjects {
+                            graphs.state_scales(m, slot, &mut staged.window)?;
+                        }
                     }
                 }
                 Ok(marked)

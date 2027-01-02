@@ -3941,7 +3941,9 @@ impl ProcessView {
                 let Some(row) = self.rows.iter().find(|row| row.item_id == item).cloned() else {
                     return Ok(Err(CHANGED_MEANWHILE.to_string()));
                 };
-                self.holder = Holder::Client(client.to_vec());
+                // A command, and no selection of this client's: what it shows
+                // selected may be another one by now, whose command the next is.
+                self.holder = Holder::Brought(client.to_vec());
                 self.inspector.select(&row);
                 self.follow.selected(Some(&row));
                 self.publish_selection(session)?;
@@ -4143,7 +4145,7 @@ impl ProcessView {
     /// parent hides that one.
     fn hidden_under<'a>(&self, rows: &'a [Row], item: ItemId) -> Option<&'a Row> {
         match &self.holder {
-            Holder::Client(client) => {
+            Holder::Client(client) | Holder::Brought(client) => {
                 let collapsed = self.disclosure.of(client)?;
                 outermost_collapsed(rows, item, |row| collapsed.contains(row))
             }
@@ -7908,6 +7910,10 @@ enum Holder {
     Every,
     /// The selection one client reported, or a promotion it asked for.
     Client(Vec<u8>),
+    /// A row that client shows, to which a command of its context menu brought
+    /// the inspector back ([`ProcessView::aim`]): its disclosure hides it like
+    /// its selection, but nobody has selected it last.
+    Brought(Vec<u8>),
 }
 
 impl Holder {
@@ -7915,7 +7921,7 @@ impl Holder {
     fn is(&self, client: &[u8]) -> bool {
         match self {
             Holder::Every => true,
-            Holder::Client(holder) => holder.as_slice() == client,
+            Holder::Client(holder) | Holder::Brought(holder) => holder.as_slice() == client,
         }
     }
 }

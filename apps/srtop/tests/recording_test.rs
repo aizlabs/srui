@@ -3161,7 +3161,33 @@ fn a_command_is_for_the_process_its_user_means_or_for_none() {
     fn switch(e: &Explorer, tree: bool) {
         lock_view(&e.view).set_view(&e.session, Some(tree)).unwrap();
     }
-    let crossings: [(&str, Crossing, Meant); 21] = [
+    /// Alice had 300 selected and tagged it in its context menu, which `other`
+    /// has Bob take the inspector from just before that arrives. Her window
+    /// then shows what Bob did, and not yet that the inspector is back at 300.
+    fn brought_back(e: &mut Explorer, other: fn(&mut Explorer)) -> u64 {
+        e.select(300);
+        let seen = e.session.current_revision();
+        other(e);
+        let shown = e.session.current_revision();
+        e.press(seen, srui_process_explorer::chrome::CT_TAG);
+        assert_eq!(e.text(window::INSPECTOR_TITLE), "worker-300");
+        shown
+    }
+    let crossings: [(&str, Crossing, Meant); 23] = [
+        (
+            "a command brought the inspector back, and the other's match is selected here",
+            |e| {
+                brought_back(e, |e| {
+                    search(e, BOB, 302);
+                })
+            },
+            [None, None, Some(302)],
+        ),
+        (
+            "the same, and the other's process is read",
+            |e| brought_back(e, |e| e.select_by(BOB, 302)),
+            [None, None, Some(300)],
+        ),
         (
             "the other user's process is read, and gone again",
             |e| {

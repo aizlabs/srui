@@ -60,7 +60,7 @@
 // one line of headings and over one time axis, all of which the server's own widgets state. A part
 // draws its lines, and three guide lines (top, middle and floor), edge to edge, and states neither
 // its scale nor a time axis; every part of one figure with the same timeline (`epoch_unix_ms` and
-// `window_ms`) ends at the newest item of any of them, so that one instant is at one place in all
+// `window_ms`) ends at the newest value of any of them, so that one instant is at one place in all
 // (`axisEnd`, still a sample's time and never a client clock). A series that is over therefore
 // simply ends: no band is drawn for a gap nothing follows, and a readout there says `no sample`.
 //
@@ -381,12 +381,12 @@ public final class MetricsGraphView: NSView {
             needsDisplay = true
         }
     }
-    /// The newest offset of the figure the graph is a part of: where its time axis ends, where that
-    /// is newer than its own newest item. Set by `LayoutRenderer` after every commit.
+    /// Where the time axis of the figure ends that the graph is a part of, in place of its own
+    /// newest item. Set by `LayoutRenderer` after every commit.
     public var axisEnd: UInt64? {
         didSet {
             guard axisEnd != oldValue else { return }
-            let before = [snapshot?.newestOffset, oldValue].compactMap { $0 }.max()
+            let before = oldValue ?? snapshot?.newestOffset
             guard before != newestOffset else { return }
             // A graph that has just come into the figure is where the others are at once.
             advance(from: oldValue == nil ? nil : animation?.shown ?? before)
@@ -395,7 +395,7 @@ public final class MetricsGraphView: NSView {
         }
     }
     /// Where the time axis ends.
-    private var newestOffset: UInt64? { [snapshot?.newestOffset, axisEnd].compactMap { $0 }.max() }
+    private var newestOffset: UInt64? { axisEnd ?? snapshot?.newestOffset }
 
     /// The graph's least height for its presentation; `ControlFactory` activates it at mount.
     public private(set) lazy var leastHeightConstraint: NSLayoutConstraint =
@@ -1455,7 +1455,7 @@ public final class MetricsGraphView: NSView {
             epochUnixMs: snapshot.epochUnixMs, offset: offset, utcOffsetSeconds: utcOffsetSeconds
         ) ?? MetricsFormat.unknownClock
         let lines = snapshot.series.map { series -> String in
-            guard let index = series.sampleIndex(readAt: offset) else {
+            guard let index = series.sampleIndex(readAt: offset, endsWithItsLine: isPart) else {
                 return "\(MetricsAccessibility.seriesLabel(series)): no sample"
             }
             let text = MetricsAccessibility.itemText(series, at: index, epochUnixMs: snapshot.epochUnixMs, utcOffsetSeconds: utcOffsetSeconds)
@@ -1464,9 +1464,14 @@ public final class MetricsGraphView: NSView {
         return ([time] + lines).joined(separator: "\n")
     }
 
-    /// Every item offset of every series, ascending (the stops of keyboard navigation).
+    /// Every item offset of every series, ascending (the stops of keyboard navigation). In a part of
+    /// a figure the gap nothing follows is none: it is not drawn.
     private var itemOffsets: [Int64] {
-        Array(Set(snapshot?.series.flatMap { $0.samples.map { Int64($0.offset) } } ?? [])).sorted()
+        Array(Set(snapshot?.series.flatMap { series -> [Int64] in
+            var samples = series.samples[...]
+            if isPart, case .gap? = samples.last { samples = samples.dropLast() }
+            return samples.map { Int64($0.offset) }
+        } ?? [])).sorted()
     }
 
     /// Moves the crosshair to the previous (-1) or next (+1) item of any series.

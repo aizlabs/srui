@@ -7,7 +7,8 @@
 //
 //  - Graphs in a de-emphasized group of a de-emphasized group are parts of one figure: each draws
 //    its lines edge to edge and states neither a scale nor a time axis, and all of one timeline end
-//    at the newest item of any of them. A series that is over simply ends.
+//    at the newest value of any of them. A series that is over simply ends, and nothing is read
+//    where nothing is drawn.
 //  - Rows that grow share the height of the Scroll they are in; from their least height on they
 //    scroll, and what stands over and under the Scroll does not.
 //  - The columns of the rows, the headings and the axis stay in line at every width, whatever the
@@ -428,6 +429,63 @@ struct FigurePartsRenderingTests {
         #expect(beyond.title != last.title && over.lastCrosshairX != nil, "the line and the time under the pointer are there")
         harness.panel.surroundings.pointer = { nil }
         harness.panel.reconcile()
+    }
+
+    /// Where nothing is drawn nothing is read: from right after the newest value on, and where a
+    /// series says why it is over. A graph that is no part of a figure says for three intervals what
+    /// its newest value was, and a gap for as long as it lasts.
+    @Test
+    func nothingIsReadWhereNothingIsDrawn() throws {
+        let harness = try Self.harness(2, size: NSSize(width: 1280, height: 852))
+        defer { harness.window.close() }
+        let over = try Self.graphs(harness, 2)[1][0]
+        func read(_ offset: Int64, isPart: Bool) throws -> String {
+            let snapshot = try #require(over.snapshot)
+            return try #require(MetricsReadout(snapshot, at: offset, utcOffsetSeconds: 0, isPart: isPart).rows.first).value
+        }
+        for offset in [Int64(1_900_001), 1_902_000, 1_903_000] {
+            #expect(try read(offset, isPart: true) == "no sample")
+            #expect(try read(offset, isPart: false).hasSuffix("%"))
+        }
+        #expect(try read(1_900_000, isPart: true).hasSuffix("%"), "the newest value itself")
+        // The pointer and the arrow keys.
+        func pointed(_ offset: Int64) throws -> String {
+            let edges = try #require(over.currentLayout())
+            over.movePointer(toViewX: CGFloat(offset - edges.leftOffset) / CGFloat(edges.rightOffset - edges.leftOffset) * over.plotRect.width)
+            return try #require(over.readout?.rows.first).value
+        }
+        #expect(try pointed(1_895_000).hasSuffix("%") && pointed(1_903_500) == "no sample")
+        _ = try harness.commit([Self.append(Row(1), 0, at: 300, newest: 1_901_000, [.unsignedInt(GapReason.collectorError.rawValue)])])
+        #expect(try pointed(1_895_000).hasSuffix("%") && pointed(1_903_500) == "no sample" && pointed(1_990_000) == "no sample")
+        #expect(try read(1_990_000, isPart: false) != "no sample", "a gap lasts in every other graph")
+        #expect(over.description(at: 1_990_000)?.hasSuffix(": no sample") == true)
+        over.point(at: nil)
+        harness.panel.reconcile()
+        for _ in 0..<2 {
+            over.moveCrosshair(by: 1)
+            #expect(over.crosshairOffset == 1_900_000, "the keys stop at what is drawn")
+        }
+        harness.panel.leaveSample(of: over)
+    }
+
+    /// The axis ends at the newest value of any line, whatever gaps there are after it, and goes on
+    /// with the next one.
+    @Test
+    func theFigureEndsAtItsNewestValue() throws {
+        let harness = try Self.harness(2, size: NSSize(width: 1280, height: 852))
+        defer { harness.window.close() }
+        let graphs = try Self.graphs(harness, 2).joined()
+        func ends() -> Set<UInt64?> { Set(graphs.flatMap { [$0.axisEnd, $0.displayedRightOffset] }) }
+        for (index, reason) in [GapReason.collectorError, .stale, .collectorError].enumerated() {
+            let at = UInt64(index)
+            _ = try harness.commit([0, 1].map {
+                Self.append(Row(0), $0, at: 300 + at, newest: 2_010_000 + 60_000 * at, [.unsignedInt(reason.rawValue)])
+            })
+            #expect(ends() == [2_000_000], "\(reason)")
+        }
+        _ = try harness.commit([Self.append(Row(0), 1, at: 303, newest: 2_200_000, [.float64(50)])])
+        for graph in graphs { while graph.isAnimating { graph.animationTick() } }
+        #expect(ends() == [2_200_000])
     }
 
     // MARK: - Texts and focus

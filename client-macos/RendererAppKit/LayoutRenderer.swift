@@ -925,8 +925,8 @@ public final class LayoutRenderer {
     }
 
     /// Gives every graph that is a part of a larger figure the end of that figure's time axis
-    /// (PX-073-G20): the newest item of any part with the same timeline. After every commit and
-    /// mount, when each graph has read its own models.
+    /// (PX-073-G20): the newest value of any part with the same timeline, or the newest gap where
+    /// there is no value. After every commit and mount, when each graph has read its own models.
     /// lc-debt: one more scan of every mounted handle per commit with the profile active, as in
     /// `refreshMetricsViews`; upgrade path: the same set of metrics handles.
     private func alignMetricsFigures(in store: SemanticStore) {
@@ -941,7 +941,8 @@ public final class LayoutRenderer {
             parts[Timeline(figure: figure, epoch: snapshot.epochUnixMs, window: snapshot.windowMs), default: []].append(graph)
         }
         for graphs in parts.values {
-            let end = graphs.compactMap { $0.snapshot?.newestOffset }.max()
+            let end = graphs.compactMap { $0.snapshot?.newestValueOffset }.max()
+                ?? graphs.compactMap { $0.snapshot?.newestOffset }.max()
             for graph in graphs { graph.axisEnd = end }
         }
     }

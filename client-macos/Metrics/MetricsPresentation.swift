@@ -82,9 +82,17 @@ public struct MetricsSeriesSnapshot: Equatable, Sendable {
     /// Index of the item read at `offset` of a time axis that may go on past this series' end
     /// (PX-073-G20): the one that covers it, but none where the series is over. Its newest value
     /// covers no more than the three intervals after which one that goes on would be stale
-    /// (spec 5.7): where its line has ended it has no value.
-    public func sampleIndex(readAt offset: Int64) -> Int? {
-        if intervalMs > 0, case .value(let newest, _)? = samples.last,
+    /// (spec 5.7): where its line has ended it has no value. In a part of a figure
+    /// (`endsWithItsLine`) nothing is drawn after the newest value, nor for a gap nothing follows,
+    /// and nothing is read there.
+    public func sampleIndex(readAt offset: Int64, endsWithItsLine: Bool = false) -> Int? {
+        if endsWithItsLine {
+            switch samples.last {
+            case .value(let newest, _)?: guard offset <= Int64(clamping: newest) else { return nil }
+            case .gap(let began, _)?: guard offset < Int64(clamping: began) else { return nil }
+            case nil: return nil
+            }
+        } else if intervalMs > 0, case .value(let newest, _)? = samples.last,
            offset > Int64(clamping: newest) + 3 * Int64(clamping: intervalMs) {
             return nil
         }
@@ -106,6 +114,13 @@ public struct MetricsGraphSnapshot: Equatable, Sendable {
     /// The newest offset of any series: the graph's right edge (spec 5.1, 13 "no extrapolation").
     public var newestOffset: UInt64? {
         series.compactMap { $0.samples.last?.offset }.max()
+    }
+
+    /// The newest offset at which any series has a value: where the last line ends.
+    public var newestValueOffset: UInt64? {
+        series.compactMap { series in
+            series.samples.last { if case .value = $0 { true } else { false } }?.offset
+        }.max()
     }
 
     /// Reads a graph node; `nil` when it is not a well-formed graph of this namespace (a capable
@@ -307,8 +322,8 @@ public struct MetricsPlotLayout: Equatable, Sendable {
 
     /// Lays `graph` out in a `width` x `height` plot (y grows upward from 0). `rightOffset` lets a
     /// scroll animation trail the newest offset; it is clamped to it, so nothing right of the newest
-    /// sample is ever drawn. `axisEnd` is the newest offset of the other graphs this one shares its
-    /// time axis with, where that is newer than its own.
+    /// sample is ever drawn. `axisEnd` is where the time axis of the figure ends that this graph is
+    /// a part of, in place of its own newest offset.
     ///
     /// One clipping rule for both edges: each series draws the part of its trace that lies inside
     /// the window [left, right] (`trace(_:left:right:)`), and each axis range is chosen from exactly
@@ -479,7 +494,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
     public static func edges(
         of graph: MetricsGraphSnapshot, rightOffset: UInt64? = nil, axisEnd: UInt64? = nil
     ) -> (left: Int64, right: Int64) {
-        let newest = Swift.max(graph.newestOffset ?? 0, axisEnd ?? 0)
+        let newest = axisEnd ?? graph.newestOffset ?? 0
         let right = Int64(Swift.min(rightOffset ?? newest, newest))
         return (right - Int64(graph.windowMs), right)
     }

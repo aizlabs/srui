@@ -71,6 +71,7 @@ struct ProcessExplorerLatencyTests {
     @Test(.timeLimit(.minutes(4)))
     @MainActor
     func localInteractionGainsNoRTTWhileRemoteResultsAreDelayedByIt() async throws {
+        try Self.warmTextInput()
         let harness = try await LatencyHarness.launch(srtopArguments: ["--fake-repeated-names"])
         var evidence: [RTTEvidence] = []
         do {
@@ -126,6 +127,27 @@ struct ProcessExplorerLatencyTests {
                     "a remote result at \(run.rtt) ms RTT took \(run.remote.max()!)")
             print("PX-025 native latency evidence: rtt \(run.rtt) ms; typing \(Self.list(run.typing)); caret \(Self.list(run.caret)); scrolling \(Self.list(run.scrolling)); remote filter result \(Self.list(run.remote)); held at local completion \(run.heldAtLocalCompletion)/\(run.typing.count); bytes sent during caret+scroll \(run.sentDuringCaretAndScroll)")
         }
+    }
+
+    /// Types two characters into a field that belongs to nobody. AppKit loads its emoji and input
+    /// statistics tables with the first keystrokes of a process, once; on a busy machine that took
+    /// 54 to 65 ms of one of the first two samples at 0 ms RTT, and it is neither the client's work
+    /// nor a wait for the server, which is what the samples are about.
+    @MainActor
+    private static func warmTextInput() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 60),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 180, height: 22))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        let editor = try #require(window.firstResponder as? NSTextView)
+        for (character, keyCode) in [("a", UInt16(0)), ("b", 11)] {
+            editor.keyDown(with: try keyEvent(character, keyCode: keyCode, in: window))
+        }
+        #expect(editor.string == "ab")
     }
 
     @MainActor

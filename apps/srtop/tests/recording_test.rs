@@ -116,6 +116,8 @@ struct Host {
     ticks: BTreeMap<u32, u64>,
     /// How many seconds a share is measured over, where that is not one.
     measured: Option<u64>,
+    /// Whether a scan only reads the counters a share is measured from.
+    warming: bool,
     /// The resident bytes of these processes.
     resident: BTreeMap<u32, u64>,
 }
@@ -177,16 +179,20 @@ impl ProcessSource for Host {
                             .copied()
                             .unwrap_or(u64::from(*pid) << 12),
                     ),
-                    cpu: CpuUsage::Measured(CpuInterval {
-                        ticks: measured
-                            * self
-                                .ticks
-                                .get(pid)
-                                .copied()
-                                .unwrap_or((u64::from(*pid) + scan) % 60),
-                        ticks_per_second: 100,
-                        elapsed: Duration::from_secs(measured),
-                    }),
+                    cpu: if self.warming {
+                        CpuUsage::WarmingUp
+                    } else {
+                        CpuUsage::Measured(CpuInterval {
+                            ticks: measured
+                                * self
+                                    .ticks
+                                    .get(pid)
+                                    .copied()
+                                    .unwrap_or((u64::from(*pid) + scan) % 60),
+                            ticks_per_second: 100,
+                            elapsed: Duration::from_secs(measured),
+                        })
+                    },
                 })
                 .collect()
         };
@@ -2262,6 +2268,20 @@ fn an_average_leaves_out_the_time_nothing_was_recorded() {
     e.host.measured = Some(61);
     e.scan(64);
     assert_eq!(over(&e), equal, "paused");
+    // From a baseline on the time was measured, however long it was: a scan
+    // came late.
+    let mut e = Explorer::start();
+    e.host.warming = true;
+    e.record(300);
+    e.scan(1);
+    e.host.warming = false;
+    e.host.ticks.insert(300, 90);
+    e.host.measured = Some(2);
+    e.scan(3);
+    e.host.ticks.insert(300, 0);
+    e.host.measured = None;
+    e.scan(4);
+    assert_eq!(over(&e), "average 60% · peak 90%", "a baseline");
     // No scan for a minute.
     let mut e = begun();
     e.host.measured = Some(61);

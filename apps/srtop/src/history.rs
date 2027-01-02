@@ -937,9 +937,10 @@ impl Track {
     /// successful read for `STALE_AFTER_INTERVALS` intervals (the longer of
     /// the interval in force at the previous read and now) records its
     /// `stale` gap ([`Series::stale_due`]). The first reading is a rate
-    /// measured over `over_ms`; of one that follows no sample no more than one
-    /// interval counts, since a rate first read after a pause or an outage was
-    /// measured across it.
+    /// measured over `over_ms`; of one that follows neither a sample nor the
+    /// baseline it was measured from (`warming up`) no more than one interval
+    /// counts, since a rate first read after a pause or an outage was measured
+    /// across it.
     fn record(
         &mut self,
         now: u64,
@@ -966,8 +967,11 @@ impl Track {
         }
         self.last_read = Some(now);
         self.last_interval_ms = interval_ms;
-        let after_a_sample = matches!(self.series[0].last(), Some((_, Reading::Sample(_))));
-        let over_ms = if after_a_sample {
+        let measured_from_there = matches!(
+            self.series[0].last(),
+            Some((_, Reading::Sample(_) | Reading::Gap(GapReason::WarmingUp)))
+        );
+        let over_ms = if measured_from_there {
             over_ms
         } else {
             over_ms.min(u32::try_from(interval_ms).unwrap_or(u32::MAX))

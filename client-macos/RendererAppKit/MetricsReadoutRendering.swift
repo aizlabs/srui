@@ -161,7 +161,7 @@ public final class MetricsReadoutPanel: NSPanel {
     /// How often the reading shown was made anew: nothing between two frames of a graph's motion,
     /// two events or two commits is a reason to.
     private(set) var showCount = 0
-    /// How often a reading had the run loop take another turn, so that what changed is drawn.
+    /// How often the run loop was asked to take another turn, so that what changed is drawn.
     private(set) var turnsAsked = 0
 
     public init() {
@@ -198,16 +198,20 @@ public final class MetricsReadoutPanel: NSPanel {
         turns = CFRunLoopObserverCreateWithHandler(nil, activities, true, .max) { [weak self] observer, _ in
             MainActor.assumeIsolated {
                 // What changed is drawn in the next turn, which must not wait for an event.
-                if self?.reconcile() == true {
-                    self?.turnsAsked += 1
-                    CFRunLoopWakeUp(CFRunLoopGetMain())
-                }
+                if self?.reconcile() == true { self?.askForTurn() }
                 guard self?.windows.anyObject == nil else { return }
                 self?.turns = nil
                 CFRunLoopObserverInvalidate(observer)
             }
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), turns, .commonModes)
+    }
+
+    /// The one thing here that wakes the run loop, and so is counted whether or not it was for a
+    /// reading.
+    private func askForTurn() {
+        turnsAsked += 1
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     /// The arrow keys went to the sample at `offset`, which is one of each of `series`.

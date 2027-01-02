@@ -577,6 +577,11 @@ pub trait ActionTargets {
     fn selection_published(&self) -> bool {
         self.selected().is_some()
     }
+    /// Which process that is, in the words of its row (`PID 4410 · name`), kept after the row has
+    /// left the list (PX-073-G21).
+    fn selected_who(&self) -> Option<String> {
+        None
+    }
     /// The account name of `uid`, where the server knows it.
     fn account_name(&self, _uid: u32) -> Option<String> {
         None
@@ -1749,9 +1754,11 @@ impl ActionGate {
         self.pending = None;
         if self.confirm_parent.is_some() {
             self.subject = targets.selected().map(|key| Subject {
-                named: match (targets.state_of(&key), &key.pid) {
-                    (TargetState::Current { who, .. }, _) => question::named(&who),
-                    (_, Observed::Known(pid)) => format!("PID {pid}"),
+                named: match (targets.state_of(&key), targets.selected_who(), &key.pid) {
+                    (TargetState::Current { who, .. }, ..) | (_, Some(who), _) => {
+                        question::named(&who)
+                    }
+                    (_, None, Observed::Known(pid)) => format!("PID {pid}"),
                     _ => "this process".into(),
                 },
                 key,

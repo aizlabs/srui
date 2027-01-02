@@ -7584,6 +7584,10 @@ impl crate::actions::ActionTargets for ProcessView {
         self.selection_published()
     }
 
+    fn selected_who(&self) -> Option<String> {
+        self.inspector.selected_row().map(crate::tags::who)
+    }
+
     fn account_name(&self, uid: u32) -> Option<String> {
         match self.owner.names().name(uid) {
             crate::owner::AccountName::Named(name) => Some(name.to_string()),

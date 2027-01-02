@@ -793,6 +793,21 @@ fn a_process_that_ended_or_was_replaced_withdraws_the_question() {
     assert!(w.outcome_line().is_empty(), "no outcome of nothing");
 }
 
+/// A process that ended before it was asked about is named like any other:
+/// its row has left, the inspector still shows it.
+#[test]
+fn a_question_about_an_ended_process_names_it() {
+    let mut w = window();
+    w.select(4101);
+    w.sample(without(4101));
+    w.click(MP_TERMINATE);
+    w.says_only(
+        "Cannot terminate worker (PID 4101)",
+        "This process has ended.",
+    );
+    assert_eq!((w.opens(), w.sent()), (0, vec![]));
+}
+
 /// Updates pause while the question waits: Terminate is disabled and the
 /// sheet says what to do, the process still named; updates resume and the
 /// first scan that confirms it enables Terminate again. The question still

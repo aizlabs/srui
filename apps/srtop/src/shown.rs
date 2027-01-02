@@ -114,6 +114,13 @@ pub(crate) struct Said {
     pub(crate) started: Told<u64>,
 }
 
+/// A selection the server could not take: its client had since been shown
+/// another one, or another list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NotTaken;
+/// A process, or none.
+type Choice<'a> = Result<Option<&'a ProcessKey>, NotTaken>;
+
 /// A row of the process list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Picked {
@@ -140,6 +147,8 @@ pub(crate) enum Shown {
 #[derive(Debug)]
 struct Promotion {
     of: u64,
+    /// The client whose search it was, if it was one's.
+    by: Option<Vec<u8>>,
     row: Option<Picked>,
 }
 
@@ -174,21 +183,31 @@ impl Selections {
 
     /// Every client shows `row` selected from `revision` on.
     pub(crate) fn promoted(&mut self, revision: u64, row: Picked) {
-        self.promotions.push(
-            revision,
-            Promotion {
-                of: revision,
-                row: Some(row),
-            },
-        );
+        let promotion = Promotion {
+            of: revision,
+            by: None,
+            row: Some(row),
+        };
+        self.promotions.push(revision, promotion);
+    }
+
+    /// The newest promotion is the match `client` searched for.
+    pub(crate) fn searched(&mut self, client: &[u8]) {
+        if let Some((_, last)) = self.promotions.entries.back_mut() {
+            last.by = Some(client.to_vec());
+        }
     }
 
     /// The store holds no promotion from `revision` on.
     pub(crate) fn withdrawn(&mut self, revision: u64) {
         let last = self.promotions.entries.back();
-        if let Some((_, Promotion { of, row: Some(_) })) = last {
-            let of = *of;
-            self.promotions.push(revision, Promotion { of, row: None });
+        if let Some((_, last)) = last.filter(|(_, last)| last.row.is_some()) {
+            let gone = Promotion {
+                of: last.of,
+                by: None,
+                row: None,
+            };
+            self.promotions.push(revision, gone);
         }
     }
 
@@ -210,31 +229,90 @@ impl Selections {
         }
     }
 
+    /// `client` shows `row` no more, which was selected there, since it keeps
+    /// the branch of it collapsed.
+    pub(crate) fn collapsed(&mut self, client: &[u8], row: Picked) {
+        let reported = self.reports.get(client).map_or(0, |(at, _)| *at);
+        let last = self.promotions.entries.back();
+        let promoted = last.map_or(0, |(_, last)| last.of);
+        self.reported(client, reported.max(promoted), Shown::Perhaps(row));
+    }
+
     /// Whether any client reported a row it may still show.
     pub(crate) fn any_reported(&self) -> bool {
         let mut reported = self.reports.values();
         reported.any(|(_, shown)| matches!(shown, Shown::Process(_)))
     }
 
-    /// What `client` shows selected where it shows revision `observed`, and
-    /// from which revision on it has known that.
-    pub(crate) fn at(&self, client: &[u8], observed: u64) -> (u64, Shown) {
+    /// What `client` shows selected where it shows revision `observed`.
+    pub(crate) fn at(&self, client: &[u8], observed: u64) -> Shown {
         let report = self.reports.get(client);
         let Some((_, promotion)) = self.promotions.at(observed) else {
             return match report {
-                _ if self.promotions.dropped => (0, Shown::Unknown),
-                Some((at, shown)) => (*at, shown.clone()),
-                None if self.forgotten.is_some() => (0, Shown::Unknown),
-                None => (0, Shown::Nothing),
+                _ if self.promotions.dropped => Shown::Unknown,
+                Some((_, shown)) => shown.clone(),
+                None if self.forgotten.is_some() => Shown::Unknown,
+                None => Shown::Nothing,
             };
         };
-        match (report, self.forgotten) {
-            (Some((at, shown)), _) if *at >= promotion.of => (*at, shown.clone()),
-            (None, Some(at)) if at >= promotion.of => (0, Shown::Unknown),
-            _ => (
-                promotion.of,
-                promotion.row.clone().map_or(Shown::Nothing, Shown::Process),
-            ),
+        match (report, &promotion.row) {
+            (Some((at, shown)), _) if *at >= promotion.of => shown.clone(),
+            (None, _) if self.forgotten.is_some_and(|at| at >= promotion.of) => Shown::Unknown,
+            (_, Some(row)) => Shown::Process(row.clone()),
+            (None, None) => Shown::Nothing,
+            // Brought up by a snapshot, a client never showed a match that came
+            // and went meanwhile, and has its own row still.
+            (Some((_, Shown::Process(row))), None) => Shown::Perhaps(row.clone()),
+            (Some((_, shown)), None) => shown.clone(),
         }
+    }
+
+    /// What `client` chose itself, by the row it reported last and by every
+    /// search it made, and when: on which revision, or in which the match was
+    /// promoted. `Err` is a report the server did not take. Another client's
+    /// search is no choice of its own, whatever it shows.
+    fn choices(&self, client: &[u8]) -> impl Iterator<Item = (u64, Choice<'_>)> + use<'_> {
+        let searches = self.promotions.entries.iter().filter_map({
+            let client = client.to_vec();
+            move |(_, promotion)| {
+                let row = promotion.row.as_ref()?;
+                (promotion.by.as_ref() == Some(&client))
+                    .then_some((promotion.of, Ok(Some(&row.key))))
+            }
+        });
+        // The report last: of two at one revision it is the later one.
+        searches.chain(self.reports.get(client).map(|(at, shown)| {
+            let chosen = match shown {
+                Shown::Process(row) | Shown::Perhaps(row) => Ok(Some(&row.key)),
+                Shown::Nothing => Ok(None),
+                Shown::Unknown => Err(NotTaken),
+            };
+            (*at, chosen)
+        }))
+    }
+
+    /// Whether `process` is what `client` itself chose last, as far as its
+    /// window shows that at revision `observed`: the match of a search is not
+    /// known before.
+    pub(crate) fn chose(&self, client: &[u8], observed: u64, process: Option<&ProcessKey>) -> bool {
+        let shown = self.choices(client).filter(|(at, _)| *at <= observed);
+        let last = shown.max_by_key(|(at, _)| *at);
+        last.is_some_and(|(_, chosen)| chosen == Ok(process))
+    }
+
+    /// Whether `client` has itself chosen something else than `process` since
+    /// it showed revision `from`, which nothing its window shows at `observed`
+    /// has replaced there.
+    pub(crate) fn left(
+        &self,
+        client: &[u8],
+        observed: u64,
+        from: u64,
+        process: Option<&ProcessKey>,
+    ) -> bool {
+        let replaced = self.promotions.at(observed).map_or(0, |(_, last)| last.of);
+        let from = from.max(replaced);
+        let mut since = self.choices(client).filter(|(at, _)| *at >= from);
+        since.any(|(_, chosen)| chosen != Ok(process))
     }
 }

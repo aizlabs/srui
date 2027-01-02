@@ -3644,11 +3644,16 @@ impl ProcessView {
             let (inspector, holder) = unselected;
             self.inspector.restore(inspector);
             self.holder = holder;
-        } else if let (Some(row), Some(_), ViewMode::Tree) = (&promoted, promotion_at, self.mode) {
-            self.revealing = Some(Revealing {
-                item: row.item_id,
-                before,
-            });
+        } else if let (Some(row), Some(_)) = (&promoted, promotion_at) {
+            if let Holder::Client(client) = &self.holder {
+                self.selections.searched(client);
+            }
+            if self.mode == ViewMode::Tree {
+                self.revealing = Some(Revealing {
+                    item: row.item_id,
+                    before,
+                });
+            }
         }
         // A promotion is a selection: the drill-down follows the inspector
         // once the promotion committed or was put back (PX-073-G01, Codex
@@ -3903,13 +3908,15 @@ impl ProcessView {
     /// `observed`, gave `of` a place of the window, and has the inspector
     /// describe it; or says that it is not certain (R4).
     ///
-    /// The inspector's command is about the process it named there, and a
-    /// context menu's about the row its client shows selected, to which the
-    /// inspector is brought back. One of the Process menu or the toolbar needs
-    /// both to name one process; where its client has nothing selected the
-    /// inspector alone does. In every place a row the user selected after
-    /// reading what the inspector still named is the one that is meant: the
-    /// inspector was about to follow it.
+    /// Where nobody has selected anything since this client did, the command is
+    /// about that process, given anywhere and over any delay: the inspector was
+    /// about to follow. Otherwise the inspector's command is about the process
+    /// it named there, a context menu's about the row its client shows
+    /// selected, to which the inspector is brought back, and one of the Process
+    /// menu or the toolbar needs both to be one process; where its client has
+    /// nothing selected the inspector alone counts. A client that has chosen
+    /// another process after it read what the inspector named no longer means
+    /// that one.
     pub(crate) fn aim(
         &mut self,
         session: &Session,
@@ -3918,10 +3925,16 @@ impl ProcessView {
         of: CommandOf,
     ) -> Result<Result<(), String>, SessionError> {
         let present = self.inspector.selected_row().map(|row| &row.key);
+        let shown = self.selections.at(client, observed);
+        let last = matches!(&self.holder, Holder::Client(holder) if holder == client);
+        if last && self.selections.chose(client, observed, present) {
+            return Ok(Ok(()));
+        }
+        // What the inspector said there, and says now.
         let named = self.said.named.at(observed);
-        // The inspector says now what it said there.
-        let stands = named.is_some_and(|(_, named)| named.as_ref() == present);
-        let (since, shown) = self.selections.at(client, observed);
+        let named = named.filter(|(_, named)| named.as_ref() == present);
+        let stands =
+            named.is_some_and(|(from, _)| !self.selections.left(client, observed, from, present));
         let certain = match (&shown, of) {
             (Shown::Process(row), CommandOf::Row) if Some(&row.key) != present => {
                 let item = row.item;
@@ -3934,13 +3947,10 @@ impl ProcessView {
                 self.publish_selection(session)?;
                 true
             }
-            (_, CommandOf::Inspector) if stands => true,
-            (Shown::Process(row), _) => {
-                let selected_since = named.is_some_and(|(from, _)| since >= from);
-                Some(&row.key) == present && (stands || selected_since || of == CommandOf::Row)
-            }
+            (Shown::Process(_), CommandOf::Row) => true,
+            (_, CommandOf::Inspector) | (Shown::Nothing, _) => stands,
+            (Shown::Process(row), _) => stands && Some(&row.key) == present,
             (Shown::Perhaps(row), _) => stands && present.is_none_or(|key| *key == row.key),
-            (Shown::Nothing, _) => stands,
             (Shown::Unknown, _) => false,
         };
         Ok(certain.then_some(()).ok_or(CHANGED_MEANWHILE.to_string()))
@@ -3955,22 +3965,24 @@ impl ProcessView {
         self.wake_observation();
     }
 
-    /// Whether a report observed at `observed` was sent before its client had
-    /// the newest match of a search, which then replaced that selection there
-    /// without a further report (§7.6). Only the window asks (PX-073-G21): the
-    /// shell takes such a report as it always did.
-    fn replaced_by_promotion(&self, observed: u64) -> bool {
-        self.dashboard.is_some() && self.selections.overtaken(observed)
+    /// Whether a report of `collection` observed at `observed` is not taken: it
+    /// was sent before its client had the newest match of a search, which then
+    /// replaced that selection there without a further report (§7.6), or the
+    /// switch to the other list. Only the window asks (PX-073-G21): the shell
+    /// takes the former as it always did.
+    fn overtaken(&self, collection: NodeId, observed: u64) -> bool {
+        self.dashboard.is_some()
+            && (collection != self.mode.node() || self.selections.overtaken(observed))
     }
 
     /// The selection of every client whose row is now in a branch it keeps
     /// collapsed is gone there.
     fn drop_collapsed_selections(&mut self) {
         for (client, entry) in &self.disclosure.clients {
-            if let (since, Shown::Process(row)) = self.selections.at(client, u64::MAX) {
+            if let Shown::Process(row) = self.selections.at(client, u64::MAX) {
                 let collapsed = |item: &ItemId| entry.collapsed.contains(item);
                 if outermost_collapsed(&self.rows, row.item, collapsed).is_some() {
-                    self.selections.reported(client, since, Shown::Perhaps(row));
+                    self.selections.collapsed(client, row);
                 }
             }
         }
@@ -7431,8 +7443,9 @@ pub fn selection_changed(
         .and_then(|event| event.selection_change());
     let mut view = lock_view(view);
     let observed = event.observed_revision;
-    if node == view.mode.node() && view.replaced_by_promotion(observed) {
-        // Until its window shows the match, which row it means is not certain.
+    if view.overtaken(node, observed) {
+        // Which row its client means until it is shown what came between is
+        // not certain.
         view.selections.reported(client, observed, Shown::Unknown);
         return;
     }

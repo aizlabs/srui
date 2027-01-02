@@ -2871,7 +2871,7 @@ fn a_selection_its_window_has_dropped_is_not_acted_on() {
 #[test]
 fn one_user_s_command_is_always_carried_out() {
     type Way = (&'static str, fn(&mut Explorer) -> u64);
-    let ways: [Way; 7] = [
+    let ways: [Way; 8] = [
         ("a click on another row, and at once", |e| {
             e.select(301);
             let seen = e.session.current_revision();
@@ -2922,7 +2922,19 @@ fn one_user_s_command_is_always_carried_out() {
             }
             e.session.current_revision()
         }),
-        ("a reconnect", |e| {
+        ("three rows in a row, over a slow connection", |e| {
+            e.select(302);
+            let seen = e.session.current_revision();
+            let mut answered = seen;
+            for pid in [303, 301, 300] {
+                // The window shows srtop's answer to the one before.
+                answered = e.session.current_revision();
+                let row = e.row(MODEL, pid).unwrap().0;
+                e.select_as(ALICE, seen, TABLE, row);
+            }
+            answered
+        }),
+        ("a command that is forty samples late", |e| {
             e.select(300);
             let seen = e.session.current_revision();
             e.scans(1..=40);
@@ -3073,4 +3085,273 @@ fn a_notice_that_could_not_be_taken_back_is_tried_again() {
     e.tick(13 * SECOND);
     assert_eq!(e.said(), "7 processes · none selected");
     assert!(lock_view(&e.view).dashboard_stale_due().is_none());
+}
+
+/// Every way two users have been found to cross (the reviews of PX-073-G20 and
+/// G21), with the process a Start is then for in each place: the one its user
+/// was shown or chose, or none, which is said. (What the word Stop is for, and
+/// a control that is disabled meanwhile, have tests of their own.)
+#[test]
+fn a_command_is_for_the_process_its_user_means_or_for_none() {
+    /// What happened, and the revision Alice's window shows when she gives the
+    /// command.
+    type Crossing = fn(&mut Explorer) -> u64;
+    /// For the button, the Process menu and a context menu.
+    type Meant = [Option<u32>; 3];
+    fn search(e: &Explorer, client: &[u8], pid: u32) -> u64 {
+        let before = e.session.current_revision();
+        lock_view(&e.view)
+            .set_search_from(&e.session, client, &format!("worker-{pid}"))
+            .unwrap();
+        before
+    }
+    fn select_at(e: &mut Explorer, client: &[u8], seen: u64, pid: u32) {
+        let row = e.row(MODEL, pid).unwrap().0;
+        e.select_as(client, seen, TABLE, row);
+    }
+    fn clear(e: &mut Explorer, seen: u64) {
+        let cleared = TypeRef::EVENT_SELECTION_CHANGED;
+        e.event(ALICE, seen, TABLE, cleared, Vec::new())
+            .expect("admitted");
+    }
+    fn switch(e: &Explorer, tree: bool) {
+        lock_view(&e.view).set_view(&e.session, Some(tree)).unwrap();
+    }
+    let crossings: [(&str, Crossing, Meant); 21] = [
+        (
+            "the other user's process is read, and gone again",
+            |e| {
+                e.select(300);
+                e.select_by(BOB, 301);
+                let seen = e.session.current_revision();
+                e.select_by(BOB, 300);
+                seen
+            },
+            [None, None, Some(300)],
+        ),
+        (
+            "the other user's process is read",
+            |e| {
+                e.select(300);
+                e.select_by(BOB, 301);
+                e.session.current_revision()
+            },
+            [Some(301), None, Some(300)],
+        ),
+        (
+            "the other user's search in between, and the same process again",
+            |e| {
+                e.select_by(BOB, 300);
+                let seen = e.session.current_revision();
+                search(e, BOB, 302);
+                e.select_by(BOB, 300);
+                seen
+            },
+            [Some(300); 3],
+        ),
+        (
+            "nothing is selected here, and the other user's process is read",
+            |e| {
+                e.select_by(BOB, 301);
+                e.session.current_revision()
+            },
+            [Some(301); 3],
+        ),
+        (
+            "and it is another one by then",
+            |e| {
+                e.select_by(BOB, 301);
+                let seen = e.session.current_revision();
+                e.select_by(BOB, 302);
+                seen
+            },
+            [None; 3],
+        ),
+        (
+            "a row selected between two equal matches of one's own search",
+            |e| {
+                search(e, ALICE, 302);
+                let seen = search(e, ALICE, 302);
+                select_at(e, ALICE, seen, 303);
+                seen
+            },
+            [None; 3],
+        ),
+        (
+            "the same, once the window shows the match",
+            |e| {
+                search(e, ALICE, 302);
+                let seen = search(e, ALICE, 302);
+                select_at(e, ALICE, seen, 303);
+                e.session.current_revision()
+            },
+            [Some(302); 3],
+        ),
+        (
+            "one's own search at once, where the window shows the row alone",
+            |e| {
+                e.select(300);
+                search(e, ALICE, 302) + 1
+            },
+            [Some(302); 3],
+        ),
+        (
+            "one's own search for another process, not shown yet",
+            |e| {
+                search(e, ALICE, 301);
+                search(e, ALICE, 302)
+            },
+            [None, None, Some(301)],
+        ),
+        (
+            "the other user's search, where the window shows the row alone",
+            |e| {
+                e.select_by(BOB, 300);
+                search(e, BOB, 302) + 1
+            },
+            [None, None, Some(302)],
+        ),
+        (
+            "a row selected between two equal matches of the other user's search",
+            |e| {
+                search(e, BOB, 300);
+                let seen = search(e, BOB, 300);
+                select_at(e, ALICE, seen, 301);
+                seen
+            },
+            [None; 3],
+        ),
+        (
+            "the selected row was filtered away and is back",
+            |e| {
+                e.select(300);
+                e.select_by(BOB, 301);
+                e.filter("worker-301");
+                e.filter("");
+                e.session.current_revision()
+            },
+            [Some(301), None, None],
+        ),
+        (
+            "the selected row was collapsed away and is back",
+            |e| {
+                switch(e, true);
+                e.select(300);
+                e.select_by(BOB, 301);
+                e.disclose(ALICE, 1, false);
+                e.disclose(ALICE, 1, true);
+                e.session.current_revision()
+            },
+            [Some(301), None, None],
+        ),
+        (
+            "a row of the list selected after the other user switched to the tree",
+            |e| {
+                e.select(300);
+                let seen = e.session.current_revision();
+                let row = e.row(MODEL, 301).unwrap().0;
+                switch(e, true);
+                e.select_as(ALICE, seen, TABLE, row);
+                seen
+            },
+            [None; 3],
+        ),
+        (
+            "the same, once the window shows the tree",
+            |e| {
+                e.select(300);
+                let seen = e.session.current_revision();
+                let row = e.row(MODEL, 301).unwrap().0;
+                switch(e, true);
+                e.select_as(ALICE, seen, TABLE, row);
+                e.session.current_revision()
+            },
+            [Some(300); 3],
+        ),
+        (
+            "a match that came and went, which a snapshot leaves out",
+            |e| {
+                e.select(300);
+                search(e, BOB, 301);
+                e.select_by(BOB, 302);
+                e.session.current_revision()
+            },
+            [Some(302), None, None],
+        ),
+        (
+            "a row selected after reading another, which the other user selects again",
+            |e| {
+                e.select_by(BOB, 300);
+                let seen = e.session.current_revision();
+                select_at(e, ALICE, seen, 301);
+                e.select_by(BOB, 300);
+                seen
+            },
+            [None, None, Some(301)],
+        ),
+        (
+            "nothing selected any more after reading, and the same again",
+            |e| {
+                e.select_by(BOB, 300);
+                let seen = e.session.current_revision();
+                clear(e, seen);
+                select_at(e, BOB, e.session.current_revision(), 300);
+                seen
+            },
+            [None; 3],
+        ),
+        (
+            "three rows under one revision, the answer to the second shown",
+            |e| {
+                let seen = e.session.current_revision();
+                select_at(e, ALICE, seen, 300);
+                select_at(e, ALICE, seen, 301);
+                let answered = e.session.current_revision();
+                select_at(e, ALICE, seen, 302);
+                answered
+            },
+            [Some(302); 3],
+        ),
+        (
+            "the same with the other user's selection after them",
+            |e| {
+                let seen = e.session.current_revision();
+                select_at(e, ALICE, seen, 300);
+                select_at(e, ALICE, seen, 301);
+                let answered = e.session.current_revision();
+                select_at(e, ALICE, seen, 302);
+                e.select_by(BOB, 303);
+                answered
+            },
+            [None, None, Some(302)],
+        ),
+        (
+            "both selected the same row",
+            |e| {
+                e.select(300);
+                e.select_by(BOB, 300);
+                e.session.current_revision()
+            },
+            [Some(300); 3],
+        ),
+    ];
+    for (what, cross, meant) in crossings {
+        let places = [
+            (RECORD_BUTTON, meant[0]),
+            (MP_RECORD, meant[1]),
+            (CT_RECORD, meant[2]),
+            (CR_RECORD, meant[2]),
+        ];
+        for (control, meant) in places {
+            let mut e = Explorer::start();
+            let seen = cross(&mut e);
+            e.press(seen, control);
+            let in_tree = e.row(MODEL, 300).is_none();
+            let marked = e.marked(if in_tree { TREE_MODEL } else { MODEL });
+            assert_eq!(marked, Vec::from_iter(meant), "{what}: {control:?}");
+            if meant.is_none() {
+                assert_eq!(e.said(), refresh::CHANGED_MEANWHILE, "{what}: {control:?}");
+            }
+        }
+    }
 }

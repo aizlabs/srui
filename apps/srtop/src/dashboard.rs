@@ -4897,7 +4897,7 @@ fn span(series: &crate::history::Series, from: u64) -> Option<Span> {
         });
     }
     span.map(|span| Span {
-        average: (time > 0.0).then(|| sum / time),
+        average: (time > 0.0).then_some(sum / time),
         ..span
     })
 }

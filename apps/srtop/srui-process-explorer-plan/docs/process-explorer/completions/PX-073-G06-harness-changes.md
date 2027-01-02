@@ -69,6 +69,8 @@ Read at `codex/PX-073-G06-dashboard-gate-close` `1402a51f`, which follows the pa
 
 **Texts.** The name, the PID and the state are three texts. The state is `🔴 Recording since 14:36 UTC` (hours and minutes), `Stopped 14:49:30 UTC` or `Ended 14:46:12 UTC`. The row's accessible name has all three: `rdash-t-1, PID 41, ended 14:02:07 UTC`. A line is labelled `CPU` or `Resident`, not with the process's name; whose it is, is in the graph's label, `CPU of rdash-t-1, PID 41`, and its table's, `CPU of rdash-t-1, PID 41: samples, times in UTC`. The graph's sentence is `97.8% of one CPU, average 97%, peak 99%, every 1 s`, or for one that is over `average 58%, peak 92%, ended 14:46:12 UTC`. No item follows the last sample of a recording that is over: neither `unavailable` nor `paused` in a graph, a readout or a table. A gap inside one is as before.
 
+(Added 2027-01-02, after the fifth review; no node number changed.) The time axis's right end (592 and 596) reads `now` only while the last thing read of some recording is a sample, and otherwise the time of the last sample: also during an outage, in a pause, and after Start Recording until the first sample of it where nothing else is being recorded. A recorded thread is `TID 1234567 of PID 1234560` in a graph's label, whole. A reading right of a line's last value is `no sample` in these graphs, also where the line ends in a gap. The value of the top line (+16, +24) changes in the same commit as the graph's axis.
+
 **`client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift`** (lines of `1402a51f`)
 
 1. Lines 574 and 706: `recordedNodes` is the three ranges 577...597, 619...628 and 629...736. Line 711: `dashboardModels` 16...335. Without them most of the page's traffic is not counted.

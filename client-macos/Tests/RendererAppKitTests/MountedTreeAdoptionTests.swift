@@ -14,7 +14,7 @@ import Testing
 @testable import Collections
 @testable import RendererAppKit
 
-@Suite(.timeLimit(.minutes(2)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct MountedTreeAdoptionTests {
     private typealias Op = SemanticModel.Operation

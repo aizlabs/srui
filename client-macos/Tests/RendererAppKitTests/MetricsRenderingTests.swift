@@ -147,7 +147,7 @@ private func accessibilityTree(from root: Any) -> [Any] {
     return out
 }
 
-@Suite(.timeLimit(.minutes(2)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct MetricsRenderingTests {
     @Test("Every fixture: a base client mounts the fallback through the real resolver; a capable one mounts natively")

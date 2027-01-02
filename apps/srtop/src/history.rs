@@ -38,6 +38,9 @@
 //!   into the window is never aged out: it is kept at the window's edge,
 //!   marked as having begun before it, so no series empties and no line
 //!   claims "no gaps" during an outage longer than the window.
+//!   A sample of a rate keeps how long it was measured over, which is what it
+//!   counts for in an average ([`Series::measured`]): no gap, and no change of
+//!   the interval, is taken for time that was measured.
 //!   An exit appends nothing: the history ends, at the sample that
 //!   established it. Detach is not a gap: srtop's detach policy is
 //!   `continue` (§20.5), the refresh loop and this store keep running with no
@@ -159,7 +162,8 @@ pub const MAX_REFUSED: usize = 4;
 /// The longest inspector history line, cut mark included in the bound.
 pub const MAX_HISTORY_LINE_BYTES: usize = 512;
 /// The bytes one retained sample occupies.
-pub const SAMPLE_BYTES: usize = size_of::<(u64, Reading)>();
+pub const SAMPLE_BYTES: usize = size_of::<Item>();
+const _: () = assert!(SAMPLE_BYTES == 24);
 /// The bytes one retained run-state item occupies (PX-092-G01): its offset
 /// and a one-byte code, packed.
 pub const STATE_ITEM_BYTES: usize = size_of::<StateItem>();
@@ -409,10 +413,51 @@ enum Pushed {
     Refused,
 }
 
+/// One item of a series: a sample or a gap, and how long the sample's rate was
+/// measured, in the room a `(u64, Reading)` takes without it.
+#[derive(Debug, Clone, Copy)]
+struct Item {
+    offset: u64,
+    /// The sample; not read where `gap` names one.
+    value: f64,
+    /// [`Series::measured`].
+    over_ms: u32,
+    /// The gap's code (1–8), or 0 for a sample.
+    gap: u8,
+}
+
+impl Item {
+    fn new(offset: u64, reading: Reading, over_ms: u32) -> Self {
+        let (value, over_ms, gap) = match reading {
+            Reading::Sample(value) => (value, over_ms, 0),
+            Reading::Gap(reason) => (0.0, 0, reason.code() as u8),
+        };
+        Self {
+            offset,
+            value,
+            over_ms,
+            gap,
+        }
+    }
+
+    fn reading(self) -> Reading {
+        match self.gap {
+            0 => Reading::Sample(self.value),
+            code => {
+                Reading::Gap(GapReason::from_code(code.into()).unwrap_or(GapReason::Unavailable))
+            }
+        }
+    }
+
+    fn get(self) -> (u64, Reading) {
+        (self.offset, self.reading())
+    }
+}
+
 /// One bounded series: samples and gaps in offset order.
 #[derive(Debug, Clone)]
 pub struct Series {
-    items: VecDeque<(u64, Reading)>,
+    items: VecDeque<Item>,
     evicted: u64,
     /// Whether the oldest item is a gap that began before the window and was
     /// re-anchored at the window's edge (see [`Series::expire`]).
@@ -456,7 +501,15 @@ impl Series {
 
     /// Every item, oldest first.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (u64, Reading)> + '_ {
-        self.items.iter().copied()
+        self.items.iter().map(|item| item.get())
+    }
+
+    /// Every sample, oldest first, with the milliseconds its rate was measured
+    /// over: what it counts for in an average of the time. Zero for a figure
+    /// that is no rate.
+    pub fn measured(&self) -> impl Iterator<Item = (u64, f64, u32)> + '_ {
+        let samples = self.items.iter().filter(|item| item.gap == 0);
+        samples.map(|item| (item.offset, item.value, item.over_ms))
     }
 
     /// Every item, oldest first, in the form `MetricsTxn::replace_series`
@@ -466,11 +519,11 @@ impl Series {
     }
 
     pub fn last(&self) -> Option<(u64, Reading)> {
-        self.items.back().copied()
+        self.items.back().map(|item| item.get())
     }
 
     pub fn first(&self) -> Option<(u64, Reading)> {
-        self.items.front().copied()
+        self.items.front().map(|item| item.get())
     }
 
     /// The offset the stale deadline counts from: the newest successful read
@@ -496,20 +549,20 @@ impl Series {
     /// instant, since a sample or a gap lasts until the next item (PX-091).
     /// O(log n).
     pub fn at_or_before(&self, offset: u64) -> Option<(u64, Reading)> {
-        let after = self.items.partition_point(|(at, _)| *at <= offset);
-        after.checked_sub(1).map(|index| self.items[index])
+        let after = self.items.partition_point(|item| item.offset <= offset);
+        after.checked_sub(1).map(|index| self.items[index].get())
     }
 
     /// The offset of the newest item strictly before `offset` (PX-091).
     pub fn offset_before(&self, offset: u64) -> Option<u64> {
-        let at = self.items.partition_point(|(at, _)| *at < offset);
-        at.checked_sub(1).map(|index| self.items[index].0)
+        let at = self.items.partition_point(|item| item.offset < offset);
+        at.checked_sub(1).map(|index| self.items[index].offset)
     }
 
     /// The offset of the oldest item strictly after `offset` (PX-091).
     pub fn offset_after(&self, offset: u64) -> Option<u64> {
-        let at = self.items.partition_point(|(at, _)| *at <= offset);
-        self.items.get(at).map(|(at, _)| *at)
+        let at = self.items.partition_point(|item| item.offset <= offset);
+        self.items.get(at).map(|item| item.offset)
     }
 
     /// The allocation this series owns: preallocated at the sample bound.
@@ -531,13 +584,13 @@ impl Series {
     /// and marked as having begun before the window. No item is ever older
     /// than the window, so a series is always within PX-072's T6.
     fn expire(&mut self, cutoff: u64, end: Option<u64>) {
-        while let Some(&(offset, reading)) = self.items.front() {
+        while let Some(&Item { offset, gap, .. }) = self.items.front() {
             if offset >= cutoff {
                 break;
             }
-            let until = self.items.get(1).map(|(next, _)| *next).or(end);
-            if matches!(reading, Reading::Gap(_)) && until.is_none_or(|until| until > cutoff) {
-                self.items[0].0 = cutoff;
+            let until = self.items.get(1).map(|next| next.offset).or(end);
+            if gap != 0 && until.is_none_or(|until| until > cutoff) {
+                self.items[0].offset = cutoff;
                 if !self.clipped {
                     self.clipped = true;
                     self.evicted += 1;
@@ -551,6 +604,17 @@ impl Series {
     }
 
     fn push(&mut self, offset: u64, reading: Reading, window_ms: u64) -> Pushed {
+        self.push_measured(offset, reading, 0, window_ms)
+    }
+
+    /// [`Self::push`] of a rate measured over `over_ms`.
+    fn push_measured(
+        &mut self,
+        offset: u64,
+        reading: Reading,
+        over_ms: u32,
+        window_ms: u64,
+    ) -> Pushed {
         // A value the profile cannot carry is not a value at all.
         let reading = match reading {
             Reading::Sample(value) if !value.is_finite() => Reading::Gap(GapReason::Unavailable),
@@ -578,7 +642,7 @@ impl Series {
             self.evicted += 1;
             self.clipped = false;
         }
-        self.items.push_back((offset, reading));
+        self.items.push_back(Item::new(offset, reading, over_ms));
         match reading {
             Reading::Sample(_) | Reading::Gap(GapReason::WarmingUp) => {
                 self.last_success = Some(offset);
@@ -616,9 +680,8 @@ impl Series {
 
     /// Whether `reason` is among the kept items.
     fn holds_gap(&self, reason: GapReason) -> bool {
-        self.items
-            .iter()
-            .any(|(_, reading)| *reading == Reading::Gap(reason))
+        self.iter()
+            .any(|(_, reading)| reading == Reading::Gap(reason))
     }
 }
 
@@ -873,12 +936,16 @@ impl Track {
     /// returns false so the caller counts it. First, a series with no
     /// successful read for `STALE_AFTER_INTERVALS` intervals (the longer of
     /// the interval in force at the previous read and now) records its
-    /// `stale` gap ([`Series::stale_due`]).
+    /// `stale` gap ([`Series::stale_due`]). The first reading is a rate
+    /// measured over `over_ms`; of one that follows no sample no more than one
+    /// interval counts, since a rate first read after a pause or an outage was
+    /// measured across it.
     fn record(
         &mut self,
         now: u64,
         interval_ms: u64,
         readings: [Reading; 2],
+        over_ms: u32,
         window_ms: u64,
     ) -> bool {
         let newest = self
@@ -899,8 +966,18 @@ impl Track {
         }
         self.last_read = Some(now);
         self.last_interval_ms = interval_ms;
-        for (series, reading) in self.series.iter_mut().zip(readings) {
-            series.push(now, reading, window_ms);
+        let after_a_sample = matches!(self.series[0].last(), Some((_, Reading::Sample(_))));
+        let over_ms = if after_a_sample {
+            over_ms
+        } else {
+            over_ms.min(u32::try_from(interval_ms).unwrap_or(u32::MAX))
+        };
+        for (series, (reading, over_ms)) in self
+            .series
+            .iter_mut()
+            .zip(readings.into_iter().zip([over_ms, 0]))
+        {
+            series.push_measured(now, reading, over_ms, window_ms);
         }
         true
     }
@@ -928,6 +1005,9 @@ pub enum Observation {
     /// The scan read its record: its figures and its run state (PX-092-G01).
     Read {
         cpu: Reading,
+        /// How long `cpu` was measured over, in milliseconds
+        /// ([`cpu_over_ms`]).
+        cpu_over_ms: u32,
         resident: Reading,
         state: RunState,
     },
@@ -1016,11 +1096,16 @@ impl ProcessHistory {
                 RunState::Gap(reason),
             )
         };
+        let over_ms = match observation {
+            Some(Observation::Read { cpu_over_ms, .. }) => cpu_over_ms,
+            _ => 0,
+        };
         let (readings, state) = match observation {
             Some(Observation::Read {
                 cpu,
                 resident,
                 state,
+                ..
             }) => ([cpu, resident], state),
             Some(Observation::Left(departure)) if departure.exited() => {
                 self.ended = Some((now, departure));
@@ -1030,7 +1115,7 @@ impl ProcessHistory {
             // Not established as an exit: unknown, not ended.
             Some(Observation::Left(_)) | None => gap(GapReason::Unavailable),
         };
-        self.record(now, interval_ms, readings, state, window_ms)
+        self.record(now, interval_ms, readings, over_ms, state, window_ms)
     }
 
     /// Goes on at `now` after the time since `stopped`, in which nothing was
@@ -1063,8 +1148,9 @@ impl ProcessHistory {
         }
         if let Some(live) = anew {
             for (series, more) in self.track.series.iter_mut().zip(&live.track.series) {
-                for (at, reading) in more.iter() {
-                    series.push(at, reading, window_ms);
+                for item in &more.items {
+                    let (at, reading) = item.get();
+                    series.push_measured(at, reading, item.over_ms, window_ms);
                 }
             }
             for (at, state) in live.state.iter() {
@@ -1094,6 +1180,7 @@ impl ProcessHistory {
         now: u64,
         interval_ms: u64,
         readings: [Reading; 2],
+        over_ms: u32,
         state: RunState,
         window_ms: u64,
     ) -> bool {
@@ -1102,7 +1189,10 @@ impl ProcessHistory {
         }
         let previous_read = self.track.last_read;
         let previous_interval = self.track.last_interval_ms;
-        if !self.track.record(now, interval_ms, readings, window_ms) {
+        if !self
+            .track
+            .record(now, interval_ms, readings, over_ms, window_ms)
+        {
             return false;
         }
         if let (Some(read), Some((last, RunState::Read(_)))) = (previous_read, self.state.last()) {
@@ -1644,7 +1734,9 @@ impl History {
         let window_ms = self.window_ms();
         self.rewatch(now, watched);
         if let Some(track) = &mut self.host {
-            if !track.record(now, interval_ms, host, window_ms) {
+            // No average of the host's figures is kept, so neither is the time
+            // its rate was measured over.
+            if !track.record(now, interval_ms, host, 0, window_ms) {
                 self.counters.not_after += 1;
             }
         }
@@ -1859,6 +1951,16 @@ pub fn cpu_reading(usage: &CpuUsage) -> Reading {
         },
         CpuUsage::WarmingUp => Reading::Gap(GapReason::WarmingUp),
         CpuUsage::Missing(reason) => Reading::Gap(missing_gap(*reason)),
+    }
+}
+
+/// How long the share [`cpu_reading`] gives was measured, in milliseconds.
+pub fn cpu_over_ms(usage: &CpuUsage) -> u32 {
+    match usage {
+        CpuUsage::Measured(interval) => {
+            u32::try_from(interval.elapsed.as_millis()).unwrap_or(u32::MAX)
+        }
+        CpuUsage::WarmingUp | CpuUsage::Missing(_) => 0,
     }
 }
 
@@ -2092,6 +2194,7 @@ mod tests {
             key: key.clone(),
             subject: "PID 1 · w".into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
@@ -2295,6 +2398,7 @@ mod tests {
             &[observed(
                 &worker,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Gap(GapReason::WarmingUp),
                     resident: Reading::Sample(5.0),
                     state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
@@ -2995,6 +3099,7 @@ mod tests {
             &[observed(
                 &worker,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Gap(GapReason::WarmingUp),
                     resident: Reading::Sample(1.0),
                     state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
@@ -3036,6 +3141,7 @@ mod tests {
                 &[observed(
                     &worker,
                     Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu: Reading::Gap(GapReason::WarmingUp),
                         resident: Reading::Sample(1.0),
                         state: RunState::Read(ProcessState::from_code(b'S').unwrap()),
@@ -3220,6 +3326,7 @@ mod tests {
         observed(
             key,
             Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(1.0),
                 resident: Reading::Sample(4096.0),
                 state: state(code),
@@ -3243,6 +3350,7 @@ mod tests {
             observed(
                 &worker,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Sample(1.0),
                     resident: Reading::Sample(4096.0),
                     state: RunState::Gap(reason),
@@ -3515,6 +3623,7 @@ mod tests {
             observed(
                 &worker,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Gap(GapReason::Denied),
                     resident: Reading::Gap(GapReason::Denied),
                     state: state(code),

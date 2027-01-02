@@ -380,6 +380,7 @@ mod tests {
             key: key.clone(),
             subject: "PID 300 · worker".into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu,
                 resident,
                 state: RunState::Gap(GapReason::NotProvided),

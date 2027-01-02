@@ -1078,11 +1078,14 @@ impl Shown {
     }
 }
 
-/// The average and the largest of the samples a graph holds of one series.
+/// What the samples a graph holds of one series come to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Span {
-    average: f64,
+    /// The average over the time they measured; `None` of what is no rate.
+    average: Option<f64>,
     peak: f64,
+    /// The offset of the newest.
+    newest: u64,
 }
 
 /// Whose histories a pair of graphs shows.
@@ -1362,7 +1365,8 @@ impl ProcessGraphs {
                 want.drain(..want.len() - retained(&want, graph.window_ms()).len());
                 shown.ends[series.index()] = want.last().copied();
                 shown.figures[series.index()] = newest_reading(&want);
-                shown.spans[series.index()] = span(&want, interval_ms);
+                let from = want.first().map_or(0, |(offset, _)| *offset);
+                shown.spans[series.index()] = span(wanted.entry.series(series), from);
                 shown.tops[series.index()] = series_top(series, self.subjects, &want);
                 writes.push((series, id, want));
             }
@@ -1558,7 +1562,10 @@ impl ProcessGraphs {
                 let id = self.shown[index].id(series);
                 if due.iter().any(|(marked, _)| *marked == id) {
                     let items = held(m.store(), self.graph_of(series), id)?;
-                    self.shown[index].spans[series.index()] = span(&items, interval_ms);
+                    let from = items.first().map_or(0, |(offset, _)| *offset);
+                    let entry = self.entry(history, &self.shown[index].key);
+                    let samples = entry.and_then(|entry| span(entry.series(series), from));
+                    self.shown[index].spans[series.index()] = samples;
                     self.shown[index].tops[series.index()] =
                         series_top(series, self.subjects, &items);
                 }
@@ -4808,23 +4815,27 @@ fn set_process_top(
     ))
 }
 
-/// The average of the samples in `items`, each for the time since the item
-/// before it (its interval), and the largest; `None` without a sample.
-fn span(items: &[(u64, Reading)], interval_ms: u64) -> Option<Span> {
-    let mut before: Option<u64> = None;
-    let (mut sum, mut time, mut peak) = (0.0, 0.0, None::<f64>);
-    for (offset, reading) in items {
-        if let Reading::Sample(value) = reading {
-            let length = before.map_or(interval_ms, |before| offset - before) as f64;
-            sum += value * length;
-            time += length;
-            peak = Some(peak.map_or(*value, |peak| peak.max(*value)));
+/// What the samples of `series` from `from` on come to, as its graph shows
+/// them; `None` without one. Each counts for the time it measured, which its
+/// history keeps with it, and a gap for none.
+fn span(series: &crate::history::Series, from: u64) -> Option<Span> {
+    let (mut sum, mut time) = (0.0, 0.0);
+    let mut span: Option<Span> = None;
+    for (offset, value, over_ms) in series.measured().filter(|(offset, ..)| *offset >= from) {
+        if !matches!(publishable(Reading::Sample(value)), Reading::Sample(_)) {
+            continue;
         }
-        before = Some(*offset);
+        sum += value * f64::from(over_ms);
+        time += f64::from(over_ms);
+        span = Some(Span {
+            average: None,
+            peak: span.map_or(value, |span| span.peak.max(value)),
+            newest: offset,
+        });
     }
-    peak.filter(|_| time > 0.0).map(|peak| Span {
-        average: sum / time,
-        peak,
+    span.map(|span| Span {
+        average: (time > 0.0).then(|| sum / time),
+        ..span
     })
 }
 
@@ -4846,10 +4857,12 @@ fn span_text(series: ProcessSeries, span: Span) -> Vec<String> {
                     format_value(Unit::Percent, value)
                 }
             };
-            vec![
-                format!("average {}", percent(span.average)),
-                format!("peak {}", percent(span.peak)),
-            ]
+            let average = span.average.map(|average| ("average", average));
+            average
+                .into_iter()
+                .chain([("peak", span.peak)])
+                .map(|(what, value)| format!("{what} {}", percent(value)))
+                .collect()
         }
         ProcessSeries::Resident => vec![format!("peak {}", format_value(Unit::Bytes, span.peak))],
     }
@@ -6747,6 +6760,7 @@ mod tests {
             key: key.clone(),
             subject: "PID 300".into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(4096.0),
                 state: crate::history::RunState::Read(

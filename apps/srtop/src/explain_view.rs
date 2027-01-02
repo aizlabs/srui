@@ -620,6 +620,7 @@ mod tests {
             key: key.clone(),
             subject: subject.into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: RunState::Gap(GapReason::NotProvided),
@@ -741,6 +742,7 @@ mod tests {
                     key: k.clone(),
                     subject: long.clone(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu,
                         resident,
                         state: RunState::Gap(GapReason::NotProvided),

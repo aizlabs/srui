@@ -7239,6 +7239,7 @@ impl ProcessView {
             Some(_) => match self.sample_record(snapshot, key) {
                 Some(record) => Observation::Read {
                     cpu: crate::history::cpu_reading(&record.cpu),
+                    cpu_over_ms: crate::history::cpu_over_ms(&record.cpu),
                     resident: crate::history::resident_reading(&record.resident),
                     // From the same scan's `stat` read (PX-092-G01).
                     state: crate::history::RunState::of(&record.state),

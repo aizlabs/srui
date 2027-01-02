@@ -114,6 +114,10 @@ struct Host {
     nameless: bool,
     /// The CPU ticks of a second of these processes, whatever the scan.
     ticks: BTreeMap<u32, u64>,
+    /// How many seconds a share is measured over, where that is not one.
+    measured: Option<u64>,
+    /// The resident bytes of these processes.
+    resident: BTreeMap<u32, u64>,
 }
 
 impl Host {
@@ -154,6 +158,7 @@ impl ProcessSource for Host {
     fn snapshot(&mut self) -> ProcessSnapshot {
         let scan = self.scans;
         self.scans += 1;
+        let measured = self.measured.unwrap_or(1);
         let mut records: Vec<ProcessRecord> = if self.unreadable {
             Vec::new()
         } else {
@@ -166,15 +171,21 @@ impl ProcessSource for Host {
                     owner: Observed::Known(if *pid < 400 { 1001 } else { 0 }),
                     key: Self::key(*pid, token),
                     display_name: DisplayName::from(name.as_str()),
-                    resident: Observed::Known(u64::from(*pid) << 12),
-                    cpu: CpuUsage::Measured(CpuInterval {
-                        ticks: self
-                            .ticks
+                    resident: Observed::Known(
+                        self.resident
                             .get(pid)
                             .copied()
-                            .unwrap_or((u64::from(*pid) + scan) % 60),
+                            .unwrap_or(u64::from(*pid) << 12),
+                    ),
+                    cpu: CpuUsage::Measured(CpuInterval {
+                        ticks: measured
+                            * self
+                                .ticks
+                                .get(pid)
+                                .copied()
+                                .unwrap_or((u64::from(*pid) + scan) % 60),
                         ticks_per_second: 100,
-                        elapsed: Duration::from_secs(1),
+                        elapsed: Duration::from_secs(measured),
                     }),
                 })
                 .collect()
@@ -2204,11 +2215,78 @@ fn an_average_weighs_each_sample_by_its_time() {
     e.host.ticks.insert(300, 90);
     e.scan(1);
     e.host.ticks.insert(300, 10);
+    e.host.measured = Some(2);
     e.scan(3);
     assert_eq!(
         e.text(recorded::entry(0).cpu.summary),
         "average 37% · peak 90%"
     );
+}
+
+/// The time nothing was recorded in counts for nothing: neither where the
+/// recording was stopped, nor in a pause, which the first share after it was
+/// measured across, nor where no scan came.
+#[test]
+fn an_average_leaves_out_the_time_nothing_was_recorded() {
+    let over = |e: &Explorer| e.text(recorded::entry(0).cpu.summary);
+    let begun = || {
+        let mut e = Explorer::start();
+        e.record(300);
+        e.host.ticks.insert(300, 10);
+        e.scans(1..=3);
+        e.host.ticks.insert(300, 90);
+        e
+    };
+    let equal = "average 30% · peak 90%";
+    // Stopped for a minute while its process is read on.
+    let mut e = begun();
+    e.click(RECORD_BUTTON);
+    e.scans(4..=63);
+    e.click(RECORD_BUTTON);
+    e.scan(64);
+    assert_eq!(over(&e), equal, "stopped");
+    // The same, and what was read since its process was selected anew is kept.
+    let mut e = begun();
+    e.click(RECORD_BUTTON);
+    e.select(301);
+    e.scan(4);
+    e.select(300);
+    e.scan(63);
+    e.click(RECORD_BUTTON);
+    assert_eq!(over(&e), equal, "selected anew");
+    // Paused for a minute: the collector measures across it.
+    let mut e = begun();
+    e.click(SAMPLING_PAUSE);
+    e.set_clock(63 * SECOND);
+    e.click(SAMPLING_PAUSE);
+    e.host.measured = Some(61);
+    e.scan(64);
+    assert_eq!(over(&e), equal, "paused");
+    // No scan for a minute.
+    let mut e = begun();
+    e.host.measured = Some(61);
+    e.scan(64);
+    assert_eq!(over(&e), equal, "stale");
+}
+
+/// Another refresh interval changes what comes, and nothing of what is there.
+#[test]
+fn another_interval_leaves_an_average_as_it_is() {
+    let mut e = Explorer::start();
+    e.record(300);
+    e.host.ticks.insert(300, 90);
+    e.scan(1);
+    e.host.ticks.insert(300, 10);
+    e.scan(2);
+    let over = |e: &Explorer| e.text(recorded::entry(0).cpu.summary);
+    assert_eq!(over(&e), "average 50% · peak 90%");
+    lock_view(&e.view)
+        .adopt_interval(&e.session, Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(over(&e), "average 50% · peak 90%", "at once");
+    e.host.measured = Some(8);
+    e.scan(10);
+    assert_eq!(over(&e), "average 18% · peak 90%", "ten seconds of them");
 }
 
 /// The time axis ends now while something is read, and where the last line ends

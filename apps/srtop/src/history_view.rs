@@ -1133,6 +1133,7 @@ mod tests {
             key: key.clone(),
             subject: "PID 300 · worker".into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: crate::history::RunState::Read(
@@ -1307,6 +1308,7 @@ mod tests {
                     key: pid.clone(),
                     subject: "PID 400 · w".into(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu: Reading::Gap(reason),
                         resident: Reading::Gap(reason),
                         state: crate::history::RunState::Gap(reason),
@@ -1583,6 +1585,7 @@ mod tests {
                     key: pid.clone(),
                     subject: "PID 300 · worker".into(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu: Reading::Gap(GapReason::Denied),
                         resident: Reading::Gap(GapReason::Denied),
                         state: RunState::Read(ProcessState::from_code(code).unwrap()),

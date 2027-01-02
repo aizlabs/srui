@@ -453,6 +453,7 @@ struct CommitRenderCostTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         func sample(_ index: UInt64) throws {
             _ = try harness.commit([.modelInsert(id: ModelId(101), index: 5 + index - 1, items: [
                 ModelItem(itemID: ItemId(4000 + index * 1000), value: .float64(10))])])
@@ -475,6 +476,26 @@ struct CommitRenderCostTests {
         #expect(graph.isAnimating && graph.displayedRightOffset == 8000)
     }
 
+    @Test("a sample that would move the plot by less than two points jumps to its place")
+    func aMovementTooSmallToSeeIsNotDrawnInFrames() throws {
+        let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
+        let graph = try #require(harness.graph())
+        var now: TimeInterval = 100
+        graph.clock = { now }
+        graph.reduceMotionProvider = { false }
+        let window = Double(try #require(graph.snapshot).windowMs)
+        for (width, scrolls) in [(CGFloat(window / 1000) * 2 - 2, false), (CGFloat(window / 1000) * 2 + 2, true)] {
+            now += 1
+            harness.place(NSSize(width: 400, height: 300))
+            graph.setFrameSize(NSSize(width: width + graph.bounds.width - graph.plotRect.width, height: 200))
+            let newest = try #require(graph.snapshot?.newestOffset)
+            _ = try harness.commit([.modelInsert(id: ModelId(101), index: newest / 1000 + 1, items: [
+                ModelItem(itemID: ItemId(newest + 1000), value: .float64(10))])])
+            #expect(graph.isAnimating == scrolls && graph.displayedRightOffset == (scrolls ? newest : newest + 1000), "\(graph.plotRect.width) pt")
+            while graph.isAnimating { now += 0.1; graph.animationTick() }
+        }
+    }
+
     @Test("the first sample of an empty graph counts: one that follows at once is not scrolled in")
     func theFirstSampleCounts() throws {
         let harness = try MetricsHarness(fixture: "01-negotiated-cpu-graph.json", capable: true)
@@ -482,6 +503,7 @@ struct CommitRenderCostTests {
         var now: TimeInterval = 100
         graph.clock = { now }
         graph.reduceMotionProvider = { false }
+        graph.leastScrollDistance = 0
         _ = try harness.commit([.modelDelete(id: ModelId(101), index: 0, count: 5, itemIds: [])])
         #expect(graph.snapshot != nil && graph.displayedRightOffset == nil)
         func sample(_ index: UInt64) throws {

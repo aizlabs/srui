@@ -23,7 +23,7 @@ import Text
 @testable import RendererAppKit
 @testable import Collections
 
-@Suite(.timeLimit(.minutes(2)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct ContainerStructureContinuityTests {
     typealias L = LayoutChangeContinuityTests

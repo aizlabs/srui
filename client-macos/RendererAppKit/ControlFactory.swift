@@ -73,6 +73,8 @@ public final class ControlFactory {
     /// Presentation offset from UTC for the sample times native metrics graphs show and read aloud
     /// (PX-073). Local presentation only: the client's time zone unless a caller pins it.
     public var metricsUTCOffsetSeconds: Int32 = MetricsPresentationClock.currentUTCOffsetSeconds()
+    /// What shows the readings of native metrics graphs (PX-073-G19); `nil`: the application's own.
+    public var metricsReadoutPanel: MetricsReadoutPanel?
 
     /// Promoted and local selection per collection node, kept across remounts (§6.3, §22.5).
     var collectionSelectionMemory: [NodeId: CollectionSelectionMemory] = [:]
@@ -178,7 +180,8 @@ public final class ControlFactory {
             case .metricsSeriesGraph:
                 let view = MetricsGraphView(frame: .zero)
                 view.utcOffsetSeconds = metricsUTCOffsetSeconds
-                // The graph's least height follows its presentation (48 full, 32 plain).
+                view.readoutPanel = metricsReadoutPanel
+                // The graph's least height follows its presentation (48 full, 37 plain).
                 view.leastHeightConstraint.isActive = true
                 result = (view, nil, nil, nil)
             }
@@ -374,6 +377,9 @@ public final class ControlFactory {
             let scrollView = SemanticScrollView(frame: .zero)
             scrollView.hasVerticalScroller = true
             scrollView.hasHorizontalScroller = false
+            // A scroll bar that takes room (the system's setting) does so only where there is
+            // something to scroll (PX-073-G20).
+            scrollView.autohidesScrollers = true
             scrollView.drawsBackground = false
             // An NSScrollView holds exactly one documentView, so children are attached to an
             // implicit stack; otherwise every child but the last would be evicted silently.
@@ -507,6 +513,7 @@ public final class ControlFactory {
         }
         if let control = handle.view as? NSControl {
             control.isEnabled = enabled
+            if isDestructive(handle) { refreshButtonFace(of: handle) }
         }
         if let group = handle.view as? SemanticChoiceGroupView {
             group.isEnabled = enabled
@@ -622,7 +629,8 @@ public final class ControlFactory {
             let description = value?.asString
             handle.accessibilityMetadata.description = description
             handle.view.setAccessibilityHelp(description)
-            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) || handle.showsStaleReason {
+            if handle.accessibilityMetadata.shortcut != nil || namesItselfByToolTip(handle) || handle.showsStaleReason
+                || explainsItselfWhileDisabled(handle) {
                 refreshShortcutDiscoverability(of: handle)
             }
 
@@ -667,8 +675,12 @@ public final class ControlFactory {
             }
 
         case .enabled:
+            let explained = explainsItselfWhileDisabled(handle)
             handle.publishedEnabled = value?.asBool ?? true
             applyEnabledState(to: handle)
+            if explained != explainsItselfWhileDisabled(handle) {
+                refreshShortcutDiscoverability(of: handle)
+            }
 
         case .readOnly:
             let readOnly = value?.asBool ?? false
@@ -786,7 +798,10 @@ public final class ControlFactory {
         case .grow:
             let priority: NSLayoutConstraint.Priority =
                 (numericValue(value) ?? 0) > 0 ? Self.flexibleHuggingPriority : Self.rigidHuggingPriority
-            handle.view.setContentHuggingPriority(priority, for: .horizontal)
+            // A wrapping Row takes the width it is given whether or not it grows.
+            handle.view.setContentHuggingPriority(
+                handle.view is WrappingRowView ? SplitPaneView.flexibleHuggingPriority : priority, for: .horizontal
+            )
             handle.view.setContentHuggingPriority(priority, for: .vertical)
             // In a Split pane, `grow` weighs the pane's first share of the length (a hint).
             (handle.view.superview as? SplitPaneView)?.growWeight = numericValue(value)
@@ -1022,7 +1037,11 @@ public final class ControlFactory {
         tableView.dataSource = adapter
         tableView.delegate = adapter
         scrollView.documentView = tableView
-        scrollView.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
+        // Just under what places a child on its Row's line (999; PX-073-G20): in a narrower column a
+        // table scrolls sideways, where it would reach over the column beside it.
+        let leastWidth = scrollView.widthAnchor.constraint(greaterThanOrEqualToConstant: 320)
+        leastWidth.priority = .init(998)
+        leastWidth.isActive = true
         let minHeight = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 100)
         minHeight.isActive = true
         adapter.minHeightConstraint = minHeight
@@ -1247,9 +1266,17 @@ public final class ControlFactory {
             }
         }
 
+        // An Importance on a Text is the emphasis of body text (PX-073-G20; §7.5): a name or a
+        // figure among captions. Its digits are all as wide, so that what follows a figure on its
+        // line stays where it is.
+        let importance = handle.nodeType == .text ? token.flatMap(StandardImportance.init(enumToken:)) : nil
         // A cleared role must restore defaults, otherwise the previous role's styling sticks.
-        if textRole != nil || token == nil {
+        if textRole != nil || importance != nil || token == nil {
             let style: (font: NSFont, color: NSColor) = switch textRole ?? .body {
+            case .body where importance == .emphasized:
+                (NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold), .labelColor)
+            case .body where importance == .deEmphasized:
+                (NSFont.systemFont(ofSize: 13), SemanticPalette.secondaryText)
             case .title:
                 (NSFont.systemFont(ofSize: 24, weight: .bold), .labelColor)
             case .heading:
@@ -1279,6 +1306,8 @@ public final class ControlFactory {
               let button = handle.view as? NSButton else {
             return
         }
+        // AppKit's own mark of a destructive action (PX-073-G21).
+        button.hasDestructiveAction = actionRole == .destructive
         switch actionRole ?? .normal {
         case .normal:
             button.bezelStyle = .rounded
@@ -1386,9 +1415,10 @@ public final class ControlFactory {
             ]
         case .preferred:
             constraints = [
-                handle.view.widthAnchor.constraint(equalToConstant: max(0, size.width)),
-                handle.view.heightAnchor.constraint(equalToConstant: max(0, size.height)),
-            ]
+                // A length of zero prefers nothing on its axis, as for a Split's pane.
+                size.width > 0 ? handle.view.widthAnchor.constraint(equalToConstant: size.width) : nil,
+                size.height > 0 ? handle.view.heightAnchor.constraint(equalToConstant: size.height) : nil,
+            ].compactMap { $0 }
             constraints.forEach { $0.priority = .defaultHigh }
         }
         // A wrapping Row reads a child's size hints by this tag (PX-070-G04): a Text's cell knows

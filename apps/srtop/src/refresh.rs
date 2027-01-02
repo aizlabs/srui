@@ -150,6 +150,8 @@ use crate::procfs::{MonotonicClock, SystemMonotonicClock};
 use crate::projection::{Row, SessionItemIds};
 use crate::sampling::{relabel_freshness, Frozen, IntervalError, Sampling, SamplingView};
 use crate::search::{Search, SearchStep, SearchView};
+pub use crate::shown::CommandOf;
+use crate::shown::{Picked, Said, Selections, Shown};
 use crate::sort::{self, SortOrder};
 use crate::source::{ProcessKey, ProcessSnapshot, ProcessSource, Retention};
 use crate::summary::{self, CollectorError, Sample};
@@ -203,6 +205,26 @@ const TRANSACTION_ENVELOPE_BYTES: usize = 64;
 /// The client instance a pre-fill's selection is recorded under: no client's,
 /// so the first real selection takes it over.
 const PREFILL_CLIENT: &[u8] = b"srtop-prefill";
+
+/// How long a button of the Recorded page is disabled once it has come up, or
+/// has moved (PX-073-G20): Remove comes up where Stop was, and the next entry
+/// where a removed one was, so the second click of a double click would do
+/// what nobody asked to, and it can have seen the button it falls on.
+pub const MOVED_GUARD: Duration = Duration::from_millis(600);
+/// How long the status bar says why a command was not carried out: time to
+/// read a sentence, and then the page's own words come back.
+pub const NOTICE_FOR: Duration = Duration::from_secs(10);
+/// Why a command whose process is not certain is not carried out, and the way on
+/// that always works: a click on the row that is already selected reports
+/// nothing.
+pub const CHANGED_MEANWHILE: &str =
+    "The selection has changed: click another row, then the one you mean, and choose again.";
+/// Why a tag command whose commit was refused changed nothing.
+pub const TAGS_NOT_PUBLISHED: &str =
+    "The tags were not changed: the window could not be updated. Choose the command again.";
+/// The same for a button of the Recorded page.
+pub const ENTRY_CHANGED_MEANWHILE: &str =
+    "Nothing more was done: the recordings had changed before this command arrived.";
 /// The meter that shows or hides the status bar's leading process count in
 /// the dashboard's window.
 const PROCESS_COUNT_METER: crate::meters::Meter = crate::meters::Meter::Processes;
@@ -769,11 +791,6 @@ pub struct ProcessView {
     /// (PX-028): set by [`crate::install_actions`]. Lock order is always this
     /// view, then the gate.
     actions: Option<crate::actions::SharedActions>,
-    /// The gate's mode, read when it is attached.
-    action_mode: Option<crate::actions::ActionMode>,
-    /// How long the action gate keeps a prepared intent, once the action
-    /// controls are attached: what the Terminate sheet says of Confirm.
-    action_lifetime: Option<Duration>,
     /// How many samples this view has applied since the first (PX-031), so
     /// the gate can tell a scan sampled after a request from one that may
     /// have been taken before it.
@@ -822,8 +839,16 @@ pub struct ProcessView {
     device_reported: [Option<ItemId>; 2],
     /// What the window states of the samples: the record of what committed.
     stated: Stated,
-    /// The process row the fixture's pre-fill promoted, while it stands.
-    prefilled: Option<ItemId>,
+    /// What each client shows selected, and what the window's inspector said:
+    /// what a command is about ([`Self::aim`]).
+    selections: Selections,
+    said: Said,
+    /// Why the last command was not carried out, and when that was: what the
+    /// status bar says for [`NOTICE_FOR`].
+    notice: Option<(String, Duration)>,
+    /// Whether the Terminate sheet is to be dismissed and the commit that
+    /// dismisses it was refused: the next publication tries again.
+    question_leaving: bool,
     /// Per device table, the newest promotion the server made: its revision,
     /// and what a client shows selected once it applied it and what followed.
     device_stated: [Option<(u64, Option<ItemId>)>; 2],
@@ -839,6 +864,18 @@ pub struct ProcessView {
     /// view applied last asked, while no dashboard is installed
     /// (PX-073-G16): kept so a view saved next keeps it.
     carried_window: (bool, bool),
+    /// What the button of each place of the Recorded page was last published
+    /// to do (PX-073-G20).
+    recording_offers: [Offered; crate::history::MAX_RECORDINGS],
+    /// Whether a change to the recordings is not published in full yet: a
+    /// refused commit, tried again without waiting for a sample.
+    recordings_due: bool,
+    /// The watched process instances ([`Self::watching`]) whose exit was
+    /// established, by the evidence of a scan or by a detail read, and when:
+    /// the one place that says so to the history, the recording control and
+    /// its caption. Independent of the tombstones, which are bounded in
+    /// number and age; kept while the instance is watched.
+    exits: Vec<(ProcessKey, Departure, Duration)>,
     /// The Live/History view (PX-091), once installed: its mode, chosen
     /// time and published controls and rows, bounded by
     /// [`crate::history_view::MAX_ROWS`].
@@ -852,6 +889,37 @@ pub struct ProcessView {
     /// The explanations view (PX-096), when srtop was started with
     /// `--explanations` or `--guided-demo`: summaries of the history above.
     explain_view: Option<crate::explain_view::ExplainView>,
+}
+
+/// What a recording button does (PX-073-G20): the control of the selected
+/// process starts and stops, the buttons of the Recorded page stop and remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordingAct {
+    Start,
+    Stop,
+    Remove,
+}
+
+/// What a button of the Recorded page offers, and for what: the process instance, which
+/// of its recordings ([`crate::history::Recorded::generation`]), and where
+/// the button stands in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordingOffer {
+    act: RecordingAct,
+    key: ProcessKey,
+    generation: u64,
+    place: usize,
+}
+
+/// An offer as it was published: the revision a client has to have applied to
+/// have read it, and when that was. Its button is published enabled once it
+/// has stood for [`MOVED_GUARD`]; `ready` is whether it is.
+#[derive(Debug, Clone, Default)]
+struct Offered {
+    offer: Option<RecordingOffer>,
+    revision: u64,
+    at: Duration,
+    ready: bool,
 }
 
 /// The rows every active filter keeps, and what the filters' controls say
@@ -932,6 +1000,7 @@ impl ProcessView {
             columns: &mut self.columns,
             search: &mut self.search_published,
             promoted: &mut self.promoted,
+            selections: &mut self.selections,
             keep_visible: &mut self.keep_visible,
             owner: &mut self.owner_published,
             inspector: &mut self.inspector_published,
@@ -1166,8 +1235,6 @@ impl ProcessView {
                 confirmed_at: snapshot.sampled_at.0,
                 unconfirmed_since: HashMap::new(),
                 actions: None,
-                action_mode: None,
-                action_lifetime: None,
                 scans: 0,
                 observation_rechecks: std::sync::atomic::AtomicU64::new(0),
                 observation_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1181,12 +1248,18 @@ impl ProcessView {
                 device_selection: [None, None],
                 device_reported: [None, None],
                 stated,
-                prefilled: None,
+                selections: Selections::default(),
+                said: Said::default(),
+                notice: None,
+                question_leaving: false,
                 device_stated: [None, None],
                 window_due: false,
                 devices_due: false,
                 carried_panels: crate::panel_layout::PanelLayout::default(),
                 carried_window: (true, true),
+                recording_offers: std::array::from_fn(|_| Offered::default()),
+                recordings_due: false,
+                exits: Vec::new(),
                 history_view: None,
                 alerts: None,
                 alerts_view: None,
@@ -1329,20 +1402,63 @@ impl ProcessView {
         let keys = [inspected, followed, self.action_watch()]
             .into_iter()
             .flatten()
-            .chain(self.history_retained().cloned())
+            .chain(self.history_retained().into_iter().cloned())
             .collect();
         Watching { keys }
     }
 
-    /// The histories History keeps whether or not anything else watches
-    /// their process (PX-091): every recorded history while History is
-    /// shown, none in Live.
-    fn history_retained(&self) -> impl Iterator<Item = &ProcessKey> + '_ {
-        self.history
-            .as_ref()
-            .filter(|_| self.inspecting_history())
-            .into_iter()
-            .flat_map(|history| history.processes().iter().map(|entry| entry.key()))
+    /// Notes the watched instances this scan establishes to have exited:
+    /// those not among `listed`, the collection it leaves. Asked again at
+    /// every scan that cannot tell yet.
+    fn establish_exits(&mut self, listed: &[Row], evidence: &Evidence<'_>) {
+        let watched = self.watching().keys;
+        self.exits.retain(|(key, ..)| watched.contains(key));
+        for key in &watched {
+            if listed.iter().any(|row| &row.key == key) {
+                continue;
+            }
+            let departure = evidence.departure(key);
+            if departure.exited() {
+                self.note_exit(key, departure);
+            }
+        }
+    }
+
+    fn note_exit(&mut self, key: &ProcessKey, departure: Departure) {
+        if self.exit_of(key).is_none() {
+            let now = self.clock.now();
+            self.exits.push((key.clone(), departure, now));
+        }
+    }
+
+    /// How a watched instance exited and when that was established, if it
+    /// was.
+    fn exit_of(&self, key: &ProcessKey) -> Option<(Departure, Duration)> {
+        self.exits
+            .iter()
+            .find(|(exited, ..)| exited == key)
+            .map(|(_, departure, at)| (*departure, *at))
+    }
+
+    /// The histories kept whether or not anything else watches their
+    /// process: every recorded history while History is shown, none in Live
+    /// (PX-091); where the user starts the recordings, every process being
+    /// recorded (PX-073-G20).
+    fn history_retained(&self) -> Vec<&ProcessKey> {
+        match &self.history {
+            Some(history) if history.is_by_hand() => history
+                .recordings()
+                .iter()
+                .filter(|recorded| recorded.is_recording())
+                .map(crate::history::Recorded::key)
+                .collect(),
+            Some(history) if self.inspecting_history() => history
+                .processes()
+                .iter()
+                .map(crate::history::ProcessHistory::key)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The inspector's target and the followed process (PX-021).
@@ -1523,6 +1639,9 @@ impl ProcessView {
         // transaction, and only when what they say changed (PX-073-G16).
         // After a failure too: what did commit (the rows, the inspector) is
         // what the window has to say, and the rest waits for the next sample.
+        if self.recordings_due {
+            self.retry_recordings(session);
+        }
         let synced = self.sync_window(session);
         let applied = applied.map(|mut refreshed| {
             refreshed.transactions += synced;
@@ -1544,12 +1663,13 @@ impl ProcessView {
     ) {
         let mut view = lock_view(view);
         view.actions = Some(Arc::clone(gate));
-        // Read once: a gate's mode never changes (the Terminate sheet's
-        // wording, PX-073-G15).
-        view.action_mode = Some(crate::actions::lock_actions(gate).mode());
-        // Likewise its intent lifetime, which the sheet states.
-        view.action_lifetime = Some(crate::actions::lock_actions(gate).lifetime());
         view.sync_actions(session);
+    }
+
+    /// The action gate that follows this view, once one is attached: what
+    /// the window's Terminate… asks through (PX-073-G21).
+    pub fn action_gate(&self) -> Option<crate::actions::SharedActions> {
+        self.actions.clone()
     }
 
     /// Has the action gate observe a watched request now (PX-031): what the
@@ -1884,6 +2004,7 @@ impl ProcessView {
             // tracked instance it does not list ends only on an established
             // exit.
             self.record_alerts(Some((snapshot, &evidence)));
+            self.establish_exits(&unfiltered_target, &evidence);
             recorded
         };
         // A tagged process this generation no longer holds keeps a
@@ -1955,7 +2076,8 @@ impl ProcessView {
         // Then the rows that changed place, each moved under its own item ID
         // (PX-009), and only then what really appeared, ended or changed; in
         // the tree, one index-range unit (PX-018).
-        plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+        let rows = self.plan_headed_rows(session, self.sort, &target, batch, max_ops, max_bytes);
+        plan.extend(rows);
         // The rows reach the client once every entry before this one has.
         let rows_end = plan.len();
         #[cfg(test)]
@@ -2254,9 +2376,10 @@ impl ProcessView {
         let (batch, max_ops, max_bytes) = self.planning_limits(session);
         // Both collections' headings follow the one layout, whichever is
         // shown, so switching views never re-lays out a column (PX-018).
+        let (table, tree) = self.window_headings(&layout, self.sort).unzip();
         let mut plan = vec![
-            Planned::new(Effect::Columns(layout.clone())),
-            Planned::new(Effect::TreeColumns(layout.clone())),
+            Planned::new(Effect::Columns(layout.clone(), self.marks(), table)),
+            Planned::new(Effect::TreeColumns(layout.clone(), self.marks(), tree)),
         ];
         for (node, action) in COLUMN_CHOOSER_BUTTONS {
             let label = action.label(&layout);
@@ -2268,7 +2391,7 @@ impl ProcessView {
                 plan.push(Planned::new(Effect::ChooserEnabled { node, enabled }));
             }
         }
-        plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+        plan.extend(self.plan_rows(&self.rows, &target, batch, max_ops, max_bytes));
         let bytes: usize = plan.iter().map(|planned| planned.bytes).sum();
         if plan.len() <= max_ops && bytes <= max_bytes {
             let last = plan.len() - 1;
@@ -2296,6 +2419,127 @@ impl ProcessView {
         }
         self.ids.retain(&self.unfiltered_rows);
         outcome.map(|()| result)
+    }
+
+    /// The table's and the tree's headings for `layout` and the order `sort`
+    /// as the dashboard's window words them ([`crate::chrome::headings`]), with
+    /// the heading of the recording marks and of the tags while there are any;
+    /// `None` in the shell, whose own they are.
+    fn window_headings(
+        &self,
+        layout: &ColumnLayout,
+        sort: Option<SortOrder>,
+    ) -> Option<(Vec<Value>, Vec<Value>)> {
+        self.dashboard.as_ref()?;
+        let recorded = self.history.as_ref().is_some_and(|history| {
+            let mut recordings = history.recordings().iter();
+            recordings.any(crate::history::Recorded::is_recording)
+        });
+        let tagged = self.tags.tagged() > 0;
+        let table = crate::chrome::headings(layout.fields(), sort, recorded, tagged);
+        let mut tree = table.clone();
+        tree.push(Value::from(crate::tree::PARENT_HEADING));
+        Some((table, tree))
+    }
+
+    /// The headings the store has not, of rows about to be planned in the order
+    /// `sort`.
+    fn heading_effects(&self, session: &Session, sort: Option<SortOrder>) -> Vec<Planned> {
+        let Some((table, tree)) = self.window_headings(&self.columns, sort) else {
+            return Vec::new();
+        };
+        let (layout, marks) = (&self.columns, self.marks());
+        let mut plan = Vec::new();
+        session.with_store(|store| {
+            let holds = |node: NodeId, headings: &[Value]| {
+                let held = store
+                    .get_node(node)
+                    .and_then(|node| node.get_property(COLUMNS));
+                matches!(held, Some(Value::List(held)) if held == headings)
+            };
+            if !holds(TABLE, &table) {
+                let effect = Effect::Columns(layout.clone(), marks, Some(table));
+                plan.push(Planned::new(effect));
+            }
+            if !holds(TREE, &tree) {
+                let effect = Effect::TreeColumns(layout.clone(), marks, Some(tree));
+                plan.push(Planned::new(effect));
+            }
+        });
+        plan
+    }
+
+    /// [`Self::plan_rows`] with the headings those rows need, which nothing
+    /// else writes in the window: the first mark or tag brings its column's
+    /// heading and the last one takes it away in the transaction that changes
+    /// the cell, and a sort's arrow moves in the one that begins to reorder the
+    /// rows. So the table's marks and tags come first, in place, and the first
+    /// of the other row operations goes with them; the tree is one unit anyway.
+    /// The room the headings take is left out of what those are planned for.
+    fn plan_headed_rows(
+        &self,
+        session: &Session,
+        sort: Option<SortOrder>,
+        target: &[Row],
+        batch: usize,
+        max_ops: usize,
+        max_bytes: usize,
+    ) -> Vec<Planned> {
+        let mut plan = self.heading_effects(session, sort);
+        if plan.is_empty() {
+            return self.plan_rows(&self.rows, target, batch, max_ops, max_bytes);
+        }
+        let mut from = std::borrow::Cow::Borrowed(self.rows.as_slice());
+        if self.mode == ViewMode::Table {
+            let wanted: HashMap<ItemId, &Row> =
+                target.iter().map(|row| (row.item_id, row)).collect();
+            let worn = |row: &Row| (row.recorded == Some(true), row.tagged);
+            let worn_now = |row: &Row| {
+                wanted
+                    .get(&row.item_id)
+                    .map_or((false, false), |row| worn(row))
+            };
+            if from.iter().any(|row| worn(row) != worn_now(row)) {
+                let marked: Vec<Row> = from
+                    .iter()
+                    .filter_map(|row| match wanted.get(&row.item_id) {
+                        _ if worn(row) == worn_now(row) => Some(row.clone()),
+                        Some(wanted) => Some((*wanted).clone()),
+                        None => None,
+                    })
+                    .collect();
+                plan.extend(diff(&from, &marked, batch, max_bytes));
+                from = marked.into();
+            }
+        }
+        let size = |unit: &[Planned]| {
+            let ops: usize = unit.iter().map(Planned::operations).sum();
+            (ops, unit.iter().map(|planned| planned.bytes).sum::<usize>())
+        };
+        let (ops, bytes) = size(&plan);
+        // What a unit beside the headings may be: a move is two operations.
+        let (left_ops, left_bytes) = (max_ops.saturating_sub(ops), max_bytes.saturating_sub(bytes));
+        let beside = left_ops >= 2 && left_bytes >= max_bytes / 2;
+        let rows = if beside {
+            self.plan_rows(&from, target, batch, left_ops, left_bytes)
+        } else {
+            self.plan_rows(&from, target, batch, max_ops, max_bytes)
+        };
+        let unit = rows
+            .iter()
+            .position(|planned| !planned.joins_next)
+            .map_or(0, |last| last + 1);
+        let first = size(&rows[..unit]);
+        let fits = |(ops, bytes): (usize, usize)| ops <= max_ops && bytes <= max_bytes;
+        // A store whose transactions hold fewer takes them one after another.
+        let alone = fits((ops, bytes));
+        let joined = unit > 0 && fits((ops + first.0, bytes + first.1));
+        let last = plan.len() - 1;
+        for (index, planned) in plan.iter_mut().enumerate() {
+            planned.joins_next = if index == last { joined } else { alone };
+        }
+        plan.extend(rows);
+        plan
     }
 
     /// The item identities of the published rows, in published order.
@@ -2720,6 +2964,15 @@ impl ProcessView {
                 }
             }
         }
+        if self.marks() {
+            for row in &mut kept {
+                let recorded = self
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.is_recording(&row.key));
+                row.set_recorded(recorded, &self.columns);
+            }
+        }
         let matched = kept.len();
         let matched_processes = kept.iter().filter(|row| !row.key.is_thread()).count();
         let (rows, truncated, forest) = match mode {
@@ -2926,7 +3179,15 @@ impl ProcessView {
                 true
             }
             None => {
-                plan.extend(self.plan_rows(&target, batch, max_ops, max_bytes));
+                // The order this very plan announces, which its rows are in.
+                let announced = plan.iter().find_map(|planned| match &planned.effect {
+                    Effect::SortLabel { activates, .. } => *activates,
+                    _ => None,
+                });
+                let sort = announced.or(self.sort);
+                plan.extend(
+                    self.plan_headed_rows(session, sort, &target, batch, max_ops, max_bytes),
+                );
                 false
             }
         };
@@ -3347,7 +3608,6 @@ impl ProcessView {
         let mut unrevealed = None;
         let unselected = (self.inspector.hold(), self.holder.clone());
         if let Some(row) = &promoted {
-            self.prefilled = None;
             self.inspector.select(row);
             self.holder = holder;
             // While follow is on, the match is the process followed next
@@ -3384,11 +3644,16 @@ impl ProcessView {
             let (inspector, holder) = unselected;
             self.inspector.restore(inspector);
             self.holder = holder;
-        } else if let (Some(row), Some(_), ViewMode::Tree) = (&promoted, promotion_at, self.mode) {
-            self.revealing = Some(Revealing {
-                item: row.item_id,
-                before,
-            });
+        } else if let (Some(row), Some(_)) = (&promoted, promotion_at) {
+            if let Holder::Client(client) = &self.holder {
+                self.selections.searched(client);
+            }
+            if self.mode == ViewMode::Tree {
+                self.revealing = Some(Revealing {
+                    item: row.item_id,
+                    before,
+                });
+            }
         }
         // A promotion is a selection: the drill-down follows the inspector
         // once the promotion committed or was put back (PX-073-G01, Codex
@@ -3546,11 +3811,12 @@ impl ProcessView {
         client: &[u8],
         item: Option<ItemId>,
     ) -> Result<Refreshed, SessionError> {
-        self.select_item_in(session, client, self.mode.node(), item)
+        let observed = session.current_revision();
+        self.select_item_in(session, client, observed, self.mode.node(), item)
     }
 
-    /// [`Self::select_item`], reported by `client` on the collection `node`
-    /// (PX-018). Only the shown collection's selection is the user's: a
+    /// [`Self::select_item`], reported by `client`, which showed revision
+    /// `observed`, on the collection `node` (PX-018). Only the shown collection's selection is the user's: a
     /// report from the hidden one — sent before a switch reached that client
     /// — names rows it no longer holds, and is ignored rather than taken for
     /// an empty selection, so it neither clears the inspector nor stops
@@ -3563,6 +3829,7 @@ impl ProcessView {
         &mut self,
         session: &Session,
         client: &[u8],
+        observed: u64,
         node: NodeId,
         item: Option<ItemId>,
     ) -> Result<Refreshed, SessionError> {
@@ -3585,6 +3852,12 @@ impl ProcessView {
         let hidden = row
             .as_ref()
             .is_some_and(|row| self.hidden_under(&self.rows, row.item_id).is_some());
+        let shown = match row.as_ref().map(picked) {
+            Some(row) if hidden => Shown::Perhaps(row),
+            Some(row) => Shown::Process(row),
+            None => Shown::Nothing,
+        };
+        self.selections.reported(client, observed, shown);
         if hidden {
             self.inspector.clear_hidden();
         } else {
@@ -3604,11 +3877,12 @@ impl ProcessView {
     /// and clears its hint, and turning it on again is refused until a row is
     /// selected.
     pub fn clear_selection(&mut self, session: &Session) -> Result<Refreshed, SessionError> {
-        self.clear_selection_in(session, &[], self.mode.node())
+        let observed = session.current_revision();
+        self.clear_selection_in(session, &[], observed, self.mode.node())
     }
 
-    /// [`Self::clear_selection`], reported by `client` on the collection
-    /// `node` (PX-018): a clear from the hidden collection, sent before a
+    /// [`Self::clear_selection`], reported by `client`, which showed revision
+    /// `observed`, on the collection `node` (PX-018): a clear from the hidden collection, sent before a
     /// switch reached that client, is ignored like a selection from it. A
     /// clear is that client's selection, as a selection is. A collapse is
     /// not a clear: it sends only `EXPANSION_CHANGED`
@@ -3617,15 +3891,103 @@ impl ProcessView {
         &mut self,
         session: &Session,
         client: &[u8],
+        observed: u64,
         node: NodeId,
     ) -> Result<Refreshed, SessionError> {
         if node != self.mode.node() {
             return Ok(Refreshed::default());
         }
         self.holder = Holder::Client(client.to_vec());
+        self.selections.reported(client, observed, Shown::Nothing);
         self.inspector.clear();
         self.follow.cleared();
         self.publish_selection(session)
+    }
+
+    /// Decides which process a command is about that `client`, showing revision
+    /// `observed`, gave `of` a place of the window, and has the inspector
+    /// describe it; or says that it is not certain (R4).
+    ///
+    /// Where nobody has selected anything since this client did, the command is
+    /// about that process, given anywhere and over any delay: the inspector was
+    /// about to follow. Otherwise the inspector's command is about the process
+    /// it named there, a context menu's about the row its client shows
+    /// selected, to which the inspector is brought back, and one of the Process
+    /// menu or the toolbar needs both to be one process; where its client has
+    /// nothing selected the inspector alone counts. A client that has chosen
+    /// another process after it read what the inspector named no longer means
+    /// that one.
+    pub(crate) fn aim(
+        &mut self,
+        session: &Session,
+        client: &[u8],
+        observed: u64,
+        of: CommandOf,
+    ) -> Result<Result<(), String>, SessionError> {
+        let present = self.inspector.selected_row().map(|row| &row.key);
+        let shown = self.selections.at(client, observed);
+        let last = matches!(&self.holder, Holder::Client(holder) if holder == client);
+        if last && self.selections.chose(client, observed, present) {
+            return Ok(Ok(()));
+        }
+        // What the inspector said there, and says now.
+        let named = self.said.named.at(observed);
+        let named = named.filter(|(_, named)| named.as_ref() == present);
+        let stands =
+            named.is_some_and(|(from, _)| !self.selections.left(client, observed, from, present));
+        let certain = match (&shown, of) {
+            (Shown::Process(row), CommandOf::Row) if Some(&row.key) != present => {
+                let item = row.item;
+                let Some(row) = self.rows.iter().find(|row| row.item_id == item).cloned() else {
+                    return Ok(Err(CHANGED_MEANWHILE.to_string()));
+                };
+                // A command, and no selection of this client's: what it shows
+                // selected may be another one by now, whose command the next is.
+                self.holder = Holder::Brought(client.to_vec());
+                self.inspector.select(&row);
+                self.follow.selected(Some(&row));
+                self.publish_selection(session)?;
+                true
+            }
+            (Shown::Process(_), CommandOf::Row) => true,
+            (_, CommandOf::Inspector) | (Shown::Nothing, _) => stands,
+            (Shown::Process(row), _) => stands && Some(&row.key) == present,
+            (Shown::Perhaps(row), _) => stands && present.is_none_or(|key| *key == row.key),
+            (Shown::Unknown, _) => false,
+        };
+        Ok(certain.then_some(()).ok_or(CHANGED_MEANWHILE.to_string()))
+    }
+
+    /// Has the status bar say `why` a command was not carried out, for
+    /// [`NOTICE_FOR`].
+    fn refuse_command(&mut self, session: &Session, why: String) {
+        self.notice = Some((why, self.clock.now()));
+        self.sync_window(session);
+        // The refresh loop's timer takes it back.
+        self.wake_observation();
+    }
+
+    /// Whether a report of `collection` observed at `observed` is not taken: it
+    /// was sent before its client had the newest match of a search, which then
+    /// replaced that selection there without a further report (§7.6), or the
+    /// switch to the other list. Only the window asks (PX-073-G21): the shell
+    /// takes the former as it always did.
+    fn overtaken(&self, collection: NodeId, observed: u64) -> bool {
+        self.dashboard.is_some()
+            && (collection != self.mode.node() || self.selections.overtaken(observed))
+    }
+
+    /// The selection of every client whose row is now in a branch it keeps
+    /// collapsed is gone there.
+    fn drop_collapsed_selections(&mut self) {
+        for (client, entry) in &self.disclosure.clients {
+            if let Shown::Process(row) = self.selections.at(client, u64::MAX) {
+                let collapsed = |item: &ItemId| entry.collapsed.contains(item);
+                if outermost_collapsed(&self.rows, row.item, collapsed).is_some() {
+                    self.selections.collapsed(client, row);
+                }
+            }
+        }
     }
 
     /// Publishes the inspector and follow after a selection or a clear.
@@ -3634,11 +3996,12 @@ impl ProcessView {
         let follow = self.follow_table_effects(&plan);
         plan.extend(follow);
         plan.extend(self.follow_view_effects());
-        // The pre-fill's own promotion stands for the selection it made. A
-        // user's withdraws it, and the client keeps what the user selected.
-        if self.prefilled.is_some()
-            && self.promoted == self.prefilled
-            && self.inspector.selected() != self.prefilled
+        // In the window a match stands until something else is selected. The
+        // client that selected it keeps its own row, and one that attaches
+        // later does not show the match beside an inspector of another process.
+        if self.dashboard.is_some()
+            && self.promoted.is_some()
+            && self.inspector.selected() != self.promoted
         {
             plan.push(Planned::new(Effect::Withdraw(self.mode.node())));
         }
@@ -3650,6 +4013,12 @@ impl ProcessView {
     /// Follow selected process (PX-017).
     pub fn follow(&self) -> &Follow {
         &self.follow
+    }
+
+    /// Whether the published rows hold the recording mark (PX-073-G20): in
+    /// the dashboard's window, always, so a recording changes one cell.
+    fn marks(&self) -> bool {
+        self.dashboard.is_some()
     }
 
     /// The follow controls as this view last published them (PX-017).
@@ -3672,6 +4041,11 @@ impl ProcessView {
         session: &Session,
         on: Option<bool>,
     ) -> Result<Refreshed, SessionError> {
+        // The dashboard's window has no follow and no control of it
+        // (PX-073-G20): nothing can turn it on there.
+        if self.dashboard.is_some() {
+            return Ok(Refreshed::default());
+        }
         match on {
             Some(true) => {
                 let selected = self.inspector.selected_row().cloned();
@@ -3696,6 +4070,9 @@ impl ProcessView {
 
     /// The follow controls' changes over the rows already published (PX-017).
     fn follow_view_effects(&self) -> Vec<Planned> {
+        if self.dashboard.is_some() {
+            return Vec::new();
+        }
         follow_view_effects(
             &self.follow_view_in(self.mode, &self.rows),
             &self.follow_published,
@@ -3735,10 +4112,12 @@ impl ProcessView {
         let promoted = promotion_in(plan).or(held);
         let mut follow =
             follow_table_effects(mode.node(), self.follow.followed(), hinted, promoted);
-        follow.extend(follow_view_effects(
-            &self.follow_view_in(mode, rows),
-            &self.follow_published,
-        ));
+        if self.dashboard.is_none() {
+            follow.extend(follow_view_effects(
+                &self.follow_view_in(mode, rows),
+                &self.follow_published,
+            ));
+        }
         follow
     }
 
@@ -3766,7 +4145,7 @@ impl ProcessView {
     /// parent hides that one.
     fn hidden_under<'a>(&self, rows: &'a [Row], item: ItemId) -> Option<&'a Row> {
         match &self.holder {
-            Holder::Client(client) => {
+            Holder::Client(client) | Holder::Brought(client) => {
                 let collapsed = self.disclosure.of(client)?;
                 outermost_collapsed(rows, item, |row| collapsed.contains(row))
             }
@@ -3792,6 +4171,7 @@ impl ProcessView {
             return;
         }
         self.disclosure.prune_to(&self.rows);
+        self.drop_collapsed_selections();
     }
 
     /// Brings the server's mirror of the clients' disclosure and of the
@@ -3863,11 +4243,12 @@ impl ProcessView {
         self.disclosure.reveal(rows, item)
     }
 
-    /// The row operations that turn the published rows into `target` in the
-    /// shown view: moves and a diff in the table (PX-009), one index-range
+    /// The row operations that turn `from`, which are or stand for the published
+    /// rows, into `target` in the shown view: moves and a diff in the table (PX-009), one index-range
     /// unit in the tree (PX-018).
     fn plan_rows(
         &self,
+        from: &[Row],
         target: &[Row],
         batch: usize,
         max_ops: usize,
@@ -3875,12 +4256,12 @@ impl ProcessView {
     ) -> Vec<Planned> {
         match self.mode {
             ViewMode::Table => {
-                let moved = plan_moves(&self.rows, target, batch, max_ops, max_bytes);
+                let moved = plan_moves(from, target, batch, max_ops, max_bytes);
                 let mut plan = moved.plan;
                 plan.extend(diff(&moved.rows, target, batch, max_bytes));
                 plan
             }
-            ViewMode::Tree => plan_tree(&self.rows, target, batch, max_ops, max_bytes),
+            ViewMode::Tree => plan_tree(from, target, batch, max_ops, max_bytes),
         }
     }
 
@@ -3978,9 +4359,17 @@ impl ProcessView {
     }
 
     /// Whether the next sample should read user threads (PX-019): while they
-    /// are shown. The refresh loop asks the source before every sample.
+    /// are shown, or one is being recorded (PX-073-G20), whose rows stay
+    /// hidden all the same. The refresh loop asks the source before every
+    /// sample.
     pub fn threads_requested(&self) -> bool {
         self.threads.user
+            || self.history.as_ref().is_some_and(|history| {
+                history
+                    .recordings()
+                    .iter()
+                    .any(|recorded| recorded.is_recording() && recorded.key().is_thread())
+            })
     }
 
     /// How many rows the thread controls let the collection hold (PX-019).
@@ -4262,6 +4651,53 @@ impl ProcessView {
         })
     }
 
+    /// [`Self::request_tags`] in the dashboard's window, given `of` a place of
+    /// it by `client`, which showed `observed`: for the process
+    /// [`Self::aim`] says. The inspector's button also has to have said then
+    /// what it does now (`Tag` or `Untag`). What is refused, here or by the
+    /// request, the status bar says.
+    pub fn command_tags(
+        &mut self,
+        session: &Session,
+        client: &[u8],
+        observed: u64,
+        request: TagRequest,
+        of: CommandOf,
+    ) -> Result<Refreshed, SessionError> {
+        if request != TagRequest::Clear {
+            let aimed = self.aim(session, client, observed, of)?;
+            let refused = aimed.err().or_else(|| {
+                let row = self.inspector.selected_row()?;
+                if (request, of) != (TagRequest::Toggle, CommandOf::Inspector) {
+                    return None;
+                }
+                let (said, tagged) = (self.said.untag.at(observed), self.tags.is_tagged(&row.key));
+                let named = crate::question::named(&crate::tags::who(row));
+                match said {
+                    Some((_, said)) if *said == tagged => None,
+                    Some(_) if tagged => Some(format!("{named} is tagged already.")),
+                    Some(_) => Some(format!("{named} is not tagged.")),
+                    None => Some(CHANGED_MEANWHILE.to_string()),
+                }
+            });
+            if let Some(why) = refused {
+                self.refuse_command(session, why);
+                return Ok(Refreshed::default());
+            }
+        }
+        self.notice = None;
+        let before = self.tags.generation();
+        let published = self.request_tags(session, request);
+        if published.is_err() && self.tags.generation() == before {
+            // The commit was refused and the set put back as it was: what it
+            // says of itself is about an earlier request.
+            self.refuse_command(session, TAGS_NOT_PUBLISHED.to_string());
+        } else if let Some(why) = self.tags.refused().map(str::to_string) {
+            self.refuse_command(session, why);
+        }
+        published
+    }
+
     /// Applies one tag request (PX-020) and republishes: the rows whose tag
     /// cells changed, under their own item IDs and in their places, and the
     /// tags status. The selection, the promoted `value`, follow and every
@@ -4412,6 +4848,7 @@ impl ProcessView {
         if !self.disclosure.record(client, item, expanded) {
             return Ok(Refreshed::default());
         }
+        self.drop_collapsed_selections();
         // Only a collapse by the client that holds the selection can hide it.
         if !expanded && self.holder.is(client) {
             let hidden = self
@@ -4445,6 +4882,9 @@ impl ProcessView {
         // instance and generation, and the tags status names the record too.
         let exited = self.inspector.read_exit(&request.key)
             && self.last_seen.establish_detail_exit(&request.key);
+        if self.inspector.read_exit(&request.key) {
+            self.note_exit(&request.key, Departure::Exited(Exit::DetailRead));
+        }
         let mut plan = self.inspector_effects(&self.rows, &self.unfiltered_rows, &self.unconfirmed);
         if exited {
             plan.extend(self.current_tags_effects());
@@ -4748,9 +5188,10 @@ impl ProcessView {
         history: History,
     ) -> Result<Refreshed, SessionError> {
         // The dashboard's CPU and memory panels keep the host figures, so
-        // the history keeps only processes (PX-090 hand-off (b)).
+        // the history keeps only processes (PX-090 hand-off (b)), and in its
+        // window the user says which are recorded (PX-073-G20).
         let history = if self.dashboard.is_some() {
-            history.without_host_summary()
+            history.by_hand()
         } else {
             history
         };
@@ -4774,7 +5215,12 @@ impl ProcessView {
                 "the dashboard is already installed".to_string(),
             ));
         }
-        self.history = self.history.take().map(History::without_host_summary);
+        // Follow is not part of this window (PX-073-G20): off, before the
+        // dashboard deletes its controls.
+        if self.follow.following().is_some() {
+            self.set_follow(session, Some(false))?;
+        }
+        self.history = self.history.take().map(History::by_hand);
         let dashboard = crate::dashboard::Dashboard::install(
             session,
             self.clock.now(),
@@ -4799,6 +5245,18 @@ impl ProcessView {
             }
             Ok(())
         })?;
+        // And the process list gains the recording mark before the name
+        // (PX-073-G20): its headings first, then its rows.
+        session.transaction(|ui| {
+            for (node, properties) in [
+                (TABLE, table_column_properties(&self.columns, true)),
+                (TREE, tree_column_properties(&self.columns, true)),
+            ] {
+                ui.apply_op(&Operation::batch_property_set(node, properties))?;
+            }
+            Ok(())
+        })?;
+        self.republish_rows(session, Vec::new(), None)?;
         let disks = self.disk_target();
         self.disks.publish(session, disks)?;
         self.state_listing(crate::disks::DISK_TABLE);
@@ -4884,7 +5342,13 @@ impl ProcessView {
         } else {
             0
         };
-        dashboard + history_view + alerts_view + explain_view
+        // The recording marks' own text, of at most every recording.
+        let marks = if self.marks() {
+            crate::history::MAX_RECORDINGS * crate::recorded::MARK_CELL.len()
+        } else {
+            0
+        };
+        dashboard + history_view + alerts_view + explain_view + marks
     }
 
     /// The host dashboard, once installed (PX-073-G01).
@@ -4971,7 +5435,9 @@ impl ProcessView {
     /// after the first selects the process `pid`, the disk `disk` and the
     /// interface `interface` through the paths a client's selection takes,
     /// so the process history and the two device graphs record them from
-    /// then on. They stay selected, in the tables a client receives too.
+    /// then on. They stay selected, in the tables a client receives too. Each
+    /// of `recordings`, a PID and the scan it is started at, is recorded from
+    /// then on (PX-073-G20).
     /// Nothing but the fixture is read, and
     /// nothing is done that a client could not do by selecting three rows
     /// and waiting.
@@ -4980,28 +5446,37 @@ impl ProcessView {
         session: &Session,
         source: &mut impl ProcessSource,
         advance: &dyn Fn(Duration),
-        scans: u32,
-        interval: Duration,
+        (scans, interval): (u32, Duration),
         (pid, disk, interface): (u32, &str, &str),
+        recordings: &[(u32, u32)],
     ) -> Result<(), SessionError> {
+        let row_of = |view: &Self, pid: u32| {
+            view.rows
+                .iter()
+                .find(|row| row.key.pid == crate::source::Observed::Known(pid))
+                .cloned()
+        };
         for scan in 0..scans {
             advance(interval);
             self.refresh(session, source)?;
-            if scan > 0 {
-                continue;
+            let mut left = scan == 0;
+            for (recorded, _) in recordings.iter().filter(|(_, at)| *at == scan) {
+                // As a user does: select the process, start, and go back.
+                let item = row_of(self, *recorded).map(|row| row.item_id);
+                self.select_item(session, PREFILL_CLIENT, item)?;
+                let now = session.current_revision();
+                self.request_recording(session, PREFILL_CLIENT, now, CommandOf::Inspector)?;
+                left = true;
             }
-            let process = self
-                .rows
-                .iter()
-                .find(|row| row.key.pid == crate::source::Observed::Known(pid))
-                .cloned();
-            if let Some(row) = process {
+            if let Some(row) = row_of(self, pid).filter(|_| left) {
                 self.select_item(session, PREFILL_CLIENT, Some(row.item_id))?;
                 // No client reported it: the table has to say it, so the
                 // first one to attach shows the row its inspector describes.
-                self.prefilled = Some(row.item_id);
                 let promoted = Planned::new(Effect::Promote(self.mode.node(), Box::new(row)));
                 self.publish_controls_reaching(session, vec![promoted]).0?;
+            }
+            if scan > 0 {
+                continue;
             }
             for (slot, rows, name) in [
                 (0, self.disks.rows(), disk),
@@ -5124,10 +5599,51 @@ impl ProcessView {
         }
     }
 
-    /// How long until a dashboard series' `stale` deadline, on this view's
-    /// monotonic clock (PX-073-G01): what the refresh loop's own deadline
-    /// timer waits for. `None` while nothing can go stale.
+    /// How long until the dashboard has something to do without a sample, on
+    /// this view's monotonic clock: a series' `stale` deadline (PX-073-G01),
+    /// or the end of a recording's time (PX-073-G20), or what the window says
+    /// or disables for a while only. What the refresh loop's own deadline
+    /// timer waits for; `None` while there is nothing. Whoever makes one
+    /// between samples wakes the loop ([`Self::wake_observation`]).
     pub fn dashboard_stale_due(&self) -> Option<Duration> {
+        [
+            self.series_stale_due(),
+            self.recordings_due_in(),
+            self.passing_due_in(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// How long until the status bar takes back what it says for a while, or a
+    /// button of the Recorded page has stood long enough to be enabled; or
+    /// until what the window could not say is tried again.
+    fn passing_due_in(&self) -> Option<Duration> {
+        if self.window_due {
+            return Some(OBSERVATION_RECHECK);
+        }
+        let moved = self
+            .recording_offers
+            .iter()
+            .filter(|offered| offered.offer.is_some() && !offered.ready)
+            .map(|offered| offered.at + MOVED_GUARD);
+        let notice = self.notice.iter().map(|(_, since)| *since + NOTICE_FOR);
+        let due = moved.chain(notice).min()?;
+        Some(due.saturating_sub(self.clock.now()))
+    }
+
+    /// How long until a recording's end is older than the window, or until a
+    /// change to the recordings that was not published is tried again.
+    fn recordings_due_in(&self) -> Option<Duration> {
+        if self.recordings_due {
+            return Some(OBSERVATION_RECHECK);
+        }
+        let due = self.history.as_ref()?.next_expiry()?;
+        Some(due.saturating_sub(self.clock.now()))
+    }
+
+    fn series_stale_due(&self) -> Option<Duration> {
         let dashboard = self.dashboard.as_ref()?;
         let due = dashboard.stale_due_at(self.history.as_ref())?;
         if self.dashboard_quiet == Some(due) {
@@ -5144,7 +5660,22 @@ impl ProcessView {
     /// timer, for that deadline alone: any other deadline (a sample, a
     /// selection, an interval change) arms it again, so it can never spin
     /// and never stays disarmed while another deadline is pending.
+    ///
+    /// The recordings whose time is over go here too (PX-073-G20), by the
+    /// clock alone: the list, the graphs and what Start Recording offers
+    /// follow while the view is paused or a scan hangs.
     pub fn dashboard_timer_fired(&mut self, session: &Session) {
+        let now = self.clock.now();
+        let expired = self
+            .history
+            .as_mut()
+            .is_some_and(|history| history.expire_ended(now));
+        let passed = self.window_due || self.passing_due_in() == Some(Duration::ZERO);
+        if expired || self.recordings_due {
+            self.retry_recordings(session);
+        } else if passed {
+            self.sync_window(session);
+        }
         let Some(due) = self
             .dashboard
             .as_ref()
@@ -5175,8 +5706,10 @@ impl ProcessView {
         };
         let marked = dashboard.mark_stale(session, now, self.history.as_ref());
         // The meters, the cards and the inspectors go stale with their
-        // graphs, whatever the timer could write there.
+        // graphs, whatever the timer could write there. So does what they
+        // would terminate (PX-073-G21).
         self.sync_window(session);
+        self.sync_actions(session);
         marked
     }
 
@@ -5251,6 +5784,9 @@ impl ProcessView {
     /// resume); commits nothing when the drill-down already shows it, so an
     /// unchanged target keeps the wire idle.
     fn sync_drill_target(&mut self, session: &Session) {
+        if let Some(history) = &mut self.history {
+            history.select(self.inspector.selected_row().map(|row| &row.key));
+        }
         let Some(dashboard) = &self.dashboard else {
             return;
         };
@@ -5272,8 +5808,9 @@ impl ProcessView {
     }
 
     /// Brings the drill-down to the inspector's target (PX-073-G01). A
-    /// failure is logged; the next sample tries again.
-    fn publish_drill(&mut self, session: &Session) {
+    /// failure is logged; the next sample tries again. Returns whether it
+    /// committed.
+    fn publish_drill(&mut self, session: &Session) -> bool {
         let target = self.drill_subject();
         let interval = self.sampling.interval();
         if let Some(dashboard) = &mut self.dashboard {
@@ -5287,8 +5824,10 @@ impl ProcessView {
             );
             if let Err(error) = published {
                 eprintln!("srtop: drill-down not published: {error}");
+                return false;
             }
         }
+        true
     }
 
     /// What this view states for the window's regions (PX-073-G16): the
@@ -5296,7 +5835,7 @@ impl ProcessView {
     /// two sides, the history caption and the device pages' status lines,
     /// all from what the view holds and already publishes elsewhere. Every
     /// time is UTC, the server's clock, and says so.
-    fn window_chrome(&self) -> crate::window::Chrome {
+    fn window_chrome(&self, offers: &[Offered]) -> crate::window::Chrome {
         let meters = if self.meters.header() {
             self.meters
                 .groups()
@@ -5349,24 +5888,6 @@ impl ProcessView {
         if let Some(sample) = figures {
             sampled.push(crate::bounded(&sample.source.0, 48));
         }
-        let history_caption = match &self.history {
-            Some(history) => {
-                let kept = match history.window_ms() {
-                    window if window >= 60_000 && window.is_multiple_of(60_000) => {
-                        format!("{} min", window / 60_000)
-                    }
-                    window => format!("{} s", window / 1000),
-                };
-                match history.recording().epoch_unix_ms() {
-                    Some(epoch) => format!(
-                        "Recording since {} UTC · kept {kept}",
-                        srui_sdk::metrics::format_clock(epoch, 0)
-                    ),
-                    None => format!("Recording · kept {kept}"),
-                }
-            }
-            None => "Process history is off".to_string(),
-        };
         // Each device page's summary: what the sample lists and counts and
         // what its rates were measured over. The section's own device line,
         // with every count and warning, is in the card's About sheet; the
@@ -5406,10 +5927,10 @@ impl ProcessView {
             processes,
             find_count: self.search.count_text(&self.rows),
             processes_status: left,
+            notice: self.notice.as_ref().map(|(why, _)| why.clone()),
             sampled: sampled.join(" · "),
             collector_error: warning,
-            history_caption,
-            history_help: self.history_line(),
+            recorded: self.recorded_view(offers),
             device_status,
             device_status_warning,
             listing: self.stated.listing.clone(),
@@ -5418,12 +5939,8 @@ impl ProcessView {
             // selected, whatever was.
             device_selected: self.selected_devices().map(|device| device.is_some()),
             selected_devices: self.selected_devices(),
-            history_shown: self.inspecting_history(),
             alerts: self.alerts_view.is_some(),
             explanations: self.explain_view.is_some(),
-            terminate_target: self.terminate_title(),
-            terminate_note: self.terminate_note(),
-            terminate_deadline: self.terminate_deadline(),
             inspected: self.inspector.selected_row().map(|row| row.key.clone()),
             inspector: self.inspector.summary(
                 &self.rows,
@@ -5554,83 +6071,13 @@ impl ProcessView {
             }
             None => lead.clone(),
         };
-        let modes = if self.inspecting_history() {
-            [" · showing recorded history", " · recorded history"]
-        } else {
-            ["", ""]
-        };
         let capitalized = |lead: &[String]| crate::window::capitalized(&lead.join(" · "));
         // The words that are always there first; what they leave of the line
         // is shared by the restrictions' own text, so none is cut away whole.
         status_line(
-            &[
-                (capitalized(&full), modes[0]),
-                (capitalized(&lead), modes[0]),
-                (capitalized(&lead), modes[1]),
-            ],
+            &[(capitalized(&full), ""), (capitalized(&lead), "")],
             &restrictions,
         )
-    }
-
-    /// The Terminate sheet's title (PX-073-G15): what the sheet asks, of
-    /// the process the server resolved as selected.
-    fn terminate_title(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some(row) = self.inspector.selected_row() else {
-            return "No process selected".to_string();
-        };
-        let name = crate::bounded(row.display_name.as_str(), 48);
-        let pid = match &row.key.pid {
-            crate::source::Observed::Known(pid) => format!("PID {pid}"),
-            crate::source::Observed::Missing(_) => "PID unknown".to_string(),
-        };
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => format!("Terminate {name} ({pid})?"),
-            _ => format!("Dry run: terminate {name} ({pid})?"),
-        }
-    }
-
-    /// The Terminate sheet's one body line: what Prepare and Confirm do in
-    /// this instance's action mode.
-    fn terminate_note(&self) -> String {
-        use crate::actions::ActionMode;
-        match self.action_mode() {
-            Some(ActionMode::Terminate) => "Prepare checks this process and shows the exact \
-                 request. Nothing is sent until you confirm it."
-                .to_string(),
-            Some(ActionMode::DryRun) => "A dry run comes first: it shows the signal and the \
-                 exact process it would reach. Nothing is sent."
-                .to_string(),
-            Some(ActionMode::ReadOnly) | None => {
-                "This instance is read-only: no request can be prepared.".to_string()
-            }
-        }
-    }
-
-    /// The Terminate sheet's secondary line while a prepared request waits
-    /// (PX-073-G15, second round): how long Confirm stays open, from the
-    /// gate's own intent lifetime, and what Confirm sends in this
-    /// instance's action mode.
-    fn terminate_deadline(&self) -> String {
-        use crate::actions::ActionMode;
-        let Some((mode, lifetime)) = self.action_mode.zip(self.action_lifetime) else {
-            return String::new();
-        };
-        let within = lifetime.as_secs();
-        match mode {
-            ActionMode::Terminate => format!(
-                "Confirm within {within} s. Confirm sends SIGTERM, which the process may handle \
-                 or ignore."
-            ),
-            ActionMode::DryRun | ActionMode::ReadOnly => {
-                format!("Confirm within {within} s. Nothing is sent to the process.")
-            }
-        }
-    }
-
-    /// The action gate's mode, once the action controls are attached.
-    fn action_mode(&self) -> Option<crate::actions::ActionMode> {
-        self.action_mode
     }
 
     /// The rows of the Customize Layout sheet's three lists (PX-073-G14),
@@ -5690,13 +6137,11 @@ impl ProcessView {
                 OwnerChoice::AllVisible => Some(crate::chrome::SCOPE_ALL),
                 _ => None,
             },
-            history: self
-                .history_view
-                .as_ref()
-                .map(|view| view.mode() == crate::history_view::Mode::History),
-            columns: self.columns.fields().to_vec(),
             tree: self.mode == ViewMode::Tree,
-            any_tagged: self.tags.tagged() > 0,
+            terminates_none: self
+                .actions
+                .as_ref()
+                .is_some_and(|gate| crate::actions::lock_actions(gate).acts_on_none()),
             ..crate::chrome::Model::default()
         }
     }
@@ -5711,7 +6156,8 @@ impl ProcessView {
         let Some(dashboard) = &self.dashboard else {
             return false;
         };
-        let model = dashboard.commands(&self.window_chrome());
+        let offers = self.recording_offers_at(self.clock.now());
+        let model = dashboard.commands(&self.window_chrome(&offers));
         let targets = session.with_store(|store| crate::chrome::targets(store, &model));
         match crate::chrome::apply(session, &targets, reassert) {
             Ok(committed) => committed,
@@ -5821,8 +6267,18 @@ impl ProcessView {
         // Due until both have committed: whatever fails here is published by
         // the next call, which starts from what did commit.
         self.window_due = true;
+        let change = match change {
+            crate::dashboard::WindowChange::Refresh if self.question_leaving => {
+                crate::dashboard::WindowChange::Sheet(None)
+            }
+            change => change,
+        };
         let selection = self.sync_selection_controls(session)?;
-        let chrome = self.window_chrome();
+        let now = self.clock.now();
+        let over = |since: Duration| now >= since + NOTICE_FOR;
+        self.notice = self.notice.take().filter(|(_, since)| !over(*since));
+        let offers = self.recording_offers_at(now);
+        let chrome = self.window_chrome(&offers);
         let system = self
             .stated
             .graphs
@@ -5830,19 +6286,371 @@ impl ProcessView {
             .map(|graphs| &graphs.sample.system);
         let committed = match &mut self.dashboard {
             Some(dashboard) => dashboard.update_window(session, change, system, &chrome)?,
-            None => false,
+            None => None,
         };
         self.window_due = false;
-        Ok(committed || selection)
+        // What the window says now, from the revision of the very commit that
+        // said it. Where nothing had to be committed a client reads the same
+        // as before of something else: no revision it has is late enough.
+        let revision = committed.unwrap_or_else(|| session.current_revision() + 1);
+        let mut waits = false;
+        for (offered, next) in self.recording_offers.iter_mut().zip(offers) {
+            waits |= next.offer.is_some() && !next.ready;
+            *offered = Offered {
+                revision: if next.offer == offered.offer {
+                    offered.revision
+                } else {
+                    revision
+                },
+                ..next
+            };
+        }
+        self.said.named.note(revision, chrome.inspected);
+        if let (Some(recorded), Some(history)) = (&chrome.recorded, &self.history) {
+            self.said.stop.note(revision, recorded.offer.stop);
+            self.said.started.note(revision, history.newest_start());
+        }
+        self.said.untag.note(revision, chrome.tagged == Some(true));
+        if waits {
+            // The refresh loop's timer enables it.
+            self.wake_observation();
+        }
+        self.follow_question(session);
+        Ok(committed.is_some() || selection)
+    }
+
+    /// What the buttons of the Recorded page offer at `now`, each with since
+    /// when and whether it has stood long enough; its revision is the
+    /// publication's to say.
+    fn recording_offers_at(&self, now: Duration) -> [Offered; crate::history::MAX_RECORDINGS] {
+        let mut offers = self.recording_offers_now().into_iter();
+        std::array::from_fn(|slot| {
+            let (offer, before) = (offers.next().flatten(), &self.recording_offers[slot]);
+            let at = if offer == before.offer {
+                before.at
+            } else {
+                now
+            };
+            Offered {
+                ready: offer.is_some() && now.saturating_sub(at) >= MOVED_GUARD,
+                offer,
+                revision: before.revision,
+                at,
+            }
+        })
+    }
+
+    /// What each button of the Recorded page is for as this view is now;
+    /// `None` where no recording is.
+    fn recording_offers_now(&self) -> [Option<RecordingOffer>; crate::history::MAX_RECORDINGS] {
+        let mut offers = std::array::from_fn(|_| None);
+        let Some(history) = self.history.as_ref().filter(|history| history.is_by_hand()) else {
+            return offers;
+        };
+        for (place, recorded) in history.recordings().iter().enumerate() {
+            offers[recorded.slot()] = Some(RecordingOffer {
+                act: if recorded.is_recording() {
+                    RecordingAct::Stop
+                } else {
+                    RecordingAct::Remove
+                },
+                key: recorded.key().clone(),
+                generation: recorded.generation(),
+                place,
+            });
+        }
+        offers
+    }
+
+    /// What the window says of the recordings (PX-073-G20), whose buttons
+    /// offer `offers`, or `None` while srtop keeps no process history.
+    fn recorded_view(&self, offers: &[Offered]) -> Option<crate::recorded::RecordedView> {
+        use crate::recorded;
+        let history = self
+            .history
+            .as_ref()
+            .filter(|history| history.is_by_hand())?;
+        self.dashboard.as_ref()?;
+        let epoch = history.recording().epoch_unix_ms()?;
+        let selected = self.inspector.selected_row().map(|row| &row.key);
+        let offer = self.recording_offer(history);
+        let caption = recorded::caption(
+            selected
+                .and_then(|key| history.recorded(key))
+                .map(crate::history::Recorded::state),
+            selected
+                .and_then(|key| self.exit_of(key))
+                .map(|(_, at)| history.recording().offset_ms(at)),
+            selected
+                .and_then(|key| history.get(key))
+                .map_or(0, |entry| entry.since_ms()),
+            &offer,
+            epoch,
+        );
+        let entries = history
+            .recordings()
+            .iter()
+            .map(|entry| {
+                let (process, name) = recorded::subject_parts(entry.history().subject());
+                recorded::EntryView {
+                    slot: entry.slot(),
+                    name: name.to_string(),
+                    process: process.to_string(),
+                    recording: entry.is_recording(),
+                    ready: offers[entry.slot()].ready,
+                }
+            })
+            .collect();
+        Some(recorded::RecordedView {
+            offer,
+            caption,
+            title: recorded::graphs_title(history.window_ms()),
+            help: self.history_line(),
+            note: recorded::note(history.window_ms()),
+            entries,
+        })
+    }
+
+    /// What the recording control offers for the selected process
+    /// (PX-073-G20): Stop while it is being recorded, and Start otherwise,
+    /// with the reason where it does not apply.
+    fn recording_offer(&self, history: &History) -> crate::recorded::Offer {
+        use crate::history::StartRefusal;
+        use crate::recorded;
+        let Some(row) = self.inspector.selected_row() else {
+            return recorded::Offer {
+                stop: false,
+                refusal: Some(recorded::NOTHING_SELECTED.to_string()),
+            };
+        };
+        if history.is_recording(&row.key) {
+            return recorded::Offer {
+                stop: true,
+                refusal: None,
+            };
+        }
+        let ended = self.exit_of(&row.key).is_some();
+        let refusal = match history.start_refusal(&row.key) {
+            _ if ended => Some(recorded::PROCESS_ENDED.to_string()),
+            Some(StartRefusal::Ended) => Some(recorded::PROCESS_ENDED.to_string()),
+            Some(StartRefusal::Full) => Some(recorded::all_held()),
+            Some(StartRefusal::Memory) if history.recordings().is_empty() => {
+                Some(recorded::TOO_LARGE.to_string())
+            }
+            Some(StartRefusal::Memory) => Some(recorded::MEMORY_FULL.to_string()),
+            Some(StartRefusal::Recording) | None => None,
+        };
+        recorded::Offer {
+            stop: false,
+            refusal,
+        }
+    }
+
+    /// One activation of the recording control (PX-073-G20), made `of` a place
+    /// of the window by `client`, which showed `observed`: for the process
+    /// [`Self::aim`] says, what the control's word was there. Where that word
+    /// does not fit the process, or it cannot be recorded, or its recording is
+    /// not one that was there, nothing is done and the status bar says why. Touches no process. Returns
+    /// whether a recording started or stopped.
+    pub fn request_recording(
+        &mut self,
+        session: &Session,
+        client: &[u8],
+        observed: u64,
+        of: CommandOf,
+    ) -> Result<bool, SessionError> {
+        if !self.history.as_ref().is_some_and(History::is_by_hand) {
+            return Ok(false);
+        }
+        let aimed = self.aim(session, client, observed, of)?;
+        let stop = aimed.and_then(|()| {
+            let said = self.said.stop.at(observed);
+            self.recording_meant(*said.ok_or(CHANGED_MEANWHILE)?.1, observed)
+        });
+        match stop {
+            Ok((act, key)) => self.change_recordings(session, act, &key),
+            Err(why) => {
+                self.refuse_command(session, why);
+                Ok(false)
+            }
+        }
+    }
+
+    /// What Stop Recording (`stop`) or Start Recording, chosen on revision
+    /// `observed`, means for the inspector's process now, or why it means
+    /// nothing. A recording started after that is not the one to stop.
+    fn recording_meant(
+        &self,
+        stop: bool,
+        observed: u64,
+    ) -> Result<(RecordingAct, ProcessKey), String> {
+        let (Some(history), Some(row)) = (&self.history, self.inspector.selected_row()) else {
+            return Err(crate::recorded::NOTHING_SELECTED.to_string());
+        };
+        let offer = self.recording_offer(history);
+        let named = || crate::question::named(&crate::tags::who(row));
+        let seen = self.said.started.at(observed).map(|(_, newest)| *newest);
+        let recorded = history.recorded(&row.key);
+        let anew = recorded.is_some_and(|held| Some(held.generation()) > seen);
+        match (stop, offer.stop, offer.refusal) {
+            (true, true, _) if anew => Err(format!(
+                "Nothing stopped: the recording of {} was started again meanwhile.",
+                named()
+            )),
+            (true, true, _) => Ok((RecordingAct::Stop, row.key.clone())),
+            (false, false, None) => Ok((RecordingAct::Start, row.key.clone())),
+            (false, false, Some(why)) => Err(why),
+            (true, false, _) => Err(format!(
+                "Nothing stopped: {} is not being recorded.",
+                named()
+            )),
+            (false, true, _) => Err(format!("{} is being recorded already.", named())),
+        }
+    }
+
+    /// Stops the recording in place `slot` of the Recorded page (PX-073-G20),
+    /// if it is the one the button was for where its client had applied
+    /// `observed`. Returns whether it stopped.
+    pub fn stop_recording(
+        &mut self,
+        session: &Session,
+        slot: usize,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        self.press_entry(session, slot, RecordingAct::Stop, observed)
+    }
+
+    /// Removes the stopped or ended recording in place `slot` of the Recorded
+    /// page, by the same rule. Returns whether it went.
+    pub fn remove_recording(
+        &mut self,
+        session: &Session,
+        slot: usize,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        self.press_entry(session, slot, RecordingAct::Remove, observed)
+    }
+
+    fn press_entry(
+        &mut self,
+        session: &Session,
+        slot: usize,
+        act: RecordingAct,
+        observed: u64,
+    ) -> Result<bool, SessionError> {
+        let now = self.recording_offers_now();
+        let offered = &self.recording_offers[slot];
+        let meant = now[slot]
+            .as_ref()
+            .filter(|offer| offered.offer.as_ref() == Some(*offer) && offer.act == act);
+        let Some(key) = meant
+            .filter(|_| observed >= offered.revision)
+            .map(|offer| offer.key.clone())
+        else {
+            self.refuse_command(session, ENTRY_CHANGED_MEANWHILE.to_string());
+            return Ok(false);
+        };
+        self.change_recordings(session, act, &key)
+    }
+
+    /// Does `act` to the recording of `key`, and publishes it.
+    fn change_recordings(
+        &mut self,
+        session: &Session,
+        act: RecordingAct,
+        key: &ProcessKey,
+    ) -> Result<bool, SessionError> {
+        let now = self.clock.now();
+        let selected = self.drill_subject().filter(|(held, _)| held == key);
+        let Some(history) = &mut self.history else {
+            return Ok(false);
+        };
+        let changed = match act {
+            RecordingAct::Start => {
+                selected.is_some_and(|(_, subject)| history.start(now, key, &subject).is_ok())
+            }
+            RecordingAct::Stop => history.stop(now, key, selected.is_some()),
+            RecordingAct::Remove => history
+                .recorded(key)
+                .map(crate::history::Recorded::slot)
+                .is_some_and(|slot| history.remove(slot)),
+        };
+        if changed {
+            self.notice = None;
+            let published = self.publish_recordings(session);
+            // Its end, or the next try of a refused publication, is a deadline
+            // the refresh loop does not know of: it may wait for none.
+            self.wake_observation();
+            published?;
+        }
+        Ok(changed)
+    }
+
+    /// Publishes what a change to the recordings changes: the marks in the
+    /// process list, the process graphs, and the window's texts and controls.
+    /// What fails stays due ([`Self::recordings_due_in`]).
+    fn publish_recordings(&mut self, session: &Session) -> Result<(), SessionError> {
+        self.recordings_due = true;
+        let marked = self.republish_rows(session, Vec::new(), None);
+        let drawn = self.publish_drill(session);
+        self.sync_republished(session);
+        self.recordings_due = marked.is_err() || !drawn || self.window_due;
+        marked.map(|_| ())
+    }
+
+    /// [`Self::publish_recordings`] with nobody waiting for its outcome.
+    fn retry_recordings(&mut self, session: &Session) {
+        if let Err(error) = self.publish_recordings(session) {
+            eprintln!("srtop: recordings not published: {error}");
+        }
+    }
+
+    /// Dismisses the Terminate sheet, if it is the one presented
+    /// (PX-073-G21). A refused commit leaves it presented and due to go: the
+    /// next publication of the window dismisses it, and none shows its
+    /// question as open again.
+    pub fn dismiss_terminate(&mut self, session: &Session) -> Result<(), SessionError> {
+        if !self.terminate_presented() {
+            return Ok(());
+        }
+        self.question_leaving = true;
+        self.set_window(session, crate::dashboard::WindowChange::Sheet(None))?;
+        Ok(())
+    }
+
+    pub(crate) fn terminate_presented(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.sheet() == Some(crate::chrome::Sheet::Terminate))
+    }
+
+    /// Has the action gate withdraw its question once the sheet that asks it
+    /// is gone, whatever dismissed it (PX-073-G21): another sheet's Done,
+    /// sent before this one was presented, closes it too.
+    fn follow_question(&mut self, session: &Session) {
+        if self.terminate_presented() {
+            return;
+        }
+        self.question_leaving = false;
+        let Some(gate) = &self.actions else {
+            return;
+        };
+        let mut gate = crate::actions::lock_actions(gate);
+        if gate.sheet_gone() {
+            gate.hold_for(self);
+            if let Err(error) = gate.publish(session) {
+                eprintln!("srtop: action controls not published: {error}");
+            }
+        }
     }
 
     /// In the dashboard's window the shell's Tag and Tag-with-descendants
     /// buttons are published enabled only while the selection is a process
     /// row this view publishes (PX-073-G15, second round): with none, the
-    /// inspector shows no button and the toolbar's, the menus' and the
-    /// context menus' items, which mirror these two, are disabled. The
-    /// handlers refuse any other request whatever the buttons say, here as in the shell,
-    /// where they stay enabled as they always were. Commits nothing when
+    /// inspector shows no button and the toolbar's, which mirror these two,
+    /// are disabled (not the menus': `chrome::is_menu_command`). The handlers
+    /// refuse any other request whatever the buttons say, here as in the
+    /// shell, where they stay enabled as they always were. Commits nothing when
     /// they already say it; returns whether it committed.
     fn sync_selection_controls(&self, session: &Session) -> Result<bool, SessionError> {
         // What both tag requests accept: a process row this view publishes
@@ -5899,6 +6707,9 @@ impl ProcessView {
     /// commit), and nothing while none is due: what every window command
     /// ends with, since a paused view has no next sample to bring it.
     pub fn retry_window(&mut self, session: &Session) {
+        if self.recordings_due {
+            self.retry_recordings(session);
+        }
         if self.window_due() {
             self.sync_window(session);
         }
@@ -6054,32 +6865,23 @@ impl ProcessView {
                 "the history view is already installed".to_string(),
             ));
         }
+        if self.dashboard.is_some() {
+            return Err(SessionError::InvalidInput(
+                "the dashboard's window has the Recorded page instead".to_string(),
+            ));
+        }
         let Some(history) = &self.history else {
             return Err(SessionError::InvalidInput(
                 "the history view needs the process history (--process-history)".to_string(),
             ));
         };
         let now_ms = history.recording().offset_ms(self.clock.now());
-        let parent = crate::dashboard::page_parent(session, crate::window::Page::History);
         self.history_view = Some(crate::history_view::HistoryView::create(
-            session, parent, history, now_ms,
+            session,
+            crate::COLUMN,
+            history,
+            now_ms,
         )?);
-        // In the dashboard's window the view is the History page, which has
-        // a tab only while History is chosen (PX-073-G14). The Live and
-        // History buttons are the toolbar's and the View menu's, and the
-        // long "Showing: Live · …" line is not shown (window-chrome.md
-        // §6.3): the controls and the status bar say it.
-        if self.dashboard.is_some() {
-            session.transaction(|ui| {
-                // The row holds the two buttons and that line.
-                ui.apply_op(&Operation::move_node(
-                    crate::history_view::HISTORY_MODE_ROW,
-                    Some(crate::window::PARKED),
-                    None,
-                ))
-            })?;
-            self.sync_window(session);
-        }
         Ok(())
     }
 
@@ -6406,6 +7208,22 @@ impl ProcessView {
         }
     }
 
+    /// The record of exactly `key` in `snapshot`, a thread's included: under
+    /// the identity its row has, so a scan that could not read the host, boot
+    /// or PID namespace still finds it ([`SessionItemIds::anchored`]).
+    fn sample_record<'a>(
+        &self,
+        snapshot: Option<&'a ProcessSnapshot>,
+        key: &ProcessKey,
+    ) -> Option<&'a crate::source::ProcessRecord> {
+        let snapshot = snapshot?;
+        snapshot
+            .records
+            .iter()
+            .chain(snapshot.threads.records())
+            .find(|record| self.ids.anchored(&record.key).as_ref() == key)
+    }
+
     /// The watched processes as this sample saw them, in watch priority:
     /// the inspector's target, then the followed process (PX-090). Each is
     /// found in the scan by its whole key, never by PID; one the scan does
@@ -6413,23 +7231,17 @@ impl ProcessView {
     fn history_watched(&self, snapshot: Option<&ProcessSnapshot>) -> Vec<Watched> {
         let observe = |key: &ProcessKey| match snapshot {
             None => Observation::Missing(srui_sdk::metrics::GapReason::CollectorError),
-            Some(snapshot) => match snapshot
-                .records
-                .iter()
-                .chain(snapshot.threads.records())
-                .find(|record| &record.key == key)
-            {
+            Some(_) => match self.sample_record(snapshot, key) {
                 Some(record) => Observation::Read {
                     cpu: crate::history::cpu_reading(&record.cpu),
+                    cpu_over_ms: crate::history::cpu_over_ms(&record.cpu),
                     resident: crate::history::resident_reading(&record.resident),
                     // From the same scan's `stat` read (PX-092-G01).
                     state: crate::history::RunState::of(&record.state),
                 },
-                None => match self.last_seen.get(key) {
-                    Some(tombstone) if tombstone.departure().exited() => {
-                        Observation::Left(tombstone.departure())
-                    }
-                    _ => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
+                None => match self.exit_of(key) {
+                    Some((departure, _)) => Observation::Left(departure),
+                    None => Observation::Missing(srui_sdk::metrics::GapReason::Unavailable),
                 },
             },
         };
@@ -6450,20 +7262,28 @@ impl ProcessView {
         }
         // While History is shown (PX-091) no recorded history is dropped for
         // being unwatched: the one being inspected stays, within the store's
-        // own bounds. Each is still observed by its whole key, and its
-        // departure is tracked like the target's ([`Self::watching`]), so a
-        // complete scan that establishes its exit ends it.
+        // own bounds; and a process being recorded (PX-073-G20) is read
+        // whatever is selected, filtered or shown. Each is observed by its
+        // whole key, and its departure is tracked like the target's
+        // ([`Self::watching`]), so a complete scan that establishes its exit
+        // ends it.
         if let Some(history) = &self.history {
             for key in self.history_retained() {
                 if watched.iter().any(|watched| &watched.key == key) {
                     continue;
                 }
-                let subject = history
-                    .get(key)
-                    .map_or_else(String::new, |entry| entry.subject().to_string());
+                let held = history.get(key).map_or("", |entry| entry.subject());
+                // A recording is called what the scan calls its process.
+                let named = self
+                    .sample_record(snapshot, key)
+                    .filter(|_| history.is_by_hand())
+                    .and_then(|record| {
+                        let (process, _) = held.split_once(" · ")?;
+                        Some(format!("{process} · {}", record.display_name.as_str()))
+                    });
                 watched.push(Watched {
                     key: key.clone(),
-                    subject,
+                    subject: named.unwrap_or_else(|| held.to_string()),
                     observation: observe(key),
                 });
             }
@@ -6620,12 +7440,22 @@ pub fn selection_changed(
         .ok()
         .and_then(|event| event.selection_change());
     let mut view = lock_view(view);
+    let observed = event.observed_revision;
+    if view.overtaken(node, observed) {
+        // Which row its client means until it is shown what came between is
+        // not certain.
+        view.selections.reported(client, observed, Shown::Unknown);
+        return;
+    }
+    let item = match change {
+        Some(srui_sdk::SelectionChange::Item(item)) => Some(item),
+        _ => None,
+    };
     let published = match change {
-        Some(srui_sdk::SelectionChange::Cleared) => view.clear_selection_in(session, client, node),
-        Some(srui_sdk::SelectionChange::Item(item)) => {
-            view.select_item_in(session, client, node, Some(item))
+        Some(srui_sdk::SelectionChange::Cleared) => {
+            view.clear_selection_in(session, client, observed, node)
         }
-        None => view.select_item_in(session, client, node, None),
+        _ => view.select_item_in(session, client, observed, node, item),
     };
     if let Err(error) = published {
         eprintln!("srtop: inspector not published: {error}");
@@ -6739,12 +7569,30 @@ impl crate::actions::ActionTargets for ProcessView {
         self.sampling.resuming()
     }
 
+    /// As the window's figures are (PX-073-G21); the shell marks none.
+    fn stale(&self) -> bool {
+        self.dashboard
+            .as_ref()
+            .is_some_and(|dashboard| dashboard.figures_stale(self.clock.now()))
+    }
+
     fn selected(&self) -> Option<ProcessKey> {
         self.inspector.selected_row().map(|row| row.key.clone())
     }
 
     fn selection_published(&self) -> bool {
         self.selection_published()
+    }
+
+    fn selected_who(&self) -> Option<String> {
+        self.inspector.selected_row().map(crate::tags::who)
+    }
+
+    fn account_name(&self, uid: u32) -> Option<String> {
+        match self.owner.names().name(uid) {
+            crate::owner::AccountName::Named(name) => Some(name.to_string()),
+            _ => None,
+        }
     }
 
     fn scans(&self) -> u64 {
@@ -6757,14 +7605,10 @@ impl crate::actions::ActionTargets for ProcessView {
     /// without a record.
     fn exited(&self, key: &ProcessKey) -> bool {
         use crate::actions::TargetState;
-        match self.state_of(key) {
-            TargetState::Replaced => true,
-            TargetState::Historical => self
-                .last_seen
-                .get(key)
-                .is_some_and(|tombstone| tombstone.departure().exited()),
-            _ => false,
-        }
+        matches!(
+            self.state_of(key),
+            TargetState::Replaced | TargetState::Historical
+        )
     }
 
     /// A detail read found the inspector's target exited while its row is
@@ -6818,18 +7662,35 @@ impl ProcessView {
             });
         if replaced {
             TargetState::Replaced
-        } else if self.last_seen.get(key).is_some() {
-            TargetState::Historical
         } else {
-            TargetState::Unknown
+            match self.last_seen.get(key) {
+                Some(record) if record.departure().exited() => TargetState::Historical,
+                Some(_) => TargetState::Unobserved,
+                None => TargetState::Unknown,
+            }
         }
     }
 }
 
-/// Dispatches one tag button's `ACTIVATE` to the shared view (PX-020).
-/// Nothing the event carries is read.
-pub fn tag_requested(view: &std::sync::Mutex<ProcessView>, session: &Session, request: TagRequest) {
-    if let Err(error) = lock_view(view).request_tags(session, request) {
+/// Dispatches one `ACTIVATE` of a tag command to the shared view (PX-020).
+/// The shell reads nothing of the event; in the dashboard's window its node,
+/// `client_instance_id` and `observed_revision` say which process it is about
+/// ([`ProcessView::command_tags`]).
+pub fn tag_requested(
+    view: &std::sync::Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+    request: TagRequest,
+) {
+    let mut view = lock_view(view);
+    let published = if view.dashboard.is_some() {
+        let of = CommandOf::node(NodeId::new(event.node_id));
+        let client = &event.client_instance_id;
+        view.command_tags(session, client, event.observed_revision, request, of)
+    } else {
+        view.request_tags(session, request)
+    };
+    if let Err(error) = published {
         eprintln!("srtop: tags not published: {error}");
     }
 }
@@ -7034,6 +7895,14 @@ fn subtree_holds(rows: &[Row], ancestor: ItemId, item: ItemId) -> bool {
         .any(|(index, row)| row.item_id == ancestor && holds(row, index, at))
 }
 
+/// `row` as a client's selection names it.
+fn picked(row: &Row) -> Picked {
+    Picked {
+        item: row.item_id,
+        key: row.key.clone(),
+    }
+}
+
 /// Whose selection the inspector and follow describe (PX-018).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Holder {
@@ -7041,6 +7910,10 @@ enum Holder {
     Every,
     /// The selection one client reported, or a promotion it asked for.
     Client(Vec<u8>),
+    /// A row that client shows, to which a command of its context menu brought
+    /// the inspector back ([`ProcessView::aim`]): its disclosure hides it like
+    /// its selection, but nobody has selected it last.
+    Brought(Vec<u8>),
 }
 
 impl Holder {
@@ -7048,7 +7921,7 @@ impl Holder {
     fn is(&self, client: &[u8]) -> bool {
         match self {
             Holder::Every => true,
-            Holder::Client(holder) => holder.as_slice() == client,
+            Holder::Client(holder) | Holder::Brought(holder) => holder.as_slice() == client,
         }
     }
 }
@@ -7398,7 +8271,7 @@ fn count(plan: &[Planned], result: &mut Refreshed) {
             Effect::KeepVisible(..) | Effect::ClearKeepVisible(_) | Effect::Withdraw(_) => {
                 result.controls += 1
             }
-            Effect::TreeColumns(_)
+            Effect::TreeColumns(..)
             | Effect::Visibility { .. }
             | Effect::Shortcut { .. }
             | Effect::ViewMode(_)
@@ -7409,7 +8282,7 @@ fn count(plan: &[Planned], result: &mut Refreshed) {
             Effect::OwnerStatus(_) | Effect::OwnerEnabled { .. } | Effect::OwnerValue { .. } => {
                 result.controls += 1
             }
-            Effect::Columns(_) | Effect::ChooserLabel { .. } | Effect::ChooserEnabled { .. } => {
+            Effect::Columns(..) | Effect::ChooserLabel { .. } | Effect::ChooserEnabled { .. } => {
                 result.controls += 1
             }
             Effect::SamplingStatus(_)
@@ -7517,7 +8390,7 @@ fn commit_reaching(
         // planning and its commit, outside the session's transaction.
         #[cfg(test)]
         commit_fault::before_commit();
-        match session.transaction(|ui| {
+        match session.transaction_with_result(|ui, _| {
             // Test-only: a failed session commit, injected here so tests can
             // exercise what a plan that stops partway leaves behind. A
             // property of a node that cannot exist is refused and the whole
@@ -7546,7 +8419,9 @@ fn commit_reaching(
             }
             Ok(())
         }) {
-            Ok(()) => {
+            Ok(result) => {
+                let revision = result.transaction.new_revision;
+                let listed = *published.mode;
                 record_committed(chunk, published);
                 // Settlement may have cleared the promotion or the hint in this
                 // commit, when its row left the model: the store is the record
@@ -7559,6 +8434,29 @@ fn commit_reaching(
                 });
                 *published.promoted = promoted;
                 *published.keep_visible = keep_visible;
+                if promoted.is_none() {
+                    published.selections.withdrawn(revision);
+                }
+                for planned in chunk {
+                    if let Effect::Promote(_, row) = &planned.effect {
+                        published.selections.promoted(revision, picked(row));
+                    }
+                }
+                let deletes = |planned: &Planned| {
+                    let deletes = matches!(
+                        planned.effect,
+                        Effect::Delete(_) | Effect::DeleteRange { .. }
+                    );
+                    deletes && !planned.moving
+                };
+                if *published.mode != listed {
+                    // The other collection: no client has selected in it yet.
+                    published.selections.rows_left(|_| true);
+                } else if published.selections.any_reported() && chunk.iter().any(deletes) {
+                    let held: HashSet<ItemId> =
+                        published.rows.iter().map(|row| row.item_id).collect();
+                    published.selections.rows_left(|item| !held.contains(&item));
+                }
                 committed += 1;
             }
             Err(error) => return (committed, start, Err(error)),
@@ -7836,6 +8734,9 @@ fn bound_to_publishable_collection(
             + VALUE_FRAMING_BYTES
             + row.cells.iter().map(value_wire_bytes).sum::<usize>()
             + TAG_CELL_BYTES
+            // And its recording mark, where it has one, likewise charged
+            // empty (PX-073-G20).
+            + row.recorded.map_or(0, |_| VALUE_FRAMING_BYTES)
             + row.tree.as_ref().map_or(0, |place| {
                 value_wire_bytes(&place.parent_cell()) + TREE_ITEM_PROPERTIES_BYTES
             });
@@ -7994,7 +8895,9 @@ enum Effect {
     FilterValue(String),
     /// The table's headings set to a layout's, which becomes the published
     /// layout as this effect commits (PX-068).
-    Columns(ColumnLayout),
+    /// With whether the published cells hold the recording mark.
+    /// With the dashboard window's own words for them, if it is shown.
+    Columns(ColumnLayout, bool, Option<Vec<Value>>),
     /// One column chooser button's label set (PX-068).
     ChooserLabel {
         node: NodeId,
@@ -8035,7 +8938,7 @@ enum Effect {
     Withdraw(NodeId),
     /// The tree's headings set to a layout's, with the parent column last
     /// (PX-018). The layout itself is recorded by [`Effect::Columns`].
-    TreeColumns(ColumnLayout),
+    TreeColumns(ColumnLayout, bool, Option<Vec<Value>>),
     /// A collection shown or collapsed out of the layout (PX-018).
     Visibility {
         node: NodeId,
@@ -8131,6 +9034,9 @@ struct Published<'a> {
     search: &'a mut SearchView,
     /// The table's promoted selection as the store holds it (PX-011).
     promoted: &'a mut Option<ItemId>,
+    /// What each client shows selected, as far as commits change it
+    /// (PX-073-G21).
+    selections: &'a mut Selections,
     /// The table's `keep_visible` hint as the store holds it (PX-017).
     keep_visible: &'a mut Option<ItemId>,
     /// The user-filter controls as announced (PX-012).
@@ -8184,9 +9090,10 @@ impl Planned {
             // PX-094: one batch sets the headings and restates both declarations,
             // so a reorder moves each column's unit and sensitivity with its
             // heading in the same commit (PX-094-G01's restate rule).
-            Effect::Columns(layout) => {
-                Operation::batch_property_set(TABLE, table_column_properties(layout))
-            }
+            Effect::Columns(layout, marks, headings) => Operation::batch_property_set(
+                TABLE,
+                worded(table_column_properties(layout, *marks), headings),
+            ),
             Effect::ChooserLabel { node, label } => {
                 Operation::set_property(*node, LABEL, Value::String(label.clone()))
             }
@@ -8213,9 +9120,10 @@ impl Planned {
             }
             Effect::ClearKeepVisible(node) => Operation::clear_property(*node, KEEP_VISIBLE),
             Effect::Withdraw(node) => Operation::clear_property(*node, VALUE),
-            Effect::TreeColumns(layout) => {
-                Operation::batch_property_set(TREE, tree_column_properties(layout))
-            }
+            Effect::TreeColumns(layout, marks, headings) => Operation::batch_property_set(
+                TREE,
+                worded(tree_column_properties(layout, *marks), headings),
+            ),
             Effect::Visibility { node, shown } => Tree::op_set_visibility_for(
                 *node,
                 if *shown {
@@ -8346,7 +9254,9 @@ impl Effect {
             Self::SortLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::FilterStatus(text) => VALUE_FRAMING_BYTES + text.len(),
             Self::FilterValue(val) => VALUE_FRAMING_BYTES + val.len(),
-            Self::Columns(layout) => column_properties_bytes(&table_column_properties(layout)),
+            Self::Columns(layout, marks, headings) => {
+                column_properties_bytes(&worded(table_column_properties(layout, *marks), headings))
+            }
             Self::ChooserLabel { label, .. } => VALUE_FRAMING_BYTES + label.len(),
             Self::ChooserEnabled { .. }
             | Self::SearchEnabled { .. }
@@ -8380,7 +9290,9 @@ impl Effect {
             }
             // A clear carries no value.
             Self::ClearKeepVisible(_) | Self::Withdraw(_) => 0,
-            Self::TreeColumns(layout) => column_properties_bytes(&tree_column_properties(layout)),
+            Self::TreeColumns(layout, marks, headings) => {
+                column_properties_bytes(&worded(tree_column_properties(layout, *marks), headings))
+            }
             Self::Visibility { .. } | Self::ViewMode(_) => VALUE_FRAMING_BYTES + SCALAR_VALUE_BYTES,
             Self::Shortcut { .. } => VALUE_FRAMING_BYTES + LIST_SHORTCUT.len(),
             Self::ViewStatus(text) => VALUE_FRAMING_BYTES + text.len(),
@@ -8415,11 +9327,13 @@ impl Effect {
             view_status,
             threads,
             tags,
+            // Recorded with the commit, above.
+            selections: _,
         } = published;
         match self {
             Self::ViewMode(shown) => **mode = *shown,
             Self::ViewStatus(text) => view_status.clone_from(text),
-            Self::TreeColumns(_) | Self::Visibility { .. } | Self::Shortcut { .. } => {}
+            Self::TreeColumns(..) | Self::Visibility { .. } | Self::Shortcut { .. } => {}
             Self::DeleteRange { index, count, .. } => {
                 let start = (*index as usize).min(rows.len());
                 let end = start.saturating_add(*count as usize).min(rows.len());
@@ -8500,7 +9414,7 @@ impl Effect {
                     search.go = *enabled;
                 }
             }
-            Self::Columns(layout) => columns.clone_from(layout),
+            Self::Columns(layout, ..) => columns.clone_from(layout),
             Self::Summary(change) => {
                 let key = (change.node, change.property);
                 match &change.value {
@@ -8535,7 +9449,9 @@ impl Effect {
                         // The tag cell is in the value; the flag says so (PX-020),
                         // for a later re-layout of this row. `adopt_sample` leaves it:
                         // it describes the published value, not the sample.
+                        // So is the recording mark (PX-073-G20).
                         row.tagged = update.tagged;
+                        row.recorded = update.recorded;
                     }
                 }
             }
@@ -8776,28 +9692,67 @@ pub fn column_sensitivities_value(sensitivities: &[ColumnSensitivity]) -> Value 
 }
 
 /// The table's `columns`, `column_units` and `column_sensitivities` for
-/// `layout`, set together by one `BATCH_PROPERTY_SET` (PX-094).
-pub fn table_column_properties(layout: &ColumnLayout) -> Vec<(PropertyRef, Value)> {
+/// `layout`, set together by one `BATCH_PROPERTY_SET` (PX-094). With `marks`
+/// the recording mark's column is among them (PX-073-G20).
+pub fn table_column_properties(layout: &ColumnLayout, marks: bool) -> Vec<(PropertyRef, Value)> {
+    column_properties(
+        layout,
+        marks,
+        column_headings(layout),
+        column_units(layout),
+        column_sensitivities(layout),
+    )
+}
+
+/// The tree's three column lists for `layout`, set together (PX-094).
+pub fn tree_column_properties(layout: &ColumnLayout, marks: bool) -> Vec<(PropertyRef, Value)> {
+    column_properties(
+        layout,
+        marks,
+        tree_headings(layout),
+        tree_column_units(layout),
+        tree_column_sensitivities(layout),
+    )
+}
+
+/// The three lists as properties, each with the recording mark's entry where
+/// the rows have one: unnamed, this app's own text, and public.
+fn column_properties(
+    layout: &ColumnLayout,
+    marks: bool,
+    mut headings: Vec<Value>,
+    mut units: Vec<ColumnUnit>,
+    mut sensitivities: Vec<ColumnSensitivity>,
+) -> Vec<(PropertyRef, Value)> {
+    if marks {
+        let at = crate::projection::mark_position(layout);
+        headings.insert(at, Value::from(""));
+        units.insert(at, ColumnUnit::None);
+        sensitivities.insert(at, ColumnSensitivity::Public);
+    }
     vec![
-        (COLUMNS, Value::List(column_headings(layout))),
-        (COLUMN_UNITS, column_units_value(&column_units(layout))),
+        (COLUMNS, Value::List(headings)),
+        (COLUMN_UNITS, column_units_value(&units)),
         (
             COLUMN_SENSITIVITIES,
-            column_sensitivities_value(&column_sensitivities(layout)),
+            column_sensitivities_value(&sensitivities),
         ),
     ]
 }
 
-/// The tree's three column lists for `layout`, set together (PX-094).
-pub fn tree_column_properties(layout: &ColumnLayout) -> Vec<(PropertyRef, Value)> {
-    vec![
-        (COLUMNS, Value::List(tree_headings(layout))),
-        (COLUMN_UNITS, column_units_value(&tree_column_units(layout))),
-        (
-            COLUMN_SENSITIVITIES,
-            column_sensitivities_value(&tree_column_sensitivities(layout)),
-        ),
-    ]
+/// `properties` with `headings` in place of the shell's, if there are any.
+fn worded(
+    mut properties: Vec<(PropertyRef, Value)>,
+    headings: &Option<Vec<Value>>,
+) -> Vec<(PropertyRef, Value)> {
+    if let Some(headings) = headings {
+        for (property, value) in &mut properties {
+            if *property == COLUMNS {
+                *value = Value::List(headings.clone());
+            }
+        }
+    }
+    properties
 }
 
 /// An upper bound on a `BATCH_PROPERTY_SET` body's entries: each entry's
@@ -9316,7 +10271,9 @@ fn ticker_every(interval: Duration) -> tokio::time::Interval {
 /// request (PX-031) wakes the loop, to settle that request's observed
 /// outcome on time, paused or not; it takes no sample. The start of a watch
 /// wakes it through a notify of its own to arm that timer, also while a scan
-/// is in flight; nothing arms it while nothing is watched. A
+/// is in flight; nothing arms it while nothing is watched. The dashboard's own
+/// deadlines ([`ProcessView::dashboard_stale_due`]) have a timer like it, and
+/// every command that makes one wakes the loop through the same notify. A
 /// Refresh now press, a Resume view or a change of "Show user threads"
 /// (PX-019) wakes it through the view's one
 /// [`tokio::sync::Notify`] for one sample through this same path. A sample is
@@ -9586,6 +10543,7 @@ mod tests {
                         Value::String(crate::tags::TAGGED_CELL.into()),
                     ]),
                     tagged: true,
+                    recorded: None,
                 }
             })
             .collect()
@@ -11087,6 +12045,7 @@ mod tests {
                     ]),
                     sort: template.sort.clone(),
                     tagged: false,
+                    recorded: None,
                 }],
             ))
         };
@@ -11336,6 +12295,97 @@ mod tests {
         );
     }
 
+    /// PX-073-G20: a large reorder at the moment the last recording ends. The
+    /// headings take their room from the unit they travel with, whatever a
+    /// transaction holds, and the mark that leaves travels with them.
+    #[test]
+    fn the_headings_fit_beside_the_rows_they_are_of() {
+        let limit = MAX_TRANSACTION_PAYLOAD_BYTES;
+        for (mode, most) in (1..=12)
+            .map(|most| (ViewMode::Table, most))
+            .chain((1..=24).map(|most| (ViewMode::Tree, most)))
+        {
+            let session = srui_sessiond::Session::mint();
+            let (mut view, _) = ProcessView::start(&session, &mut Numbered(40)).unwrap();
+            let window = HistoryConfig::new(Duration::from_secs(900)).unwrap();
+            view.enable_history(&session, window).unwrap();
+            view.install_dashboard(&session).unwrap();
+            view.set_view(&session, Some(mode == ViewMode::Tree))
+                .unwrap();
+            let (item, key) = (view.rows[7].item_id, view.rows[7].key.clone());
+            view.select_item(&session, b"client", Some(item)).unwrap();
+            let now = session.current_revision();
+            let at = CommandOf::Inspector;
+            assert!(view
+                .request_recording(&session, b"client", now, at)
+                .unwrap());
+            let held = |session: &srui_sessiond::Session| {
+                session.with_store(|store| {
+                    let columns = store
+                        .get_node(mode.node())
+                        .unwrap()
+                        .get_property(COLUMNS)
+                        .cloned();
+                    let Some(Value::List(columns)) = columns else {
+                        panic!("no headings")
+                    };
+                    columns.contains(&Value::from(crate::recorded::MARK_HEADING))
+                })
+            };
+            assert!(held(&session), "Rec");
+            let history = view.history.as_mut().unwrap();
+            assert!(history.stop(Duration::from_secs(1), &key, true));
+            let mut target = view.rows.clone();
+            target.reverse();
+            for row in &mut target {
+                row.set_recorded(false, &view.columns);
+            }
+            let plan = view.plan_headed_rows(&session, view.sort, &target, 3, most, limit);
+            let rows = view.plan_rows(&view.rows, &target, 3, most, limit);
+            let units = |plan: &[Planned]| -> Vec<usize> {
+                plan.split_inclusive(|planned| !planned.joins_next)
+                    .map(|unit| unit.iter().map(Planned::operations).sum())
+                    .collect()
+            };
+            // A tree is one unit, and with less than that it cannot be changed.
+            let least = units(&rows).into_iter().max().unwrap();
+            if mode == ViewMode::Tree && least > most {
+                continue;
+            }
+            let what = format!("{mode:?} in {most} operations: {:?}", units(&plan));
+            assert!(units(&plan).iter().all(|unit| *unit <= most), "{what}");
+            // The two headings and the cell, and in a tree everything.
+            let headed = plan
+                .split_inclusive(|planned| !planned.joins_next)
+                .next()
+                .unwrap();
+            let clears = |planned: &Planned| {
+                let rows = match &planned.effect {
+                    Effect::Update(rows) | Effect::TreeInsert(_, rows) => rows,
+                    _ => return false,
+                };
+                rows.iter().any(|row| row.key == key)
+            };
+            let room = if mode == ViewMode::Table {
+                3
+            } else {
+                least + 2
+            };
+            assert_eq!(headed.iter().any(clears), most >= room, "{what}");
+            if mode == ViewMode::Table {
+                // And the first move, which is two more.
+                let moves = headed.iter().any(|planned| planned.moving);
+                assert_eq!(moves, most >= room + 2, "{what}");
+            }
+            let (_, outcome) = commit(&session, &plan, most, limit, &mut view.published());
+            outcome.unwrap();
+            assert!(!held(&session));
+            let order = |rows: &[Row]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+            assert_eq!(order(&view.rows), order(&target), "{what}");
+            assert!(view.rows.iter().all(|row| row.recorded == Some(false)));
+        }
+    }
+
     /// PX-009: one row that changes place moves alone, inside one transaction,
     /// carrying its new value; the rows it passed are not touched.
     #[test]
@@ -11505,8 +12555,14 @@ mod disclosure_commit_tests {
         ]);
         let (session, mut view) = tree(&mut source);
         let xray = item(&view, 30);
-        view.select_item_in(&session, CLIENT, TREE, Some(xray))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(xray),
+        )
+        .unwrap();
         collapse(&session, &mut view, 10);
         assert_eq!(view.inspector().selected(), Some(xray));
         let before: Vec<ItemId> = view.item_ids();
@@ -11575,8 +12631,14 @@ mod disclosure_commit_tests {
         let (session, mut view) = tree(&mut source);
         let alpha = item(&view, 10);
         let xray = item(&view, 30);
-        view.select_item_in(&session, CLIENT, TREE, Some(xray))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(xray),
+        )
+        .unwrap();
         collapse(&session, &mut view, 10);
         {
             let _armed = commit_fault::arm(0);
@@ -11614,8 +12676,14 @@ mod disclosure_commit_tests {
         let alpha = item(&view, 10);
         let rho = item(&view, 20);
         let xray = item(&view, 13);
-        view.select_item_in(&session, CLIENT, TREE, Some(xray))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(xray),
+        )
+        .unwrap();
         collapse(&session, &mut view, 10);
         collapse(&session, &mut view, 20);
         let both: HashSet<ItemId> = [alpha, rho].into_iter().collect();
@@ -11680,8 +12748,14 @@ mod disclosure_commit_tests {
         let (session, mut view) = tree(&mut source);
         let alpha = item(&view, 10);
         let xray = item(&view, 30);
-        view.select_item_in(&session, CLIENT, TREE, Some(xray))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(xray),
+        )
+        .unwrap();
         collapse(&session, &mut view, 10);
         view.set_pid_input(&session, "11").unwrap();
         {
@@ -11712,8 +12786,14 @@ mod disclosure_commit_tests {
         let (session, mut view) = tree(&mut source);
         let alpha = item(&view, 10);
         let xray = item(&view, 30);
-        view.select_item_in(&session, CLIENT, TREE, Some(xray))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(xray),
+        )
+        .unwrap();
         view.set_pid_input(&session, "11").unwrap();
         let before = session.current_revision();
         {
@@ -11740,8 +12820,14 @@ mod disclosure_commit_tests {
         ]);
         let (session, mut view) = tree(&mut source);
         let gamma = item(&view, 12);
-        view.select_item_in(&session, OTHER, TREE, Some(gamma))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            OTHER,
+            session.current_revision(),
+            TREE,
+            Some(gamma),
+        )
+        .unwrap();
         view.set_pid_input(&session, "11").unwrap();
         {
             let _armed = commit_fault::arm(0);
@@ -11878,8 +12964,14 @@ mod thread_commit_tests {
     fn a_failed_hide_of_user_threads_keeps_the_setting_and_the_inspector() {
         let (session, _source, mut view) = threads_shown();
         let worker = item(&view, 200, Some(201));
-        view.select_item_in(&session, CLIENT, TABLE, Some(worker))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TABLE,
+            Some(worker),
+        )
+        .unwrap();
         assert_eq!(view.inspector().selected(), Some(worker));
         {
             let _armed = commit_fault::arm(0);
@@ -12004,8 +13096,14 @@ mod thread_commit_tests {
         view.set_view(&session, Some(true)).unwrap();
         let worker = item(&view, 20, Some(21));
         let q = item(&view, 10, None);
-        view.select_item_in(&session, CLIENT, TREE, Some(worker))
-            .unwrap();
+        view.select_item_in(
+            &session,
+            CLIENT,
+            session.current_revision(),
+            TREE,
+            Some(worker),
+        )
+        .unwrap();
         view.expansion_changed(&session, CLIENT, TREE, q, false)
             .unwrap();
         assert_eq!(view.inspector().selected(), Some(worker));
@@ -12550,7 +13648,7 @@ mod follow_watch_tests {
         view.select_item(&session, CLIENT, Some(worker)).unwrap();
         view.set_follow(&session, Some(true)).unwrap();
         assert_eq!(view.follow().following(), Some(worker));
-        view.clear_selection_in(&session, CLIENT, crate::TABLE)
+        view.clear_selection_in(&session, CLIENT, session.current_revision(), crate::TABLE)
             .unwrap();
         assert!(view.inspector().selected().is_none());
         assert_eq!(view.follow().following(), None);

@@ -28,8 +28,8 @@ use srui_process_explorer::{
     ACTIONS_ROW, ACTIONS_STATUS, ACTION_CANCEL, ACTION_PREPARE, MODEL, TABLE,
 };
 use srui_protocol::{
-    decode_framed, encode_framed, srui_message::Msg, ClientHello, EventAckStatus, ServerEventAck,
-    SruiMessage,
+    decode_framed, encode_framed, srui_message::Msg, ClientHello, ClientResume, EventAckStatus,
+    ServerEventAck, SruiMessage,
 };
 use srui_sdk::{ItemId, NodeId, PropertyRef, Value, COLUMNS, ENABLED, TEXT};
 use srui_semantic_tree::{Event as DomainEvent, ResyncSnapshot, SemanticStore};
@@ -46,6 +46,7 @@ use std::{
 };
 
 const CLIENT: &[u8] = b"px028-wire-client";
+const OTHER_CLIENT: &[u8] = b"px028-other-client";
 const PROFILE: &str = "org.srui.standard-widgets/1";
 
 struct SocketDirectory(PathBuf);
@@ -121,6 +122,9 @@ impl Drop for Server {
 
 /// A client replica of one srtop session.
 struct Client {
+    id: &'static [u8],
+    /// The session it is attached to, which a resume names.
+    session: String,
     stream: UnixStream,
     buffer: Vec<u8>,
     replica: SemanticStore,
@@ -129,12 +133,22 @@ struct Client {
 
 impl Client {
     fn hello(socket: &Path) -> Self {
+        Self::hello_as(socket, CLIENT)
+    }
+
+    fn connect(socket: &Path) -> UnixStream {
         let stream = UnixStream::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
+        stream
+    }
+
+    fn hello_as(socket: &Path, id: &'static [u8]) -> Self {
         let mut client = Self {
-            stream,
+            id,
+            session: String::new(),
+            stream: Self::connect(socket),
             buffer: Vec::new(),
             replica: SemanticStore::new(),
             next_seq: 1,
@@ -143,7 +157,7 @@ impl Client {
             msg: Some(Msg::ClientHello(ClientHello {
                 core_version: CORE_VERSION.to_string(),
                 profiles: vec![PROFILE.to_string()],
-                client_instance_id: CLIENT.to_vec(),
+                client_instance_id: id.to_vec(),
                 ..ClientHello::default()
             })),
         });
@@ -158,12 +172,52 @@ impl Client {
             }
         };
         assert_eq!(wire.new_revision, welcome.initial_revision);
+        client.session = welcome.session_id;
         let snapshot = ResyncSnapshot::try_from(wire).expect("a valid snapshot");
         client
             .replica
             .replace_from_snapshot(&snapshot)
             .expect("the snapshot applies");
         client
+    }
+
+    /// The connection is lost: the replica, and with it what the client
+    /// shows, stays as it was, and so do the events it has not sent.
+    fn lose_connection(&mut self) {
+        self.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        self.buffer.clear();
+    }
+
+    /// Resumes the session on a new connection (`CLIENT_RESUME`, §18): the
+    /// server replays the journal from the replica's revision into it, and
+    /// sends no snapshot.
+    fn resume(&mut self, socket: &Path) {
+        self.stream = Self::connect(socket);
+        let from = self.revision();
+        self.send(&SruiMessage {
+            msg: Some(Msg::ClientResume(ClientResume {
+                core_version: CORE_VERSION.to_string(),
+                profiles: vec![PROFILE.to_string()],
+                session_id: self.session.clone(),
+                client_instance_id: self.id.to_vec(),
+                last_applied_revision: from,
+                ..ClientResume::default()
+            })),
+        });
+        match self.next_raw().msg {
+            Some(Msg::ServerResumeOk(answer)) => {
+                assert_eq!(answer.session_id, self.session);
+                assert_eq!(answer.replay_from_revision, from, "a replay, no snapshot");
+            }
+            other => panic!("not resumed: {other:?}"),
+        }
+    }
+
+    /// Applies commits until the replica is at `revision`.
+    fn catch_up(&mut self, revision: u64) {
+        while self.revision() < revision {
+            self.next();
+        }
     }
 
     fn revision(&self) -> u64 {
@@ -218,7 +272,7 @@ impl Client {
             msg: Some(Msg::Event(
                 event
                     .clone()
-                    .with_client_instance_id(CLIENT.to_vec())
+                    .with_client_instance_id(self.id.to_vec())
                     .to_wire(),
             )),
         });
@@ -766,4 +820,174 @@ fn a_connected_transport_is_refused_only_while_it_is_connected() {
     fs::write(signals.join("exit"), b"").unwrap();
     drop(helper);
     println!("PX-030 wire: helper PID {pid} refused as a connected transport, prepared once it disconnected");
+}
+
+/// PX-073-G21: the connection is lost while the window's Terminate sheet asks.
+/// The same client instance, back, is given the same question and its answer
+/// counts once; the button it answered is then gone.
+#[test]
+fn the_windows_question_survives_a_reconnect() {
+    use srui_process_explorer::chrome::{TB_TERMINATE, TERMINATE, TERMINATE_TARGET};
+    use srui_sdk::{EnumToken, Visibility};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let _server = Server::start(
+        &socket,
+        &["--fake-host", "--dashboard", "--actions", "dry-run"],
+    );
+    let presented = |client: &Client| {
+        client.property(TERMINATE, PropertyRef::VISIBILITY)
+            == Some(Value::from(EnumToken::from(Visibility::Visible)))
+    };
+    let mut client = Client::hello(&socket);
+    client.select(4410);
+    assert_eq!(client.click(TB_TERMINATE).status, processed());
+    let asked = client.panel(0).expect("one click asks");
+    assert!(presented(&client));
+    drop(client);
+
+    let mut client = Client::hello(&socket);
+    assert!(presented(&client));
+    assert_eq!(client.panel(0), Some(asked), "the same question");
+    assert_eq!(
+        client.property(TERMINATE_TARGET, TEXT),
+        Some(Value::from("Terminate rdash-busy (PID 4410)?"))
+    );
+    // Event sequence numbers and IDs belong to the client instance, not to
+    // its connection (§18.2).
+    client.next_seq = 100;
+    assert!(client.enabled(asked.confirm));
+    let answer = client.click_event(asked.confirm);
+    assert_eq!(client.deliver(&answer).status, processed());
+    assert!(!presented(&client) && client.panel(0).is_none());
+    assert!(client.status().starts_with("Dry run #1 requested"));
+    let again = client.deliver(&answer);
+    assert_eq!(again.status, EventAckStatus::Duplicate as i32);
+    assert_eq!(client.click(asked.confirm).status, rejected());
+}
+
+/// PX-073-G21: the same with a resume (§18, `CLIENT_RESUME`), where the client
+/// keeps its replica, its open sheet and the answer it had not sent, and the
+/// server replays what happened meanwhile into them. An answer to a question
+/// that is still asked counts once. One to a question that another client has
+/// since closed and replaced by its own does nothing, and neither does a late
+/// Cancel of it, whose node the new sheet has too.
+#[test]
+fn a_resumed_window_answers_only_the_question_that_is_still_asked() {
+    use srui_process_explorer::chrome::{TB_TERMINATE, TERMINATE, TERMINATE_CANCEL};
+    use srui_sdk::{EnumToken, Visibility};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let _server = Server::start(
+        &socket,
+        &["--fake-host", "--dashboard", "--actions", "dry-run"],
+    );
+    let presented = |client: &Client| {
+        client.property(TERMINATE, PropertyRef::VISIBILITY)
+            == Some(Value::from(EnumToken::from(Visibility::Visible)))
+    };
+
+    // Nothing happened meanwhile: the queued answer is this question's.
+    let mut client = Client::hello(&socket);
+    client.select(4410);
+    assert_eq!(client.click(TB_TERMINATE).status, processed());
+    let asked = client.panel(0).expect("one click asks");
+    let answer = client.click_event(asked.confirm);
+    client.lose_connection();
+    client.resume(&socket);
+    assert!(presented(&client) && client.panel(0) == Some(asked));
+    assert_eq!(client.deliver(&answer).status, processed());
+    assert!(!presented(&client) && client.panel(0).is_none());
+    assert!(client.status().starts_with("Dry run #1 requested"));
+    assert_eq!(
+        client.deliver(&answer).status,
+        EventAckStatus::Duplicate as i32
+    );
+
+    // Another client closes the question and asks its own.
+    assert_eq!(client.click(TB_TERMINATE).status, processed());
+    let asked = client.panel(1).expect("asked again");
+    let answer = client.click_event(asked.confirm);
+    let cancel = client.click_event(TERMINATE_CANCEL);
+    client.lose_connection();
+    let mut other = Client::hello_as(&socket, OTHER_CLIENT);
+    assert!(presented(&other));
+    assert_eq!(other.click(TERMINATE_CANCEL).status, processed());
+    other.select(4410);
+    assert_eq!(other.click(TB_TERMINATE).status, processed());
+    let theirs = other.panel(2).expect("its own question");
+
+    client.resume(&socket);
+    client.catch_up(other.revision());
+    assert!(presented(&client), "the replay replaced the question");
+    assert_eq!((client.panel(1), client.panel(2)), (None, Some(theirs)));
+    assert_eq!(client.deliver(&answer).status, rejected());
+    assert_eq!(client.deliver(&cancel).status, processed());
+    assert!(presented(&client) && client.panel(2) == Some(theirs));
+    assert!(client.enabled(theirs.confirm));
+    assert!(
+        client.status().starts_with("Prepared #3"),
+        "{}",
+        client.status()
+    );
+    // It is the other client's to answer, and still can be.
+    assert_eq!(other.click(theirs.confirm).status, processed());
+    assert!(!presented(&other));
+    assert!(other.status().starts_with("Dry run #3 requested"));
+}
+
+/// PX-073-G21: what the package's launcher starts, over the fake host: the
+/// window with `--actions terminate`. Without PID file descriptors (macOS, a
+/// kernel before 5.3) Terminate… is disabled, its help and the inspector say
+/// why, and a click is rejected; on Linux it asks, and the terminator refuses
+/// to hold a process no live scan of this host produced, so the sheet stays,
+/// says that nothing was sent and offers only Close.
+#[test]
+fn the_window_with_terminate_is_truthful_about_what_it_can_send() {
+    use srui_process_explorer::chrome::{TB_TERMINATE, TERMINATE_CANCEL};
+    use srui_process_explorer::window::TERMINATE_NOTE;
+    use srui_process_explorer::ACTIONS_OBSERVED;
+    use srui_sdk::{ACCESSIBLE_DESCRIPTION, LABEL};
+    let directory = SocketDirectory::new();
+    let socket = directory.socket();
+    let _server = Server::start(
+        &socket,
+        &[
+            "--fake-host",
+            "--dashboard",
+            "--process-history",
+            "900",
+            "--actions",
+            "terminate",
+        ],
+    );
+    let mut client = Client::hello(&socket);
+    let text = |client: &Client, node, property| match client.property(node, property) {
+        Some(Value::String(text)) => text,
+        other => panic!("{node:?}: {other:?}"),
+    };
+    assert!(!client.enabled(TB_TERMINATE), "nothing is selected");
+    client.select(4410);
+    if client.enabled(TB_TERMINATE) {
+        assert_eq!(std::env::consts::OS, "linux");
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), "");
+        assert_eq!(client.click(TB_TERMINATE).status, processed());
+        let panel = client.panel(0).expect("one click asks");
+        assert_eq!(client.click(panel.confirm).status, processed());
+        assert!(client.panel(0).is_none());
+        let note = text(&client, TERMINATE_NOTE, TEXT);
+        assert!(note.ends_with("so nothing was sent."), "{note}");
+        assert_eq!(text(&client, TERMINATE_CANCEL, LABEL), "Close");
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), "", "no outcome");
+    } else {
+        let why = text(&client, TB_TERMINATE, ACCESSIBLE_DESCRIPTION);
+        assert!(
+            why.starts_with("Terminating a process needs Linux 5.3")
+                || why.starts_with("This server's system does not let"),
+            "{why}"
+        );
+        assert_eq!(text(&client, ACTIONS_OBSERVED, TEXT), why);
+        assert_eq!(client.click(TB_TERMINATE).status, rejected());
+        assert!(client.panel(0).is_none());
+    }
 }

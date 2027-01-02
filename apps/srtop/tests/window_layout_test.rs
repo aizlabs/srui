@@ -35,14 +35,15 @@ use srui_process_explorer::hostfixture::HostFixtureSource;
 use srui_process_explorer::meters::{Meter, MeterAction};
 use srui_process_explorer::network::{NETWORK, NETWORK_MODEL, NETWORK_TABLE};
 use srui_process_explorer::procfs::MonotonicClock;
+use srui_process_explorer::recorded;
 use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView};
 use srui_process_explorer::settings::{self, SavedView, Settings};
 use srui_process_explorer::summary::{FRESHNESS_TEXT, MEMORY_DETAIL, SUMMARY};
 use srui_process_explorer::window::{self, Page};
 use srui_process_explorer::{
-    install_actions, install_dashboard, install_history_view, install_inspector,
-    install_meter_handlers, install_owner_handlers, install_search_handlers, install_tag_handlers,
-    saved_views, ACTION_CANCEL, ACTION_PREPARE, COLUMN, HEADING, INSPECTOR, INSPECTOR_COMMAND,
+    install_actions, install_dashboard, install_inspector, install_meter_handlers,
+    install_owner_handlers, install_search_handlers, install_tag_handlers, saved_views,
+    ACTION_CANCEL, ACTION_PREPARE, COLUMN, HEADING, INSPECTOR, INSPECTOR_COMMAND,
     INSPECTOR_HISTORY, METERS_STATUS, METER_TOGGLE_CPU, MODEL, OWNER_INPUT, OWNER_MINE, PID_GO,
     PID_INPUT, PID_SET_INPUT, SEARCH_INPUT, SEARCH_NEXT, SEARCH_PREVIOUS, SHELL_NODE_COUNT, STATUS,
     TABLE, TAG_TOGGLE, TREE,
@@ -112,7 +113,6 @@ impl Explorer {
             Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
         );
         install_actions(&session, &view, &Arc::new(Mutex::new(gate))).unwrap();
-        install_history_view(&session, &view).unwrap();
         let mut explorer = Self {
             session,
             view,
@@ -638,23 +638,21 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         }
     }
 
-    // The pages: Processes, Disks and Network; History, which has a tab
-    // only while History is chosen; Alerts and Explanations, which have
-    // none here; and what the window never shows.
+    // The pages: Processes, Disks, Network and Recorded; Alerts and
+    // Explanations, which have no tab here; and what the window never shows.
     assert_eq!(
         e.children(window::PAGES),
         [
             window::PAGE_PROCESSES,
             window::PAGE_DISKS,
             window::PAGE_NETWORK,
-            window::PAGE_HISTORY,
+            window::PAGE_RECORDED,
             window::PAGE_ALERTS,
             window::PAGE_EXPLANATIONS,
             window::PARKED,
         ]
     );
     for page in [
-        window::PAGE_HISTORY,
         window::PAGE_ALERTS,
         window::PAGE_EXPLANATIONS,
         window::PARKED,
@@ -729,9 +727,11 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
     assert_eq!(e.children(window::PROCESS_LIST), [TABLE, TREE]);
     assert_eq!(e.kind(window::PROCESS_INSPECTOR), TypeRef::SCROLL);
     assert_eq!(e.children(window::PROCESS_INSPECTOR), [INSPECTOR]);
-    // The inspector: identity and totals, the command line, History (two
-    // graphs on one time axis, each with one value axis), then Tag and
-    // Terminate…, which opens the Terminate sheet (PX-073-G14).
+    // The inspector: its name and PID line; Tag and Terminate…, which opens
+    // the Terminate sheet (PX-073-G14), right under them, where they are in
+    // view at every height (PX-073-G20); identity and totals, the command line
+    // and the graphs (two on one time axis, each with one value axis) under
+    // the line of their title and the recording control.
     let inspector = e.children(INSPECTOR);
     let at = |node: NodeId| {
         inspector
@@ -740,21 +740,34 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             .unwrap_or_else(|| panic!("{node:?} is in the inspector"))
     };
     assert!(at(INSPECTOR_COMMAND) < at(window::HISTORY_GROUP));
-    assert!(at(window::HISTORY_GROUP) < at(window::INSPECTOR_ACTIONS));
+    // Under them the one line of what became of the process, or that this
+    // server cannot terminate (PX-073-G21); collapsed while there is neither.
     assert_eq!(
-        *inspector.last().unwrap(),
-        window::INSPECTOR_ACTIONS,
+        inspector[2..4],
+        [
+            window::INSPECTOR_ACTIONS,
+            srui_process_explorer::ACTIONS_OBSERVED
+        ],
         "{inspector:?}"
     );
+    assert_eq!(*inspector.last().unwrap(), window::HISTORY_GROUP);
     assert_eq!(
         e.children(window::HISTORY_GROUP),
         [
-            window::HISTORY_HEADING,
+            recorded::HISTORY_HEADER,
+            window::HISTORY_CAPTION,
             window::HISTORY_CPU_ROW,
             DRILL_GRAPH,
             window::HISTORY_RESIDENT_ROW,
             window::DRILL_RESIDENT_GRAPH,
-            window::HISTORY_CAPTION,
+        ]
+    );
+    assert_eq!(
+        e.children(recorded::HISTORY_HEADER),
+        [
+            window::HISTORY_HEADING,
+            recorded::HISTORY_HEADER_SPACER,
+            recorded::RECORD_BUTTON,
         ]
     );
     assert_eq!(e.children(DRILL_GRAPH), [DRILL_FALLBACK]);
@@ -766,21 +779,29 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         e.children(window::INSPECTOR_ACTIONS),
         [TAG_TOGGLE, window::INSPECTOR_TERMINATE]
     );
-    // The action controls themselves are the Terminate sheet's: the two
-    // status lines, and Prepare as its default button beside its Cancel.
+    // The Terminate sheet's body holds a question only while one waits
+    // (PX-073-G21), and its buttons are Cancel and, under an expired
+    // question, Prepare as Ask Again. The shell's status line is not shown.
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BODY),
+        []
+    );
+    assert_eq!(
+        e.children(srui_process_explorer::ACTIONS_ROW),
         [
-            srui_process_explorer::ACTIONS_STATUS,
-            srui_process_explorer::ACTIONS_OBSERVED
+            srui_process_explorer::ACTION_CANCEL,
+            srui_process_explorer::ACTIONS_STATUS
         ]
     );
+    assert!(e
+        .children(window::PARKED)
+        .contains(&srui_process_explorer::ACTIONS_ROW));
     assert_eq!(
         e.children(srui_process_explorer::chrome::TERMINATE_BUTTONS),
         [
+            ACTION_PREPARE,
             srui_process_explorer::chrome::TERMINATE_SPACER,
             srui_process_explorer::chrome::TERMINATE_CANCEL,
-            ACTION_PREPARE,
         ]
     );
     // Disks and Network: one summary line in the page's first row, and the
@@ -812,6 +833,97 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
             page.figures,
         ] {
             assert_eq!(e.parent(sentence), Some(window::PARKED), "{sentence:?}");
+        }
+    }
+    // Recorded: the sentence of an empty page, or one line of headings, the
+    // rows, which alone scroll, and one time axis; and what is kept, where and
+    // for how long.
+    assert_eq!(
+        e.children(window::PAGE_RECORDED),
+        [
+            recorded::RECORDED_EMPTY,
+            recorded::RECORDED_FIGURE,
+            recorded::RECORDED_NOTE,
+        ]
+    );
+    assert_eq!(
+        e.children(recorded::RECORDED_FIGURE),
+        [
+            recorded::RECORDED_HEADINGS,
+            recorded::RECORDED_RULE_ABOVE,
+            recorded::RECORDED_LIST,
+            recorded::RECORDED_RULE_BELOW,
+            recorded::RECORDED_AXIS,
+        ]
+    );
+    assert_eq!(
+        [
+            recorded::RECORDED_PROCESS_HEADING,
+            recorded::RECORDED_CPU_HEADING,
+            recorded::RECORDED_RESIDENT_HEADING,
+        ]
+        .map(|heading| e.text(heading)),
+        ["Process", "CPU, % of one CPU", "Resident memory"]
+    );
+    assert_eq!(
+        e.children(recorded::RECORDED_LIST),
+        [recorded::RECORDED_ENTRIES]
+    );
+    let places: Vec<NodeId> = (0..4)
+        .map(recorded::entry)
+        .flat_map(|ids| [ids.rule, ids.row])
+        .collect();
+    assert_eq!(e.children(recorded::RECORDED_ENTRIES), places);
+    // A row: who it is with its one button, then two graphs under their
+    // figures. The three columns of the headings, the rows and the axis are
+    // made alike: one fixed, two that share the rest from one basis.
+    let hints = |node: NodeId| {
+        [
+            PropertyRef::MINIMUM_SIZE,
+            PropertyRef::MAXIMUM_SIZE,
+            PropertyRef::PREFERRED_SIZE,
+            PropertyRef::GROW,
+        ]
+        .map(|property| e.property(node, property))
+    };
+    let columns = [
+        recorded::RECORDED_PROCESS_HEADING,
+        recorded::RECORDED_CPU_HEADING,
+        recorded::RECORDED_RESIDENT_HEADING,
+    ]
+    .map(hints);
+    assert!(columns[0][0].is_some() && columns[1][2].is_some() && columns[1] == columns[2]);
+    assert_eq!(
+        [
+            recorded::RECORDED_AXIS_SPACER,
+            recorded::RECORDED_CPU_AXIS.row,
+            recorded::RECORDED_RESIDENT_AXIS.row,
+        ]
+        .map(hints),
+        columns
+    );
+    for ids in (0..4).map(recorded::entry) {
+        assert_eq!(
+            e.children(ids.row),
+            [ids.side, ids.cpu.column, ids.resident.column]
+        );
+        assert_eq!(
+            [ids.side, ids.cpu.column, ids.resident.column].map(hints),
+            columns
+        );
+        assert_eq!(
+            e.children(ids.side),
+            [ids.above, ids.text, ids.stop, ids.remove, ids.below]
+        );
+        assert_eq!(e.children(ids.text), [ids.name, ids.process, ids.state]);
+        for cell in [ids.cpu, ids.resident] {
+            assert_eq!(e.children(cell.column), [cell.line, cell.graph]);
+            assert_eq!(
+                e.children(cell.line),
+                [cell.now, cell.summary, cell.spacer, cell.top]
+            );
+            assert_eq!(e.children(cell.graph), [cell.fallback]);
+            assert_eq!(e.kind(cell.fallback), TypeRef::TABLE);
         }
     }
     assert_eq!(e.parent(window::FIND_SPACER), Some(window::PARKED));
@@ -846,28 +958,50 @@ fn the_dashboard_adds_exactly_its_node_count() {
         "dashboard.md §7 as PX-073-G14 restates it"
     );
     assert_eq!(window::NODE_COUNT, 101);
-    assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 148);
+    // PX-073-G20 took 13 of the Live and History, History Time and Follow
+    // items out, and added 139: the Recorded page (21 and four rows of 27,
+    // of which each has its two graphs with their tables and figures), the
+    // recording control with its line (3), its three menu items with their
+    // separators (6) and Show Recorded (1).
+    assert_eq!(srui_process_explorer::chrome::NODE_COUNT, 135);
+    assert_eq!(recorded::NODE_COUNT, 21 + 4 * 27 + 3 + 6 + 1);
     // 36 of the visual pass, and 61 of its second round: 7 meter groups,
     // the Memory card's headline row and caption, the two device pages'
     // summary rows, their inspectors' subtitles and label/value rows (20
     // and 17), the About sheets' titles and button rows (12) and the
     // Terminate sheet's deadline line. And the Swap meter's bar.
     assert_eq!(window::VISUAL_NODE_COUNT, 98);
-    assert_eq!(NODE_COUNT, 388);
+    assert_eq!(NODE_COUNT, 514);
     // Every node of the window's ranges exists: none is reserved and unused.
     for id in (window::FIRST_NODE.get()..=window::LAST_NODE.get())
         .chain(window::FIRST_VISUAL_NODE.get()..=window::LAST_VISUAL_NODE.get())
+        .chain(
+            (recorded::FIRST_NODE.get()..=recorded::LAST_NODE.get())
+                .filter(|id| recorded::is_node(NodeId::new(*id))),
+        )
     {
         assert!(nodes.contains(&NodeId::new(id)), "node {id} exists");
     }
-    // The shell's nodes are all still there, moved and never deleted (§6.2).
+    // The shell's nodes are all still there, moved and never deleted (§6.2),
+    // but Follow's three: nothing can turn it on unseen (PX-073-G20).
     assert_eq!(e.before, SHELL_NODE_COUNT);
     for node in srui_process_explorer::shell_node_ids() {
-        assert!(nodes.contains(&node), "{node:?} was kept");
+        let follow = [
+            srui_process_explorer::FOLLOW_ROW,
+            srui_process_explorer::FOLLOW_TOGGLE,
+            srui_process_explorer::FOLLOW_STATUS,
+        ]
+        .contains(&node);
+        assert_eq!(nodes.contains(&node), !follow, "{node:?}");
     }
     // The two-pane layout's nodes are gone for good: never created, so
     // their IDs are never reused.
-    for retired in (150..=155).chain([158, 164, 170, 176, 182, 202, 203]) {
+    for retired in (150..=155)
+        .chain([158, 164, 170, 176, 182, 202, 203])
+        // The Live | History choice and items, and Follow's (PX-073-G20).
+        .chain([334, 372])
+        .chain(356..=366)
+    {
         assert!(!nodes.contains(&NodeId::new(retired)), "node {retired}");
     }
 }
@@ -1196,21 +1330,13 @@ fn no_visible_text_is_long_and_each_explanation_is_help_and_in_an_about_dialog()
         .text(window::STATUS_RIGHT)
         .starts_with("Sampled 2026-12-30 00:27:03 UTC"));
     // "Process history: recording …": one caption under the graphs, the rest
-    // the History group's help.
+    // the group's help (PX-073-G20).
     assert_eq!(e.parent(INSPECTOR_HISTORY), Some(window::PARKED));
-    assert_eq!(
-        e.text(window::HISTORY_CAPTION),
-        "Recording since 00:27:00 UTC · kept 15 min"
-    );
+    assert_eq!(e.text(window::HISTORY_CAPTION), "Live: not recorded.");
     assert_eq!(e.help(window::HISTORY_GROUP), e.text(INSPECTOR_HISTORY));
     assert!(e
         .help(window::HISTORY_GROUP)
-        .starts_with("Process history: recording "));
-    // "Showing: Live · …": removed.
-    assert!(e.under(
-        srui_process_explorer::history_view::HISTORY_STATUS,
-        window::PARKED
-    ));
+        .contains("Start Recording keeps what they show"));
     // The title text is the window's own title, and is not repeated.
     assert_eq!(e.parent(HEADING), Some(window::PARKED));
     // The source's own status line is not shown: the status bar names the
@@ -1475,20 +1601,12 @@ fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
         .collect();
     approved.sort();
     // Graphs; one info button per card; Previous and Next beside the Find
-    // field; Go and Done in the filter bar; the inspector's Tag and
-    // Terminate…; History's recorded-time and comparison buttons on its
-    // page (window-chrome.md §10 check 1).
-    use srui_process_explorer::history_view::{
-        COMPARE_CLEAR, COMPARE_MARK, HISTORY_EARLIER, HISTORY_LATER, HISTORY_NEWEST, HISTORY_OLDEST,
-    };
-    let history = [
-        HISTORY_OLDEST,
-        HISTORY_EARLIER,
-        HISTORY_LATER,
-        HISTORY_NEWEST,
-        COMPARE_MARK,
-        COMPARE_CLEAR,
-    ];
+    // field; Go and Done in the filter bar; the inspector's recording control,
+    // Tag and Terminate…; a Stop and a Remove per place on the Recorded page
+    // (window-chrome.md §10 check 1, as §12 amends it).
+    let recordings: Vec<NodeId> = (0..4)
+        .flat_map(|slot| [recorded::entry(slot).stop, recorded::entry(slot).remove])
+        .collect();
     let mut expected = vec![
         window::GRAPHS_TOGGLE,
         SEARCH_PREVIOUS,
@@ -1497,13 +1615,14 @@ fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
         window::FILTER_BAR_DONE,
         TAG_TOGGLE,
         window::INSPECTOR_TERMINATE,
+        recorded::RECORD_BUTTON,
     ];
     expected.extend(Panel::ALL.map(|panel| window::card(panel).info));
-    expected.extend(history);
+    expected.extend(recordings.iter().copied());
     expected.sort();
     assert_eq!(approved, expected);
-    // Seven are shown with nothing selected, the filter bar hidden, four
-    // cards shown and Live chosen; a selected process adds the inspector's
+    // Seven are shown with nothing selected, the filter bar hidden and four
+    // cards shown; a selected process adds the inspector's recording control,
     // Tag and Terminate….
     let shown_of = |e: &Explorer| -> Vec<NodeId> {
         approved
@@ -1514,10 +1633,10 @@ fn the_content_buttons_are_the_designs_and_no_other_is_shown() {
     };
     let shown = shown_of(&e);
     assert_eq!(shown.len(), 7, "{shown:?}");
-    assert!(history.iter().all(|node| !shown.contains(node)));
+    assert!(recordings.iter().all(|node| !shown.contains(node)));
     e.select_process(4410);
     let shown = shown_of(&e);
-    assert_eq!(shown.len(), 9, "{shown:?}");
+    assert_eq!(shown.len(), 10, "{shown:?}");
     assert!(shown.contains(&TAG_TOGGLE) && shown.contains(&window::INSPECTOR_TERMINATE));
     // No other button is in the content: each is a toolbar item, a menu
     // item, a sheet's, or one of the shell's, which is never shown.
@@ -1779,10 +1898,12 @@ fn the_inspector_is_a_head_and_label_value_rows() {
     assert!(!e.shown(window::INSPECTOR_FIELDS) && !e.shown(INSPECTOR_STATUS));
     assert_eq!(e.label(TAG_TOGGLE), "Tag");
     assert_eq!(
-        e.children(INSPECTOR)[..4],
+        e.children(INSPECTOR)[..6],
         [
             window::INSPECTOR_TITLE,
             window::INSPECTOR_SUBTITLE,
+            window::INSPECTOR_ACTIONS,
+            srui_process_explorer::ACTIONS_OBSERVED,
             INSPECTOR_STATUS,
             window::INSPECTOR_FIELDS,
         ]
@@ -1853,14 +1974,14 @@ fn the_inspector_is_a_head_and_label_value_rows() {
             .collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(columns(&e), ["PID", "", "Name", "Resident", "CPU ↓", ""]);
     e.click(TAG_TOGGLE);
     assert_eq!(e.text(window::inspector_field(5).value), "Tagged");
     assert_eq!(e.label(TAG_TOGGLE), "Untag");
-    assert_eq!(columns(&e), ["PID", "Name", "Resident", "CPU ↓", "Tag"]);
+    assert_eq!(columns(&e), ["PID", "", "Name", "Resident", "CPU ↓", "Tag"]);
     e.click(TAG_TOGGLE);
     assert_eq!(e.label(TAG_TOGGLE), "Tag");
-    assert_eq!(columns(&e)[4], "");
+    assert_eq!(columns(&e)[5], "");
     // The sort key's heading carries the direction.
     e.send(
         srui_process_explorer::chrome::MV_SORT_CPU,
@@ -1868,13 +1989,13 @@ fn the_inspector_is_a_head_and_label_value_rows() {
         vec![(PropertyRef::VALUE, Value::Bool(true))],
     );
     let headed = columns(&e);
-    assert!(headed[3] == "CPU ↓" || headed[3] == "CPU ↑", "{headed:?}");
-    assert_eq!(headed[..3], ["PID", "Name", "Resident"]);
+    assert!(headed[4] == "CPU ↓" || headed[4] == "CPU ↑", "{headed:?}");
+    assert_eq!(headed[..4], ["PID", "", "Name", "Resident"]);
     // The per-column lists still have one entry per heading.
     for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
         assert!(matches!(
             e.property(TABLE, property),
-            Some(Value::List(entries)) if entries.len() == 5
+            Some(Value::List(entries)) if entries.len() == 6
         ));
     }
 }
@@ -1936,7 +2057,7 @@ fn the_window_states_its_look_in_roles_and_hints() {
             srui_sdk::Importance::DeEmphasized,
         ))),
     );
-    for item in [TB_PAUSE, TB_REFRESH, TB_MODE, TB_GRAPHS, TB_INSPECTOR] {
+    for item in [TB_PAUSE, TB_REFRESH, TB_GRAPHS, TB_INSPECTOR] {
         assert_eq!(role(item), kept, "{item:?} stays in a narrow toolbar");
     }
     for item in [TB_TAG, TB_TERMINATE, TB_SAVED_VIEW] {
@@ -2355,11 +2476,11 @@ fn the_device_tables_declare_units_and_every_figure_cell_is_a_figure() {
     // figures in its figure columns.
     assert_eq!(
         e.property(TABLE, PropertyRef::COLUMN_UNITS),
-        units(&[NoUnit, NoUnit, Bytes, Percent, NoUnit])
+        units(&[NoUnit, NoUnit, NoUnit, Bytes, Percent, NoUnit])
     );
     for row in e.rows_of(MODEL) {
         assert!(row[0].parse::<u32>().is_ok(), "{row:?}");
-        assert!(is_figure(&row[2]) && is_figure(&row[3]), "{row:?}");
+        assert!(is_figure(&row[3]) && is_figure(&row[4]), "{row:?}");
     }
 }
 
@@ -2488,20 +2609,27 @@ fn a_device_inspector_is_a_title_a_subtitle_rows_and_one_graph_key() {
 fn one_heading_carries_the_direction_and_without_saved_views_there_is_no_pop_up() {
     use srui_process_explorer::chrome::{MV_SORT_CPU, MV_SORT_PID, TB_SAVED_VIEW};
     let mut e = Explorer::start();
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↓", ""]
+    );
     let checked = |e: &Explorer, item: NodeId| e.property(item, PropertyRef::VALUE);
     assert_eq!(checked(&e, MV_SORT_CPU), Some(Value::Bool(true)));
     assert_eq!(checked(&e, MV_SORT_PID), Some(Value::Bool(false)));
     assert_eq!(e.label(MV_SORT_PID), "PID");
     assert!(!e.shown(TB_SAVED_VIEW));
-    // Chosen: the heading and the item say the same, in the same commit.
+    // Chosen: the heading says it in the commit that begins to reorder the
+    // rows, and the item follows.
     let revision = e.session.current_revision();
     e.send(
         MV_SORT_PID,
         VALUE_CHANGED,
         vec![(PropertyRef::VALUE, Value::Bool(true))],
     );
-    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID ↑", "", "Name", "Resident", "CPU", ""]
+    );
     assert_eq!(e.label(MV_SORT_PID), "PID ↑");
     let commits = e.transactions_since(revision);
     let commit_of = |node: NodeId, wanted: PropertyRef| {
@@ -2515,9 +2643,12 @@ fn one_heading_carries_the_direction_and_without_saved_views_there_is_no_pop_up(
             })
         })
     };
-    assert!(commit_of(TABLE, PropertyRef::COLUMNS).is_some());
-    assert_eq!(
-        commit_of(TABLE, PropertyRef::COLUMNS),
-        commit_of(MV_SORT_CPU, PropertyRef::LABEL)
-    );
+    let moved = commits.iter().position(|operations| {
+        operations
+            .iter()
+            .any(|operation| matches!(operation, Operation::ModelInsert { id, .. } if *id == MODEL))
+    });
+    assert!(moved.is_some());
+    assert_eq!(commit_of(TABLE, PropertyRef::COLUMNS), moved);
+    assert!(commit_of(MV_SORT_CPU, PropertyRef::LABEL) >= moved);
 }

@@ -1,11 +1,10 @@
-// PX-018-G02: collection selection and Tree disclosure events carry the revision the native
-// tree shows, not the applier's published snapshot (§7.6, §7.7, §12.2, §18.2, §22.5, §22.7).
+// PX-018-G02, PX-073-G21: the events of native interactions carry the revision the native tree
+// shows, not the applier's published snapshot (§7.6, §7.7, §12.2, §18.2, §22.5, §22.7).
 //
 // The applier publishes a commit several suspensions before the main-actor turn that renders it.
-// A List/Table/Tree `SELECTION_CHANGED` (item and cleared forms) or a Tree `EXPANSION_CHANGED`
-// made in that gap acted on the rows the user saw, so its `observed_revision` is the last
-// rendered revision. `ACTIVATE` and `VALUE_CHANGED` keep the published revision, and the event's
-// sequence, identity, retention and replay are unchanged.
+// An interaction made in that gap acted on what the user saw, the rows as much as a button whose
+// word the commit changes, so its `observed_revision` is the last rendered revision. The event's
+// sequence, identity, retention and replay are those of any other.
 
 import AppKit
 import Collections
@@ -17,9 +16,9 @@ import SemanticModel
 import Testing
 import TransportSSH
 
-@Suite("Rendered-revision stamping of collection events (PX-018-G02)")
+@Suite("Rendered-revision stamping of native interactions (PX-018-G02, PX-073-G21)")
 struct RenderedRevisionStampTests {
-    @Test("Selection and disclosure made between publish and render carry the rendered revision")
+    @Test("Interactions made between publish and render carry the rendered revision")
     @MainActor
     func eventsInThePublishedToRenderedGapCarryTheRenderedRevision() async throws {
         let session = try await RenderedRevisionSession.start(sessionID: "rendered-gap")
@@ -32,6 +31,7 @@ struct RenderedRevisionStampTests {
                 fixture.clearSelection()
                 fixture.setParentExpanded(false)
                 fixture.activateButton()
+                fixture.switchToggle(on: true)
             }
             try await session.relabel(to: "two", base: 1)
             #expect(gap.fired)
@@ -39,14 +39,15 @@ struct RenderedRevisionStampTests {
             #expect(gap.renderedAtGap == Revision(1), "the native tree still showed revision 1")
             #expect(session.controller.nativeRenderedRevisionForTesting == Revision(2))
 
-            let inGap = try await session.events(count: 4)
+            let inGap = try await session.events(count: 5)
             #expect(inGap.map(\.eventType) == [
                 .EVENT_SELECTION_CHANGED, .EVENT_SELECTION_CHANGED, .EVENT_EXPANSION_CHANGED, .EVENT_ACTIVATE,
+                .EVENT_VALUE_CHANGED,
             ])
             #expect(inGap[0].arguments == [.VALUE: .itemID(RenderedRevisionFixture.child)])
             #expect(inGap[1].arguments.isEmpty, "the cleared form")
-            #expect(inGap.map(\.observedRevision) == [Revision(1), Revision(1), Revision(1), Revision(2)],
-                    "collection events say what was shown; ACTIVATE keeps the published revision")
+            #expect(inGap.map(\.observedRevision) == Array(repeating: Revision(1), count: 5),
+                    "each says what was shown: the button still said one")
             for event in inGap {
                 #expect(event.observedRevision <= gap.publishedAtGap, "never ahead of the applier")
             }
@@ -56,9 +57,10 @@ struct RenderedRevisionStampTests {
             session.fixture.clearSelection()
             session.fixture.setParentExpanded(true)
             session.fixture.activateButton()
-            let all = try await session.events(count: 8)
-            #expect(all.dropFirst(4).map(\.observedRevision) == Array(repeating: Revision(2), count: 4))
-            #expect(all.map(\.eventSeq) == Array(1...8), "event_seq is allocated as before")
+            session.fixture.switchToggle(on: false)
+            let all = try await session.events(count: 10)
+            #expect(all.dropFirst(5).map(\.observedRevision) == Array(repeating: Revision(2), count: 5))
+            #expect(all.map(\.eventSeq) == Array(1...10), "event_seq is allocated as before")
         } catch {
             await session.stop()
             throw error
@@ -169,7 +171,7 @@ struct RenderedRevisionStampTests {
         do {
             try await first.mount(revision: 1)
             _ = try first.armGap(at: Revision(2)) { fixture in
-                fixture.selectChild()
+                fixture.activateButton()
                 fixture.setParentExpanded(false)
             }
             try await first.relabel(to: "two", base: 1)
@@ -224,20 +226,8 @@ struct RenderedRevisionStampTests {
         await second.stop()
     }
 
-    @Test("Only collection selection and Tree disclosure use the rendered revision, never ahead of the applier")
-    func stampingScopeAndClamp() {
-        for nodeType in [TypeRef.list, .table, .tree] {
-            #expect(SessionController.stampsRenderedRevision(.selectionChanged(ItemId(1)), on: nodeType))
-            #expect(SessionController.stampsRenderedRevision(.selectionCleared, on: nodeType))
-        }
-        #expect(SessionController.stampsRenderedRevision(.expansionChanged(ItemId(1), expanded: false), on: .tree))
-        for nodeType in [TypeRef.select, .choiceGroup, .tabs] {
-            #expect(!SessionController.stampsRenderedRevision(.selectionChanged(ItemId(1)), on: nodeType))
-        }
-        #expect(!SessionController.stampsRenderedRevision(.activate, on: .button))
-        #expect(!SessionController.stampsRenderedRevision(.valueChanged(.bool(true)), on: .toggle))
-        #expect(!SessionController.stampsRenderedRevision(.selectionChanged(ItemId(1)), on: nil))
-
+    @Test("The stamp is never ahead of the applier")
+    func stampIsClampedToThePublishedRevision() {
         #expect(SessionController.renderedObservedRevision(rendered: Revision(4), published: Revision(5)) == Revision(4))
         #expect(SessionController.renderedObservedRevision(rendered: Revision(5), published: Revision(5)) == Revision(5))
         // A replica reset publishes `.initial` before the main actor resets what it shows.
@@ -248,6 +238,7 @@ struct RenderedRevisionStampTests {
 private enum RenderedRevisionFixture {
     static let surfaceID = NodeId(1)
     static let buttonID = NodeId(2)
+    static let toggleID = NodeId(3)
     static let treeID = NodeId(7)
     static let treeModelID = ModelId(70)
     static let parent = ItemId(701)
@@ -261,6 +252,12 @@ private enum RenderedRevisionFixture {
                 nodeType: .button,
                 parentID: surfaceID,
                 properties: [Property(property: .label, value: .string("one"))]
+            ),
+            .createNode(
+                id: toggleID,
+                nodeType: .toggle,
+                parentID: surfaceID,
+                properties: [Property(property: .label, value: .string("Hidden files"))]
             ),
             .createModel(id: treeModelID, modelType: .tree, itemCount: 0),
             .modelInsert(
@@ -333,6 +330,10 @@ private struct RenderedRevisionInteractions {
             return
         }
         NativeActivation.click(button)
+    }
+
+    func switchToggle(on: Bool) {
+        renderer.onInteraction?(.valueChanged(nodeID: RenderedRevisionFixture.toggleID, value: .bool(on)))
     }
 }
 

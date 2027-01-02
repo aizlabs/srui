@@ -10,7 +10,7 @@
 //    mount and whenever it changes, in place.
 //  - Plain: no value axis, no tick labels, at most two guide lines; one series has an area
 //    fill and no legend, several have lines only and one headline row of label and value.
-//  - A plain graph draws its lines from 24 pt up; its least height is 32 pt.
+//  - A plain graph draws its lines from 24 pt up; its least height is 37 pt.
 //  - The time axis says `15 min ago` and `now`, or a UTC time when the feed stopped: never a
 //    local clock without its zone.
 //  - The first two series have the renderer's own colours.
@@ -187,10 +187,105 @@ struct PlainGraphRenderingTests {
         #expect(graph.plainLegendLayout().entries.first?.value == "unavailable")
     }
 
+    /// The plain graph of the network fixture with one series per label, each of whose newest items
+    /// are then `values` (bytes per second): detached, so that no layout resizes it.
+    private func graph(labels: [String], width: CGFloat) throws -> (MetricsGraphView, ([Value]) throws -> Void) {
+        let harness = try Self.harness(Self.network)
+        let mounted = try #require(harness.graph())
+        let node = try #require(harness.store.getNode(Self.graphID))
+        let ns = MetricsFixtures.namespace
+        let setID = try #require({ () -> ModelId? in
+            guard case .unsignedInt(let id)? = node.getProperty(.modelRef) else { return nil }
+            return ModelId(id)
+        }())
+        guard case .list(let slots)? = node.getProperty(ns.property(MetricsPropertyID.sampleModels)) else {
+            throw MetricsFixtureError.malformed("slots")
+        }
+        let held = try #require(harness.store.getModel(setID))
+        let template = try #require(held.iterCachedItems().first).1
+        let used = UInt64(held.iterCachedItems().count)
+        var models: [ModelId] = []
+        var descriptors: [ModelItem] = []
+        // Slots the fixture's own series do not use.
+        for (place, label) in labels.enumerated() {
+            guard case .unsignedInt(let slot) = slots[Int(used) + place] else { throw MetricsFixtureError.malformed("a slot") }
+            models.append(ModelId(slot))
+            var properties = template.properties
+            properties[ns.property(MetricsPropertyID.seriesKey)] = .string("test/\(place)")
+            properties[ns.property(MetricsPropertyID.seriesLabel)] = .string(label)
+            properties[ns.property(MetricsPropertyID.samplesModel)] = .unsignedInt(slot)
+            descriptors.append(ModelItem(itemID: ItemId(5000 + UInt64(place)), value: .null, properties: properties))
+        }
+        _ = try harness.commit([
+            .modelDelete(id: setID, index: 0, count: used, itemIds: []),
+            .modelInsert(id: setID, index: 0, items: descriptors),
+        ])
+        let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: width, height: 200))
+        graph.presentation = .plain
+        var at: UInt64 = 10_000, count: UInt64 = 0
+        func show(_ values: [Value]) throws {
+            at += 1000
+            _ = try harness.commit(zip(models, values).map { model, value in
+                .modelInsert(id: model, index: count, items: [ModelItem(itemID: ItemId(at), value: value)])
+            })
+            count += 1
+            graph.update(snapshot: mounted.snapshot)
+            #expect(graph.snapshot?.series.map(\.label) == labels)
+        }
+        return (graph, show)
+    }
+
+    /// PX-073-G20: what the figures say changes neither the lines of the headline row, and so the
+    /// plot's height, nor where an entry stands, at any width; before, a figure that became a
+    /// digit longer could take a second line, and give it back a second later.
+    @Test
+    func theHeadlineRowsLinesAndPlacesDoNotDependOnTheFigures() throws {
+        let (graph, show) = try graph(labels: ["Read", "Written"], width: 400)
+        let magnitudes: [Double] = [0, 7, 1023, 1024 * 9.9, 1024 * 1023.9, 1_048_576 * 88.8, 1_048_576 * 1023.9, 1e18]
+        let figures: [Value] = magnitudes.map { .float64($0) } + GapReason.allCases.map { .unsignedInt($0.rawValue) }
+        struct Shape: Equatable { var rows: Int, height: CGFloat, places: [CGFloat], plot: NSRect }
+        var shapes: [CGFloat: Shape] = [:]
+        for (index, figure) in figures.enumerated() {
+            try show([figure, figures[(index * 5 + 3) % figures.count]])
+            for width in stride(from: CGFloat(150), through: 400, by: 10) {
+                graph.setFrameSize(NSSize(width: width, height: 200))
+                let legend = graph.plainLegendLayout()
+                let shape = Shape(rows: legend.rows, height: legend.height, places: legend.entries.map(\.rect.minX), plot: graph.plotRect)
+                #expect(legend.entries.count == 2)
+                #expect(shapes[width] == nil || shapes[width] == shape, "\(width) pt: \(legend.entries.map(\.value))")
+                shapes[width] = shape
+            }
+        }
+        #expect(Set(shapes.values.map(\.rows)) == [1, 2], "the widths tried have one line and two")
+    }
+
+    /// PX-073-G20: where two lines cannot hold every entry, each still has its key and a name that
+    /// is told from the others, in equal columns; before, the third and the fourth had none.
+    @Test
+    func everySeriesHasItsKeyWhereTwoLinesCannotHoldThemAll() throws {
+        let labels = ["WWWWWWWWWWWWWWWWWWWWWWWW 4410", "WWWWWWWWWWWWWWWWWWWWWWWW 4416", "WWWWWWWWWWWWWWWWWWWWWWWW 4332", "short"]
+        let (graph, show) = try graph(labels: labels, width: 450)
+        try show([.float64(5_000), .float64(1.05e9), .unsignedInt(GapReason.unavailable.rawValue), .float64(7)])
+        var valued = Set<Bool>()
+        for width in stride(from: CGFloat(600), through: 160, by: -10) {
+            graph.setFrameSize(NSSize(width: width, height: 200))
+            try Self.draw(graph)
+            let entries = try #require(graph.lastPlainLegend?.entries)
+            #expect(entries.map(\.seriesIndex) == [0, 1, 2, 3], "\(width) pt")
+            #expect(Set(entries.map(\.shownLabel)).count == 4 && entries.allSatisfy { !$0.shownLabel.isEmpty }, "\(width) pt: \(entries.map(\.shownLabel))")
+            #expect(entries.allSatisfy { $0.rect.maxX <= width + 0.01 && $0.row < 2 }, "\(width) pt")
+            for (left, right) in zip(entries, entries.dropFirst()) where left.row == right.row {
+                #expect(left.rect.maxX <= right.rect.minX, "\(width) pt")
+            }
+            valued.insert(entries.contains { $0.value.isEmpty })
+        }
+        #expect(valued == [true, false], "with their values, and in a graph too narrow for both without")
+    }
+
     // MARK: - b: heights
 
     /// Draws a graph that is in no window (so no layout resizes it) at its current size.
-    static func draw(_ graph: MetricsGraphView) throws {
+    static func draw(_ graph: NSView) throws {
         let bitmap = try #require(graph.bitmapImageRepForCachingDisplay(in: graph.bounds))
         graph.cacheDisplay(in: graph.bounds, to: bitmap)
     }
@@ -199,7 +294,7 @@ struct PlainGraphRenderingTests {
     func aPlainGraphDrawsItsLinesFromTwentyFourPointsAndTheFullChartKeepsItsCompactMode() throws {
         let harness = try Self.harness(Self.cpu)
         let mounted = try #require(harness.graph())
-        #expect(mounted.leastHeightConstraint.isActive && mounted.leastHeightConstraint.constant == 32)
+        #expect(mounted.leastHeightConstraint.isActive && mounted.leastHeightConstraint.constant == 37)
         // The same replica state in a graph of exactly the size asked for.
         let graph = MetricsGraphView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
         graph.update(snapshot: mounted.snapshot)
@@ -261,6 +356,13 @@ struct PlainGraphRenderingTests {
             #expect(graph.timeAxisLabels == MetricsTimeAxisLabels(left: "15 min ago", right: "08:00:05 UTC"))
             #expect(graph.lastTimeAxisLabels?.right == "08:00:05 UTC", "UTC and labelled, not 13:00:05: \(role)")
         }
+        // So is one whose every series states nothing any more: the gap began then, and is not
+        // repeated (PX-073-G20).
+        let ended = try Self.harness(Self.cpu)
+        _ = try ended.commit([.modelInsert(id: ModelId(101), index: 5, items: [
+            ModelItem(itemID: ItemId(5000), value: .unsignedInt(GapReason.unavailable.rawValue)),
+        ])])
+        #expect(ended.graph()?.timeAxisLabels?.right == "08:00:05 UTC")
         // A gap that is not a stopped feed leaves the right end at `now` (fixture 04 ends in an error).
         let erring = try MetricsHarness(fixture: "04-gaps-and-staleness.json", capable: true)
         #expect(erring.graph()?.timeAxisLabels?.right == "now")
@@ -345,8 +447,10 @@ struct PlainGraphRenderingTests {
 
     @Test
     func aPlainGraphHasTheFullChartsAccessibility() throws {
-        let plain = try #require(try Self.harness(Self.network).graph())
-        let full = try #require(try MetricsHarness(fixture: Self.network, capable: true).graph())
+        let harnesses = (plain: try Self.harness(Self.network), full: try MetricsHarness(fixture: Self.network, capable: true))
+        defer { withExtendedLifetime(harnesses) {} }
+        let plain = try #require(harnesses.plain.graph())
+        let full = try #require(harnesses.full.graph())
         #expect(plain.presentation == .plain && full.presentation == .full)
         #expect(plain.isAccessibilityElement() && plain.accessibilityRole() == .group)
         #expect(plain.accessibilityLabel() == full.accessibilityLabel() && plain.accessibilityLabel()?.isEmpty == false)

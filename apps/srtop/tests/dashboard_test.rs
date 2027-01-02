@@ -38,6 +38,7 @@ use srui_process_explorer::history::{
 use srui_process_explorer::network::{Identity, InterfaceKey, NETWORK_MODEL, NETWORK_TABLE};
 use srui_process_explorer::panel_layout::PanelAction;
 use srui_process_explorer::procfs::MonotonicClock;
+use srui_process_explorer::recorded::{entry as recorded_entry, CellIds};
 use srui_process_explorer::refresh::ProcessView;
 use srui_process_explorer::source::{
     BootId, CappedRecords, Completeness, CpuInterval, CpuUsage, CreationToken, DiskActivity,
@@ -356,6 +357,17 @@ impl Harness {
         })
     }
 
+    /// Starts recording the selected process, whose history then outlives the
+    /// selection.
+    fn record_selected(&mut self) {
+        use srui_process_explorer::refresh::CommandOf;
+        let revision = self.session.current_revision();
+        assert!(self
+            .view
+            .request_recording(&self.session, CLIENT, revision, CommandOf::Inspector)
+            .unwrap());
+    }
+
     fn select(&mut self, pid: u32) {
         let item = self.item(pid);
         self.view
@@ -406,9 +418,17 @@ fn device_graph(panel: Panel) -> (NodeId, NodeId) {
     (page.graph, page.fallback)
 }
 
+/// The two graphs of each place of the Recorded page, in their order.
+fn recorded_cells() -> Vec<CellIds> {
+    (0..4)
+        .map(recorded_entry)
+        .flat_map(|ids| [ids.cpu, ids.resident])
+        .collect()
+}
+
 /// The first model (the `SeriesSet`) of the graph whose node is `graph`:
-/// the four cards', the two history graphs', then the two device
-/// inspectors' (dashboard.rs's graph slots).
+/// the four cards', the two history graphs', the two device inspectors',
+/// then the Recorded page's (dashboard.rs's graph slots).
 fn first_model(graph: NodeId) -> u64 {
     let card = Panel::ALL
         .iter()
@@ -418,6 +438,10 @@ fn first_model(graph: NodeId) -> u64 {
         .iter()
         .position(|node| *node == graph)
         .map(|slot| 4 + slot as u64);
+    let recorded = recorded_cells()
+        .iter()
+        .position(|cell| cell.graph == graph)
+        .map(|slot| 8 + slot as u64);
     let device = [Panel::Disk, Panel::Network]
         .iter()
         .position(|panel| device_graph(*panel).0 == graph)
@@ -425,6 +449,7 @@ fn first_model(graph: NodeId) -> u64 {
     let slot = card
         .or(history)
         .or(device)
+        .or(recorded)
         .unwrap_or_else(|| panic!("{graph} is a graph"));
     assert!(slot < GRAPHS);
     FIRST_MODEL + slot * MODELS_PER_GRAPH
@@ -786,12 +811,12 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
         assert_eq!(
             store.children_of(window::HISTORY_GROUP).unwrap(),
             [
-                window::HISTORY_HEADING,
+                srui_process_explorer::recorded::HISTORY_HEADER,
+                window::HISTORY_CAPTION,
                 window::HISTORY_CPU_ROW,
                 DRILL_GRAPH,
                 window::HISTORY_RESIDENT_ROW,
                 DRILL_RESIDENT_GRAPH,
-                window::HISTORY_CAPTION,
             ]
             .as_slice()
         );
@@ -1749,6 +1774,7 @@ fn a_failed_listing_keeps_the_device_series_and_records_a_gap() {
 fn the_drill_down_follows_a_search_jump_at_once_even_while_paused() {
     let mut h = Harness::new(vec![steady(0)], steady, true);
     h.select(300);
+    h.record_selected();
     for second in 1..=3 {
         h.refresh_at(second * SECOND);
     }
@@ -1768,7 +1794,7 @@ fn the_drill_down_follows_a_search_jump_at_once_even_while_paused() {
     assert!(h.drill().is_empty());
     assert!(h
         .description(DRILL_GRAPH)
-        .starts_with("No recorded process selected"));
+        .starts_with("No process is selected"));
     // Jump back to PID 300, still recorded while paused: shown again at once.
     h.view.set_pid_input(&h.session, "300").unwrap();
     h.view.go_to_pid(&h.session).unwrap();
@@ -2297,7 +2323,7 @@ fn the_drill_down_shows_only_what_was_recorded_for_the_process_key() {
     assert!(h.drill().is_empty());
     assert!(h
         .description(DRILL_GRAPH)
-        .starts_with("No recorded process selected"));
+        .starts_with("No process is selected"));
     h.select(300);
     // Recording starts with the next sample: nothing yet.
     assert!(h.drill().is_empty());
@@ -2332,7 +2358,7 @@ fn the_drill_down_shows_only_what_was_recorded_for_the_process_key() {
         "{summary}"
     );
     assert!(
-        summary.contains("recorded since 08:00:01 UTC in recording 0000d001"),
+        summary.contains("live since 08:00:01 UTC, not recorded"),
         "{summary}"
     );
     // The same instance renamed: its series keep their ids and samples, and
@@ -2437,7 +2463,7 @@ fn the_drill_down_never_takes_one_instance_for_another_under_the_same_pid() {
                 .unwrap()
                 .items
                 .values()
-                .find(|item| matches!(&item.value, Value::List(cells) if cells[1] == Value::String(name.into())))
+                .find(|item| matches!(&item.value, Value::List(cells) if cells[2] == Value::String(name.into())))
                 .map(|item| item.item_id)
                 .unwrap()
         })
@@ -2640,6 +2666,110 @@ fn steady_state_traffic_stays_within_the_bound_in_the_default_and_fully_expanded
     }
 }
 
+/// [`crowded`], and every process renames itself every second.
+fn crowded_and_renamed(n: u64) -> Step {
+    let mut step = crowded(n);
+    for (index, record) in step.records.iter_mut().enumerate() {
+        record.display_name = DisplayName::from(format!("renamed-{index}-{n}").as_str());
+    }
+    step
+}
+
+/// Seven processes whose shares and memory change every second.
+fn crowded(n: u64) -> Step {
+    let mut step = wide(n);
+    step.records = (0..7)
+        .map(|index| {
+            let pid = 300 + index;
+            let mut record = record(
+                pid,
+                "w",
+                &format!("recorded-{pid}"),
+                10 + (n * 7 + u64::from(pid)) % 80,
+            );
+            record.resident = Observed::Known((20 << 20) + (n % 97 + u64::from(pid)) * 40_961);
+            record
+        })
+        .collect();
+    step
+}
+
+/// dashboard.md §7, amended 2027-01-01 (PX-073-G20): with four recordings and
+/// a fifth process selected, in the widest window it reaches, the dashboard's
+/// transactions stay within the steady-state bound, the process graphs within
+/// their reserve, and the store within its memory bound.
+#[test]
+fn four_recordings_and_a_selected_process_stay_within_every_bound() {
+    for (what, step) in [
+        ("with names that stay", crowded as fn(u64) -> Step),
+        ("each with a new name every second", crowded_and_renamed),
+    ] {
+        four_recordings_stay_within_every_bound(what, step);
+    }
+}
+
+fn four_recordings_stay_within_every_bound(what: &str, step: fn(u64) -> Step) {
+    use srui_process_explorer::history::{MAX_HISTORY_BYTES, MAX_RECORDINGS_BYTES};
+    let mut h = Harness::new(vec![step(0)], step, true);
+    h.select_device(DISK_TABLE, DISK_MODEL, "sda");
+    h.select_device(NETWORK_TABLE, NETWORK_MODEL, "eth0");
+    for pid in 300..304 {
+        h.select(pid);
+        h.record_selected();
+    }
+    h.select(304);
+    let warm = 905;
+    for second in 1..=warm {
+        h.refresh_at(second * SECOND);
+    }
+    let measured = 30;
+    let revision = h.session.current_revision();
+    for second in warm + 1..=warm + measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (bytes, transactions, _, _) = traffic_since(&h.session, revision);
+    assert_eq!(transactions, 2 * measured as usize);
+    let per_second = bytes / measured as usize;
+    let mut series = h.drill();
+    for cell in recorded_cells() {
+        let recorded = h.series(cell.graph);
+        assert_eq!(recorded.len(), 1);
+        series.extend(recorded);
+    }
+    let lengths: Vec<usize> = series.iter().map(|(_, items)| items.len()).collect();
+    assert_eq!(lengths, [900; 10]);
+    let graphs = dashboard_snapshot_bytes(&h.session, true);
+    let rest = dashboard_snapshot_bytes(&h.session, false);
+    let held = h.view.history().unwrap().bytes();
+    println!(
+        "PX-073-G20 four recordings and a selected process, {what}: {per_second} B/s (bound \
+         {STEADY_STATE_BOUND}); process graphs {graphs} (reserve {HISTORY_RESERVE_BYTES}), \
+         the rest {rest} (reserve {DASHBOARD_RESERVE_BYTES}); store {held} (bound \
+         {MAX_RECORDINGS_BYTES}, R1's {MAX_HISTORY_BYTES})"
+    );
+    assert!(per_second <= STEADY_STATE_BOUND, "{per_second}");
+    assert!(graphs <= HISTORY_RESERVE_BYTES, "{graphs}");
+    assert!(rest <= DASHBOARD_RESERVE_BYTES, "{rest}");
+    assert!(held <= MAX_RECORDINGS_BYTES, "{held}");
+    // Stopped recordings cost no traffic while they are held: what a sample
+    // sends is what the others changed.
+    h.at((warm + measured) * SECOND + 1);
+    for slot in 0..4 {
+        let revision = h.session.current_revision();
+        assert!(h.view.stop_recording(&h.session, slot, revision).unwrap());
+    }
+    let revision = h.session.current_revision();
+    for second in warm + measured + 1..=warm + 2 * measured {
+        h.refresh_at(second * SECOND);
+    }
+    let (stopped, _, _, _) = traffic_since(&h.session, revision);
+    assert!(
+        stopped / (measured as usize) < per_second - 800,
+        "{} of {per_second}",
+        stopped / measured as usize
+    );
+}
+
 /// dashboard.md §7: the snapshot reserves cover the widest dashboard the
 /// store can hold. The window shows one device per panel, but the server
 /// API still bounds a panel at [`MAX_EXPANDED_DEVICES`] devices, so the
@@ -2708,8 +2838,12 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
         .expect("a fresh client attaches")
         .snapshot
         .expect("a catch-up snapshot");
-    // The two history graphs' models and nodes (PX-073-G16).
-    let drill_models = FIRST_MODEL + 4 * MODELS_PER_GRAPH..FIRST_MODEL + 6 * MODELS_PER_GRAPH;
+    // The processes' graphs' models and nodes: the selected one's
+    // (PX-073-G16) and the recordings' (PX-073-G20).
+    let slots = |from: u64, to: u64| {
+        FIRST_MODEL + from * MODELS_PER_GRAPH..FIRST_MODEL + to * MODELS_PER_GRAPH
+    };
+    let is_drill_model = |id: &u64| slots(4, 6).contains(id) || slots(8, 16).contains(id);
     let is_drill_node = |id: NodeId| {
         [
             DRILL_GRAPH,
@@ -2718,6 +2852,9 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
             DRILL_RESIDENT_FALLBACK,
         ]
         .contains(&id)
+            || recorded_cells()
+                .iter()
+                .any(|cell| [cell.graph, cell.fallback].contains(&id))
     };
     let framed = |operations| {
         srui_protocol::framed_payload_len(&srui_protocol::SruiMessage {
@@ -2751,11 +2888,10 @@ fn dashboard_snapshot_bytes(session: &Session, drill: bool) -> usize {
                 _ => None,
             };
             if drill {
-                model.is_some_and(|id| drill_models.contains(&id))
-                    || node.is_some_and(is_drill_node)
+                model.is_some_and(|id| is_drill_model(&id)) || node.is_some_and(is_drill_node)
             } else {
                 model.is_some_and(|id| {
-                    (is_dashboard_model(ModelId::new(id)) && !drill_models.contains(&id))
+                    (is_dashboard_model(ModelId::new(id)) && !is_drill_model(&id))
                         // The Customize Layout sheet's list is the window's too.
                         || id == srui_process_explorer::chrome::CUSTOMIZE_MODEL.get()
                 }) || node.is_some_and(|id| is_dashboard_node(id) && !is_drill_node(id))
@@ -2793,7 +2929,9 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
             device_graph(Panel::Network),
         ])
         .collect();
-    assert_eq!(graphs.len() as u64, GRAPHS);
+    // And two for each place of the Recorded page, whose tables are two rows
+    // high in a page that scrolls (`recording_test.rs`).
+    assert_eq!(graphs.len() + recorded_cells().len(), GRAPHS as usize);
     let property = |node: NodeId, property: PropertyRef| {
         h.session.with_store(|store| {
             store
@@ -2894,6 +3032,7 @@ fn fallback_tables_keep_eight_rows_and_the_newest_sample_in_view_and_name_their_
     // A selection replaces the drill-down's series at once, from what the
     // history recorded (no sample in between); the hint follows.
     h.select(1);
+    h.record_selected();
     for second in 74..=85 {
         h.refresh_at(second * SECOND);
     }
@@ -3035,6 +3174,184 @@ fn the_memory_graph_is_scaled_to_the_hosts_totals_and_shows_swap_only_while_conf
     );
 }
 
+/// PX-073-G19 (the owner's review): the scale of a process's CPU graph is a
+/// statement, not the process's own largest value. It is the whole of one CPU
+/// for a process that uses less, the next doubling for one that uses more,
+/// it holds every sample the graph shows, and it starts again for another
+/// process and once the larger samples have left the window. Resident memory
+/// has no total of its own: it is scaled from zero to its data.
+#[test]
+fn a_process_cpu_graph_is_scaled_to_one_cpu_and_grows_in_doublings() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    let using = |n: u64, percent: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", percent),
+        ];
+        step
+    };
+    let idle = |n: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![record(1, "i", "init", 1), record(300, "w", "worker", 0)];
+        step
+    };
+    let steps = [0, 0, 100, 150, 201, 30]
+        .into_iter()
+        .enumerate()
+        .map(|(n, percent)| using(n as u64, percent))
+        .collect();
+    let mut h = Harness::new(steps, idle, true);
+    let namespace = h.view.dashboard().unwrap().namespace();
+    let axis = |h: &Harness, graph: NodeId| {
+        h.session.with_store(|store| {
+            store
+                .get_node(graph)
+                .unwrap()
+                .get_property(namespace.prop(props::PRIMARY_AXIS))
+                .cloned()
+                .unwrap()
+        })
+    };
+    let percent = |top: f64| AxisSpec::share(Unit::Percent, top).to_value(namespace);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0), "before a selection");
+    h.select(300);
+    h.record_selected();
+    for (second, top) in [(1, 100.0), (2, 100.0), (3, 200.0), (4, 400.0), (5, 400.0)] {
+        h.refresh_at(second * SECOND);
+        assert_eq!(axis(&h, DRILL_GRAPH), percent(top), "after second {second}");
+    }
+    assert_eq!(
+        axis(&h, DRILL_RESIDENT_GRAPH),
+        AxisSpec::zero_based(Unit::Bytes).to_value(namespace)
+    );
+    // Another process is another scale, and the first one's comes back whole.
+    h.select(1);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0));
+    h.select(300);
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(400.0));
+    // The samples over one CPU leave the recording: the scale comes down.
+    let mut second = 6;
+    while h.series(DRILL_GRAPH)[0]
+        .1
+        .iter()
+        .any(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 100.0))
+    {
+        assert_ne!(axis(&h, DRILL_GRAPH), percent(100.0), "second {second}");
+        h.refresh_at(second * SECOND);
+        second += 1;
+        assert!(second < 2000, "a recording is bounded");
+    }
+    assert_eq!(axis(&h, DRILL_GRAPH), percent(100.0));
+}
+
+/// PX-073-G19: the scale is that of the samples the graph keeps. The timer's
+/// `stale` gap evicts the graph's oldest item while the history, which has no
+/// such gap, still holds it: when that was the one sample over one CPU, the
+/// scale comes down with it, at once, and no later sync puts it back.
+#[test]
+fn the_cpu_scale_follows_the_samples_the_graph_keeps_not_the_historys() {
+    use srui_sdk::metrics::{props, AxisSpec, Unit};
+    let using = |n: u64, percent: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![
+            record(1, "i", "init", 1),
+            record(300, "w", "worker", percent),
+        ];
+        step
+    };
+    let idle = |n: u64| {
+        let mut step = measured(n, 2);
+        step.records = vec![record(1, "i", "init", 1), record(300, "w", "worker", 0)];
+        step
+    };
+    let mut h = Harness::new(
+        vec![using(0, 0), using(1, 0), using(2, 0), using(3, 201)],
+        idle,
+        true,
+    );
+    let namespace = h.view.dashboard().unwrap().namespace();
+    let axis = |h: &Harness| {
+        h.session.with_store(|store| {
+            store
+                .get_node(DRILL_GRAPH)
+                .unwrap()
+                .get_property(namespace.prop(props::PRIMARY_AXIS))
+                .cloned()
+                .unwrap()
+        })
+    };
+    let percent = |top: f64| AxisSpec::share(Unit::Percent, top).to_value(namespace);
+    h.view.set_interval_input(&h.session, "500").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(500))
+    );
+    h.select(300);
+    // As many reads as it takes for the large one to be the oldest of 900.
+    for read in 1..=902 {
+        h.refresh_at(read * 500);
+    }
+    let large = |readings: &[(u64, Reading)]| {
+        readings
+            .iter()
+            .position(|(_, reading)| matches!(reading, Reading::Sample(value) if *value > 100.0))
+    };
+    let recorded = |h: &Harness| {
+        h.view
+            .history()
+            .unwrap()
+            .get(&key(300, "w"))
+            .unwrap()
+            .series(ProcessSeries::CpuShare)
+            .readings()
+    };
+    assert_eq!(large(&recorded(&h)), Some(0), "the history's oldest");
+    assert_eq!(large(&h.drill()[0].1), Some(0), "and the graph's");
+    assert_eq!(axis(&h), percent(400.0));
+    h.at(902 * 500 + 1600);
+    assert!(h.view.mark_dashboard_stale(&h.session).unwrap() >= 2);
+    assert_eq!(large(&recorded(&h)), Some(0), "still the history's");
+    assert_eq!(large(&h.drill()[0].1), None, "the graph's no more");
+    assert_eq!(axis(&h), percent(100.0), "the scale went with it");
+    h.view.set_interval_input(&h.session, "250").unwrap();
+    assert_eq!(
+        h.view.apply_interval(&h.session).unwrap(),
+        Ok(Duration::from_millis(250))
+    );
+    assert_eq!(large(&recorded(&h)), Some(0));
+    assert_eq!(axis(&h), percent(100.0), "nor does a sync put it back");
+}
+
+/// PX-073-G19: the cards' widths are no function of their figures: each asks
+/// for a width of its own, and says nothing of its height.
+#[test]
+fn every_card_asks_for_a_width_that_no_figure_changes() {
+    let mut h = Harness::new(vec![steady(0)], steady, true);
+    let hints = |h: &Harness| {
+        Panel::ALL.map(|panel| {
+            h.session.with_store(|store| {
+                store
+                    .get_node(panel.ids().column)
+                    .unwrap()
+                    .get_property(PropertyRef::PREFERRED_SIZE)
+                    .cloned()
+            })
+        })
+    };
+    let first = hints(&h);
+    for (panel, hint) in Panel::ALL.iter().zip(&first) {
+        assert!(
+            matches!(hint, Some(Value::Size(size)) if size.width >= 150.0 && size.height == 0.0),
+            "{panel:?}: {hint:?}"
+        );
+    }
+    for second in 1..=3 {
+        h.refresh_at(second * SECOND);
+    }
+    assert_eq!(hints(&h), first);
+}
+
 /// `--prefill-history` (the fake host fixture's only): the scans it takes
 /// are one interval apart on the view's clock, and the process, the disk
 /// and the interface it selects record their own histories from the first.
@@ -3048,9 +3365,9 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
             &h.session,
             &mut h.source,
             &|step| *clock.0.lock().unwrap() += step,
-            scans,
-            Duration::from_millis(SECOND),
+            (scans, Duration::from_millis(SECOND)),
             (300, "sda", "eth0"),
+            &[],
         )
         .unwrap();
     let span = |items: &[(u64, Reading)]| items.last().unwrap().0 - items.first().unwrap().0;
@@ -3169,6 +3486,28 @@ fn a_prefill_records_scans_an_interval_apart_and_what_it_selected() {
     assert_eq!(promoted(&h), None);
 }
 
+/// Recording other processes during a pre-fill selects each of them for a
+/// moment; the table still tells the first client the process the inspector
+/// describes, after the last of them.
+#[test]
+fn a_prefill_with_recordings_keeps_its_selection_in_the_table() {
+    let mut h = Harness::new(vec![measured(0, 2)], steady, true);
+    let clock = Arc::clone(&h.clock);
+    h.view
+        .prefill(
+            &h.session,
+            &mut h.source,
+            &|step| *clock.0.lock().unwrap() += step,
+            (20, Duration::from_millis(SECOND)),
+            (300, "sda", "eth0"),
+            &[(300, 0), (1, 9)],
+        )
+        .unwrap();
+    assert_eq!(h.view.history().unwrap().recordings().len(), 2);
+    assert_eq!(h.view.inspector().selected(), Some(h.item(300)));
+    assert_eq!(h.view.promoted_selection(), Some(h.item(300)));
+}
+
 /// `--prefill-history` is refused with any source but the fake host
 /// fixture, and without the dashboard, before anything is opened.
 #[test]
@@ -3206,4 +3545,20 @@ fn a_prefill_is_refused_with_any_real_source() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("whole seconds from 1 to 900"));
+    // So are recordings it has too few scans for (PX-073-G20).
+    let output = Command::new(env!("CARGO_BIN_EXE_srtop"))
+        .args([
+            "--socket",
+            "/nonexistent/px073g20/srtop.sock",
+            "--fake-host",
+        ])
+        .args(["--dashboard", "--process-history", "60"])
+        .args(["--prefill-history", "1", "--prefill-recordings", "3"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs a longer --prefill-history"));
 }

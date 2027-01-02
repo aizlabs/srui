@@ -90,7 +90,10 @@ environment:
 1. As your own user, run `cargo build --locked --release --manifest-path apps/srtop/Cargo.toml`
    and `cargo build --locked --release --manifest-path server-rust/Cargo.toml -p srui-ssh-bridge`.
 2. Start `srtop --socket <dir>/srtop.sock --live-source`, where `<dir>` is a directory only you
-   can enter.
+   can enter. Started like this srtop is read-only: it has no control and no handler that can reach
+   a process. (The separate dashboard package's launcher, `apps/srtop/rdash/srtop-dashboard-launch.sh`,
+   offers Terminate unless it is given `--read-only`; its `--no-dashboard` starts this window. See
+   [What srtop can do to processes](../README.md#what-srtop-can-do-to-processes).)
 3. Have the host's administrator add one line, `Subsystem srui <path>/srui-ssh-bridge --socket <dir>/srtop.sock`,
    to `sshd_config`. [../devbox/sshd_config](../devbox/sshd_config) is a complete example. This
    `sshd_config` line is the only step that needs an administrator. Neither srtop nor the bridge

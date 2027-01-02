@@ -101,6 +101,25 @@
 //! clicked, so no argument a client attaches can widen, narrow or change the
 //! target set.
 //!
+//! **One question in the dashboard's window (PX-073-G21).** A gate placed in
+//! the window's Terminate sheet ([`ActionGate::place_in_sheet`]) has no
+//! Prepare button: opening the sheet prepares ([`question_requested`]), so
+//! the intent, its immutability, its expiry, its panel of fresh nodes and
+//! every check of it are the ones above, and the sheet shows the question
+//! that intent's own Terminate button answers. The question, its reasons and
+//! the line that later says what became of the process are
+//! [`crate::question`]'s, published by this gate in the transaction that
+//! creates or deletes the button. The process is the one the command is about
+//! for the client that gave it, or none where that is not certain
+//! ([`ProcessView::aim`]). Every event of the sheet counts for
+//! the question it was made on: it is accepted only while that question's
+//! sheet is presented and only when observed at or after the commit that
+//! presented it ([`of_presented_question`]), and the question is withdrawn
+//! with its sheet, whatever dismissed it. An expired question offers Ask Again, which asks anew for the
+//! same instance and nothing else ([`ActionGate::ask_again`]); the refresh
+//! loop's timer withdraws it on time whatever the sampling interval, paused
+//! or not ([`ActionGate::observation_due`]).
+//!
 //! **Request and observed outcome are published apart (PX-031).** The
 //! actions status ([`crate::ACTIONS_STATUS`]) says what the server did with
 //! the request: `Requested` means the kernel accepted SIGTERM for that
@@ -154,14 +173,19 @@
 //! intent number, the operation, PID and owner UID. No process name, command
 //! line, environment, path or error text is logged.
 
+use crate::chrome::{self, Sheet};
+use crate::dashboard::WindowChange;
 use crate::on_demand::{MonotonicClock, SuspendAwareClock};
-use crate::refresh::{lock_view, ProcessView};
+use crate::question::{self, Aftermath, SheetView, Subject};
+use crate::refresh::{lock_view, CommandOf, ProcessView};
 use crate::source::{Observed, ProcessKey};
+use crate::window;
 use crate::{
     bounded, ACTIONS_OBSERVED, ACTIONS_ROW, ACTIONS_STATUS, ACTION_CANCEL, ACTION_PREPARE,
 };
 use srui_sdk::{
     Button, NodeId, Row, SpacingRole, Text, TextRole, ACCESSIBLE_DESCRIPTION, ENABLED, LABEL, TEXT,
+    VISIBILITY,
 };
 use srui_sessiond::{Session, SessionError};
 use std::collections::BTreeSet;
@@ -242,8 +266,8 @@ pub const CONFIRM_DESCRIPTION: &str =
     "Confirms the prepared request for the process it names, which the server checks again first.";
 pub const CANCEL_LABEL: &str = "Cancel";
 /// A confirmation's Confirm button in a sheet's button row, where the
-/// question above it names the process (PX-073-G15).
-pub const SHEET_CONFIRM_DRY_RUN: &str = "Confirm Dry Run";
+/// question above it names the process (PX-073-G15), a dry run's too
+/// (PX-073-G21).
 pub const SHEET_CONFIRM_TERMINATE: &str = "Terminate";
 pub const CANCEL_DESCRIPTION: &str = "Discards the prepared request without acting on it.";
 pub const READ_ONLY_STATUS: &str =
@@ -270,15 +294,6 @@ pub const MAX_OBSERVED_BYTES: usize = 512;
 pub const MAX_ACTION_LOG_BYTES: usize = 160;
 /// The observed-outcome line while no sent request was watched (PX-031).
 pub const OBSERVED_IDLE: &str = "Observed outcome: no sent request is being watched";
-
-/// Whether `status`, an actions status line, only restates a prepared
-/// request that waits for Confirm (`Prepared #1: …. Confirm within 30 s or
-/// Cancel; …`): what a sheet that shows the question and the deadline does
-/// not repeat. A prepared request on hold is not that: its line says why
-/// Confirm is unavailable.
-pub fn restates_prepared(status: &str) -> bool {
-    status.starts_with("Prepared #") && !status.contains(", on hold: ")
-}
 
 /// Whether this server may act on processes at all (PX-028, PX-030).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +431,8 @@ pub struct ActionTarget {
     pid: u32,
     owner: u32,
     who: String,
+    /// The owner as the sheet's question states it: `alex (UID 1001)`.
+    owned_by: String,
 }
 
 impl ActionTarget {
@@ -520,8 +537,13 @@ pub enum TargetState {
     },
     /// A row kept from an earlier scan: the latest one did not confirm it.
     Unconfirmed,
-    /// Only a last-observed record is left of it (PX-021).
+    /// Only a last-observed record is left of it, which says that it exited
+    /// (PX-021).
     Historical,
+    /// Only a last-observed record is left of it, and nothing established
+    /// that it exited: a scan that could not list it all, or a record evicted
+    /// at a limit (PX-021, PX-073-G21).
+    Unobserved,
     /// The latest scan lists another instance under its PID.
     Replaced,
     /// The server knows nothing of it.
@@ -542,12 +564,27 @@ pub trait ActionTargets {
     /// Whether the view was resumed and has not yet published a sample, so
     /// its rows are still the frozen ones, not the latest scan.
     fn resuming(&self) -> bool;
+    /// Whether the view's rows are out of date, by the rule that marks the
+    /// window's figures `stale` (PX-073-G21): three intervals without a
+    /// sample, so never for one late scan. A view that marks none has none.
+    fn stale(&self) -> bool {
+        false
+    }
     /// The process instance the server resolved as selected.
     fn selected(&self) -> Option<ProcessKey>;
     /// Whether that instance has a row published now: a filtered process, or
     /// the record of one that left, has none, and no command names it.
     fn selection_published(&self) -> bool {
         self.selected().is_some()
+    }
+    /// Which process that is, in the words of its row (`PID 4410 · name`), kept after the row has
+    /// left the list (PX-073-G21).
+    fn selected_who(&self) -> Option<String> {
+        None
+    }
+    /// The account name of `uid`, where the server knows it.
+    fn account_name(&self, _uid: u32) -> Option<String> {
+        None
     }
     /// What the latest scan says about `key`.
     fn state_of(&self, key: &ProcessKey) -> TargetState;
@@ -618,6 +655,12 @@ pub enum Refusal {
     /// The view shows the recorded history (PX-091): no action applies to a
     /// recorded sample, and none is taken while History is shown.
     History,
+    /// The view's rows are out of date ([`ActionTargets::stale`]): a request
+    /// waits for the next sample (PX-073-G21).
+    Stale,
+    /// The selected process is not the one the requesting client chose or was
+    /// shown as selected (PX-073-G21).
+    SelectedElsewhere,
     /// No process row is selected.
     NothingSelected,
     /// A thread row is selected; actions target processes.
@@ -627,8 +670,11 @@ pub enum Refusal {
     /// The latest scan did not confirm the process: its row is kept from an
     /// earlier one.
     Unconfirmed,
-    /// The process left; only its last-observed record remains.
+    /// The process exited; only its last-observed record remains.
     Historical,
+    /// Only its last-observed record remains, and whether it exited is not
+    /// known (PX-073-G21).
+    Unobserved,
     /// Another process now holds its PID.
     Replaced,
     /// The server knows nothing of the process.
@@ -685,6 +731,12 @@ impl Refusal {
                 "the view shows recorded history, to which no action applies; choose Live first"
                     .into()
             }
+            Self::Stale => {
+                "no sample arrived for three intervals, so the rows are out of date".into()
+            }
+            Self::SelectedElsewhere => {
+                "the selected process was changed by another client or a search".into()
+            }
             Self::NothingSelected => "select a process row first".into(),
             Self::NotAProcess => "a thread is selected; actions target processes".into(),
             Self::PidUnknown => "the scan could not read the process's PID".into(),
@@ -692,7 +744,9 @@ impl Refusal {
                 "the latest scan did not confirm the process; its row is kept from an earlier scan"
                     .into()
             }
-            Self::Historical => "the process left; only its last-observed record remains".into(),
+            Self::Historical | Self::Unobserved => {
+                "the process left; only its last-observed record remains".into()
+            }
             Self::Replaced => "another process now holds its PID".into(),
             Self::Unknown => "the server does not know the process".into(),
             Self::NotOwned {
@@ -747,14 +801,15 @@ pub fn hold_of(targets: &dyn ActionTargets) -> Option<Refusal> {
 
 /// Why no action can be prepared or confirmed on `targets` now, whatever the
 /// target: the view shows the recorded history (PX-091), or its rows are
-/// not the latest scan ([`hold_of`]). What Prepare and Confirm check and
+/// not the latest scan ([`hold_of`]) or out of date
+/// ([`ActionTargets::stale`], PX-073-G21). What Prepare and Confirm check and
 /// what the controls' enabled state is published by. Observation of a sent
 /// request asks [`hold_of`] alone: in History the rows are still current.
 pub fn gate_of(targets: &dyn ActionTargets) -> Option<Refusal> {
     if targets.inspecting_history() {
         Some(Refusal::History)
     } else {
-        hold_of(targets)
+        hold_of(targets).or_else(|| targets.stale().then_some(Refusal::Stale))
     }
 }
 
@@ -770,6 +825,7 @@ pub fn ineligible(state: &TargetState, departed: bool) -> Option<Refusal> {
         TargetState::Current { .. } => None,
         TargetState::Unconfirmed => Some(Refusal::Unconfirmed),
         TargetState::Historical => Some(Refusal::Historical),
+        TargetState::Unobserved => Some(Refusal::Unobserved),
         TargetState::Replaced => Some(Refusal::Replaced),
         TargetState::Unknown => Some(Refusal::Unknown),
     }
@@ -1093,6 +1149,9 @@ pub struct PanelView {
     pub slot: u32,
     pub question: String,
     pub confirm_label: String,
+    /// Confirm's accessible description; in a sheet, why it is disabled
+    /// while it is (PX-073-G21).
+    pub confirm_description: String,
     pub confirm_enabled: bool,
 }
 
@@ -1125,6 +1184,9 @@ pub struct ActionsView {
     pub observed: String,
     /// The pending intent's confirmation panel, when one is pending.
     pub panel: Option<PanelView>,
+    /// What the window's Terminate sheet says; `None` in the shell, which
+    /// has no sheet (PX-073-G21).
+    pub sheet: Option<SheetView>,
 }
 
 /// A prepared intent, its panel slot, and the revision that published it.
@@ -1194,6 +1256,23 @@ pub struct ActionGate {
     /// Where a confirmation's Confirm button is created when not beside its
     /// question: a sheet's button row (PX-073-G15).
     confirm_parent: Option<NodeId>,
+    /// The process the sheet is about: the one selected when it opened
+    /// (PX-073-G21).
+    subject: Option<Subject>,
+    /// Whether the selection still names it, as last recorded
+    /// ([`Self::hold_for`]): Ask Again asks for that instance alone.
+    subject_selected: bool,
+    /// The revision from which an event of the Terminate sheet belongs to
+    /// what the sheet presents now: the commit that presented it, or that
+    /// replaced an expired question by a new one (Ask Again). `None` while
+    /// the sheet is not presented, and then no event of it is accepted
+    /// (PX-073-G21).
+    presented: Option<u64>,
+    /// Whether Ask Again replaced what the sheet presents, by a new question
+    /// or by a refusal, and no commit has shown that yet.
+    replaced: bool,
+    /// The request the sheet sent last, while its line is shown.
+    aftermath: Option<Aftermath>,
     published: Option<ActionsView>,
     /// The slot of the panel this gate last committed to the store.
     shown: Option<u32>,
@@ -1251,6 +1330,11 @@ impl ActionGate {
             parent: None,
             question_width: None,
             confirm_parent: None,
+            subject: None,
+            subject_selected: false,
+            presented: None,
+            replaced: false,
+            aftermath: None,
             published: None,
             shown: None,
             observation_window: DEFAULT_OBSERVATION_WINDOW,
@@ -1288,13 +1372,25 @@ impl ActionGate {
     }
 
     /// How long until the watched request's deadline, while one is watched
-    /// (PX-031): when the refresh loop's timer has to wake.
+    /// (PX-031), or until the sheet's question expires, whichever is first
+    /// (PX-073-G21): when the refresh loop's timer has to wake.
     pub fn observation_due(&self) -> Option<Duration> {
         let now = self.clock.now().0;
-        self.watch
+        let watched = self
+            .watch
             .as_ref()
             .filter(|watch| watch.outcome == ObservedOutcome::Watching)
-            .map(|watch| watch.deadline.saturating_sub(now))
+            .map(|watch| watch.deadline);
+        let asked = self
+            .pending
+            .as_ref()
+            .filter(|_| self.confirm_parent.is_some())
+            .map(|pending| pending.intent.expires_at);
+        watched
+            .into_iter()
+            .chain(asked)
+            .min()
+            .map(|due| due.saturating_sub(now))
     }
 
     /// Records one bounded log line (PX-031).
@@ -1420,6 +1516,7 @@ impl ActionGate {
             ),
         };
         self.record(line);
+        self.follow_aftermath(targets);
     }
 
     /// Records whether `targets`' rows are the latest scan, and whether any
@@ -1435,6 +1532,24 @@ impl ActionGate {
         // such a request itself ([`Refusal::NothingSelected`]), here as in
         // the shell, where the button stays enabled as it always was.
         self.unselected = self.confirm_parent.is_some() && !targets.selection_published();
+        self.subject_selected = self
+            .subject
+            .as_ref()
+            .is_some_and(|subject| targets.selected().as_ref() == Some(&subject.key));
+        self.follow_aftermath(targets);
+    }
+
+    /// Drops the line about the last request once it has nothing more to say
+    /// ([`Aftermath::keeps`]).
+    fn follow_aftermath(&mut self, targets: &dyn ActionTargets) {
+        let outcome = self.watch.as_ref().map(|watch| &watch.outcome);
+        let kept = self
+            .aftermath
+            .as_mut()
+            .is_none_or(|aftermath| aftermath.keeps(outcome, targets.selected()));
+        if !kept {
+            self.aftermath = None;
+        }
     }
 
     /// Why the controls are on hold, as last recorded.
@@ -1572,6 +1687,7 @@ impl ActionGate {
             } => (pid, owner, thread, who),
             TargetState::Unconfirmed => return Err(Refusal::Unconfirmed),
             TargetState::Historical => return Err(Refusal::Historical),
+            TargetState::Unobserved => return Err(Refusal::Unobserved),
             TargetState::Replaced => return Err(Refusal::Replaced),
             TargetState::Unknown => return Err(Refusal::Unknown),
         };
@@ -1593,6 +1709,13 @@ impl ActionGate {
             pid,
             owner: account,
             who: bounded(&who, MAX_WHO_BYTES),
+            owned_by: match targets.account_name(account) {
+                Some(name) => format!(
+                    "{} (UID {account})",
+                    bounded(&name, question::MAX_NAME_BYTES)
+                ),
+                None => format!("UID {account}"),
+            },
         })
     }
 
@@ -1614,11 +1737,42 @@ impl ActionGate {
         client: &[u8],
         operation: ActionOperation,
     ) -> Result<IntentId, ActionOutcome> {
+        self.prepare_unless(None, targets, client, operation)
+    }
+
+    /// [`Self::prepare`], refused for `refusal` if there is one.
+    fn prepare_unless(
+        &mut self,
+        refusal: Option<Refusal>,
+        targets: &dyn ActionTargets,
+        client: &[u8],
+        operation: ActionOperation,
+    ) -> Result<IntentId, ActionOutcome> {
         // A new Prepare replaces the old intent whatever its result: a
         // refused one leaves nothing pending, and the old panel goes with the
         // next publication.
         self.pending = None;
-        let prepared = self.prepare_intent(targets, client, operation);
+        if self.confirm_parent.is_some() {
+            self.subject = targets.selected().map(|key| Subject {
+                named: match (targets.state_of(&key), targets.selected_who(), &key.pid) {
+                    (TargetState::Current { who, .. }, ..) | (_, Some(who), _) => {
+                        question::named(&who)
+                    }
+                    (_, None, Observed::Known(pid)) => format!("PID {pid}"),
+                    _ => "this process".into(),
+                },
+                key,
+            });
+            // The line about an earlier request has been read by now.
+            self.aftermath = self.aftermath.take().filter(|earlier| !earlier.settled());
+        }
+        let prepared = match refusal {
+            Some(reason) => Err(ActionOutcome::Refused {
+                intent: None,
+                reason,
+            }),
+            None => self.prepare_intent(targets, client, operation),
+        };
         match prepared {
             Ok((intent, slot)) => {
                 let id = intent.id;
@@ -1673,9 +1827,11 @@ impl ActionGate {
         }
         let key = targets
             .selected()
-            .filter(|_| self.confirm_parent.is_none() || targets.selection_published())
             .ok_or_else(|| refused(Refusal::NothingSelected))?;
         let target = self.admit(targets, &key, account).map_err(refused)?;
+        if self.confirm_parent.is_some() && !targets.selection_published() {
+            return Err(refused(Refusal::NothingSelected));
+        }
         if self.next_slot >= self.panel_slots {
             return Err(refused(Refusal::PanelsExhausted {
                 limit: self.panel_slots,
@@ -1741,11 +1897,55 @@ impl ActionGate {
         {
             self.watch_sent(intent, targets);
         }
+        if let ActionOutcome::Requested { dry_run, .. } = outcome {
+            self.aftermath = self
+                .subject
+                .clone()
+                .map(|subject| Aftermath::new(subject, dry_run));
+        }
         self.report = Report::Outcome {
             outcome: outcome.clone(),
             subject,
         };
         outcome
+    }
+
+    /// Whether the sheet may offer Ask Again now (PX-073-G21): its question
+    /// expired, and the process it was about can still be asked for.
+    fn askable_again(&self, target: Option<&Refusal>) -> bool {
+        self.expired() && self.subject_selected && self.unavailable_because(target).is_none()
+    }
+
+    /// Whether the last question ended because nobody answered it in time,
+    /// the timer or a click that came too late having found that out.
+    fn expired(&self) -> bool {
+        matches!(
+            &self.report,
+            Report::Withdrawn {
+                reason: Refusal::Expired,
+                ..
+            } | Report::Outcome {
+                outcome: ActionOutcome::Refused {
+                    reason: Refusal::Expired,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    /// Asks the expired question again (PX-073-G21): a new intent, prepared
+    /// and checked like any other, for the instance the expired one named
+    /// and no other. Nothing unless it is offered.
+    pub fn ask_again(&mut self, targets: &dyn ActionTargets, client: &[u8]) -> bool {
+        self.hold_for(targets);
+        if !self.askable_again(self.target.as_ref()) {
+            return false;
+        }
+        // A refusal is the sheet's to say.
+        let _ = self.prepare(targets, client, ActionOperation::Terminate);
+        self.replaced = true;
+        true
     }
 
     /// A click on the Confirm of panel `slot` (PX-030): it confirms the
@@ -1804,9 +2004,7 @@ impl ActionGate {
         }
         // Navigation withdraws an intent (PX-030): confirming acts only on
         // the process the selection still names.
-        if !self.still_named(intent, targets) {
-            return Err(Refusal::Navigated);
-        }
+        self.still_named(intent, targets)?;
         if let Some(hold) = gate_of(targets) {
             return Err(hold);
         }
@@ -1818,9 +2016,9 @@ impl ActionGate {
 
     /// Withdraws the pending intent when it can no longer be confirmed
     /// (PX-030): expired, navigated away from, the server read-only, or its
-    /// target no longer the latest scan's eligible instance. A paused or
-    /// resuming view keeps it on hold instead, unless it expired or the
-    /// selection moved. The panel goes with the next publication.
+    /// target no longer the latest scan's eligible instance. A paused,
+    /// resuming or stale view keeps it on hold instead, unless it expired or
+    /// the selection moved. The panel goes with the next publication.
     pub fn revalidate(&mut self, targets: &dyn ActionTargets) {
         let Some(pending) = &self.pending else {
             return;
@@ -1843,10 +2041,20 @@ impl ActionGate {
 
     /// Whether the selection still names `intent`'s process: in the window,
     /// as a row published now, which is what Prepare needed too. A process a
-    /// filter has since hidden is no longer the one the user looks at.
-    fn still_named(&self, intent: &ActionIntent, targets: &dyn ActionTargets) -> bool {
-        intent.still_selected(targets)
-            && (self.confirm_parent.is_none() || targets.selection_published())
+    /// filter has since hidden is no longer the one the user looks at; a row
+    /// that left because its process did is refused for that (PX-073-G21).
+    fn still_named(
+        &self,
+        intent: &ActionIntent,
+        targets: &dyn ActionTargets,
+    ) -> Result<(), Refusal> {
+        if !intent.still_selected(targets) {
+            return Err(Refusal::Navigated);
+        }
+        if self.confirm_parent.is_none() || targets.selection_published() {
+            return Ok(());
+        }
+        Err(target_of(targets).unwrap_or(Refusal::Navigated))
     }
 
     /// Why `intent` can no longer be confirmed, if it cannot.
@@ -1857,15 +2065,15 @@ impl ActionGate {
         if self.clock.now().0 >= intent.expires_at {
             return Some(Refusal::Expired);
         }
-        if !self.still_named(intent, targets) {
-            return Some(Refusal::Navigated);
+        if let Err(reason) = self.still_named(intent, targets) {
+            return Some(reason);
         }
         // History is no hold (PX-091): an intent prepared on the live rows
         // is withdrawn, so returning to Live never brings it back.
         if targets.inspecting_history() {
             return Some(Refusal::History);
         }
-        if hold_of(targets).is_some() {
+        if gate_of(targets).is_some() {
             return None;
         }
         match Self::account(targets) {
@@ -1900,6 +2108,51 @@ impl ActionGate {
         cancelled
     }
 
+    /// Discards the pending intent, if one waits; nothing otherwise, so a
+    /// sheet that only says something keeps saying it while it closes.
+    fn cancel_pending(&mut self) {
+        if self.pending.is_some() {
+            self.cancel();
+        }
+    }
+
+    /// The sheet was left, and its question with it: an expired one too, so a
+    /// sheet that could not be dismissed yet offers no Ask Again any more.
+    fn leave(&mut self) {
+        self.cancel_pending();
+        if self.presented.is_some() && self.expired() {
+            self.report = Report::Idle;
+        }
+    }
+
+    /// The sheet was presented, or its expired question replaced, by the
+    /// commit of `revision`: what it shows counts from there on.
+    fn present(&mut self, revision: u64) {
+        self.replaced = false;
+        self.presented = Some(revision);
+        if let Some(pending) = &mut self.pending {
+            pending.confirmable_from = Some(revision);
+        }
+    }
+
+    /// The Terminate sheet is not presented (any more), whoever dismissed it
+    /// (PX-073-G21): a question nobody can see is withdrawn. Returns whether
+    /// it was presented.
+    pub(crate) fn sheet_gone(&mut self) -> bool {
+        let presented = self.presented.take().is_some();
+        self.replaced = false;
+        if presented {
+            self.cancel_pending();
+        }
+        presented
+    }
+
+    /// Whether an event observed at `revision` is one of what the sheet
+    /// presents now, and not of an earlier question or of no sheet at all.
+    fn presents(&self, revision: u64) -> bool {
+        self.presented.is_some_and(|from| revision >= from)
+    }
+
     /// The prepare button's label in this mode.
     pub fn prepare_label(&self) -> &'static str {
         match self.mode {
@@ -1910,6 +2163,9 @@ impl ActionGate {
 
     fn prepare_description(&self) -> &'static str {
         match self.mode {
+            // In the window every Terminate… says this (PX-073-G21).
+            ActionMode::Terminate if self.confirm_parent.is_some() => question::TERMINATE_HELP,
+            _ if self.confirm_parent.is_some() => question::TEST_HELP,
             ActionMode::Terminate => TERMINATE_DESCRIPTION,
             ActionMode::ReadOnly | ActionMode::DryRun => PREPARE_DESCRIPTION,
         }
@@ -1918,28 +2174,15 @@ impl ActionGate {
     /// The question the panel asks about `intent`: the exact process and
     /// its owner, and what Confirm does.
     fn question(&self, intent: &ActionIntent) -> String {
-        // In a sheet the question is one line that names the process and
-        // its owner; what Confirm sends and how long it stays open is the
-        // sheet's secondary line (PX-073-G15, second round).
+        // In a sheet the title asks and names the process; this is the one
+        // line under it (PX-073-G21).
         if self.confirm_parent.is_some() {
-            let whom: Vec<String> = intent
+            let owned_by: Vec<&str> = intent
                 .targets
                 .iter()
-                .map(|target| match target.who().split_once(" · ") {
-                    Some((pid, name)) => {
-                        format!("{name} ({pid}), owned by UID {}", target.owner)
-                    }
-                    None => format!("{}, owned by UID {}", target.who(), target.owner),
-                })
+                .map(|target| target.owned_by.as_str())
                 .collect();
-            let whom = whom.join("; ");
-            return match self.mode {
-                ActionMode::DryRun | ActionMode::ReadOnly => format!(
-                    "Record a dry-run request to {} {whom}?",
-                    intent.operation.verb()
-                ),
-                ActionMode::Terminate => format!("Send SIGTERM to {whom}?"),
-            };
+            return question::line(&owned_by.join(", "));
         }
         let owner = intent
             .targets
@@ -1960,13 +2203,11 @@ impl ActionGate {
     }
 
     fn confirm_label(&self, intent: &ActionIntent) -> String {
-        // In a sheet's button row the question above it names the process;
-        // the button says what it does (PX-073-G15).
+        // In a sheet's button row the title above it names the process; the
+        // button says what it does (PX-073-G15), in a dry run too, whose
+        // sheet says it is a test (PX-073-G21).
         if self.confirm_parent.is_some() {
-            return match self.mode {
-                ActionMode::DryRun | ActionMode::ReadOnly => SHEET_CONFIRM_DRY_RUN.to_string(),
-                ActionMode::Terminate => SHEET_CONFIRM_TERMINATE.to_string(),
-            };
+            return SHEET_CONFIRM_TERMINATE.to_string();
         }
         match self.mode {
             ActionMode::DryRun | ActionMode::ReadOnly => {
@@ -1979,6 +2220,15 @@ impl ActionGate {
     /// Prepare's accessible description when `target` says why no action
     /// applies to the selected target (PX-031-G01), and its own otherwise.
     fn prepare_description_for(&self, target: Option<&Refusal>) -> String {
+        // In the window a disabled Terminate… says why, and nothing else.
+        if self.confirm_parent.is_some() {
+            return bounded(
+                &self
+                    .unavailable_because(target)
+                    .unwrap_or_else(|| self.prepare_description().to_string()),
+                MAX_PREPARE_DESCRIPTION_BYTES,
+            );
+        }
         match target {
             None => self.prepare_description().to_string(),
             Some(reason) => bounded(
@@ -1990,6 +2240,122 @@ impl ActionGate {
                 MAX_PREPARE_DESCRIPTION_BYTES,
             ),
         }
+    }
+
+    /// Why the window's Terminate… is disabled, in its user's words
+    /// (PX-073-G21), with `target` as why no action applies to the selected
+    /// process; `None` while it is enabled.
+    fn unavailable_because(&self, target: Option<&Refusal>) -> Option<String> {
+        let reason = |refusal: &Refusal| question::reason(refusal, self.lifetime);
+        if let Err(refusal) = self.writable() {
+            return Some(reason(&refusal));
+        }
+        if let Some(why) = self.executor.unavailable() {
+            return Some(question::unsupported(&why));
+        }
+        // With nothing selected that is what the user has to do first.
+        if self.unselected && target.is_none() {
+            return Some(reason(&Refusal::NothingSelected));
+        }
+        self.hold.as_ref().or(target).map(reason)
+    }
+
+    /// What the window's Terminate sheet says (PX-073-G21); `None` in the
+    /// shell.
+    fn sheet_view(&self, target: Option<&Refusal>) -> Option<SheetView> {
+        self.confirm_parent?;
+        let named = self.subject.as_ref().map(|subject| subject.named.as_str());
+        let question = named.map_or(String::new(), |named| format!("Terminate {named}?"));
+        let impossible = match named {
+            Some(named) => format!("Cannot terminate {named}"),
+            None => "No process selected".to_string(),
+        };
+        let stated = |title: String, note: String| SheetView {
+            title,
+            note: bounded(&note, MAX_PANEL_TEXT_BYTES),
+            leave: question::CLOSE.into(),
+            ..SheetView::default()
+        };
+        // A sheet on its way out changes no word.
+        let closing = |title: String| SheetView {
+            title,
+            leave: question::CANCEL.into(),
+            ..SheetView::default()
+        };
+        Some(match (&self.report, &self.pending) {
+            (_, Some(_)) => SheetView {
+                title: question,
+                aside: {
+                    let test = (self.mode != ActionMode::Terminate)
+                        .then(|| question::TEST_LINE.to_string());
+                    let held = self.hold.as_ref().or(target);
+                    let held = held.map(|reason| question::reason(reason, self.lifetime));
+                    test.into_iter().chain(held).collect::<Vec<_>>().join(" ")
+                },
+                leave: question::CANCEL.into(),
+                asking: true,
+                ..SheetView::default()
+            },
+            (_, None) if self.expired() => {
+                let ask_again = self.askable_again(target);
+                SheetView {
+                    ask_again,
+                    leave: if ask_again {
+                        question::CANCEL
+                    } else {
+                        question::CLOSE
+                    }
+                    .into(),
+                    ..stated(question, question::reason(&Refusal::Expired, self.lifetime))
+                }
+            }
+            (Report::Withdrawn { reason, .. }, None)
+            | (
+                Report::Outcome {
+                    outcome: ActionOutcome::Refused { reason, .. },
+                    ..
+                },
+                None,
+            ) => stated(impossible, question::reason(reason, self.lifetime)),
+            (Report::Outcome { outcome, .. }, None) => match outcome {
+                ActionOutcome::Unsupported { .. } => stated(
+                    impossible,
+                    question::unsupported(&self.executor.unavailable().unwrap_or_default()),
+                ),
+                ActionOutcome::Failed { reason, .. } => {
+                    stated(impossible, format!("It was not asked to quit: {reason}."))
+                }
+                ActionOutcome::OutcomeUnknown { reason, .. } => stated(
+                    question,
+                    format!("It is not known whether it was asked to quit: {reason}."),
+                ),
+                // Sent: the sheet closes, and the inspector's line says the
+                // rest ([`Aftermath`]). One that could not be closed says it
+                // too, and never asks again what was answered.
+                _ => match &self.aftermath {
+                    Some(aftermath) if self.presented.is_some() => stated(
+                        question,
+                        aftermath.text(self.observed(), self.observation_window),
+                    ),
+                    _ => closing(question),
+                },
+            },
+            (Report::Idle | Report::Prepared | Report::Cancelled(_), None) => {
+                if self.presented.is_some() {
+                    stated(
+                        question,
+                        question::reason(&Refusal::Withdrawn, self.lifetime),
+                    )
+                } else {
+                    closing(question)
+                }
+            }
+        })
+    }
+
+    /// Whether no process at all can be acted on now, whichever is selected.
+    pub(crate) fn acts_on_none(&self) -> bool {
+        self.writable().is_err() || self.hold.is_some() || self.executor.unavailable().is_some()
     }
 
     /// The controls this gate's state calls for.
@@ -2103,9 +2469,17 @@ impl ActionGate {
         // Confirm has its own process and is withdrawn with the selection.
         let preparable = actionable && !self.unselected;
         let observed = match &self.watch {
+            // The window's own line, in its user's words; empty, and then
+            // not shown, while there is nothing to say (PX-073-G21).
+            _ if self.confirm_parent.is_some() => match (&self.aftermath, &unavailable) {
+                (Some(aftermath), _) => aftermath.text(self.observed(), self.observation_window),
+                (None, Some(why)) => question::unsupported(why),
+                (None, None) => String::new(),
+            },
             Some(watch) => watch.describe(self.observation_window),
             None => OBSERVED_IDLE.to_string(),
         };
+        let sheet = self.sheet_view(target);
         ActionsView {
             prepare_enabled: preparable,
             prepare_description: self.prepare_description_for(target),
@@ -2119,8 +2493,18 @@ impl ActionGate {
                     &self.confirm_label(&pending.intent),
                     MAX_CONFIRM_LABEL_BYTES,
                 ),
+                confirm_description: match &sheet {
+                    None => CONFIRM_DESCRIPTION.to_string(),
+                    // What it does, to the process the title names, or why
+                    // it is disabled.
+                    Some(_) if actionable && self.mode == ActionMode::Terminate => {
+                        question::confirm_help(self.subject.as_ref())
+                    }
+                    Some(sheet) => sheet.aside.clone(),
+                },
                 confirm_enabled: actionable,
             }),
+            sheet,
         }
     }
 
@@ -2188,6 +2572,9 @@ impl ActionGate {
             if let Some(panel) = &view.panel {
                 create_panel(ui, parent, base, panel, width, confirm_parent)?;
             }
+            if let Some(sheet) = &view.sheet {
+                set_sheet(ui, None, sheet)?;
+            }
             Ok(())
         })?;
         self.parent = Some(parent);
@@ -2196,10 +2583,25 @@ impl ActionGate {
         Ok(())
     }
 
+    /// The pending intent's panel is published at `revision`: it can be
+    /// confirmed from there on. In the window only once its sheet is presented
+    /// too ([`Self::present`]), which a new question's is not yet. What Ask
+    /// Again put in the place of an expired question, a refusal as well,
+    /// counts from its own commit.
+    fn shown_at(&mut self, revision: u64) {
+        if self.confirm_parent.is_some() {
+            if self.presented.is_some() && self.replaced {
+                self.present(revision);
+            }
+        } else if let Some(pending) = &mut self.pending {
+            pending.confirmable_from.get_or_insert(revision);
+        }
+    }
+
     /// Publishes what changed in the controls, in one transaction. A pending
     /// intent becomes confirmable from the revision of the commit that first
-    /// shows its panel; one whose panel never committed is discarded, so a
-    /// client can confirm only a confirmation it can have seen. A withdrawn,
+    /// shows its panel ([`Self::shown_at`]); one whose panel never committed is
+    /// discarded, so a client can confirm only a confirmation it can have seen. A withdrawn,
     /// cancelled or confirmed intent's panel is deleted in the same commit.
     pub fn publish(&mut self, session: &Session) -> Result<(), SessionError> {
         let target = self.view();
@@ -2226,6 +2628,7 @@ impl ActionGate {
         };
         let shown = self.shown;
         let base = self.panel_base;
+        let in_sheet = self.confirm_parent.is_some();
         // Diffed against what the store holds, not what this gate last
         // wrote, so a control enabled by anything else is put back.
         let published = session.with_store(|store| {
@@ -2253,19 +2656,24 @@ impl ActionGate {
                         slot,
                         question: text(ids.question, TEXT),
                         confirm_label: text(ids.confirm, LABEL),
+                        confirm_description: text(ids.confirm, ACCESSIBLE_DESCRIPTION),
                         confirm_enabled: enabled(ids.confirm),
                     })
+                }),
+                sheet: in_sheet.then(|| SheetView {
+                    title: text(chrome::TERMINATE_TARGET, TEXT),
+                    note: text(window::TERMINATE_NOTE, TEXT),
+                    aside: text(window::TERMINATE_ASIDE, TEXT),
+                    leave: text(chrome::TERMINATE_CANCEL, LABEL),
+                    ask_again: property(ACTION_PREPARE, VISIBILITY) == Some(shown_as(true)),
+                    asking: property(chrome::TERMINATE_BODY, VISIBILITY) == Some(shown_as(true)),
                 }),
             }
         });
         if published == target {
             self.published = Some(target);
-            if let Some(pending) = &mut self.pending {
-                // Already shown, unchanged: confirmable from now on.
-                pending
-                    .confirmable_from
-                    .get_or_insert(session.current_revision());
-            }
+            // Already shown, unchanged: confirmable from now on.
+            self.shown_at(session.current_revision());
             return Ok(());
         }
         let committed = session.transaction_with_result(|ui, _| {
@@ -2307,6 +2715,13 @@ impl ActionGate {
                     if was.confirm_label != now.confirm_label {
                         ui.set(ids.confirm, LABEL, now.confirm_label.as_str())?;
                     }
+                    if was.confirm_description != now.confirm_description {
+                        ui.set(
+                            ids.confirm,
+                            ACCESSIBLE_DESCRIPTION,
+                            now.confirm_description.as_str(),
+                        )?;
+                    }
                     if was.question != now.question {
                         ui.set(ids.question, TEXT, now.question.as_str())?;
                     }
@@ -2338,17 +2753,17 @@ impl ActionGate {
                     }
                 }
             }
+            if let Some(sheet) = &target.sheet {
+                set_sheet(ui, published.sheet.as_ref(), sheet)?;
+            }
             Ok(())
         });
         match committed {
             Ok(result) => {
+                let revision = result.transaction.new_revision;
                 self.shown = target.panel.as_ref().map(|panel| panel.slot);
                 self.published = Some(target);
-                if let Some(pending) = &mut self.pending {
-                    pending
-                        .confirmable_from
-                        .get_or_insert(result.transaction.new_revision);
-                }
+                self.shown_at(revision);
                 Ok(())
             }
             Err(error) => {
@@ -2363,6 +2778,55 @@ impl ActionGate {
             }
         }
     }
+}
+
+/// The `visibility` of a node that is shown, or takes no room.
+fn shown_as(shown: bool) -> srui_sdk::Value {
+    srui_sdk::Value::from(srui_sdk::EnumToken::from(if shown {
+        srui_sdk::Visibility::Visible
+    } else {
+        srui_sdk::Visibility::Collapsed
+    }))
+}
+
+/// Brings the Terminate sheet's own nodes from `was` to `now` (PX-073-G21),
+/// in the transaction that creates or deletes the question's button. A line
+/// with nothing to say is collapsed.
+fn set_sheet(
+    ui: &mut srui_sdk::UiTransaction,
+    was: Option<&SheetView>,
+    now: &SheetView,
+) -> Result<(), srui_semantic_tree::StoreError> {
+    let differs = |text: fn(&SheetView) -> &String| was.map(text) != Some(text(now));
+    if differs(|sheet| &sheet.title) {
+        ui.set(chrome::TERMINATE_TARGET, TEXT, now.title.as_str())?;
+    }
+    if differs(|sheet| &sheet.note) {
+        ui.set(window::TERMINATE_NOTE, TEXT, now.note.as_str())?;
+        ui.set(
+            window::TERMINATE_NOTE,
+            VISIBILITY,
+            shown_as(!now.note.is_empty()),
+        )?;
+    }
+    if differs(|sheet| &sheet.aside) {
+        ui.set(window::TERMINATE_ASIDE, TEXT, now.aside.as_str())?;
+        ui.set(
+            window::TERMINATE_ASIDE,
+            VISIBILITY,
+            shown_as(!now.aside.is_empty()),
+        )?;
+    }
+    if differs(|sheet| &sheet.leave) {
+        ui.set(chrome::TERMINATE_CANCEL, LABEL, now.leave.as_str())?;
+    }
+    if was.map(|sheet| sheet.ask_again) != Some(now.ask_again) {
+        ui.set(ACTION_PREPARE, VISIBILITY, shown_as(now.ask_again))?;
+    }
+    if was.map(|sheet| sheet.asking) != Some(now.asking) {
+        ui.set(chrome::TERMINATE_BODY, VISIBILITY, shown_as(now.asking))?;
+    }
+    Ok(())
 }
 
 /// Creates one confirmation panel (PX-030) under `parent`: a `Row` with the
@@ -2392,7 +2856,12 @@ fn create_panel(
     Text::builder(ids.question)
         .parent(ids.row)
         .text(panel.question.as_str())
-        .role(TextRole::Warning)
+        // In a sheet the title above it asks (PX-073-G21).
+        .role(if confirm_parent.is_some() {
+            TextRole::Body
+        } else {
+            TextRole::Warning
+        })
         .create(ui)?;
     if let Some(width) = question_width {
         ui.apply_op(&srui_sdk::Column::op_set_maximum_size_for(
@@ -2403,9 +2872,18 @@ fn create_panel(
     Button::builder(ids.confirm)
         .parent(confirm_parent.unwrap_or(ids.row))
         .label(panel.confirm_label.as_str())
-        .accessible_description(CONFIRM_DESCRIPTION)
+        .accessible_description(panel.confirm_description.as_str())
         .create(ui)?;
     ui.set(ids.confirm, ENABLED, panel.confirm_enabled)?;
+    if confirm_parent.is_some() {
+        // Marked as what it is, and no default: Return is nobody's in this
+        // sheet, so no key but a deliberate one reaches it (PX-073-G21).
+        ui.set(
+            ids.confirm,
+            srui_sdk::PropertyRef::ROLE,
+            srui_sdk::EnumToken::from(srui_sdk::ActionRole::Destructive),
+        )?;
+    }
     Ok(())
 }
 
@@ -2477,6 +2955,180 @@ pub fn cancel_requested(gate: &Mutex<ActionGate>, view: &Mutex<ProcessView>, ses
         eprintln!("srtop: action controls not published: {error}");
     }
 }
+
+/// Dispatches one `ACTIVATE` on a Terminate… of the dashboard's window
+/// (PX-073-G21): prepares the intent for the process the command is about
+/// ([`ProcessView::aim`]), publishes its question, or why there is none, and
+/// presents the Terminate sheet. Nothing while a sheet is presented: a second
+/// client's click never replaces the question another one is reading. Only the
+/// event's node, `client_instance_id` and `observed_revision` are read.
+pub fn question_requested(
+    view: &Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+) {
+    // The view, then the gate: the order every holder of both takes them.
+    let mut view = lock_view(view);
+    let Some(gate) = view.action_gate() else {
+        return;
+    };
+    if view
+        .dashboard()
+        .is_none_or(|dashboard| dashboard.sheet().is_some())
+    {
+        return;
+    }
+    let of = CommandOf::node(NodeId::new(event.node_id));
+    let (client, observed) = (&event.client_instance_id, event.observed_revision);
+    let aimed = view.aim(session, client, observed, of);
+    if let Err(error) = &aimed {
+        eprintln!("srtop: inspector not published: {error}");
+    }
+    let elsewhere = !matches!(aimed, Ok(Ok(())));
+    {
+        let mut gate = lock_actions(&gate);
+        // A refusal is what the sheet then says.
+        let _ = gate.prepare_unless(
+            elsewhere.then_some(Refusal::SelectedElsewhere),
+            &*view,
+            &event.client_instance_id,
+            ActionOperation::Terminate,
+        );
+        gate.hold_for(&*view);
+        if let Err(error) = gate.publish(session) {
+            eprintln!("srtop: terminate question not published: {error}");
+            gate.cancel_pending();
+            return;
+        }
+    }
+    // The refresh loop arms the question's expiry.
+    view.wake_observation();
+    if let Err(error) = view.set_window(session, WindowChange::Sheet(Some(Sheet::Terminate))) {
+        eprintln!("srtop: terminate sheet not presented: {error}");
+    }
+    let presented = view
+        .dashboard()
+        .filter(|dashboard| dashboard.sheet() == Some(Sheet::Terminate))
+        .and_then(|dashboard| dashboard.sheet_from());
+    let mut gate = lock_actions(&gate);
+    match presented {
+        // Only now has anyone been asked. No commit that precedes this one
+        // showed the question, though its button was there already.
+        Some(from) => gate.present(from),
+        None => {
+            // A question nobody can see is no question.
+            gate.cancel_pending();
+            if let Err(error) = gate.publish(session) {
+                eprintln!("srtop: action controls not published: {error}");
+            }
+        }
+    }
+}
+
+/// Whether `event`, of a control of the Terminate sheet, is one of what that
+/// sheet presents now: the sheet is presented, and the event was observed at
+/// or after the commit that presented this question or statement. The one rule
+/// every event of the sheet passes first (PX-073-G21); one that does not is
+/// an earlier question's, and changes nothing.
+fn of_presented_question(
+    gate: &Mutex<ActionGate>,
+    view: &ProcessView,
+    event: &srui_protocol::Event,
+) -> bool {
+    view.terminate_presented() && lock_actions(gate).presents(event.observed_revision)
+}
+
+/// Dismisses the Terminate sheet. One that could not be dismissed is due to
+/// be until it is ([`ProcessView::dismiss_terminate`]), and says meanwhile
+/// what became of its question.
+fn dismiss_question(view: &mut ProcessView, session: &Session) {
+    if let Err(error) = view.dismiss_terminate(session) {
+        eprintln!("srtop: window not published: {error}");
+    }
+}
+
+/// Dispatches one `ACTIVATE` on the sheet's Terminate, the Confirm of panel
+/// `slot` (PX-073-G21): [`ActionGate::confirm_panel`], with every check it
+/// makes, then the sheet closes if the request was made and says why
+/// otherwise. The sheet is dismissed before its button is deleted, so it
+/// never empties before the user's eyes.
+pub fn question_answered(
+    gate: &Mutex<ActionGate>,
+    view: &Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+    slot: u32,
+) {
+    let mut view = lock_view(view);
+    if !of_presented_question(gate, &view, event) {
+        lock_actions(gate)
+            .record("srtop: action confirm refused: that question is not presented".into());
+        return;
+    }
+    let outcome = lock_actions(gate).confirm_panel(
+        &*view,
+        &event.client_instance_id,
+        event.observed_revision,
+        slot,
+    );
+    if matches!(outcome, ActionOutcome::Requested { .. }) {
+        // The watch's deadline timer (PX-031).
+        view.wake_observation();
+        dismiss_question(&mut view, session);
+    }
+    republish(gate, &view, session);
+    view.retry_window(session);
+}
+
+/// Dispatches one `ACTIVATE` on the sheet's Cancel or Close (PX-073-G21):
+/// the sheet closes and a waiting question is withdrawn.
+pub fn question_left(
+    gate: &Mutex<ActionGate>,
+    view: &Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+) {
+    let mut view = lock_view(view);
+    if !of_presented_question(gate, &view, event) {
+        return;
+    }
+    dismiss_question(&mut view, session);
+    lock_actions(gate).leave();
+    republish(gate, &view, session);
+    view.retry_window(session);
+}
+
+/// Dispatches one `ACTIVATE` on Ask Again (PX-073-G21), which the sheet
+/// offers under an expired question only.
+pub fn question_repeated(
+    gate: &Mutex<ActionGate>,
+    view: &Mutex<ProcessView>,
+    session: &Session,
+    event: &srui_protocol::Event,
+) {
+    let view = lock_view(view);
+    if !of_presented_question(gate, &view, event) {
+        return;
+    }
+    if lock_actions(gate).ask_again(&*view, &event.client_instance_id) {
+        view.wake_observation();
+    }
+    republish(gate, &view, session);
+}
+
+/// Publishes the gate for the state `view` is in, and the window's commands
+/// that follow it.
+fn republish(gate: &Mutex<ActionGate>, view: &ProcessView, session: &Session) {
+    {
+        let mut gate = lock_actions(gate);
+        gate.hold_for(view);
+        if let Err(error) = gate.publish(session) {
+            eprintln!("srtop: action controls not published: {error}");
+        }
+    }
+    view.sync_chrome(session, None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

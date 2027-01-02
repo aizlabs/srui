@@ -22,6 +22,7 @@
 
 import Accessibility
 import AppKit
+import Collections
 import Darwin
 import Foundation
 import Metrics
@@ -66,7 +67,7 @@ extension ProcessExplorerShellTests {
             let pauseButton = try #require(client.renderer.registry.view(for: pause.id) as? NSButton)
 
             var origins: [String] = []
-            var nativeRevisions: [Int: ClosedRange<UInt64>] = [:]
+            var nativeRevisions: [Int: UInt64] = [:]
             var automatedEvents: [Int: (handle: SemanticNodeHandle, event: Event)] = [:]
             var retention: [String] = []
 
@@ -98,10 +99,9 @@ extension ProcessExplorerShellTests {
             }
             @MainActor func clickNatively(expecting label: String) async throws {
                 try await whileSettlementIsHeld("native") {
-                    let low = client.applier.currentSnapshot.revision.value
+                    // What the button showed, which the replica can be ahead of (§12.2).
+                    nativeRevisions[origins.count] = client.controller.nativeRenderedRevisionForTesting.value
                     NativeActivation.click(pauseButton)
-                    let high = client.applier.currentSnapshot.revision.value
-                    nativeRevisions[origins.count] = low...high
                 }
                 origins.append("native")
                 try await client.waitForLabel(Self.automationPauseID, label)
@@ -149,8 +149,8 @@ extension ProcessExplorerShellTests {
             #expect(events.map(\.wire.eventSeq) == Array(firstSeq..<(firstSeq + 4)),
                     "native and automated events share one contiguous event_seq space")
             for (index, event) in events.enumerated() {
-                if let range = nativeRevisions[index] {
-                    #expect(range.contains(event.wire.observedRevision), "native observed_revision \(event.wire.observedRevision) in \(range)")
+                if let rendered = nativeRevisions[index] {
+                    #expect(event.wire.observedRevision == rendered, "native observed_revision")
                 }
                 if let automated = automatedEvents[index] {
                     #expect(event.wire.observedRevision == automated.handle.observedRevision.value)
@@ -447,34 +447,17 @@ extension ProcessExplorerShellTests {
         }
     }
 
-    /// PX-091: a client that does not offer the metrics profile is a base client for it (§11.1):
-    /// with `--dashboard` the process history's two graphs and the cards arrive as their standard
-    /// fallback tables, never as native graphs, and the Live/History view, which is standard
-    /// controls and a standard table, works exactly as for a capable client.
+    /// PX-091: the Live/History view is standard controls and a standard table, so a client that
+    /// does not offer the metrics profile (a base client for it, §11.1) uses it exactly as a
+    /// capable one does.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
-    func historyViewWorksForAClientWithoutTheMetricsProfileThroughTables() async throws {
+    func historyViewWorksForAClientWithoutTheMetricsProfile() async throws {
         try await Self.withAutomationExplorer(
-            arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250",
-            ],
+            arguments: ["--fake-source", "--process-history", "60", "--refresh-interval-ms", "250"],
             clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
         ) { client in
-            try await client.waitUntilReady(NodeId(5), Self.historyShowID, Self.dashboardDrillGraphID)
-            let registry = client.renderer.registry
-            let histories = [("CPU", Self.dashboardDrillGraphID), ("resident memory", Self.windowDriveResidentGraphID)]
-            for graph in [Self.dashboardCPUGraphID] + histories.map(\.1) {
-                #expect(!(registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not a native graph")
-            }
-            for (name, graph) in histories {
-                #expect(registry.handle(for: NodeId(graph.value + 1)) != nil, "the \(name) history's fallback table is mounted")
-            }
             try await Self.exerciseHistoryView(client, actions: false, evidence: "px091-history-view-base-client")
-            for (name, graph) in histories {
-                let fallback = try client.semanticRows(of: NodeId(graph.value + 1))
-                #expect(!fallback.isEmpty, "the \(name) history's fallback table holds the recorded samples")
-                print("PX-091 base client \(name) history fallback rows: \(fallback.count), first \(fallback.first?.cells ?? [])")
-            }
         }
     }
 
@@ -685,24 +668,14 @@ extension ProcessExplorerShellTests {
         }
         @MainActor func hidden(_ id: NodeId) -> Bool { registry.view(for: id)?.isHiddenOrHasHiddenAncestor ?? true }
 
-        // With `--dashboard` (PX-073-G14) Live and History are the toolbar's two-segment control and
-        // the View menu's two check items, and History is a page of the window that has a tab only
-        // while History is chosen; the shell's own Live and History buttons are not shown. Without
-        // `--dashboard` they are the shell's two buttons. Either way the clicks and the collapsed
-        // checks below are of controls and views a user can see.
-        let chrome = Self.hasWindowChrome(client)
+        // The view is the shell's (without `--dashboard`): the dashboard's window records the
+        // processes its user starts instead (PX-073-G20, `exerciseRecording`).
 
         // Live: located semantically, Live chosen, History usable, nothing recorded shown.
-        if chrome {
-            let mode = try client.locate(role: .choiceGroup, label: "Live or History")
-            #expect(mode.id == Self.chromeToolbarModeID && mode.node.state.enabled)
-            #expect(mode.supportedEventTypes.contains(.EVENT_SELECTION_CHANGED))
-        } else {
-            let live = try client.locate(role: .button, label: "Live")
-            let history = try client.locate(role: .button, label: "History")
-            #expect(live.id == Self.historyLiveID && history.id == Self.historyShowID)
-            #expect(!live.node.state.enabled && history.node.state.enabled)
-        }
+        let live = try client.locate(role: .button, label: "Live")
+        let history = try client.locate(role: .button, label: "History")
+        #expect(live.id == Self.historyLiveID && history.id == Self.historyShowID)
+        #expect(!live.node.state.enabled && history.node.state.enabled)
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live") {
             status().hasPrefix("Showing: Live · ") && Self.modeControlsShow(client, history: false)
         }
@@ -723,9 +696,8 @@ extension ProcessExplorerShellTests {
         }
         try await Task.sleep(for: .seconds(1.5))
 
-        // History, by a native click. With `--dashboard` its page gets its tab and is shown: the
-        // server sets the pages' `value`, and the recorded table is in view without another click.
-        try Self.clickHistory(client)
+        // History, by a native click.
+        NativeActivation.click(try button(Self.historyShowID))
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "History shown") {
             status().hasPrefix("Showing: History · recording ") && !hidden(Self.historyTableID)
                 && ((try? client.semanticRows(of: Self.historyTableID)) ?? []).isEmpty == false
@@ -740,42 +712,19 @@ extension ProcessExplorerShellTests {
             }
         }
         let recorded = try client.semanticRows(of: Self.historyTableID)
-        let row: (itemID: ItemId, cells: [String])
-        if chrome {
-            // PX-073-G15 (second round, item 17): the window's History page states each fact
-            // alone, one to a column, and the table's help says the rest: PID, Process, CPU,
-            // Memory, Run state, Taken at, State read, Instance, Recorded from, Note
-            // (`history_view.rs`). A sentence in a cell was cut at every window width.
-            row = try #require(recorded.first { $0.cells.first == "4102" }, "\(recorded)")
-            #expect(row.cells.count == 10, "\(row.cells)")
-            #expect(row.cells[1] == "worker", "process: \(row.cells)")
-            #expect(row.cells[2].hasSuffix("%") || row.cells[2] == "—", "CPU: \(row.cells)")
-            // PX-092-G01: the run state the scans read; the fixture's PID 4102 runs.
-            #expect(row.cells[4] == "running", "run state: \(row.cells)")
-            #expect([5, 6, 8].allSatisfy { row.cells[$0].hasSuffix(" UTC") }, "taken at, state read, recorded from: \(row.cells)")
-            // No fact is a sentence: none is longer than a time (the Note says what is missing).
-            #expect(row.cells.prefix(9).allSatisfy { $0.count <= "00:00:00.000 UTC".count }, "\(row.cells)")
-            let headings = ((registry.view(for: Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)?
-                .tableColumns.filter { !$0.isHidden && !$0.title.isEmpty }.map(\.title) ?? []
-            #expect(headings == ["PID", "Process", "CPU", "Memory", "Run state", "Taken at", "State read", "Instance", "Recorded from", "Note"],
-                    "\(headings)")
-            // The window's history keeps no host row (PX-090 hand-off (b)).
-            #expect(!recorded.contains { $0.cells.dropFirst().first == "Host" }, "\(recorded)")
-        } else {
-            row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
-            #expect(row.cells.count == 7)
-            #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
-            #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
-            #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
-            // PX-092-G01: the run state the scans read, with when; the fixture's PID 4102 runs.
-            #expect(
-                row.cells[6].hasPrefix("running (R): read at ")
-                    && row.cells[6].hasSuffix(" UTC; every later scan up to this time read the same"),
-                "run state: \(row.cells)"
-            )
-            if let host = recorded.first(where: { $0.cells.first == "Host summary" }) {
-                #expect(host.cells[6] == "not recorded: a host has no run state", "\(host.cells)")
-            }
+        let row = try #require(recorded.first { $0.cells.first == "PID 4102 · worker" }, "\(recorded)")
+        #expect(row.cells.count == 7)
+        #expect(row.cells[2].hasSuffix(" UTC"), "taken at: \(row.cells)")
+        #expect(row.cells[3].hasSuffix("% of one CPU") || row.cells[3].hasPrefix("gap: "), "\(row.cells)")
+        #expect(row.cells[5].hasPrefix("recording "), "\(row.cells)")
+        // PX-092-G01: the run state the scans read, with when; the fixture's PID 4102 runs.
+        #expect(
+            row.cells[6].hasPrefix("running (R): read at ")
+                && row.cells[6].hasSuffix(" UTC; every later scan up to this time read the same"),
+            "run state: \(row.cells)"
+        )
+        if let host = recorded.first(where: { $0.cells.first == "Host summary" }) {
+            #expect(host.cells[6] == "not recorded: a host has no run state", "\(host.cells)")
         }
         let historyTable = try #require(inspector.findAll(role: .table, label: "Recorded samples at the chosen time").first)
         #expect(historyTable.id == Self.historyTableID)
@@ -789,9 +738,8 @@ extension ProcessExplorerShellTests {
         }
         let earlierAt = status()
 
-        // Live again, by a native click (with `--dashboard` the View menu's Live item, so both of
-        // the window's mode controls are used): the history table empties and collapses.
-        try Self.chooseLive(client)
+        // Live again, by a native click: the history table empties and collapses.
+        NativeActivation.click(try button(Self.historyLiveID))
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live again") {
             status().hasPrefix("Showing: Live · ") && hidden(Self.historyTableID)
                 && (try? client.semanticRows(of: Self.historyTableID))?.isEmpty ?? true
@@ -805,55 +753,13 @@ extension ProcessExplorerShellTests {
         print("PX-091 \(evidence): shown=\(shownAt) | earlier=\(earlierAt) | row=\(row.cells) | live=\(status())")
     }
 
-    /// Whether `client`'s window is the Process Explorer window of PX-073-G16 and PX-073-G14 (srtop
-    /// was started with `--dashboard`): its commands are in the toolbar, the menus and the sheets.
-    @MainActor
-    fileprivate static func hasWindowChrome(_ client: AutomationClient) -> Bool {
-        client.renderer.registry.handle(for: chromeToolbarID) != nil
-    }
-
-    /// A native click that chooses History: with `--dashboard` on the History segment of the
-    /// toolbar's Live or History control, otherwise on the shell's History button.
-    @MainActor
-    fileprivate static func clickHistory(_ client: AutomationClient) throws {
-        let registry = client.renderer.registry
-        guard hasWindowChrome(client) else {
-            NativeActivation.click(try #require(registry.view(for: historyShowID) as? NSButton, "History is a native button"))
-            return
-        }
-        let group = try #require(registry.view(for: chromeToolbarModeID) as? SemanticChoiceGroupView, "Live or History is a native choice")
-        clickSegment(try #require(group.segmentedControl, "Live or History is a segmented control"), 1)
-    }
-
-    /// A native choice of Live: with `--dashboard` the View menu's Live check item, otherwise a
-    /// click on the shell's Live button.
-    @MainActor
-    fileprivate static func chooseLive(_ client: AutomationClient) throws {
-        guard hasWindowChrome(client) else {
-            NativeActivation.click(
-                try #require(client.renderer.registry.view(for: historyLiveID) as? NSButton, "Live is a native button"))
-            return
-        }
-        try chooseMenuItem(client, chromeMenuLiveID)
-    }
-
-    /// Whether the controls a user sees say that History (or Live) is chosen. With `--dashboard`:
-    /// the toolbar's segment, the View menu's two check marks, and the History page, which has a
-    /// tab and is the page shown exactly while History is chosen. Otherwise the shell's two
-    /// buttons, of which the chosen one is disabled.
+    /// Whether the shell's two buttons say that History (or Live) is chosen: the chosen one is
+    /// disabled.
     @MainActor
     fileprivate static func modeControlsShow(_ client: AutomationClient, history: Bool) -> Bool {
         let registry = client.renderer.registry
-        guard hasWindowChrome(client) else {
-            return (registry.view(for: historyLiveID) as? NSButton)?.isEnabled == history
-                && (registry.view(for: historyShowID) as? NSButton)?.isEnabled == !history
-        }
-        let tabs = registry.view(for: windowPagesID) as? SemanticTabsView
-        return (registry.view(for: chromeToolbarModeID) as? SemanticChoiceGroupView)?.selectedID == ItemId(history ? 2 : 1)
-            && registry.handle(for: chromeMenuLiveID)?.menuItem?.state == (history ? .off : .on)
-            && registry.handle(for: chromeMenuHistoryID)?.menuItem?.state == (history ? .on : .off)
-            && tabs?.tabPageIDs.contains(windowHistoryPageID) == history
-            && tabs?.shownPageID == (history ? windowHistoryPageID : windowProcessesPageID)
+        return (registry.view(for: historyLiveID) as? NSButton)?.isEnabled == history
+            && (registry.view(for: historyShowID) as? NSButton)?.isEnabled == !history
     }
 
     // PX-092: the comparison's node identities (apps/srtop/src/history_view.rs).
@@ -883,21 +789,14 @@ extension ProcessExplorerShellTests {
 
     /// PX-092: the comparison is standard controls and a standard table, so a client that does
     /// not offer the metrics profile (a base client for it, §11.1) gets exactly the same
-    /// comparison while the dashboard's cards and the process history's two graphs arrive as
-    /// their fallback tables.
+    /// comparison.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
     func historyComparisonWorksForAClientWithoutTheMetricsProfile() async throws {
         try await Self.withAutomationExplorer(
-            arguments: [
-                "--fake-source", "--process-history", "60", "--dashboard", "--refresh-interval-ms", "250",
-            ],
+            arguments: ["--fake-source", "--process-history", "60", "--refresh-interval-ms", "250"],
             clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
         ) { client in
-            try await client.waitUntilReady(NodeId(5), Self.compareTableID, Self.dashboardDrillGraphID)
-            for graph in [Self.dashboardDrillGraphID, Self.windowDriveResidentGraphID] {
-                #expect(!(client.renderer.registry.view(for: graph) is MetricsGraphView), "#\(graph.value) is not a native graph")
-            }
             try await Self.exerciseHistoryComparison(client, actions: false, evidence: "px092-comparison-base-client")
         }
     }
@@ -921,10 +820,6 @@ extension ProcessExplorerShellTests {
                 && inspector.snapshot().node(Self.historyPrepareID)?.state.enabled == false
         }
 
-        // With `--dashboard` the comparison's buttons and tables are on the History page, which has
-        // a tab only while History is chosen (PX-073-G14), and History and Live are chosen as in
-        // `exerciseHistoryView`.
-
         // Live: both comparison buttons located semantically, disabled, their row collapsed.
         let mark = try client.locate(role: .button, label: "Compare from this time")
         let clear = try client.locate(role: .button, label: "Clear comparison")
@@ -944,7 +839,7 @@ extension ProcessExplorerShellTests {
         try await Task.sleep(for: .seconds(1.5))
 
         // History (native click): the comparison row appears, its table not yet.
-        try Self.clickHistory(client)
+        NativeActivation.click(try button(Self.historyShowID))
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "History with a comparison row") {
             compareStatus().hasPrefix("Compare: none · ") && !hidden(Self.compareRowID)
                 && (try? button(Self.compareMarkID).isEnabled) == true
@@ -1021,7 +916,7 @@ extension ProcessExplorerShellTests {
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "kept again") {
             compareStatus().hasPrefix("Comparing from ")
         }
-        try Self.chooseLive(client)
+        NativeActivation.click(try button(Self.historyLiveID))
         try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "Live again") {
             hidden(Self.compareRowID) && hidden(Self.compareTableID) && rows().isEmpty
                 && compareStatus() == "Compare: choose History to compare two recorded times"
@@ -1053,9 +948,6 @@ extension ProcessExplorerShellTests {
         (NodeId(160), ["CPU busy"], []), (NodeId(166), ["Used"], ["Swap"]),
         (NodeId(172), ["Read", "Written"], []), (NodeId(178), ["In", "Out"], []),
     ]
-    /// The History page (PX-091's view): a page of the window with a tab only while History is
-    /// chosen (PX-073-G14; before it, node 264 was the temporary Commands page).
-    fileprivate static let windowHistoryPageID = NodeId(264)
     fileprivate static let windowHistoryCaptionID = NodeId(281)
 
     /// One device page (`window::device_page` in apps/srtop/src/window.rs): its tab page, its
@@ -1256,7 +1148,7 @@ extension ProcessExplorerShellTests {
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the inspector and the history caption") {
                 let tree = inspector.snapshot()
                 return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID ")
-                    && (tree.node(Self.windowHistoryCaptionID)?.text ?? "").hasPrefix("Recording since ")
+                    && (tree.node(Self.windowHistoryCaptionID)?.text ?? "") == "Live: not recorded."
             }
             // A device selected on each device page, so its inspector holds its lines and series.
             for page in Self.devicePages {
@@ -1268,7 +1160,7 @@ extension ProcessExplorerShellTests {
             var pages: [(name: String, page: NodeId, split: NodeId, panes: Int, nodes: [(String, UInt64)])] = [
                 ("processes", Self.windowProcessesPageID, Self.windowProcessSplitID, 2, [
                     ("inspector title", 487), ("inspector subtitle", 488), ("inspector rows", 489),
-                    ("history caption", 281), ("inspector Tag", 79), ("inspector Terminate…", 328),
+                    ("history caption", 281), ("Start Recording", 621), ("inspector Tag", 79), ("inspector Terminate…", 328),
                     ("CPU history graph", 180), ("resident memory history graph", 329), ("process table", 5),
                 ]),
             ]
@@ -1342,7 +1234,7 @@ extension ProcessExplorerShellTests {
         // Alerts and Explanations have a tab only when chosen or installed, and the page that
         // holds the shell's own command rows never has one (PX-073-G14).
         let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
-        #expect(tabs.tabPageIDs == [Self.windowProcessesPageID, Self.windowDisksPageID, Self.windowNetworkPageID])
+        #expect(tabs.tabPageIDs == [Self.windowProcessesPageID, Self.windowDisksPageID, Self.windowNetworkPageID, Self.recordedPageID])
         #expect(tabs.shownPageID == Self.windowProcessesPageID, "Processes is shown first")
         let split = try #require(registry.view(for: Self.windowProcessSplitID) as? SemanticSplitView)
         Self.resizeDashboardWindow(window, split: split, to: NSSize(width: 1500, height: 1100))
@@ -1678,12 +1570,13 @@ extension ProcessExplorerShellTests {
                 [Self.windowPagesID.value],  // the tab strip
                 [43, 44, 45, Self.windowFilterBarToggleID.value],  // the Find field, Previous, Next, the filter-bar toggle
                 [5],  // the process table
+                [79, 328],  // Tag, Terminate…, under the inspector's name
                 [60],  // the inspector's command line
-                [79, 328],  // Tag, Terminate…
+                [Self.recordButtonID.value],  // Start Recording, over the graphs
             ], in: try keyViewLoop("Processes"), "Processes")
             // The strip, then what it shows (PX-073-G12). Previous and Next are not enabled while
             // the Find field is empty, and a control that is not enabled is no stop.
-            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328], "Processes")
+            try expectStops(beforePages + [43, Self.windowFilterBarToggleID.value, 5, 79, 328, 60, Self.recordButtonID.value], "Processes")
             // The filter bar shown: its fields and buttons between its toggle and the table.
             let filterToggle = try #require(registry.view(for: Self.windowFilterBarToggleID) as? NSButton)
             Self.clickToggle(filterToggle)
@@ -1697,7 +1590,7 @@ extension ProcessExplorerShellTests {
                 let view = try #require(registry.view(for: NodeId(id)))
                 #expect(view.isDescendant(of: try #require(registry.view(for: Self.windowFilterBarID))), "#\(id) is the filter bar's")
             }
-            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 60, 79, 328])
+            #expect(bar.filter { !bar[(toggleAt + 1)..<tableAt].contains($0) } == beforePages + [43, Self.windowFilterBarToggleID.value, 5, 79, 328, 60, Self.recordButtonID.value])
             print("PX-073-G12 tab stops, Processes with the filter bar: \(bar)")
             Self.clickToggle(filterToggle)
             try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the filter bar hidden") {
@@ -1745,6 +1638,26 @@ extension ProcessExplorerShellTests {
                 }
                 try expectStops(beforePages + [page.table.value], "\(page.name), a device selected")
             }
+            // The Recorded page (PX-073-G20): nothing to stop at while it is empty, then its entries'
+            // buttons, a running one's Stop and a stopped one's Remove.
+            try await Self.showPage(client, Self.recordedPageID)
+            try expectStops(beforePages, "Recorded, empty")
+            try await Self.showPage(client, Self.windowProcessesPageID)
+            NativeActivation.click(try #require(registry.view(for: Self.recordButtonID) as? NSButton))
+            try await client.waitForLabel(Self.recordButtonID, "Stop Recording")
+            try await Self.showPage(client, Self.recordedPageID)
+            // A button of this page is enabled once it has stood there for 0.6 s.
+            @MainActor func enabled(_ id: NodeId) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "#\(id.value) is shown and enabled") {
+                    (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor } == true
+                }
+            }
+            try await enabled(Self.recordedStopID(0))
+            try expectStops(beforePages + [Self.recordedStopID(0).value], "Recorded")
+            NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(0)) as? NSButton))
+            try await client.waitForLabel(Self.recordButtonID, "Start Recording")
+            try await enabled(Self.recordedRemoveID(0))
+            try expectStops(beforePages + [Self.recordedRemoveID(0).value], "Recorded, stopped")
             try await Self.showPage(client, Self.windowProcessesPageID)
 
             // The accessibility API: each layout control is a native menu item that states its
@@ -2117,7 +2030,7 @@ extension ProcessExplorerShellTests {
     fileprivate static let cardItemIDs = [NodeId(399), NodeId(400), NodeId(401), NodeId(402)]
     /// The labelled groups of the approved regions (window-chrome.md §§4, 7).
     fileprivate static let windowGroupNames = [
-        "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "History",
+        "Host summary", "Graphs", "CPU", "Memory", "Disk", "Network", "Filter bar", "Selected process", "Last 1 minute",
         "Selected disk", "Selected interface", "Activity", "Status",
     ]
 
@@ -2802,7 +2715,8 @@ extension ProcessExplorerShellTests {
     /// same window:
     ///
     ///  - with nothing selected the inspector shows its title and one caption and nothing else, and
-    ///    the toolbar's Tag and Terminate… and the Process menu's items for them are not enabled;
+    ///    the toolbar's Tag and Terminate… are not enabled (the Process menu's commands for them
+    ///    are, and say in words that nothing is selected);
     ///  - a run with a settings file shows the Saved view pop-up in the toolbar, titled `Default`;
     ///  - on each of Processes, Disks and Network the tab strip and the page's first Row are one
     ///    line wherever both fit (at 1280, 1728 and 760 points wide here), the Row's content right
@@ -3025,8 +2939,9 @@ extension ProcessExplorerShellTests {
                     scroll.reflectScrolledClipView(clip)
                 }
             }
-            /// Item 9: with nothing selected the inspector is a title and one caption, and nothing
-            /// that acts on a process is enabled.
+            /// Item 9: with nothing selected the inspector is a title and one caption, and no
+            /// button that acts on a process is enabled. (A menu's command is never off for the
+            /// sake of the selection: window-chrome.md section 12, R9.)
             @MainActor func expectNothingSelected() async throws {
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "nothing selected: the inspector is a title and one caption") {
                     let tree = inspector.snapshot()
@@ -3035,11 +2950,11 @@ extension ProcessExplorerShellTests {
                         && inspectorLeaves() == [Self.windowInspectorTitleID.value, Self.windowInspectorCaptionID.value]
                 }
                 try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Tag and Terminate… are not enabled with nothing selected") {
-                    processCommandsEnabled().allSatisfy { !$0 }
+                    processCommandsEnabled() == [false, false, false, false, true, true, true]
                 }
                 // The content's Buttons then: without the inspector's Tag and Terminate… (79, 328).
                 let unselectedButtons = try Self.contentButtons(client, in: window).sorted()
-                #expect(unselectedButtons == Self.chromeContentButtonIDs.filter { $0 != 79 && $0 != 328 }.sorted(), "content buttons with nothing selected: \(unselectedButtons)")
+                #expect(unselectedButtons == Self.chromeContentButtonIDs.filter { ![79, 328, 621].contains($0) }.sorted(), "content buttons with nothing selected: \(unselectedButtons)")
                 report.append("nothing selected: the inspector shows nodes \(inspectorLeaves()); Tag and Terminate… enabled (toolbar node, control; menu items): "
                     + "\(processCommandsEnabled()); content buttons \(unselectedButtons)")
             }
@@ -3322,27 +3237,27 @@ extension ProcessExplorerShellTests {
             try await show(Self.windowProcessesPageID)
             #expect(tableView.selectedRow == selected, "the Processes page kept its selection while another was shown")
 
-            // Item 17: the History page, chosen in the toolbar. Each cell of its table is the fact
-            // alone, and none is cut.
-            try Self.clickHistory(client)
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the History page with its recorded rows") {
-                Self.modeControlsShow(client, history: true) && !((try? client.semanticRows(of: Self.historyTableID)) ?? []).isEmpty
+            // The Recorded page (PX-073-G20) with the selected process recorded: its row with its
+            // two graphs, and no text of the page cut.
+            let record = try #require(try view(Self.recordButtonID) as? NSButton)
+            NativeActivation.click(record)
+            try await client.waitForLabel(Self.recordButtonID, "Stop Recording")
+            try await show(Self.recordedPageID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the Recorded page with one line in each graph") {
+                Self.recordedGraphIDs(0).allSatisfy {
+                    (registry.view(for: $0) as? MetricsGraphView)?.snapshot?.series.first?.samples.isEmpty == false
+                }
             }
             try await settle(NSSize(width: 1728, height: 1084))
-            let historyTable = try #require((try view(Self.historyTableID) as? NSScrollView)?.documentView as? NSTableView)
-            let historyCells = Self.cutCells(of: historyTable)
-            let historyRows = try client.semanticRows(of: Self.historyTableID)
-            #expect(historyCells.wholeRows >= 1, "every shown column of a row was measured: \(historyCells.checked) cells")
-            #expect(historyCells.cut.isEmpty, "the History page's cells: \(historyCells.cut)")
-            report.append("History page: \(historyRows.count) row(s), first \(historyRows.first?.cells ?? []); \(historyCells.checked) cells measured, "
-                + "cut: \(historyCells.cut.isEmpty ? "none" : historyCells.cut.joined(separator: "; "))")
-            if let note = try Self.captureWindowImage(window, name: "window-1728x1084-history") {
-                print("PX-073-G15 image: \(note)")
+            let recordedCut = clipped()
+            #expect(recordedCut.isEmpty, "the Recorded page: \(recordedCut)")
+            report.append("Recorded page: \(Self.recordedEntries(client)); clipped sideways: \(recordedCut.isEmpty ? "none" : recordedCut.joined(separator: ", "))")
+            if let note = try Self.captureWindowImage(window, name: "window-1728x1084-recorded") {
+                print("PX-073-G20 image: \(note)")
             }
-            try Self.chooseLive(client)
-            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Live again") {
-                Self.modeControlsShow(client, history: false)
-            }
+            NativeActivation.click(try #require(try view(Self.recordedStopID(0)) as? NSButton))
+            try await client.waitForLabel(Self.recordButtonID, "Start Recording")
+            try await show(Self.windowProcessesPageID)
 
             // The image of the window as it opens, at its default size with nothing selected. In
             // a capture run that state is made here: sorted by CPU again, as the Default view
@@ -3370,36 +3285,220 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// Where PX-073-G19's images go, when set.
+    fileprivate static let readoutCaptureVariable = "PX073G19_CAPTURE_DIR"
+
+    /// PX-073-G19, the owner's review of the window, in the unchanged generic client over srtop:
+    ///
+    ///  - every graph of the window (the four cards, the process details' two and the two device
+    ///    graphs) says under the pointer what its samples are, each figure with its unit; the
+    ///    readout is there while new samples arrive, and gone when the pointer is;
+    ///  - each of them states the value of its top line, and the CPU graph of a nearly idle process
+    ///    is drawn to the whole of one CPU;
+    ///  - no Text of the window is cut, at every width from 760 to 2560 points.
+    ///
+    /// With `PX073G19_CAPTURE_DIR` set it also writes images of the window with the readout over
+    /// it, at several sizes (`PX073_CAPTURE_APPEARANCE` as for the other captures).
+    @Test(.timeLimit(.minutes(5)))
+    @MainActor
+    func everyGraphReadsUnderThePointerAndStatesItsScaleAndNoTextIsCut() async throws {
+        let capturing = ProcessInfo.processInfo.environment[Self.readoutCaptureVariable] != nil
+        // Enough history for the small graphs to have a line to look at.
+        let sampling = capturing ? ["--refresh-interval-ms", "1000", "--prefill-history", "900"]
+            : ["--refresh-interval-ms", "500", "--prefill-history", "300"]
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run", "--prefill-recordings", "2"] + sampling,
+            socketTimeout: .seconds(120)
+        ) { client in
+            let residentGraph = NodeId(329)
+            client.inspector = client.controller.makeSemanticInspector()
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.dashboardCPUGraphID, Self.dashboardDrillGraphID)
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            // The test process is not the active application and its window is concealed: both are
+            // pinned, and so is the pointer. The panel is this test's own, which no graph of
+            // another suite can take between two awaits.
+            let panel = MetricsReadoutPanel()
+            panel.surroundings.applicationIsActive = { true }
+            panel.surroundings.windowIsSeen = { _ in true }
+            panel.surroundings.windowIsUnderPointer = { _, _ in true }
+            @MainActor func graph(_ id: NodeId) throws -> MetricsGraphView {
+                try #require(registry.view(for: id) as? MetricsGraphView, "#\(id.value) is a native graph")
+            }
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(400))
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            @MainActor func show(_ page: NodeId) async throws {
+                guard tabs.shownPageID != page else { return }
+                tabs.strip.selectedSegment = try #require(tabs.tabPageIDs.firstIndex(of: page))
+                _ = tabs.strip.sendAction(tabs.strip.action, to: tabs.strip.target)
+                try await AsyncTestSupport.eventually(timeout: .seconds(10), description: "page #\(page.value) shown") { tabs.shownPageID == page }
+            }
+            /// The pointer comes to `fraction` of the plot, rests while samples arrive, and leaves.
+            /// A part of a larger figure states no scale: a Text over it does.
+            @MainActor func read(_ id: NodeId, at fraction: CGFloat, _ name: String, isPart: Bool = false) async throws {
+                let view = try graph(id)
+                view.scrollToVisible(view.bounds)
+                window.contentView?.layoutSubtreeIfNeeded()
+                let plot = view.plotRect
+                // Inside the graph: its right end itself is not its own.
+                let place = view.convert(NSPoint(x: min(plot.minX + fraction * plot.width, plot.maxX - 0.5), y: plot.midY), to: nil)
+                let screen = window.convertPoint(toScreen: place)
+                @MainActor func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                    try #require(NSEvent.enterExitEvent(
+                        with: type, location: place, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
+                    ))
+                }
+                view.readoutPanel = panel
+                panel.surroundings.pointer = { screen }
+                view.mouseEntered(with: try event(.mouseEntered))
+                let newest = try #require(view.snapshot?.newestOffset)
+                #expect(panel.graph === view && panel.parent === window && panel.isVisible, "\(name): at once")
+                let (attached, width) = (panel.attachCount, view.bounds.width)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name): two more samples") {
+                    (view.snapshot?.newestOffset ?? 0) >= newest + 1000
+                }
+                // No event since the first: the panel never left the window, and says what has come.
+                let readout = try #require(view.readout, "\(name): still there after new samples")
+                #expect(panel.graph === view && panel.parent === window && panel.isVisible && panel.readout == readout, "\(name): in the panel")
+                #expect(panel.attachCount == attached, "\(name): it was never taken off the window")
+                #expect(view.bounds.width == width, "\(name): new figures move no card")
+                #expect(readout.title.hasSuffix("UTC") || readout.title.hasSuffix("UTC)"), "\(name): \(readout.title)")
+                #expect(readout.rows.map(\.name) == view.snapshot?.series.map(\.label), "\(name): every line by its name")
+                for row in readout.rows {
+                    let stated = row.value.range(of: #"^[0-9.]+(%| [KMGT]?i?B(/s)?)( of .+)?$"#, options: .regularExpression)
+                    #expect(stated != nil, "\(name): \(row.name) \(row.value)")
+                }
+                view.display()
+                #expect((view.lastScaleLabels?.primary?.contains(where: \.isNumber) == true) == !isPart, "\(name) states its scale: \(String(describing: view.lastScaleLabels))")
+                print("PX-073-G19 readout: \(name): \(readout.title); \(readout.rows.map { "\($0.name) \($0.value)" }); scale \(view.lastScaleLabels?.primary ?? "none")")
+                if let note = try Self.captureWindowImage(window, name: "readout-\(name)", variable: Self.readoutCaptureVariable) {
+                    print("PX-073-G19 image: \(note)")
+                }
+                panel.surroundings.pointer = { nil }
+                view.mouseExited(with: try event(.mouseExited))
+                #expect(panel.graph == nil && panel.parent == nil && !panel.isVisible, "\(name): gone with the pointer")
+            }
+            @MainActor func select(_ name: String) async throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.contains(name) }, "\(name) is listed")
+                let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the history of \(name)") {
+                    (registry.view(for: NodeId(487)) as? NSTextField)?.stringValue == name
+                        && ((registry.view(for: Self.dashboardDrillGraphID) as? MetricsGraphView)?.snapshot?.series.first?.samples.count ?? 0) > 2
+                }
+            }
+
+            try await settle(NSSize(width: 1280, height: 852))
+            // A nearly idle process: drawn to one whole CPU, not to its own 0.4%.
+            try await select("srtop")
+            let idle = try graph(Self.dashboardDrillGraphID)
+            #expect(idle.drawnValueRange(for: .primary) == 0...100)
+            #expect(try graph(residentGraph).drawnValueRange(for: .primary)?.lowerBound == 0)
+            for (id, name) in [(Self.dashboardDrillGraphID, "1280-srtop-cpu"), (residentGraph, "1280-srtop-memory")] {
+                try await read(id, at: 1, name)
+            }
+            #expect(idle.lastScaleLabels?.primary == "100%")
+            try await select("rdash-busy")
+            #expect(idle.drawnValueRange(for: .primary) == 0...100)
+
+            let cards = [
+                (Self.dashboardCPUGraphID, "cpu"), (Self.dashboardMemoryGraphID, "memory"),
+                (Self.dashboardDiskGraphID, "disk"), (Self.dashboardNetworkGraphID, "network"),
+            ]
+            for (size, graphs) in [
+                (NSSize(width: 1145, height: 875), cards + [(Self.dashboardDrillGraphID, "process-cpu")]),
+                (NSSize(width: 760, height: 600), cards), (NSSize(width: 1728, height: 1084), Array(cards.suffix(1))),
+            ] {
+                try await settle(size)
+                for (id, name) in graphs { try await read(id, at: 1, "\(Int(size.width))-\(name)") }
+            }
+            for page in Self.devicePages {
+                try await show(page.page)
+                _ = try await Self.selectDevice(client, page, row: 0)
+                try await settle(NSSize(width: 1145, height: 875))
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(page.name): samples") {
+                    ((registry.view(for: page.graph) as? MetricsGraphView)?.snapshot?.newestOffset ?? 0) > 0
+                }
+                try await read(page.graph, at: 1, "1145-\(page.name.lowercased())-device")
+            }
+            // The Recorded page's graphs (PX-073-G20): each of one process, whose name and PID its
+            // accessible name says, drawn to the scale that stands over it.
+            try await show(Self.recordedPageID)
+            try await settle(NSSize(width: 1145, height: 875))
+            for (slot, process) in ["rdash-busy, PID 4410", "rdash-disk, PID 4416"].enumerated() {
+                for (id, name) in zip(Self.recordedGraphIDs(slot), ["CPU", "Resident memory"]) {
+                    try await read(id, at: 0.85, "1145-recorded-\(slot)-\(name)", isPart: true)
+                    let drawn = try graph(id), top = (registry.view(for: NodeId(id.value - 1)) as? NSTextField)?.stringValue
+                    #expect(drawn.isPart && drawn.snapshot?.series.count == 1)
+                    #expect(drawn.accessibilityLabel() == "\(name) of \(process)", "\(drawn.accessibilityLabel() ?? "nil")")
+                    let scale = try #require(drawn.drawnValueRange(for: .primary)).upperBound
+                    let stated = top.flatMap { Double($0.prefix { $0.isNumber || $0 == "." }) }
+                    #expect(stated == (name == "CPU" ? scale : scale / 1_048_576), "\(name): the text over the graph, \(top ?? "nil"), is its scale, \(scale)")
+                }
+            }
+            // Every Text of the window at the width of its frame needs no more height than it has,
+            // with the Recorded page shown and with the Processes page.
+            var cut: [String] = []
+            let content = try #require(window.contentView)
+            for page in [Self.recordedPageID, Self.windowProcessesPageID] {
+                try await show(page)
+                var laidOut: [CGFloat] = []
+                for width in stride(from: CGFloat(760), through: 2560, by: 20) {
+                    // The content itself, so that no display clamps the width to its own.
+                    content.setFrameSize(NSSize(width: width, height: content.frame.height))
+                    content.layoutSubtreeIfNeeded()
+                    laidOut.append(tabs.convert(tabs.bounds, to: content).width)
+                    for handle in registry.allHandles {
+                        guard let field = handle.view as? NSTextField, !field.isEditable, field.window === window,
+                              !field.isHiddenOrHasHiddenAncestor, !field.stringValue.isEmpty, let cell = field.cell else { continue }
+                        let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
+                        if needed > field.bounds.height + 0.5 { cut.append("\(Int(width)) wide: #\(handle.nodeID.value) '\(field.stringValue)'") }
+                    }
+                }
+                #expect(laidOut.count == 91 && zip(laidOut, laidOut.dropFirst()).allSatisfy { $1 - $0 == 20 } && laidOut[0] > 700 && laidOut[0] <= 760, "every width was laid out: \(laidOut)")
+            }
+            #expect(cut.isEmpty, "\(cut.count) cut, such as \(cut.prefix(5))")
+            for width in [CGFloat(760), 900, 1145, 1280, 1728, 2560] where capturing {
+                try await settle(NSSize(width: width, height: width < 1000 ? 600 : 875))
+                _ = try Self.captureWindowImage(window, name: "window-\(Int(width))", variable: Self.readoutCaptureVariable)
+            }
+        }
+    }
+
     // PX-073-G14: the window's commands (apps/srtop/src/chrome.rs): the toolbar and its items, the
     // View and Process menus, the process table's context menu and the sheets.
     fileprivate static let chromeToolbarID = NodeId(331)
     /// The toolbar's items, left to right, with their labels (window-chrome.md §5.1). Node 336 is
     /// the flexible space; node 26 is the filter field, a search field.
     fileprivate static let chromeToolbarItems: [(id: NodeId, label: String)] = [
-        (NodeId(332), "Pause"), (NodeId(333), "Refresh"), (NodeId(334), "Live or History"),
+        (NodeId(332), "Pause"), (NodeId(333), "Refresh"),
         (NodeId(335), "Whose processes"), (NodeId(336), ""), (NodeId(337), "Tag"), (NodeId(338), "Terminate…"),
         (NodeId(339), "Saved view"), (NodeId(340), "Graphs"), (NodeId(341), "Inspector"), (NodeId(26), "Filter processes"),
     ]
     fileprivate static let chromeToolbarSpacerID = NodeId(336)
     fileprivate static let chromeToolbarPauseID = NodeId(332)
-    fileprivate static let chromeToolbarModeID = NodeId(334)
     fileprivate static let chromeToolbarGraphsID = NodeId(340)
     fileprivate static let chromeToolbarInspectorID = NodeId(341)
     fileprivate static let chromeFilterFieldID = NodeId(26)
     fileprivate static let chromeViewMenuID = NodeId(342)
     fileprivate static let chromeProcessMenuID = NodeId(427)
     fileprivate static let chromeMenuPauseID = NodeId(343)
-    fileprivate static let chromeMenuLiveID = NodeId(357)
-    fileprivate static let chromeMenuHistoryID = NodeId(358)
     fileprivate static let chromeMenuGraphMemoryID = NodeId(400)
     fileprivate static let chromeMenuGraphsRestoreID = NodeId(404)
     fileprivate static let chromeMenuGraphsID = NodeId(406)
     fileprivate static let chromeMenuInspectorID = NodeId(407)
     fileprivate static let chromeContextMenuID = NodeId(437)
-    /// The Buttons of the content area in the default state (Live, the filter bar hidden, four
-    /// cards): the Graphs disclosure button, the cards' info buttons, Previous and Next beside the
-    /// Find field, and the inspector's Tag and Terminate… (window-chrome.md §10 check 1).
-    fileprivate static let chromeContentButtonIDs: [UInt64] = [231, 246, 250, 254, 258, 44, 45, 79, 328]
+    /// The Buttons of the content area in the default state (the filter bar hidden, four cards): the
+    /// Graphs disclosure button, the cards' info buttons, Previous and Next beside the Find field,
+    /// and the inspector's Tag, Terminate… and Start Recording (window-chrome.md §10 check 1, §12).
+    fileprivate static let chromeContentButtonIDs: [UInt64] = [231, 246, 250, 254, 258, 44, 45, 79, 328, 621]
 
     /// The titles of the shown items of the two menus and of their submenus, a separator as "-", in
     /// the default state of `--fake-host --dashboard --process-history --actions dry-run` with saved
@@ -3407,22 +3506,19 @@ extension ProcessExplorerShellTests {
     /// its direction while it is the sort key, so those are compared without it.
     fileprivate static let chromeMenuTitles: [(menu: NodeId, titles: [String])] = [
         (NodeId(342), [
-            "Pause Updates", "Refresh Now", "Update Interval", "-", "Live", "History", "History Time", "-",
-            "My Processes Only", "All Users", "-", "As Process Tree", "Follow Selected Process", "Show User Threads",
+            "Pause Updates", "Refresh Now", "Update Interval", "-",
+            "My Processes Only", "All Users", "-", "As Process Tree", "Show User Threads",
             "Show Kernel Threads", "-", "Sort By", "Columns", "Meters", "Graphs", "-", "Hide Graphs", "Hide Inspector",
-            "Customize Layout…", "-", "Show Disks", "Show Network", "-", "Saved Views",
+            "Customize Layout…", "-", "Show Disks", "Show Network", "Show Recorded", "-", "Saved Views",
         ]),
         (NodeId(345), ["250 ms", "500 ms", "1 s", "2 s", "5 s", "10 s", "30 s", "60 s", "-", "Other…"]),
-        (NodeId(359), [
-            "Oldest Sample", "Earlier Sample", "Later Sample", "Newest Sample", "-", "Compare from This Time", "Clear Comparison",
-        ]),
         (NodeId(376), ["PID", "Name", "Resident", "CPU"]),
         (NodeId(381), ["PID", "Name", "Resident", "CPU", "-", "Restore Default Columns"]),
         (NodeId(388), ["CPU", "Memory", "Swap", "Load", "Uptime", "Processes", "-", "Hide All Meters", "Restore Default Meters"]),
         (NodeId(398), ["CPU", "Memory", "Disk", "Network", "-", "Restore Default Graphs"]),
         (NodeId(413), ["Default", "-", "Save as New View…", "Rename Active View…", "Delete Active View", "Restore Default Views"]),
         (NodeId(427), [
-            "Find Next", "Find Previous", "Show Filter Bar", "-", "Tag or Untag Selected", "Tag Selected and Descendants",
+            "Find Next", "Find Previous", "Show Filter Bar", "-", "Start Recording", "-", "Tag or Untag Selected", "Tag Selected and Descendants",
             "Clear All Tags", "-", "Terminate…",
         ]),
     ]
@@ -3432,7 +3528,6 @@ extension ProcessExplorerShellTests {
     fileprivate static let chromeShortcuts: [(item: NodeId, display: String, key: String, modifiers: NSEvent.ModifierFlags, keyCode: UInt16)] = [
         (NodeId(343), "⌥⌘P", "p", [.command, .option], 35), (NodeId(344), "⌘R", "r", [.command], 15),
         (NodeId(369), "⌥⌘U", "u", [.command, .option], 32), (NodeId(371), "⌘T", "t", [.command], 17),
-        (NodeId(372), "⇧⌘F", "f", [.command, .shift], 3),
         (NodeId(377), "⌘1", "1", [.command], 18), (NodeId(378), "⌘2", "2", [.command], 19),
         (NodeId(379), "⌘3", "3", [.command], 20), (NodeId(380), "⌘4", "4", [.command], 21),
         (NodeId(387), "⌥⌘R", "r", [.command, .option], 15),
@@ -3507,7 +3602,13 @@ extension ProcessExplorerShellTests {
         if modifiers.contains(.control) { flags.insert(.maskControl) }
         if let made = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: true) {
             made.flags = flags
-            if let event = NSEvent(cgEvent: made), event.charactersIgnoringModifiers?.lowercased() == key {
+            // With Shift, a layout of another script (a Ukrainian or a Greek one) names the key by
+            // its own letter, and by the Latin one with Command held, which is the one AppKit's menus
+            // match there too.
+            if let event = NSEvent(cgEvent: made),
+               event.charactersIgnoringModifiers?.lowercased() == key
+                   || (modifiers.isSuperset(of: [.command, .shift])
+                       && event.characters(byApplyingModifiers: .command)?.lowercased() == key) {
                 return event
             }
         }
@@ -3656,6 +3757,155 @@ extension ProcessExplorerShellTests {
         }
     }
 
+    /// PX-073-G21's images, and only where `PX073G21_CAPTURE_DIR` is set (it waits out the 30 s of
+    /// one question): the Terminate sheet over the window it belongs to, in a small and a large
+    /// window, as a test run asks, as a real run asks (the same sheet without the test line), with a
+    /// refusal and after the question expired, each in AppKit's own drawing and never the screen.
+    /// The expired sheet offers Ask Again, and the question it brings is a new one.
+    @Test(
+        .enabled(if: ProcessInfo.processInfo.environment["PX073G21_CAPTURE_DIR"] != nil),
+        .timeLimit(.minutes(4)))
+    @MainActor
+    func terminateSheetInEveryState() async throws {
+        let variable = "PX073G21_CAPTURE_DIR"
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500",
+            ]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, NodeId(436))
+            let inspector = client.controller.makeSemanticInspector()
+            client.inspector = inspector
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let controller = try #require(registry.handle(for: NodeId(459))?.modelAdapter as? DialogSheetController)
+            let sheet = controller.sheet
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            @MainActor func shownNote() -> String {
+                let note = registry.view(for: NodeId(514)) as? NSTextField
+                return note?.isHiddenOrHasHiddenAncestor == false ? note?.stringValue ?? "" : ""
+            }
+            @MainActor func select(_ pid: String) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID \(pid) listed") {
+                    ((try? client.semanticRows(of: NodeId(5))) ?? []).contains { $0.cells.first == pid }
+                }
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == pid })
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID \(pid) inspected") {
+                    (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID \(pid) ")
+                }
+            }
+            @MainActor func open() async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Terminate… offered") {
+                    registry.handle(for: NodeId(436))?.menuItem?.isEnabled == true
+                }
+                try Self.chooseMenuItem(client, NodeId(436))
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the sheet") { controller.isPresented }
+            }
+            @MainActor func close() async throws {
+                NativeActivation.click(try #require(registry.view(for: NodeId(464)) as? NSButton))
+                try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the sheet closed") { !controller.isPresented }
+            }
+            /// The window with its sheet over it, in both appearances and two sizes.
+            @MainActor func capture(_ name: String) async throws {
+                guard let directory = ProcessInfo.processInfo.environment[variable] else { return }
+                for (size, width, height) in [("small", 900.0, 600.0), ("large", 1728.0, 1084.0)] {
+                    window.setFrame(NSRect(x: 40, y: 40, width: width, height: height), display: true)
+                    try await Task.sleep(for: .milliseconds(300))
+                    for (appearance, native) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                        @MainActor func drawing(_ target: NSWindow) throws -> NSBitmapImageRep {
+                            target.appearance = NSAppearance(named: native)
+                            target.contentView?.layoutSubtreeIfNeeded()
+                            target.display()
+                            let frame = try #require(target.contentView?.superview)
+                            let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+                            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+                            return bitmap
+                        }
+                        let (back, front) = (try drawing(window), try drawing(sheet))
+                        let image = NSImage(size: back.size)
+                        image.lockFocus()
+                        back.draw(in: NSRect(origin: .zero, size: back.size))
+                        NSColor.black.withAlphaComponent(0.25).setFill()
+                        NSRect(origin: .zero, size: back.size).fill(using: .sourceOver)
+                        front.draw(
+                            in: NSRect(
+                                x: ((back.size.width - front.size.width) / 2).rounded(),
+                                y: ((back.size.height - front.size.height) / 2).rounded(),
+                                width: front.size.width, height: front.size.height),
+                            from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+                        image.unlockFocus()
+                        let data = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?
+                            .representation(using: .png, properties: [:])
+                        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                        try data?.write(to: URL(fileURLWithPath: "\(directory)/\(name)-\(size)-\(appearance).png"))
+                        try front.representation(using: .png, properties: [:])?
+                            .write(to: URL(fileURLWithPath: "\(directory)/sheet-\(name)-\(appearance).png"))
+                    }
+                }
+            }
+
+            // Asked, in a test run.
+            try await select("4410")
+            try await open()
+            try await capture("question-test")
+            // Asked, in a real run: the sheet the server publishes then is this one without the
+            // test line (`the_terminate_sheet_opens_with_one_question`), which needs Linux to ask.
+            let aside = try #require(registry.view(for: NodeId(575)))
+            let asked = sheet.frame
+            aside.isHidden = true
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            if let content = sheet.contentView { sheet.setContentSize(content.fittingSize) }
+            try await capture("question")
+            aside.isHidden = false
+            sheet.setFrame(asked, display: true)
+            // Left alone until it expires; then asked again.
+            let first = try #require(ProcessExplorerShellTests.panelConfirm(registry, 0))
+            try await AsyncTestSupport.eventually(timeout: .seconds(45), description: "the question expired") {
+                ProcessExplorerShellTests.panelConfirm(registry, 0) == nil
+            }
+            let again = try #require(registry.view(for: NodeId(84)) as? NSButton)
+            try await AsyncTestSupport.eventually(timeout: .seconds(5), description: "Ask Again") {
+                !again.isHiddenOrHasHiddenAncestor && again.isEnabled
+            }
+            #expect(shownNote() == "You did not answer within 30 seconds, so nothing was sent.")
+            #expect(controller.isPresented && first.window == nil)
+            try await capture("expired")
+            // Where the pointer is during a double-click on Ask Again, on the screen.
+            let pressed = again.convert(again.bounds, to: nil)
+            let pressedOnScreen = sheet.convertToScreen(pressed)
+            NativeActivation.click(again)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "asked again") {
+                ProcessExplorerShellTests.panelConfirm(registry, 1)?.isEnabled == true && again.isHiddenOrHasHiddenAncestor
+            }
+            #expect(shownNote().isEmpty)
+            // Its second click is over no part of the Terminate that came: the two are at the two
+            // ends of the row.
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            let confirm = try #require(ProcessExplorerShellTests.panelConfirm(registry, 1))
+            let confirmOnScreen = sheet.convertToScreen(confirm.convert(confirm.bounds, to: nil))
+            #expect(pressedOnScreen.maxX < confirmOnScreen.minX, "Ask Again \(pressedOnScreen), Terminate \(confirmOnScreen)")
+            print("PX-073-G21 native: Ask Again was at \(pressedOnScreen), Terminate is at \(confirmOnScreen)")
+            NativeActivation.click(confirm)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "answered") { !controller.isPresented }
+            let outcome = try #require(registry.view(for: NodeId(88)) as? NSTextField)
+            try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
+                !outcome.isHiddenOrHasHiddenAncestor && outcome.stringValue.hasPrefix("Test: rdash-busy (PID 4410) ")
+            }
+            window.setFrame(NSRect(x: 40, y: 40, width: 1728, height: 1084), display: true)
+            try await Task.sleep(for: .milliseconds(300))
+            _ = try Self.captureWindowImage(window, name: "outcome-in-the-inspector", variable: variable)
+            // Refused.
+            try await select("1")
+            try await open()
+            #expect(shownNote() == "This process belongs to another user (UID 0); this server only terminates those of its own account (UID 1001).")
+            try await capture("refused")
+            try await close()
+        }
+    }
+
     /// The body of `windowCommandsAreInTheToolbarTheMenusAndTheSheets`.
     @MainActor
     fileprivate static func exerciseWindowCommands(_ client: AutomationClient) async throws {
@@ -3715,6 +3965,8 @@ extension ProcessExplorerShellTests {
             let tree = inspector.snapshot()
             return (tree.node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID 4410 ")
                 && tree.node(NodeId(436))?.state.enabled == true && tree.node(NodeId(432))?.state.enabled == true
+                // The inspector's buttons are shown by the window's own commit, which follows.
+                && registry.view(for: NodeId(328))?.isHiddenOrHasHiddenAncestor == false
         }
 
         // 1. The toolbar: the window's `NSToolbar`, its items the nodes' controls, in order.
@@ -3755,14 +4007,14 @@ extension ProcessExplorerShellTests {
         }
         let search = try #require(toolbar.items.last as? NSSearchToolbarItem, "the last item is a search item")
         #expect(search.searchField === registry.view(for: Self.chromeFilterFieldID), "the search field is node 26's editor")
-        #expect(try view(Self.chromeToolbarModeID) is SemanticChoiceGroupView && view(NodeId(335)) is SemanticChoiceGroupView)
+        #expect(try view(NodeId(335)) is SemanticChoiceGroupView)
         #expect(try view(NodeId(339)) is SemanticSelectButton)
         note("toolbar: \(toolbar.items.count) items in order \(toolbarController.shownNodeIDs.map(\.value)); search field is node 26's")
 
         // 4 (before anything is changed). The content area's Buttons, in the default state.
         let contentButtons = try Self.contentButtons(client, in: window)
         #expect(contentButtons.sorted() == Self.chromeContentButtonIDs.sorted(), "content buttons \(contentButtons)")
-        #expect(contentButtons.count == 9, "\(contentButtons.count) buttons in the content area")
+        #expect(contentButtons.count == 10, "\(contentButtons.count) buttons in the content area")
         note("content area buttons reachable in the accessibility tree: \(contentButtons.count) \(contentButtons)")
 
         // 2. The menu bar: View and Process after the client's Edit menu.
@@ -3785,7 +4037,7 @@ extension ProcessExplorerShellTests {
         }
         // A Toggle is a check item, a Button a command: the checked ones in the default state.
         // (Update Interval: this srtop samples every 500 ms.)
-        for (id, checked) in [(347, true), (348, false), (357, true), (358, false), (369, true), (371, false), (400, true), (414, true)] {
+        for (id, checked) in [(347, true), (348, false), (369, true), (371, false), (400, true), (414, true)] {
             #expect(try menuItem(NodeId(UInt64(id))).state == (checked ? .on : .off), "#\(id) checked: \(checked)")
         }
         // Each command shortcut is its menu item's key equivalent, shown by the menu, and no
@@ -3858,10 +4110,10 @@ extension ProcessExplorerShellTests {
         }
         note("focus shortcuts \(Self.chromeFocusShortcuts.map(\.display)) each moved keyboard focus to nodes \(focusKeys.map(\.0.value)) and sent nothing")
 
-        // 3. The process table's context menu: the three commands.
+        // 3. The process table's context menu: the recording command and the three others.
         let context = try #require(tableView.menu, "the process table has a context menu")
         #expect(context === registry.handle(for: Self.chromeContextMenuID)?.menu)
-        #expect(Self.shownTitles(context) == ["Tag or Untag", "Tag with Descendants", "-", "Terminate…"])
+        #expect(Self.shownTitles(context) == ["Start Recording", "-", "Tag or Untag", "Tag with Descendants", "-", "Terminate…"])
         #expect(Self.leafItems(context).allSatisfy { $0.isEnabled && $0.keyEquivalent.isEmpty })
 
         // 5. The three Graphs controls, each used once: one event, the band hidden or shown,
@@ -4002,72 +4254,114 @@ extension ProcessExplorerShellTests {
         try capture(sheet, "sheet-customize-layout")
         try await dismiss("Customize Layout", NodeId(447), by: NodeId(458))
 
-        // Terminate…: the selected process, Prepare Dry Run as the default button; then the
-        // prepared request's confirmation in the same sheet; Cancel discards it.
+        // Terminate…: one question with Cancel and Terminate (PX-073-G21). Opening it prepares;
+        // Return answers nothing in it, and Escape is Cancel's.
         try Self.chooseMenuItem(client, NodeId(436))
         sheet = try await presented("Terminate", NodeId(459))
-        #expect(inspector.snapshot().node(NodeId(460))?.text == "Dry run: terminate rdash-busy (PID 4410)?")
-        let prepare = try button(NodeId(84))
-        #expect(prepare.window === sheet && prepare.isEnabled && prepare.title == "Prepare Dry Run", "\(prepare.title)")
-        try expectDialogKeys("Terminate", sheet, [(NodeId(84), "return"), (NodeId(464), "escape")])
-        try expectWidth("Terminate", sheet)
-        try capture(sheet, "sheet-terminate")
         @MainActor func actionStatus() -> String { inspector.snapshot().node(NodeId(87))?.text ?? "" }
-        // Return as a user presses it, the sheet being the key window: the first one prepares the
-        // request (so the key does reach the sheet's Buttons here), and the next confirms nothing.
+        let askAgain = try button(NodeId(84))
+        #expect(askAgain.window === sheet && askAgain.isHiddenOrHasHiddenAncestor && askAgain.title == "Ask Again", "\(askAgain.title)")
+        let confirm = try #require(ProcessExplorerShellTests.panelConfirm(registry, 0), "the question is there at once")
+        let cancel = try button(NodeId(464))
+        #expect(confirm.window === sheet && confirm.isEnabled && confirm.title == "Terminate", "\(confirm.title)")
+        #expect(confirm.superview === cancel.superview, "Cancel and Terminate are one button row")
+        #expect(cancel.title == "Cancel" && cancel.isEnabled)
+        #expect(actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)"))
+        try expectDialogKeys("Terminate", sheet, [(NodeId(464), "escape")])
+        // Marked as destructive, by the standard role, and said so to assistive technology's user
+        // by its title and help.
+        #expect(confirm.hasDestructiveAction, "the destructive role is shown as AppKit shows it")
+        #expect(confirm.accessibilityHelp() == "This is a test: nothing is sent to the process.")
+        // Return as a user presses it, the sheet being the key window.
         let router = client.renderer.layoutRenderer.shortcutRouter
         router.isWindowKey = { [sheet] in $0 === sheet }
         @MainActor func pressReturn() throws -> Bool {
             sheet.performKeyEquivalent(with: try Self.keyboardEvent("\r", [], keyCode: 36, in: sheet))
         }
-        let prepareSent = client.tap.events.count
-        #expect(try pressReturn(), "Return is Prepare Dry Run's")
-        try await expectEvents(1, after: prepareSent, "Return in the Terminate sheet")
-        #expect(client.tap.events.last?.wire.nodeID == 84)
-        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "a prepared request with its Confirm in the sheet") {
-            actionStatus().hasPrefix("Prepared #1: terminate PID 4410 · rdash-busy (dry run)")
-                && ProcessExplorerShellTests.panelConfirm(registry, 0)?.window === sheet
-                // Prepare gives its place to Confirm while the request waits (PX-073-G15): the
-                // button row is Cancel and one action, and Return confirms nothing.
-                && prepare.isHiddenOrHasHiddenAncestor
-        }
-        #expect(ProcessExplorerShellTests.panelConfirm(registry, 0)?.superview === prepare.superview,
-                "Confirm is in the sheet's button row")
-        // What Return and the sheet's buttons offer while the prepared request waits.
-        let confirm = ProcessExplorerShellTests.panelConfirm(registry, 0)
         let waiting = actionStatus(), confirmSent = client.tap.events.count
-        #expect(confirm?.isEnabled == true, "Confirm could be pressed")
-        #expect(try !pressReturn(), "nothing in the prepared sheet takes Return")
+        #expect(try !pressReturn(), "nothing in the Terminate sheet takes Return")
         // Nor does AppKit's own default button, which Return presses where no view sees the key.
-        #expect(sheet.defaultButtonCell == nil || sheet.defaultButtonCell !== confirm?.cell, "Confirm is not the default button")
-        #expect(confirm?.keyEquivalent != "\r", "Confirm does not answer Return itself")
-        try await expectEvents(0, after: confirmSent, "Return while the request waits")
+        #expect(sheet.defaultButtonCell == nil || sheet.defaultButtonCell !== confirm.cell, "Terminate is not the default button")
+        #expect(confirm.keyEquivalent != "\r", "Terminate does not answer Return itself")
+        try await expectEvents(0, after: confirmSent, "Return while the question waits")
         #expect(actionStatus() == waiting && ProcessExplorerShellTests.panelConfirm(registry, 0) === confirm,
-                "the request still waits: \(actionStatus())")
-        router.isWindowKey = { $0 === window }
-        note("Terminate, prepared: Confirm \"\(confirm?.title ?? "")\" enabled \(confirm?.isEnabled == true), key equivalent "
-            + "\"\(confirm?.keyEquivalent ?? "")\"; Prepare Dry Run hidden \(prepare.isHiddenOrHasHiddenAncestor)")
-        try expectWidth("Terminate, prepared", sheet)
-        // PX-073-G15, second round (item 15): while the request waits the sheet says it once. Its
-        // Texts are the title, one question naming the process, and one line saying how long
-        // Confirm stays open and what it sends; the opening note (514) and the status line (87,
-        // which still holds the request: the check above reads it) are not shown.
-        let sheetTexts = registry.allHandles.filter { handle in
-            handle.nodeType == .text && handle.view.window === sheet && !handle.view.isHiddenOrHasHiddenAncestor
-                && !((handle.view as? NSTextField)?.stringValue ?? "").isEmpty
-        }.map { ($0.nodeID.value, ($0.view as? NSTextField)?.stringValue ?? "") }
+                "the question still waits: \(actionStatus())")
+        try expectWidth("Terminate", sheet)
+        // The sheet says it once: the title, whose process it is and what Terminate does, and that
+        // this is a test. The reason (514) and the status line (87) are not shown.
+        @MainActor func sheetTexts() -> [UInt64: String] {
+            let texts = registry.allHandles.filter { handle in
+                handle.nodeType == .text && handle.view.window === sheet && !handle.view.isHiddenOrHasHiddenAncestor
+                    && !((handle.view as? NSTextField)?.stringValue ?? "").isEmpty
+            }
+            return Dictionary(uniqueKeysWithValues: texts.map { ($0.nodeID.value, ($0.view as? NSTextField)?.stringValue ?? "") })
+        }
         let question = ProcessExplorerShellTests.panelQuestion(registry, 0)
-        #expect(question == "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?", "\(question)")
-        #expect(sheetTexts.map(\.1).sorted() == [
-            "Confirm within 30 s. Nothing is sent to the process.", "Dry run: terminate rdash-busy (PID 4410)?", question,
-        ].sorted(), "the prepared sheet's texts: \(sheetTexts)")
-        #expect(sheetTexts.contains { $0.0 == 575 } && !sheetTexts.contains { $0.0 == 87 || $0.0 == 514 }, "\(sheetTexts.map(\.0))")
-        #expect(!actionStatus().isEmpty && sheetTexts.allSatisfy { !$0.1.contains("Prepared #") }, "no internal number is shown: \(sheetTexts)")
-        note("Terminate, prepared: the sheet shows \(sheetTexts.map(\.1))")
-        try capture(sheet, "sheet-terminate-prepared")
-        try await dismiss("Terminate", NodeId(459), by: NodeId(464))
-        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the prepared request discarded") {
-            actionStatus() == "Cancelled #1: nothing was requested"
+        #expect(question == "Owned by srui (UID 1001). Terminate asks it to quit (SIGTERM); it may take a moment, or refuse.", "\(question)")
+        #expect(sheetTexts().values.sorted() == [
+            "Terminate rdash-busy (PID 4410)?", question, "This is a test: nothing is sent to the process.",
+        ].sorted(), "the sheet's texts: \(sheetTexts())")
+        #expect(sheetTexts()[460] != nil && sheetTexts()[575] != nil && sheetTexts()[514] == nil && sheetTexts()[87] == nil)
+        note("Terminate: the sheet shows \(sheetTexts().values.sorted()); Terminate's key equivalent \"\(confirm.keyEquivalent)\"")
+        try capture(sheet, "sheet-terminate")
+        // Escape is Cancel: the question is withdrawn and nothing was asked of the process.
+        let escapeSent = client.tap.events.count
+        #expect(try sheet.performKeyEquivalent(with: Self.keyboardEvent("\u{1b}", [], keyCode: 53, in: sheet)), "Escape is Cancel's")
+        try await expectEvents(1, after: escapeSent, "Escape in the Terminate sheet")
+        #expect(client.tap.events.last?.wire.nodeID == 464)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the question withdrawn and the sheet dismissed") {
+            actionStatus() == "Cancelled #1: nothing was requested" && window.attachedSheet == nil
+                && ProcessExplorerShellTests.panelConfirm(registry, 0) == nil
+        }
+        router.isWindowKey = { $0 === window }
+
+        // The context menu's Terminate… on a row that was not the selected one: the menu, opened by
+        // a right-click as AppKit opens it, selects that row, and the command that follows at once
+        // asks about it. Terminate closes the sheet, and the inspector says what came of it.
+        @MainActor func openContextMenu(on pid: String) throws {
+            let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == pid }, "PID \(pid) is listed")
+            #expect(!tableView.selectedRowIndexes.contains(row), "PID \(pid) is not the selected row")
+            tableView.scrollRowToVisible(row)
+            let rect = tableView.rect(ofRow: row)
+            let click = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: tableView.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: 1))
+            // AppKit names the clicked row, then asks the menu's delegate before it shows the menu.
+            #expect(tableView.menu(for: click) === context && tableView.clickedRow == row)
+            context.delegate?.menuNeedsUpdate?(context)
+            #expect(tableView.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
+        }
+        try openContextMenu(on: "4401")
+        try Self.chooseMenuItem(client, NodeId(441))
+        sheet = try await presented("Terminate, another row", NodeId(459))
+        #expect(inspector.snapshot().node(NodeId(460))?.text == "Terminate bash (PID 4401)?")
+        NativeActivation.click(try #require(ProcessExplorerShellTests.panelConfirm(registry, 1), "a question about the clicked row"))
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the answered sheet is dismissed") {
+            (try? controller(NodeId(459)).isPresented) == false && window.attachedSheet == nil
+        }
+        let outcome = try #require(try view(NodeId(88)) as? NSTextField)
+        try await AsyncTestSupport.eventually(timeout: .seconds(15), description: "the inspector's line") {
+            outcome.stringValue == "Test: bash (PID 4401) would have been asked to quit. Nothing was sent."
+                && !outcome.isHiddenOrHasHiddenAncestor && outcome.window === window
+        }
+        note("Terminate, answered: \"\(outcome.stringValue)\"")
+        // A row that cannot be terminated: the reason, and only the way out.
+        try openContextMenu(on: "1")
+        try Self.chooseMenuItem(client, NodeId(441))
+        sheet = try await presented("Terminate, refused", NodeId(459))
+        let refusedTitle = inspector.snapshot().node(NodeId(460))?.text ?? ""
+        #expect(refusedTitle.hasPrefix("Cannot terminate ") && refusedTitle.hasSuffix("(PID 1)"), "\(refusedTitle)")
+        #expect(cancel.title == "Close" && !sheetTexts()[514, default: ""].isEmpty)
+        #expect(ProcessExplorerShellTests.panelConfirm(registry, 2) == nil && askAgain.isHiddenOrHasHiddenAncestor)
+        try capture(sheet, "sheet-terminate-refused")
+        try await dismiss("Terminate, refused", NodeId(459), by: NodeId(464))
+        tableView.selectRowIndexes(
+            IndexSet(integer: try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.first == "4410" })),
+            byExtendingSelection: false)
+        #expect(window.makeFirstResponder(tableView))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "PID 4410 inspected again") {
+            (inspector.snapshot().node(NodeId(56))?.text ?? "").hasPrefix("Selected process: PID 4410 ")
         }
 
         // Save as New View…, Update Interval › Other… and one About, each opened and cancelled.
@@ -4207,6 +4501,15 @@ extension ProcessExplorerShellTests {
             return "no image: the window has no frame view to draw"
         }
         frameView.cacheDisplay(in: frameView.bounds, to: bitmap)
+        // A graph's readout is a window of its own, over this one.
+        let readout = window.childWindows?.first { $0 is MetricsReadoutPanel }
+        if let readout, let panel = readout.contentView,
+           let context = NSGraphicsContext(bitmapImageRep: bitmap) {
+            // Drawn into the image itself: a view cached on its own has no transparent corners.
+            context.cgContext.translateBy(x: readout.frame.minX - window.frame.minX, y: readout.frame.minY - window.frame.minY)
+            panel.displayIgnoringOpacity(panel.bounds, in: context)
+            context.flushGraphics()
+        }
         try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
         let note = "\(path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, the window's own drawing)"
         return note
@@ -4775,5 +5078,583 @@ fileprivate enum DashboardEvidence {
             pdfNote = "; \(pdfURL.path) (\(pdfPNG.count) B)"
         }
         return "\(url.path) (\(bitmap.pixelsWide)x\(bitmap.pixelsHigh) px, \(png.count) B)\(pdfNote)"
+    }
+}
+
+// MARK: - Recording a process (PX-073-G20)
+
+extension ProcessExplorerShellTests {
+    // The Recorded page and the recording control (apps/srtop/src/recorded.rs).
+    fileprivate static let recordedPageID = NodeId(264)
+    fileprivate static let recordButtonID = NodeId(621)
+    fileprivate static let recordedEmptyID = NodeId(577)
+    /// The Scroll of its rows, what stands over and under it, and the time axis's right end.
+    fileprivate static let recordedListID = NodeId(585), recordedHeadingsID = NodeId(579), recordedAxisID = NodeId(587)
+    fileprivate static let recordedAxisEndID = NodeId(592)
+    fileprivate static let recordedHeadingIDs = [NodeId(580), NodeId(581), NodeId(582)]
+    fileprivate static let recordedAxisCellIDs = [NodeId(588), NodeId(589), NodeId(593)]
+    fileprivate static let recordMenuItems = (process: NodeId(622), table: NodeId(624), show: NodeId(628))
+    /// The symbol a recorded process's row has before its name, and the word over its column.
+    fileprivate static let recordedMark = "🔴"
+    fileprivate static let recordedMarkHeading = "Rec"
+
+    /// The nodes of the row in place `slot` (`recorded::entry`): 0 the row, 2 its first column, 5 to
+    /// 7 name, PID and state, 8 Stop, 9 Remove, 11 and 19 the columns of its graphs: each with the
+    /// newest value (+2), average and peak (+3), the scale (+5), the graph (+6) and its table (+7).
+    fileprivate static func recordedEntryID(_ slot: Int, _ part: Int) -> NodeId { NodeId(629 + UInt64(slot) * 27 + UInt64(part)) }
+    fileprivate static func recordedStopID(_ slot: Int) -> NodeId { recordedEntryID(slot, 8) }
+    fileprivate static func recordedRemoveID(_ slot: Int) -> NodeId { recordedEntryID(slot, 9) }
+    /// CPU, then resident memory.
+    fileprivate static func recordedGraphIDs(_ slot: Int) -> [NodeId] { [recordedEntryID(slot, 17), recordedEntryID(slot, 25)] }
+
+    /// The Recorded page's shown entries as a user reads them, each with the button it has.
+    @MainActor
+    fileprivate static func recordedEntries(_ client: AutomationClient) -> [String] {
+        let registry = client.renderer.registry
+        @MainActor func shown(_ id: NodeId) -> Bool { registry.view(for: id)?.isHidden == false }
+        return (0..<4).filter { shown(recordedEntryID($0, 0)) }.map { slot in
+            let texts = [5, 6, 7, 13, 14, 21, 22]
+                .compactMap { (registry.view(for: recordedEntryID(slot, $0)) as? NSTextField)?.stringValue }
+                .filter { !$0.isEmpty }
+            let buttons = [recordedStopID(slot), recordedRemoveID(slot)].filter(shown)
+                .compactMap { (registry.view(for: $0) as? NSButton)?.title }
+            return (texts + buttons).joined(separator: " | ")
+        }
+    }
+
+    /// PX-073-G20 on a real window over SSH: a selected process is live and not recorded; Start
+    /// Recording in its row's context menu, above its graphs or in the Process menu records it, the
+    /// same command then says Stop Recording everywhere, its row has the mark before its name, in a
+    /// column with a word over it (not only a colour), and the Recorded page holds its entry and its line, whatever is
+    /// selected. Stop takes the mark away and keeps the entry; Remove, the only other thing the
+    /// page can do, takes it off the page. The process actions stay enabled throughout.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func aProcessIsRecordedFromItsMenuStoppedAndRemovedOnTheRecordedPage() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ]
+        ) { client in
+            try await Self.exerciseRecording(client, metrics: true)
+        }
+    }
+
+    /// The ordinary way: a right-click on a row that is not selected, and the command at once,
+    /// before srtop has answered the selection. It is for that row; where what the menu said was
+    /// of the row before and does not apply to this one, the status bar says so.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func aCommandChosenAtOnceIsForTheRowRightClicked() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: ["--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run"]
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.recordButtonID, Self.recordMenuItems.show)
+            let inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "process rows") { table.numberOfRows > 1 }
+            @MainActor func rightClick(_ name: String) throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name }, "\(name) is listed")
+                table.scrollRowToVisible(row)
+                let rect = table.rect(ofRow: row)
+                let click = try #require(NSEvent.mouseEvent(
+                    with: .rightMouseDown, location: table.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: 1))
+                let menu = try #require(table.menu(for: click))
+                menu.delegate?.menuNeedsUpdate?(menu)
+                #expect(table.selectedRowIndexes == IndexSet(integer: row), "the menu selected the row it opened on")
+            }
+            // What AppKit shows, not what the replica holds: a commit is published, then rendered.
+            @MainActor func marked() -> [String] {
+                (0..<table.numberOfRows).compactMap { row in
+                    let cells = (table.dataSource as? TableCollectionAdapter)?.rowContent(at: row)?.cells ?? []
+                    return cells.count > 2 && cells[1] == Self.recordedMark ? cells[2] : nil
+                }
+            }
+            @MainActor func shownColumns() -> [String] {
+                Array(table.tableColumns.filter { !$0.isHidden }.map(\.title).prefix(3))
+            }
+            /// The window says of `name`, the selected process, that `word` applies to it.
+            @MainActor func says(_ word: String, of name: String) -> Bool {
+                (registry.view(for: NodeId(487)) as? NSTextField)?.stringValue == name
+                    && registry.handle(for: Self.recordMenuItems.table)?.menuItem?.title == word
+                    && (registry.view(for: Self.recordButtonID) as? NSButton)?.title == word
+            }
+            // Nothing is selected yet, and then a row that is not recorded.
+            for name in ["rdash-busy", "sshd"] {
+                try rightClick(name)
+                try Self.chooseMenuItem(client, Self.recordMenuItems.table)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(name) is recorded") {
+                    marked().contains(name) && shownColumns() == ["PID", "Rec", "Name"] && says("Stop Recording", of: name)
+                }
+                // The next one is chosen over Start Recording again.
+                try rightClick("systemd")
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a row that is not recorded") {
+                    says("Start Recording", of: "systemd")
+                }
+            }
+            try rightClick("sshd")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the word of a recorded one") {
+                says("Stop Recording", of: "sshd")
+            }
+            try rightClick("rdash-net")
+            try Self.chooseMenuItem(client, Self.recordMenuItems.table)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the reason in the status bar") {
+                inspector.snapshot().node(NodeId(312))?.text == "Nothing stopped: rdash-net (PID 4421) is not being recorded."
+            }
+            #expect(marked().sorted() == ["rdash-busy", "sshd"])
+        }
+    }
+
+    /// The same for a client without the metrics profile: the graphs are their fallback tables,
+    /// with a row for every kept sample of every recording, and everything else is the same.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func recordingWorksForAClientWithoutTheMetricsProfile() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "60", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "250",
+            ],
+            clientCapabilities: [Profile.standardWidgetsV1, Profile.terminalV1]
+        ) { client in
+            try await Self.exerciseRecording(client, metrics: false)
+        }
+    }
+
+    @MainActor
+    fileprivate static func exerciseRecording(_ client: AutomationClient, metrics: Bool) async throws {
+        try await client.waitUntilReady(NodeId(5), windowPagesID, recordedPageID, recordButtonID, recordMenuItems.show)
+        let inspector = client.controller.makeSemanticInspector()
+        client.inspector = inspector
+        let registry = client.renderer.registry
+        let window = try #require(registry.allHandles.compactMap(\.window).first)
+        SurfacePresentation.forHostApplication().present(window)
+        let tabs = try #require(registry.view(for: windowPagesID) as? SemanticTabsView)
+        let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+        @MainActor func text(_ id: NodeId) -> String { inspector.snapshot().node(id)?.text ?? "" }
+        @MainActor func button(_ id: NodeId) throws -> NSButton { try #require(registry.view(for: id) as? NSButton, "#\(id.value)") }
+        /// Clicks a button of the page once it is shown and enabled: it is not for the first 0.6 s.
+        @MainActor func clickSettled(_ id: NodeId) async throws {
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "#\(id.value) is enabled") {
+                (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHiddenOrHasHiddenAncestor } == true
+            }
+            NativeActivation.click(try button(id))
+        }
+        /// The command in its four places: the button, the Process menu and the context menu agree.
+        @MainActor func commandSays(_ title: String) -> Bool {
+            (registry.view(for: recordButtonID) as? NSButton)?.title == title
+                && [recordMenuItems.process, recordMenuItems.table].allSatisfy { registry.handle(for: $0)?.menuItem?.title == title }
+        }
+        @MainActor func marked() -> [String] {
+            ((try? client.semanticRows(of: NodeId(5))) ?? []).filter { $0.cells.count > 2 && $0.cells[1] == recordedMark }.map { $0.cells[2] }
+        }
+        @MainActor func select(_ name: String) throws {
+            let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name }, "\(name) is listed")
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        /// The name in each shown row of the Recorded page with its items, in both graphs: each one's
+        /// own, and not their number, which a table's 60 rows or the window keep the same.
+        @MainActor func lines() -> [[String: [String]]] {
+            [0, 1].map { column in
+                let shown = (0..<4).filter { registry.view(for: recordedEntryID($0, 0))?.isHidden == false }
+                return Dictionary(uniqueKeysWithValues: shown.map { slot in
+                    let graph = recordedGraphIDs(slot)[column]
+                    let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
+                    let items = metrics ? (series.first?.samples ?? []).map { "\($0)" }
+                        : ((try? client.semanticRows(of: NodeId(graph.value + 1))) ?? []).map { "\($0.itemID.value) \($0.cells)" }
+                    return (text(recordedEntryID(slot, 5)), items)
+                })
+            }
+        }
+        let prepare = NodeId(84)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "process rows") { table.numberOfRows > 1 }
+        #expect(tabs.tabPageIDs.last == recordedPageID, "the page always has its tab, the last")
+        #expect(inspector.snapshot().node(recordedPageID)?.label == "Recorded", "no number at zero")
+
+        // The page says how to start before anything is recorded.
+        try await showPage(client, recordedPageID)
+        #expect(registry.view(for: recordedEmptyID)?.isHiddenOrHasHiddenAncestor == false)
+        #expect(text(recordedEmptyID).contains("Start Recording"), "\(text(recordedEmptyID))")
+        #expect(recordedEntries(client).isEmpty)
+        try await showPage(client, windowProcessesPageID)
+
+        // Live: from the selection on, not recorded.
+        try select("rdash-busy")
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "a live process") {
+            text(windowHistoryCaptionID) == "Live: not recorded." && commandSays("Start Recording")
+                && (registry.view(for: recordButtonID) as? NSButton)?.isEnabled == true
+                && (registry.view(for: prepare) as? NSButton)?.isEnabled == true
+        }
+        #expect(marked().isEmpty && recordedEntries(client).isEmpty)
+        // Tag and Terminate… are whole in the pane without scrolling, in a low window too.
+        for size in [NSSize(width: 760, height: 560), NSSize(width: 1145, height: 800), NSSize(width: 1145, height: 875)] {
+            window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: false)
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+            window.contentView?.layoutSubtreeIfNeeded()
+            // A Scroll keeps its largest leaf in view through a resize: back to its top.
+            let pane = try #require(try button(NodeId(79)).enclosingScrollView?.documentView)
+            pane.scroll(pane.isFlipped ? .zero : NSPoint(x: 0, y: pane.bounds.maxY))
+            for id in [NodeId(79), NodeId(328)] {
+                let button = try button(id)
+                #expect(!button.isHiddenOrHasHiddenAncestor && button.visibleRect.contains(button.bounds), "\(size): #\(id.value) \(button.visibleRect) of \(button.bounds)")
+            }
+        }
+
+        // Started in its row's context menu.
+        let context = try #require(table.menu, "the process table has a context menu")
+        #expect(shownTitles(context).first == "Start Recording")
+        try chooseMenuItem(client, recordMenuItems.table)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "recorded") {
+            commandSays("Stop Recording") && marked() == ["rdash-busy"]
+                && text(windowHistoryCaptionID).hasPrefix("Recording since ")
+                && inspector.snapshot().node(recordedPageID)?.label == "Recorded 1"
+        }
+        // The mark is read out: the cell's symbol (VoiceOver says "red circle") in the column whose
+        // heading is the word for it.
+        let markedRow = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells[1] == recordedMark })
+        let markField = try #require(table.view(atColumn: 1, row: markedRow, makeIfNecessary: true) as? NSTextField)
+        #expect(markField.stringValue == recordedMark && markField.accessibilityValue() as? String == recordedMark)
+        #expect(markField.cell.map { $0.cellSize.width } ?? .infinity <= markField.frame.width + 0.5, "the mark is whole")
+        // The mark's column takes no room from the names: it is as wide as its mark needs.
+        let markColumn = table.tableColumns[1]
+        #expect(markColumn.width < 50, "the mark's column is \(markColumn.width) pt wide")
+        #expect(markColumn.title == recordedMarkHeading && markColumn.headerCell.accessibilityTitle() == recordedMarkHeading)
+        #expect(table.tableColumns[2].title == "Name" && table.tableColumns[2].width > 4 * markColumn.width, "the names keep the spare width")
+
+        // Another process is selected: the first goes on, the second is not recorded until started.
+        try select("sshd")
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is live") {
+            text(windowHistoryCaptionID) == "Live: not recorded." && commandSays("Start Recording")
+        }
+        NativeActivation.click(try button(recordButtonID))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "two recordings") {
+            marked().sorted() == ["rdash-busy", "sshd"] && commandSays("Stop Recording")
+        }
+        try chooseMenuItem(client, recordMenuItems.show)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "both on the page with their lines") {
+            tabs.shownPageID == recordedPageID && recordedEntries(client).count == 2
+                && lines().allSatisfy { $0.count == 2 && $0.values.allSatisfy { $0.count > 2 } }
+        }
+        let running = recordedEntries(client)
+        #expect(running.allSatisfy { $0.contains(" | \(recordedMark) Recording since ") && $0.contains("UTC | ") && $0.hasSuffix(" | Stop") }, "\(running)")
+        #expect(running.allSatisfy { $0.contains("% | average ") && $0.contains("% · peak ") && $0.contains("iB | peak ") }, "\(running)")
+        #expect((registry.view(for: recordedGraphIDs(0)[0]) is MetricsGraphView) == metrics)
+        #expect((registry.view(for: recordedStopID(0)) as? NSButton)?.accessibilityHelp()?.hasPrefix("Stops recording rdash-busy (PID 4410).") == true)
+        #expect(registry.view(for: recordedEntryID(0, 0))?.accessibilityLabel()?.hasPrefix("rdash-busy, PID 4410, recording since ") == true)
+        for slot in 0..<2 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if metrics {
+                for graph in recordedGraphIDs(slot) {
+                    let native = try #require(registry.view(for: graph) as? MetricsGraphView)
+                    #expect(native.drawnValueRange(for: .primary)?.lowerBound == 0, "a shown scale from 0")
+                    #expect(native.bounds.height >= 62, "\(native.bounds)")
+                }
+            } else {
+                let table = try #require(registry.view(for: NodeId(recordedGraphIDs(slot)[0].value + 1)))
+                #expect(table.frame.height >= 80, "the header and two rows: \(table.frame)")
+            }
+        }
+
+        // Stopped on the page: nothing more is added, the entry stays, the mark goes.
+        try await clickSettled(recordedStopID(0))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is stopped") {
+            recordedEntries(client).first?.contains(" | Stopped ") == true && marked() == ["sshd"]
+        }
+        let stopped = lines()
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "only the other goes on") {
+            zip(lines(), stopped).allSatisfy { Set($0["sshd"] ?? []).subtracting($1["sshd"] ?? []).count > 2 }
+        }
+        #expect(stopped.allSatisfy { ($0["rdash-busy"] ?? []).count > 2 })
+        #expect(lines().map { $0["rdash-busy"] } == stopped.map { $0["rdash-busy"] }, "no value is added after Stop, and none goes")
+        #expect(text(recordedEntryID(0, 13)).isEmpty && text(recordedEntryID(0, 14)).hasPrefix("average "), "no present value; what it came to stays")
+        #expect((registry.view(for: prepare) as? NSButton)?.isEnabled == true, "no page switches a process action off")
+        // Nothing on the page is a process action: its buttons are Stop and Remove.
+        #expect(recordedEntries(client).compactMap { $0.components(separatedBy: " | ").last } == ["Remove", "Stop"])
+
+        // Removed, past the moment in which a double click's second press would reach it.
+        try await clickSettled(recordedRemoveID(0))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is gone") {
+            recordedEntries(client).count == 1 && lines().allSatisfy { Array($0.keys) == ["sshd"] }
+                && inspector.snapshot().node(recordedPageID)?.label == "Recorded 1"
+        }
+        // Stopped in the Process menu: the command is the selected process's on every page.
+        try chooseMenuItem(client, recordMenuItems.process)
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
+            marked().isEmpty && commandSays("Start Recording") && recordedEntries(client).first?.contains(" | Stopped ") == true
+        }
+        try await clickSettled(recordedRemoveID(1))
+        try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the page is empty again") {
+            registry.view(for: recordedEmptyID)?.isHiddenOrHasHiddenAncestor == false
+                && inspector.snapshot().node(recordedPageID)?.label == "Recorded"
+        }
+        print("PX-073-G20 \(metrics ? "native graphs" : "fallback tables"): running \(running); at the stop \(stopped.map { $0.mapValues(\.count) })")
+    }
+
+    /// Where Start Recording is off the window says why, right there: in the line under the button,
+    /// over the graphs, in sight without scrolling from a window 680 points high on, and in the
+    /// button's tooltip. (In the least window, 560
+    /// points high, the button itself is cut: one scroll brings both.) The tab says that there is no
+    /// room too. The line keeps its room where it says other words of one line: the graphs stay.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func whyStartRecordingIsOffStandsUnderTheButton() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500", "--prefill-history", "60", "--prefill-recordings", "4",
+            ],
+            socketTimeout: .seconds(120)
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.recordButtonID, Self.windowHistoryCaptionID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            let button = try #require(registry.view(for: Self.recordButtonID) as? NSButton)
+            let caption = try #require(registry.view(for: Self.windowHistoryCaptionID) as? NSTextField)
+            let pane = try #require(registry.view(for: Self.windowProcessInspectorID) as? NSScrollView)
+            let graph = try #require(registry.view(for: Self.dashboardDrillGraphID))
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "process rows") { table.numberOfRows > 1 }
+            @MainActor func select(_ name: String) throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name })
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            // What is laid out: a button's frame has room for its shadow, more on macOS 15.
+            @MainActor func rect(_ view: NSView) -> NSRect {
+                view.superview?.convert(view.alignmentRect(forFrame: view.frame), to: nil) ?? .zero
+            }
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                try await Task.sleep(for: .milliseconds(300))
+                window.contentView?.layoutSubtreeIfNeeded()
+                // A Scroll keeps its largest leaf in view through a resize: back to its top.
+                let document = try #require(pane.documentView)
+                document.scroll(document.isFlipped ? .zero : NSPoint(x: 0, y: document.bounds.maxY))
+            }
+            let full = "4 of 4 recordings in use. Remove one on the Recorded page to record this process."
+            try select("sshd")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "no room for another") {
+                caption.stringValue == full && !button.isEnabled && button.title == "Start Recording"
+            }
+            let recordedTab = try #require(tabs.tabPageIDs.firstIndex(of: Self.recordedPageID))
+            #expect(tabs.strip.label(forSegment: recordedTab) == "Recorded 4 of 4")
+            for size in [NSSize(width: 1145, height: 792), NSSize(width: 760, height: 680), NSSize(width: 760, height: 560)] {
+                try await settle(size)
+                // The screen may have made the window lower.
+                if window.frame.height < 680 {
+                    caption.scrollToVisible(caption.bounds)
+                    window.contentView?.layoutSubtreeIfNeeded()
+                }
+                let seen = pane.contentView.convert(pane.contentView.bounds, to: nil).insetBy(dx: -0.5, dy: -0.5)
+                let (reason, over, under) = (rect(caption), rect(button), rect(graph))
+                #expect(seen.contains(reason) && seen.contains(over), "\(window.frame.size): \(over) and \(reason) in \(seen)")
+                #expect(reason.maxY <= over.minY + 0.5 && reason.minY >= under.maxY - 0.5, "\(size): under the button and over the graphs")
+                let needed = try #require(caption.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: caption.bounds.width, height: 10_000)).height
+                #expect(needed <= caption.bounds.height + 0.5, "\(size): whole")
+                #expect(button.toolTip == full)
+            }
+
+            // One goes: there is room, and the words change in their place.
+            try await settle(NSSize(width: 1145, height: 792))
+            try await Self.showPage(client, Self.recordedPageID)
+            let ended = try #require((0..<4).first { registry.view(for: Self.recordedRemoveID($0))?.isHidden == false })
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Remove is enabled") {
+                (registry.view(for: Self.recordedRemoveID(ended)) as? NSButton)?.isEnabled == true
+            }
+            NativeActivation.click(try #require(registry.view(for: Self.recordedRemoveID(ended)) as? NSButton))
+            try await Self.showPage(client, Self.windowProcessesPageID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "room for one") {
+                caption.stringValue == "Live: not recorded." && button.isEnabled && tabs.strip.label(forSegment: recordedTab) == "Recorded 3"
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            let place = rect(graph)
+            NativeActivation.click(button)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "recorded") {
+                caption.stringValue.hasPrefix("Recording since ") && button.title == "Stop Recording"
+                    && tabs.strip.label(forSegment: recordedTab) == "Recorded 4 of 4"
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(rect(graph) == place, "the graphs stay where they are")
+        }
+    }
+
+    /// The Recorded page over srtop, in its four rows and with fewer (PX-073-G20): at the window's
+    /// least size the rows are at their least height and they alone scroll; in a larger one they
+    /// fill the page where they fit what the screen allows of it, which two and one always do; the columns stand under their
+    /// headings and over the axis; no text is cut; and a Stop moves no row and no column.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func theRecordedRowsFillThePageAndScrollAloneWhereTheyDoNotFit() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500", "--prefill-history", "300", "--prefill-recordings", "4",
+            ],
+            socketTimeout: .seconds(120)
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.recordedPageID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            try await Self.showPage(client, Self.recordedPageID)
+            let list = try #require(registry.view(for: Self.recordedListID) as? NSScrollView)
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                try await Task.sleep(for: .milliseconds(300))
+                window.contentView?.layoutSubtreeIfNeeded()
+                list.contentView.scroll(to: .zero)
+                list.reflectScrolledClipView(list.contentView)
+            }
+            @MainActor func rect(_ id: NodeId) throws -> NSRect {
+                let view = try #require(registry.view(for: id))
+                return try #require(view.superview).convert(view.alignmentRect(forFrame: view.frame), to: nil)
+            }
+            @MainActor func rows() -> [Int] { (0..<4).filter { registry.view(for: Self.recordedEntryID($0, 0))?.isHidden == false } }
+            @MainActor func check(_ size: NSSize, _ when: String) throws {
+                let lines = [Self.recordedHeadingIDs, Self.recordedAxisCellIDs] + rows().map { slot in [2, 11, 19].map { Self.recordedEntryID(slot, $0) } }
+                let columns = try lines.map { try $0.map(rect) }
+                for line in columns {
+                    for (cell, over) in zip(line, columns[2]) {
+                        #expect(abs(cell.minX - over.minX) <= 1 && abs(cell.maxX - over.maxX) <= 1, "\(when): \(line) and \(columns[2])")
+                    }
+                }
+                for handle in registry.allHandles {
+                    guard let field = handle.view as? NSTextField, !field.isEditable, !field.isHiddenOrHasHiddenAncestor,
+                          field.isDescendant(of: try #require(registry.view(for: Self.recordedPageID))), let cell = field.cell else { continue }
+                    let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: 10_000)).height
+                    #expect(needed <= field.bounds.height + 0.5, "\(when): #\(handle.nodeID.value) '\(field.stringValue)' is cut")
+                }
+            }
+            let small = NSSize(width: 760, height: 560)
+            try await settle(small)
+            #expect(window.frame.size == small, "the page lets the window be as small as it may: \(window.frame.size)")
+            #expect(rows().count == 4)
+            try check(small, "four at the least size")
+            let document = try #require(list.documentView)
+            #expect(document.frame.height > list.contentView.bounds.height + 50, "the rows scroll")
+            for graph in rows().flatMap(Self.recordedGraphIDs) { #expect(registry.view(for: graph)?.bounds.height == 62) }
+            let fixed = [Self.recordedHeadingsID, Self.recordedAxisID, NodeId(597)]
+            let (before, top) = (try fixed.map(rect), try rect(Self.recordedEntryID(0, 0)))
+            list.contentView.scroll(to: NSPoint(x: 0, y: document.frame.height - list.contentView.bounds.height))
+            list.reflectScrolledClipView(list.contentView)
+            #expect(try fixed.map(rect) == before, "the headings, the axis and the note stay")
+            #expect(try rect(Self.recordedEntryID(0, 0)).minY > top.minY + 50)
+            let last = try rect(Self.recordedEntryID(3, 0))
+            #expect(list.convert(list.contentView.frame, to: nil).insetBy(dx: -1, dy: -1).contains(last), "the last row is whole at the end")
+
+            // A Stop, where each row is as high as it has to be: nothing else has moved.
+            try await settle(small)
+            let least = document.frame.height, step = try rect(Self.recordedEntryID(0, 0)).minY - rect(Self.recordedEntryID(1, 0)).minY
+            let places = try rows().flatMap { slot in try [0, 2, 11, 19, 17].map { try rect(Self.recordedEntryID(slot, $0)) } }
+            NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(1)) as? NSButton))
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
+                Self.recordedEntries(client)[1].hasSuffix("| Remove")
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(try rows().flatMap { slot in try [0, 2, 11, 19, 17].map { try rect(Self.recordedEntryID(slot, $0)) } } == places, "no row has moved")
+
+            let usual = NSSize(width: 1280, height: 852)
+            @MainActor func fills(_ when: String) async throws {
+                try await settle(usual)
+                try check(usual, when)
+                // A screen may be lower than the window asked for (AppKit then cuts it: about 650
+                // points on a CI machine): rows that do not fit what there is scroll, as above.
+                let needed = least - CGFloat(4 - rows().count) * step, room = list.contentView.bounds.height
+                guard needed <= room else {
+                    #expect(rows().count > 2, "\(when): two rows fit every window: \(needed) in \(room)")
+                    #expect(abs(document.frame.height - needed) <= 1, "\(when): \(document.frame.height), not \(needed)")
+                    for graph in rows().flatMap(Self.recordedGraphIDs) { #expect(registry.view(for: graph)?.bounds.height == 62, "\(when)") }
+                    return
+                }
+                #expect(document.frame.height <= list.contentView.bounds.height + 1, "\(when): nothing to scroll")
+                let heights = try rows().map { try rect(Self.recordedEntryID($0, 0)).height }
+                #expect(heights.max()! - heights.min()! <= 1.5, "\(when): \(heights)")
+                #expect(heights.reduce(0, +) > list.contentView.bounds.height - 30, "\(when): \(heights) of \(list.contentView.bounds.height)")
+                for slot in rows() {
+                    for graph in Self.recordedGraphIDs(slot) { #expect((registry.view(for: graph)?.bounds.height ?? 0) > heights[0] - 30, "\(when)") }
+                }
+            }
+            try await fills("four")
+            // Every line ends where its recording does, on one axis that ends now.
+            let graphs = rows().flatMap(Self.recordedGraphIDs).compactMap { registry.view(for: $0) as? MetricsGraphView }
+            #expect(graphs.count == 8 && Set(graphs.map { $0.displayedRightOffset }).count == 1)
+            #expect(graphs[4].snapshot?.newestOffset ?? .max < graphs[4].displayedRightOffset ?? 0, "the third ended before")
+            #expect((registry.view(for: Self.recordedAxisEndID) as? NSTextField)?.stringValue == "now")
+            /// Each button waits for a moment where it has come up or moved.
+            @MainActor func press(_ id: NodeId) async throws {
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "#\(id.value) is enabled") {
+                    (registry.view(for: id) as? NSButton).map { $0.isEnabled && !$0.isHidden } == true
+                }
+                NativeActivation.click(try #require(registry.view(for: id) as? NSButton))
+            }
+            for (slot, left) in [(1, 3), (2, 2), (3, 1)] {
+                if registry.view(for: Self.recordedStopID(slot))?.isHidden == false { try await press(Self.recordedStopID(slot)) }
+                try await press(Self.recordedRemoveID(slot))
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "\(left) left") { rows().count == left }
+                try await fills("\(left) left")
+            }
+        }
+    }
+
+    /// Images of the window for a look (PX-073-G20): nothing without `PX073G20_CAPTURE_DIR`. The
+    /// fixture pre-fills fifteen minutes with `PX073G20_RECORDINGS` recordings (0 to 4; of three
+    /// and more the third has ended). Window widths 760, 1280 and 1728, and what each size shows:
+    /// the Processes page with the selected process's graphs, and the Recorded page.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func recordingWindowImages() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["PX073G20_CAPTURE_DIR"] != nil else { return }
+        let count = environment["PX073G20_RECORDINGS"] ?? "0"
+        let name = environment["PX073G20_NAME"] ?? "recorded-\(count)"
+        let capabilities: CapabilitySet = environment["PX073G20_BASE_CLIENT"] == nil
+            ? [Profile.standardWidgetsV1, Profile.terminalV1, MetricsProfile.profileV1]
+            : [Profile.standardWidgetsV1, Profile.terminalV1]
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "1000", "--prefill-history", "900",
+            ] + (count == "0" ? [] : ["--prefill-recordings", count]),
+            clientCapabilities: capabilities,
+            socketTimeout: .seconds(120)
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.recordedPageID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            if let select = environment["PX073G20_SELECT"] {
+                let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+                try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "rows") { table.numberOfRows > 0 }
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.contains(select) })
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                try await Task.sleep(for: .seconds(3))
+            }
+            for (size, frame) in [("760", NSSize(width: 760, height: 560)), ("1280", NSSize(width: 1280, height: 852)), ("1728", NSSize(width: 1728, height: 1084))] {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: frame), display: true)
+                window.contentView?.layoutSubtreeIfNeeded()
+                for (page, title) in [(Self.windowProcessesPageID, "processes"), (Self.recordedPageID, "page")] {
+                    try await Self.showPage(client, page)
+                    try await Task.sleep(for: .milliseconds(900))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    // A Scroll keeps its largest leaf in view through a resize: back to its top.
+                    for handle in registry.allHandles where handle.nodeType == .scroll {
+                        guard let document = (handle.view as? NSScrollView)?.documentView else { continue }
+                        document.scroll(document.isFlipped ? .zero : NSPoint(x: 0, y: document.bounds.maxY))
+                    }
+                    print(try Self.captureWindowImage(window, name: "\(name)-\(title)-\(size)", variable: "PX073G20_CAPTURE_DIR") ?? "")
+                }
+            }
+        }
     }
 }

@@ -7,9 +7,9 @@ use srui_process_explorer::actions::{ActionGate, ActionMode, DryRunExecutor, Pro
 use srui_process_explorer::chrome::{self, *};
 use srui_process_explorer::dashboard::{is_dashboard_node, Panel, NODE_COUNT};
 use srui_process_explorer::history::{History, HistoryConfig, Recording, RecordingId};
-use srui_process_explorer::history_view::{HISTORY_LIVE, HISTORY_SHOW};
 use srui_process_explorer::hostfixture::HostFixtureSource;
 use srui_process_explorer::procfs::MonotonicClock;
+use srui_process_explorer::recorded;
 use srui_process_explorer::refresh::{lock_view, ProcessView, SharedView};
 use srui_process_explorer::saved_views::{SavedViews, SharedSavedViews};
 use srui_process_explorer::settings_file::SettingsStore;
@@ -217,7 +217,10 @@ impl Explorer {
         install_search_handlers(&session, &view);
         install_owner_handlers(&session, &view);
         install_sampling_handlers(&session, &view);
-        install_follow_handlers(&session, &view);
+        // As `main` does: the window has no follow and no History.
+        if !window {
+            install_follow_handlers(&session, &view);
+        }
         install_view_handlers(&session, &view);
         install_thread_handlers(&session, &view);
         install_tag_handlers(&session, &view);
@@ -242,7 +245,14 @@ impl Explorer {
             )
         });
         install_actions(&session, &view, &Arc::new(Mutex::new(gate))).unwrap();
-        install_history_view(&session, &view).unwrap();
+        if !window {
+            install_history_view(&session, &view).unwrap();
+        }
+        // The sheet names the owner, which a worker looks up.
+        assert!(lock_view(&view)
+            .owner_filter()
+            .names()
+            .wait_idle(Duration::from_secs(10)));
         let refuse = Arc::new(Refuse::default());
         session.add_commit_validator(Arc::clone(&refuse) as Arc<dyn CommitValidator>);
         Self {
@@ -714,7 +724,6 @@ fn place(place: &'static str, item: NodeId, title: &str, steps: Vec<Do>) -> Plac
 fn rows() -> Vec<Row> {
     use srui_process_explorer::catalogue::ProcessField;
     use srui_process_explorer::dashboard::PANEL_BUTTONS;
-    use srui_process_explorer::history_view::{HISTORY_LIVE, HISTORY_SHOW};
     use srui_process_explorer::meters::{Meter, MeterAction, METERS, METER_BUTTONS};
     use srui_process_explorer::panel_layout::PanelAction;
     let mut rows: Vec<Row> = Vec::new();
@@ -1306,12 +1315,12 @@ fn rows() -> Vec<Row> {
         )],
     ));
 
-    // 74–75: the process action. Each Terminate… item opens the sheet,
-    // whose default button is Prepare itself.
+    // 74–75: the process action. Every Terminate… item asks the same
+    // question at once (PX-073-G21), and is enabled as Prepare is.
     rows.push(row(
         ACTION_PREPARE,
         selected.clone(),
-        click(ACTION_PREPARE),
+        click(TB_TERMINATE),
         [
             ("Toolbar: Terminate…", TB_TERMINATE),
             ("Process › Terminate…", MP_TERMINATE),
@@ -1320,58 +1329,23 @@ fn rows() -> Vec<Row> {
             ("Inspector: Terminate…", window::INSPECTOR_TERMINATE),
         ]
         .into_iter()
-        .map(|(name, item)| {
-            place(
-                name,
-                item,
-                "Terminate…",
-                vec![Do::Click(item), Do::Click(ACTION_PREPARE)],
-            )
-        })
+        .map(|(name, item)| place(name, item, "Terminate…", click(item)))
         .collect(),
     ));
     rows.push(row(
         ACTION_CANCEL,
-        vec![Do::Select(4410), Do::Click(ACTION_PREPARE)],
+        vec![Do::Select(4410), Do::Click(TB_TERMINATE)],
         click(ACTION_CANCEL),
         vec![Place {
             place: "Terminate sheet: Cancel",
             item: TERMINATE_CANCEL,
             title: Some("Cancel".to_string()),
-            steps: vec![Do::Click(TB_TERMINATE), Do::Click(TERMINATE_CANCEL)],
+            steps: vec![Do::Click(TERMINATE_CANCEL)],
         }],
     ));
 
-    // 76–77: Live and History.
-    rows.push(row(
-        HISTORY_LIVE,
-        click(HISTORY_SHOW),
-        click(HISTORY_LIVE),
-        vec![
-            place(
-                "Toolbar: Live",
-                TB_MODE,
-                "Live or History",
-                vec![Do::Choose(TB_MODE, MODE_LIVE)],
-            ),
-            place("View › Live", MV_LIVE, "Live", flip(MV_LIVE)),
-        ],
-    ));
-    rows.push(row(
-        HISTORY_SHOW,
-        vec![],
-        click(HISTORY_SHOW),
-        vec![
-            place(
-                "Toolbar: History",
-                TB_MODE,
-                "Live or History",
-                vec![Do::Choose(TB_MODE, MODE_HISTORY)],
-            ),
-            place("View › History", MV_HISTORY, "History", flip(MV_HISTORY)),
-        ],
-    ));
-    assert_eq!(number, 77, "§6.1 lists 77 buttons");
+    // 76–77, Live and History, left the window with PX-073-G20 (§12).
+    assert_eq!(number, 75, "§6.1 lists 77 buttons, two of them History's");
 
     // §6.2: the checkboxes.
     let checkbox = |words: &str, today: NodeId, item: NodeId, title: &str, setup: Vec<Do>| Row {
@@ -1382,13 +1356,6 @@ fn rows() -> Vec<Row> {
         places: vec![place("View menu", item, title, vec![Do::Flip(item)])],
         changes: true,
     };
-    rows.push(checkbox(
-        "Follow selected process",
-        FOLLOW_TOGGLE,
-        MV_FOLLOW,
-        "Follow Selected Process",
-        selected,
-    ));
     rows.push(checkbox(
         "Show process tree",
         VIEW_TOGGLE,
@@ -1439,12 +1406,11 @@ fn every_row_of_6_1_and_6_2_resolves_to_its_item_with_todays_rule_and_effect() {
                 TB_SCOPE,
                 MV_MINE,
                 MV_ALL,
-                TB_MODE,
-                MV_LIVE,
-                MV_HISTORY,
                 TB_SAVED_VIEW,
             ]
-            .contains(&place.item);
+            .contains(&place.item)
+                // Never off for the sake of the row selected before.
+                || IN_A_MENU.contains(&place.item);
             if !arranged && !one_of_many {
                 assert_eq!(
                     new.enabled(place.item),
@@ -1569,7 +1535,6 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
         [
             TB_PAUSE,
             TB_REFRESH,
-            TB_MODE,
             TB_SCOPE,
             TB_SPACER,
             TB_TAG,
@@ -1583,7 +1548,6 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     for (item, kind) in [
         (TB_PAUSE, TypeRef::BUTTON),
         (TB_REFRESH, TypeRef::BUTTON),
-        (TB_MODE, TypeRef::CHOICE_GROUP),
         (TB_SCOPE, TypeRef::CHOICE_GROUP),
         (TB_SPACER, TypeRef::SPACER),
         (TB_TAG, TypeRef::BUTTON),
@@ -1623,15 +1587,10 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
             "Refresh Now",
             "Update Interval ›",
             "—",
-            "Live",
-            "History",
-            "History Time ›",
-            "—",
             "My Processes Only",
             "All Users",
             "—",
             "As Process Tree",
-            "Follow Selected Process",
             "Show User Threads",
             "Show Kernel Threads",
             "—",
@@ -1646,6 +1605,7 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
             "—",
             "Show Disks",
             "Show Network",
+            "Show Recorded",
             "—",
             "Saved Views ›",
         ]
@@ -1653,18 +1613,6 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     assert_eq!(
         titles(&e, MV_INTERVAL),
         ["250 ms", "500 ms", "1 s", "2 s", "5 s", "10 s", "30 s", "60 s", "—", "Other…"]
-    );
-    assert_eq!(
-        titles(&e, MV_HISTORY_TIME),
-        [
-            "Oldest Sample",
-            "Earlier Sample",
-            "Later Sample",
-            "Newest Sample",
-            "—",
-            "Compare from This Time",
-            "Clear Comparison",
-        ]
     );
     assert_eq!(titles(&e, MV_SORT), ["PID", "Name", "Resident", "CPU ↓"]);
     assert_eq!(
@@ -1721,6 +1669,8 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
             "Find Previous",
             "Show Filter Bar",
             "—",
+            "Start Recording",
+            "—",
             "Tag or Untag Selected",
             "Tag Selected and Descendants",
             "Clear All Tags",
@@ -1729,12 +1679,19 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
         ]
     );
     // The context menu is the process table's, and the tree's: the same
-    // three commands.
+    // four commands, recording first (PX-073-G20).
     for (menu, collection) in [(CM_TABLE, TABLE), (CM_TREE, TREE)] {
         assert_eq!(e.parent(menu), Some(collection));
         assert_eq!(
             titles(&e, menu),
-            ["Tag or Untag", "Tag with Descendants", "—", "Terminate…"]
+            [
+                "Start Recording",
+                "—",
+                "Tag or Untag",
+                "Tag with Descendants",
+                "—",
+                "Terminate…"
+            ]
         );
     }
     // A check item is a Toggle and a command a Button, as a Menu admits.
@@ -1749,7 +1706,8 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
     for node in NODES {
         assert!(nodes.contains(&node), "{node:?} exists");
     }
-    assert_eq!(chrome::NODE_COUNT, 148);
+    assert_eq!(chrome::NODE_COUNT, 135);
+    assert_eq!(recorded::NODE_COUNT, 139);
     assert_eq!(
         nodes
             .iter()
@@ -1757,15 +1715,16 @@ fn the_toolbar_the_menus_and_the_context_menus_are_section_5s() {
             .count(),
         NODE_COUNT
     );
-    // With the saved views' 15 nodes, the action controls' 5 and the
-    // Live/History view's 16, none of which the dashboard creates.
-    assert_eq!(NODE_COUNT, 388);
-    assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 + 16);
+    // With the saved views' 15 nodes and the action controls' 5, which the
+    // dashboard does not create, and without the shell's 3 of Follow, which it
+    // deletes (PX-073-G20).
+    assert_eq!(NODE_COUNT, 514);
+    assert_eq!(e.session.node_count() - e.before, NODE_COUNT + 15 + 5 - 3);
 }
 
 /// window-chrome.md §10 check 1: the content's buttons, by state.
 #[test]
-fn the_content_holds_nine_buttons_and_eleven_with_the_filter_bar() {
+fn the_content_holds_ten_buttons_and_twelve_with_the_filter_bar() {
     let mut e = Explorer::start();
     // With a process selected: with none the inspector shows no button
     // (`nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_process`).
@@ -1790,6 +1749,7 @@ fn the_content_holds_nine_buttons_and_eleven_with_the_filter_bar() {
         SEARCH_NEXT,
         TAG_TOGGLE,
         window::INSPECTOR_TERMINATE,
+        recorded::RECORD_BUTTON,
     ];
     expected.extend(Panel::ALL.map(|panel| window::card(panel).info));
     expected.sort();
@@ -1797,9 +1757,9 @@ fn the_content_holds_nine_buttons_and_eleven_with_the_filter_bar() {
     shown.sort();
     assert_eq!(
         shown, expected,
-        "Graphs, four info buttons, Previous, Next, Tag, Terminate…"
+        "Graphs, four info buttons, Previous, Next, Start Recording, Tag, Terminate…"
     );
-    assert_eq!(shown.len(), 9);
+    assert_eq!(shown.len(), 10);
     // With the filter bar: Go and Done.
     e.click(MP_FILTER_BAR);
     let mut with_bar = content_buttons(&e);
@@ -1814,7 +1774,7 @@ fn the_content_holds_nine_buttons_and_eleven_with_the_filter_bar() {
     );
     // With the graphs collapsed the four info buttons are not shown.
     e.click(MV_GRAPHS);
-    assert_eq!(content_buttons(&e).len(), 11 - 4);
+    assert_eq!(content_buttons(&e).len(), 12 - 4);
 }
 
 /// window-chrome.md §10 check 3 and §7.7: every shortcut of §5 is on one
@@ -1868,7 +1828,6 @@ fn every_shortcut_is_on_its_menu_item_or_its_field_and_on_nothing_else() {
         "primary+3",
         "primary+4",
         "primary+alt+r",
-        "primary+shift+f",
         "primary+t",
         "primary+shift+t",
         "primary+shift+d",
@@ -1883,7 +1842,7 @@ fn every_shortcut_is_on_its_menu_item_or_its_field_and_on_nothing_else() {
             "{shortcut}"
         );
     }
-    assert_eq!(words.len(), 20, "this design adds no shortcut");
+    assert_eq!(words.len(), 19, "none is added, and Follow's went with it");
     for (item, control, _) in SHORTCUTS {
         assert!(
             e.under(item, MENU_VIEW) || e.under(item, MENU_PROCESS),
@@ -2072,13 +2031,13 @@ fn a_repeated_or_refused_choice_is_put_back() {
             })
             .collect()
     };
-    // Live is chosen; the user picks Live again: a client now shows it
+    // All Users is chosen; the user picks it again: a client now shows it
     // unchecked and reports false.
-    assert!(e.checked(MV_LIVE));
+    assert!(e.checked(MV_ALL));
     let revision = e.session.current_revision();
-    e.flip(MV_LIVE);
-    assert_eq!(sent(&e, revision, MV_LIVE), [Value::Bool(true)]);
-    assert!(e.checked(MV_LIVE) && !e.checked(MV_HISTORY));
+    e.flip(MV_ALL);
+    assert_eq!(sent(&e, revision, MV_ALL), [Value::Bool(true)]);
+    assert!(e.checked(MV_ALL) && !e.checked(MV_MINE));
     // The interval in force, chosen again.
     let revision = e.session.current_revision();
     e.flip(MV_INTERVAL_1000);
@@ -2240,63 +2199,46 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
     e.choose(TB_SAVED_VIEW, saved_item(0));
     assert_eq!(e.chosen(TB_SAVED_VIEW), Some(saved_item(0).get()));
 
-    // Terminate…: the selected process, today's status line, Cancel and
-    // Prepare Dry Run (default). Cancel discards a prepared request.
+    // Terminate…: one question with Cancel and Terminate (PX-073-G21;
+    // `terminate_question_test.rs` has its rules). Cancel sends nothing.
     let before = e.effect();
-    e.click(TB_TERMINATE);
-    assert_eq!(presented(&e), [Sheet::Terminate]);
-    assert_eq!(
-        e.text(TERMINATE_TARGET),
-        "Dry run: terminate rdash-busy (PID 4410)?"
-    );
-    assert!(e
-        .text(window::TERMINATE_NOTE)
-        .starts_with("A dry run comes first"));
-    assert_eq!(e.label(ACTION_PREPARE), PREPARE_TITLE);
-    assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
-    // The idle status line says what the note above it says: not shown
-    // until it says more (PX-073-G15).
     assert!(e.text(ACTIONS_STATUS).contains("nothing is ever sent"));
     assert!(!e.shown(ACTIONS_STATUS));
-    e.click(ACTION_PREPARE);
-    // The status keeps its published text; the sheet does not show it
-    // while the request waits (`a_prepared_request_is_a_title_one_question_and_one_deadline`).
+    e.click(TB_TERMINATE);
+    assert_eq!(presented(&e), [Sheet::Terminate]);
+    assert_eq!(e.text(TERMINATE_TARGET), "Terminate rdash-busy (PID 4410)?");
+    assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
     assert!(e.text(ACTIONS_STATUS).starts_with("Prepared #1"));
     assert!(!e.shown(ACTIONS_STATUS));
-    // The confirmation is in the sheet, under the two status lines.
+    // The question's line is in the body, and its button in the button row,
+    // right of Cancel. The line about an outcome is the inspector's.
     let body = e.children(TERMINATE_BODY);
-    assert_eq!(body[..2], [ACTIONS_STATUS, ACTIONS_OBSERVED]);
-    assert_eq!(body.len(), 3, "a prepared request's confirmation: {body:?}");
-    // The question is in the body and its Confirm button in the button
-    // row, right of Cancel, where Prepare was (PX-073-G15): Prepare gives
-    // its place while a request waits, so Return never confirms.
-    assert_eq!(e.kind(body[2]), TypeRef::COLUMN);
-    let panel = e.children(body[2]);
+    assert_eq!(body.len(), 1, "a prepared request's confirmation: {body:?}");
+    assert_eq!(e.kind(body[0]), TypeRef::COLUMN);
+    assert_eq!(e.parent(ACTIONS_OBSERVED), Some(INSPECTOR));
+    let panel = e.children(body[0]);
     assert_eq!(panel.len(), 1);
     assert_eq!(e.kind(panel[0]), TypeRef::TEXT);
     let buttons = e.children(TERMINATE_BUTTONS);
     assert_eq!(
         buttons[..3],
-        [TERMINATE_SPACER, TERMINATE_CANCEL, ACTION_PREPARE]
+        [ACTION_PREPARE, TERMINATE_SPACER, TERMINATE_CANCEL]
     );
     assert_eq!(buttons.len(), 4, "{buttons:?}");
     assert_eq!(e.kind(buttons[3]), TypeRef::BUTTON);
-    assert_eq!(e.label(buttons[3]), "Confirm Dry Run");
-    // The question in the body names the process.
-    assert!(e.text(panel[0]).contains("PID 4410"));
+    assert_eq!(e.label(buttons[3]), "Terminate");
     assert_eq!(e.property(buttons[3], PropertyRef::SHORTCUT), None);
     assert!(!e.shown(ACTION_PREPARE) && e.enabled(ACTION_CANCEL));
     e.click(TERMINATE_CANCEL);
     assert!(presented(&e).is_empty());
-    assert_eq!(
-        e.children(TERMINATE_BODY).len(),
-        2,
+    assert!(
+        e.children(TERMINATE_BODY).is_empty(),
         "the request was discarded"
     );
-    assert_eq!(e.children(TERMINATE_BUTTONS).len(), 3, "and its Confirm");
+    assert_eq!(e.children(TERMINATE_BUTTONS).len(), 3, "and its button");
     assert_eq!(
         e.property(ACTION_PREPARE, PropertyRef::VISIBILITY),
-        visible()
+        collapsed()
     );
     // What stays is today's own line saying a request was cancelled, as
     // the shell's Cancel leaves it; nothing else changed.
@@ -2311,25 +2253,24 @@ fn each_sheet_opens_applies_and_cancels_with_no_effect_on_cancel() {
         [ACTIONS_STATUS.get().to_string()],
         "only the status line"
     );
-    // Confirmed in the sheet, the dry run's outcome is stated there and
-    // Cancel reads Done.
+    // Answered, the sheet closes, in a dry run too; the inspector says what
+    // came of it.
     e.click(MP_TERMINATE);
-    e.click(ACTION_PREPARE);
     let confirm = e.children(TERMINATE_BUTTONS)[3];
     e.click(confirm);
-    assert_eq!(presented(&e), [Sheet::Terminate]);
-    assert_eq!(e.label(TERMINATE_CANCEL), "Done");
-    assert_eq!(e.children(TERMINATE_BODY).len(), 2);
+    assert!(presented(&e).is_empty());
+    assert!(e.children(TERMINATE_BODY).is_empty());
     assert!(
         e.text(ACTIONS_STATUS).to_lowercase().contains("dry run"),
         "{}",
         e.text(ACTIONS_STATUS)
     );
-    e.click(TERMINATE_CANCEL);
-    assert!(presented(&e).is_empty());
-    // Opened again it reads Cancel again.
+    assert!(e.shown(ACTIONS_OBSERVED));
+    assert!(e.text(ACTIONS_OBSERVED).contains("Nothing was sent"));
+    // Asked again, it is a question again.
     e.click(window::INSPECTOR_TERMINATE);
     assert_eq!(e.label(TERMINATE_CANCEL), "Cancel");
+    assert_eq!(e.children(TERMINATE_BODY).len(), 1);
     e.click(TERMINATE_CANCEL);
 
     // Customize Layout…: a list per section, the selected row's controls,
@@ -2468,7 +2409,6 @@ fn every_line_of_a_sheet_wraps_at_the_sheets_width() {
     let mut e = Explorer::start();
     e.select_process(4410);
     e.click(TB_TERMINATE);
-    e.click(ACTION_PREPARE);
     let sheets: Vec<NodeId> = e
         .children(COLUMN)
         .into_iter()
@@ -2509,7 +2449,7 @@ fn every_line_of_a_sheet_wraps_at_the_sheets_width() {
 
 /// A command whose shell control does not exist is collapsed, never absent:
 /// without `--actions`, a settings file or the process history the tree has
-/// the same nodes, and Terminate…, the saved views and Live/History are not
+/// the same nodes, and Terminate…, the saved views and recording are not
 /// shown.
 #[test]
 fn an_item_without_its_feature_is_collapsed_not_missing() {
@@ -2535,10 +2475,11 @@ fn an_item_without_its_feature_is_collapsed_not_missing() {
         window::INSPECTOR_TERMINATE,
         TB_SAVED_VIEW,
         MV_SAVED,
-        TB_MODE,
-        MV_LIVE,
-        MV_HISTORY,
-        MV_HISTORY_TIME,
+        recorded::RECORD_BUTTON,
+        recorded::MP_RECORD,
+        recorded::CT_RECORD,
+        recorded::CR_RECORD,
+        recorded::MV_RECORDED,
     ] {
         assert_eq!(
             property(item, PropertyRef::VISIBILITY),
@@ -2560,9 +2501,9 @@ fn an_item_without_its_feature_is_collapsed_not_missing() {
             "{node:?}"
         );
     }
-    // History and the pages that need a feature have no tab.
+    // The pages that need a feature have no tab.
     for page in [
-        window::PAGE_HISTORY,
+        window::PAGE_RECORDED,
         window::PAGE_ALERTS,
         window::PAGE_EXPLANATIONS,
     ] {
@@ -2571,13 +2512,17 @@ fn an_item_without_its_feature_is_collapsed_not_missing() {
 }
 
 /// The pages: ⌥⌘I and ⌥⌘N's commands show the Disks and the Network page
-/// (the server sets the `Tabs`' `value`), and History has a tab, and is
-/// shown, exactly while History is chosen.
+/// (the server sets the `Tabs`' `value`), and Show Recorded the Recorded
+/// page, which always has its tab (PX-073-G20).
 #[test]
-fn the_page_commands_select_a_page_and_history_has_a_tab_only_while_chosen() {
+fn the_page_commands_select_a_page_and_recorded_always_has_its_tab() {
     let mut e = Explorer::start();
     let page = |e: &Explorer| e.chosen(window::PAGES).map(NodeId::new);
     assert_eq!(page(&e), Some(window::PAGE_PROCESSES));
+    assert_eq!(
+        e.property(window::PAGE_RECORDED, PropertyRef::VISIBILITY),
+        visible()
+    );
     let revision = e.session.current_revision();
     e.click(MV_DISKS);
     assert_eq!(page(&e), Some(window::PAGE_DISKS));
@@ -2589,58 +2534,23 @@ fn the_page_commands_select_a_page_and_history_has_a_tab_only_while_chosen() {
     assert!(e.text(window::STATUS_LEFT).contains("devices"));
     e.click(MV_NETWORK);
     assert_eq!(page(&e), Some(window::PAGE_NETWORK));
-    // History: its page gets a tab and is shown; the view's own table and
-    // time buttons are on it, and the shell's Live and History buttons are
-    // not shown anywhere.
-    assert_eq!(
-        e.property(window::PAGE_HISTORY, PropertyRef::VISIBILITY),
-        collapsed()
-    );
-    e.choose(TB_MODE, MODE_HISTORY);
-    assert_eq!(
-        e.property(window::PAGE_HISTORY, PropertyRef::VISIBILITY),
-        visible()
-    );
-    assert_eq!(page(&e), Some(window::PAGE_HISTORY));
-    assert!(e.checked(MV_HISTORY) && !e.checked(MV_LIVE));
-    assert_eq!(e.chosen(TB_MODE), Some(MODE_HISTORY.get()));
-    assert!(e.under(
-        srui_process_explorer::history_view::HISTORY_TABLE,
-        window::PAGE_HISTORY
-    ));
-    assert!(e.shown(srui_process_explorer::history_view::HISTORY_TABLE));
-    assert!(e.under(HISTORY_LIVE, window::PARKED) && e.under(HISTORY_SHOW, window::PARKED));
-    assert!(e
-        .text(window::STATUS_LEFT)
-        .contains("showing recorded history"));
-    // Every process action is off while History is shown: Terminate… is
-    // disabled everywhere, exactly as Prepare is.
-    assert!(!e.enabled(ACTION_PREPARE));
-    for item in TERMINATE_ITEMS {
-        assert!(!e.enabled(item), "{item:?}");
-        // The reason is the item's help, as it is Prepare's.
-        assert_eq!(e.help(item), e.help(ACTION_PREPARE), "{item:?}");
+    e.select_process(4410);
+    e.click(recorded::MV_RECORDED);
+    assert_eq!(page(&e), Some(window::PAGE_RECORDED));
+    assert_eq!(e.text(window::STATUS_LEFT), "No recordings");
+    // No page takes the process actions off.
+    for shown in Page::ALL {
+        if [Page::Alerts, Page::Explanations].contains(&shown) {
+            continue;
+        }
+        e.show_page(shown);
+        assert_eq!(page(&e), Some(shown.node()));
+        assert!(e.enabled(ACTION_PREPARE), "{shown:?}");
+        for item in TERMINATE_ITEMS {
+            assert!(e.enabled(item), "{shown:?}: {item:?}");
+        }
+        assert!(e.enabled(window::INSPECTOR_TERMINATE), "{shown:?}");
     }
-    assert!(!e.enabled(window::INSPECTOR_TERMINATE));
-    // A user may look at another page meanwhile; a page with no tab is
-    // refused.
-    e.show_page(Page::Processes);
-    assert_eq!(page(&e), Some(window::PAGE_PROCESSES));
-    // Live: the tab goes and the processes are shown.
-    e.show_page(Page::History);
-    e.flip(MV_LIVE);
-    assert_eq!(
-        e.property(window::PAGE_HISTORY, PropertyRef::VISIBILITY),
-        collapsed()
-    );
-    assert_eq!(page(&e), Some(window::PAGE_PROCESSES));
-    assert!(e.enabled(TB_MODE) && e.checked(MV_LIVE));
-    e.show_page(Page::History);
-    assert_eq!(
-        page(&e),
-        Some(window::PAGE_PROCESSES),
-        "History has no tab in Live"
-    );
 }
 
 /// Today's rule, across the two ways srtop is started: over the same
@@ -2661,13 +2571,11 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
         Do::Type(SEARCH_INPUT, "rdash"),
         Do::Click(SEARCH_NEXT),
         Do::Click(OWNER_MINE),
-        Do::Flip(FOLLOW_TOGGLE),
         Do::Flip(USER_THREADS_TOGGLE),
         Do::Click(ACTION_PREPARE),
         Do::Click(SAMPLING_PAUSE),
         Do::Type(SAVED_VIEW_NAME_INPUT, "Other"),
         Do::Click(SAVED_VIEW_CREATE),
-        Do::Click(HISTORY_SHOW),
     ];
     // The window opens by CPU and the shell by PID (PX-073-G17): the same
     // order first.
@@ -2675,30 +2583,32 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
     shell.click(SORT_NAME);
     let mut compared = 0;
     for (index, step) in script.into_iter().enumerate() {
-        window.act(step);
+        // The window prepares as its sheet opens (PX-073-G21).
+        window.act(match step {
+            Do::Click(ACTION_PREPARE) => Do::Click(TB_TERMINATE),
+            step => step,
+        });
         shell.act(step);
         for node in shell.nodes() {
             let kind = shell.kind(node);
-            // With the dashboard the process history keeps no host summary
-            // (the CPU and Memory cards keep the host's figures, PX-090), so
-            // what History can step through differs by design.
-            let history_time = [
-                srui_process_explorer::history_view::HISTORY_OLDEST,
-                srui_process_explorer::history_view::HISTORY_EARLIER,
-                srui_process_explorer::history_view::HISTORY_LATER,
-                srui_process_explorer::history_view::HISTORY_NEWEST,
-                srui_process_explorer::history_view::COMPARE_MARK,
-                srui_process_explorer::history_view::COMPARE_CLEAR,
-            ];
+            // The window has neither Follow nor Live and History
+            // (PX-073-G20).
+            let gone = !window.exists(node);
+            assert!(
+                !gone
+                    || (FOLLOW_ROW..=FOLLOW_STATUS).contains(&node)
+                    || (204..230).contains(&node.get())
+                    || node.get() >= srui_process_explorer::actions::PANEL_RANGE_START,
+                "{node:?}"
+            );
             if !(kind == TypeRef::BUTTON || kind == TypeRef::TOGGLE)
                 || node.get() >= srui_process_explorer::actions::PANEL_RANGE_START
-                || history_time.contains(&node)
+                || gone
             {
                 continue;
             }
             for property in [PropertyRef::ENABLED, PropertyRef::VALUE, PropertyRef::LABEL] {
-                // The Terminate sheet's default button has the sheet's title
-                // for it.
+                // Prepare is the Terminate sheet's Ask Again (PX-073-G21).
                 // And the inspector's Tag button says Tag or Untag.
                 if (node == ACTION_PREPARE || node == TAG_TOGGLE) && property == PropertyRef::LABEL
                 {
@@ -2713,7 +2623,7 @@ fn the_shells_controls_say_the_same_with_and_without_the_window() {
             }
         }
     }
-    assert!(compared > 3000, "{compared} properties compared");
+    assert!(compared > 2800, "{compared} properties compared");
 }
 
 /// §6.2: the filter bar keeps Go to PID with its field, and says there what
@@ -2858,6 +2768,19 @@ impl Explorer {
     }
 }
 
+/// The commands of the menus that are about one process.
+const IN_A_MENU: [NodeId; 9] = [
+    MP_TAG,
+    MP_TAG_DESCENDANTS,
+    MP_TERMINATE,
+    CT_TAG,
+    CR_TAG,
+    CT_TAG_DESCENDANTS,
+    CR_TAG_DESCENDANTS,
+    CT_TERMINATE,
+    CR_TERMINATE,
+];
+
 /// Item 9: with nothing selected an inspector is a title and one caption,
 /// and every control that acts on the selected process is disabled: the
 /// shell's own, which the toolbar, the menus and the context menus mirror.
@@ -2900,8 +2823,16 @@ fn nothing_selected_is_a_title_and_one_caption_and_disables_what_acts_on_a_proce
                 "{node:?}"
             );
         }
+        // The menus are the exception: one opens before srtop knows its row,
+        // or stands open while another client selects, so its commands are
+        // never off for the sake of the process selected before.
         for item in acts {
-            assert!(!e.enabled(item), "{item:?} ({})", e.label(item));
+            assert_eq!(
+                e.enabled(item),
+                IN_A_MENU.contains(&item),
+                "{item:?} ({})",
+                e.label(item)
+            );
         }
         // The mirror is a mirror: the shell's own controls say it.
         for control in [TAG_TOGGLE, TAG_DESCENDANTS, ACTION_PREPARE] {
@@ -3103,8 +3034,11 @@ fn each_about_sheet_has_a_title_and_its_done_button_at_the_right() {
             e.property(about.done, PropertyRef::SHORTCUT),
             Some(Value::from(srui_sdk::Dialog::DEFAULT_SHORTCUT))
         );
-        // The same shape as the Terminate sheet's button row.
-        assert_eq!(e.kind(e.children(TERMINATE_BUTTONS)[0]), TypeRef::SPACER);
+        // The same shape as the Terminate sheet's button row, after its Ask
+        // Again, which is shown under an expired question only (PX-073-G21).
+        assert_eq!(e.children(TERMINATE_BUTTONS)[0], ACTION_PREPARE);
+        assert!(!e.shown(ACTION_PREPARE));
+        assert_eq!(e.kind(e.children(TERMINATE_BUTTONS)[1]), TypeRef::SPACER);
         // It still opens from its card and closes on Done.
         e.click(window::card(panel).info);
         assert!(e.presented(Sheet::About(panel)));
@@ -3122,51 +3056,21 @@ fn each_about_sheet_has_a_title_and_its_done_button_at_the_right() {
     );
 }
 
-/// Item 15: while a prepared request waits the Terminate sheet shows its
-/// title, one question that names the process and one secondary line, and
-/// nothing else: no request number, and nothing said twice.
+/// PX-073-G21 (it was item 15 of PX-073-G15): the sheet opens with its
+/// question: a title that names the process, one secondary line and, in a dry
+/// run, one line that this is a test. No button or line says Prepare, dry run
+/// or a request's number, and nothing is said twice.
 #[test]
-fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
-    use srui_process_explorer::actions::DEFAULT_INTENT_LIFETIME;
-    let seconds = DEFAULT_INTENT_LIFETIME.as_secs();
-    for (mode, lifetime, title, question, deadline, confirm) in [
-        (
-            ActionMode::DryRun,
-            None,
-            "Dry run: terminate rdash-busy (PID 4410)?",
-            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
-            format!("Confirm within {seconds} s. Nothing is sent to the process."),
-            "Confirm Dry Run",
-        ),
-        (
-            ActionMode::Terminate,
-            None,
-            "Terminate rdash-busy (PID 4410)?",
-            "Send SIGTERM to rdash-busy (PID 4410), owned by UID 1001?",
-            format!(
-                "Confirm within {seconds} s. Confirm sends SIGTERM, which the process may \
-                 handle or ignore."
-            ),
-            "Terminate",
-        ),
-        // The time is the gate's own, never a literal.
-        (
-            ActionMode::DryRun,
-            Some(Duration::from_secs(45)),
-            "Dry run: terminate rdash-busy (PID 4410)?",
-            "Record a dry-run request to terminate rdash-busy (PID 4410), owned by UID 1001?",
-            "Confirm within 45 s. Nothing is sent to the process.".to_string(),
-            "Confirm Dry Run",
-        ),
+fn the_terminate_sheet_opens_with_one_question() {
+    const TITLE: &str = "Terminate rdash-busy (PID 4410)?";
+    const LINE: &str = "Owned by srui (UID 1001). Terminate asks it to quit (SIGTERM); it may \
+         take a moment, or refuse.";
+    const TEST: &str = "This is a test: nothing is sent to the process.";
+    for (mode, expected) in [
+        (ActionMode::DryRun, vec![TITLE, LINE, TEST]),
+        (ActionMode::Terminate, vec![TITLE, LINE]),
     ] {
-        let mut gate = ActionGate::new(
-            mode,
-            Arc::new(DryRunExecutor::default()) as Arc<dyn ProcessActions>,
-        );
-        if let Some(lifetime) = lifetime {
-            gate = gate.with_lifetime(lifetime);
-        }
-        let mut e = Explorer::start_gate(true, gate);
+        let mut e = Explorer::start_with(true, mode);
         // The lines of the sheet a client lays out, top to bottom.
         let lines = |e: &Explorer| -> Vec<String> {
             e.nodes()
@@ -3180,68 +3084,75 @@ fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
         e.select_process(4410);
         e.click(TB_TERMINATE);
         assert!(e.presented(Sheet::Terminate));
-        // Before Prepare: the title and the opening line.
-        let opening = lines(&e);
-        assert_eq!(opening.len(), 2, "{opening:?}");
-        assert_eq!(opening[0], title);
-        assert_eq!(opening[1], e.text(window::TERMINATE_NOTE));
         assert_eq!(
             e.children(TERMINATE),
             [
                 TERMINATE_TARGET,
                 window::TERMINATE_NOTE,
                 TERMINATE_BODY,
-                window::TERMINATE_DEADLINE,
+                window::TERMINATE_ASIDE,
                 TERMINATE_BUTTONS,
             ]
         );
-
-        e.click(ACTION_PREPARE);
         let waiting = lines(&e);
-        assert_eq!(waiting, [title, question, deadline.as_str()], "{mode:?}");
+        assert_eq!(waiting, expected, "{mode:?}");
         for line in &waiting {
-            assert!(!line.contains('#') && !line.contains("Prepared"), "{line}");
+            assert!(!line.contains('#') && !line.contains("repare"), "{line}");
+            assert!(!line.to_lowercase().contains("dry run"), "{line}");
         }
-        assert_eq!(
-            e.property(window::TERMINATE_DEADLINE, PropertyRef::ROLE),
-            Some(Value::from(EnumToken::from(srui_sdk::TextRole::Caption)))
-        );
-        // The opening line and the status line are not shown; the status
-        // keeps its published text, which names the request.
         assert!(!e.shown(window::TERMINATE_NOTE) && !e.shown(ACTIONS_STATUS));
+        // The status keeps its published text, which names the request.
         assert!(e
             .text(ACTIONS_STATUS)
             .starts_with("Prepared #1: terminate PID 4410"));
-        // Confirm is in the button row with no shortcut; Prepare gave its
-        // place while the request waits.
+        // Cancel and Terminate, in that order. Cancel is Escape's; Terminate
+        // has no key, is marked destructive and says what it does.
         let buttons = e.shown_children(TERMINATE_BUTTONS);
         assert_eq!(buttons.len(), 3, "{buttons:?}");
         assert_eq!(buttons[..2], [TERMINATE_SPACER, TERMINATE_CANCEL]);
-        assert_eq!(e.label(buttons[2]), confirm);
+        assert_eq!(e.label(buttons[1]), "Cancel");
+        assert_eq!(e.label(buttons[2]), "Terminate");
         assert_eq!(e.property(buttons[2], PropertyRef::SHORTCUT), None);
+        assert_eq!(
+            e.property(buttons[1], PropertyRef::SHORTCUT),
+            Some(Value::from(srui_sdk::Dialog::CANCEL_SHORTCUT))
+        );
+        assert_eq!(
+            e.property(buttons[2], PropertyRef::ROLE),
+            Some(Value::from(EnumToken::from(
+                srui_sdk::ActionRole::Destructive
+            )))
+        );
+        assert_eq!(
+            e.help(buttons[2]),
+            if mode == ActionMode::Terminate {
+                "Asks rdash-busy (PID 4410) to quit."
+            } else {
+                TEST
+            }
+        );
         assert!(!e.shown(ACTION_PREPARE));
 
-        // Cancelled: the opening line is back, the deadline is gone, and
-        // the status line shows what happened to the request.
+        // Cancelled and opened again: the same question, nothing left over.
         e.click(TERMINATE_CANCEL);
+        assert!(!e.presented(Sheet::Terminate));
         e.click(TB_TERMINATE);
-        let after = lines(&e);
-        assert_eq!(after.len(), 3, "{after:?}");
-        assert_eq!(after[1], e.text(window::TERMINATE_NOTE));
-        assert!(after[2].starts_with("Cancelled #1"), "{after:?}");
-        assert!(!e.shown(window::TERMINATE_DEADLINE));
-        assert!(e.shown(ACTION_PREPARE));
+        assert_eq!(lines(&e), expected, "{mode:?}");
+        assert!(!e.shown(ACTION_PREPARE));
     }
-    // A refusal still shows the status line: a request for a process this
-    // account does not own.
+    // A process that cannot be terminated: why, and only a way out.
     let mut e = Explorer::start();
     e.select_process(1);
     e.click(TB_TERMINATE);
-    if e.enabled(ACTION_PREPARE) {
-        e.click(ACTION_PREPARE);
-    }
-    assert!(e.shown(ACTIONS_STATUS), "{}", e.text(ACTIONS_STATUS));
-    assert!(!e.shown(window::TERMINATE_DEADLINE));
+    assert!(e.presented(Sheet::Terminate));
+    assert!(e.text(TERMINATE_TARGET).starts_with("Cannot terminate "));
+    assert!(e.shown(window::TERMINATE_NOTE) && !e.shown(window::TERMINATE_ASIDE));
+    assert_eq!(
+        e.shown_children(TERMINATE_BUTTONS),
+        [TERMINATE_SPACER, TERMINATE_CANCEL]
+    );
+    assert_eq!(e.label(TERMINATE_CANCEL), "Close");
+    assert!(!e.shown(ACTIONS_STATUS));
 }
 
 /// Item 6: the sort key's heading carries the direction, from the first
@@ -3251,11 +3162,17 @@ fn a_prepared_request_is_a_title_one_question_and_one_deadline() {
 fn the_sorted_columns_heading_carries_the_direction_from_the_first_publication() {
     // Before any sample after the start.
     let mut e = Explorer::build(true, None);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↓", ""]
+    );
     assert_eq!(e.label(MV_SORT_CPU), "CPU ↓");
     assert!(e.checked(MV_SORT_CPU) && !e.checked(MV_SORT_PID));
     e.refresh_at(1_000);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↓", ""]
+    );
     let sort_by = |e: &mut Explorer, item: NodeId| {
         e.send(
             item,
@@ -3266,110 +3183,41 @@ fn the_sorted_columns_heading_carries_the_direction_from_the_first_publication()
     let sort_by_cpu = |e: &mut Explorer| sort_by(e, MV_SORT_CPU);
     // Another column: its catalogued direction, and the arrow leaves CPU.
     sort_by(&mut e, MV_SORT_PID);
-    assert_eq!(e.headings(TABLE), ["PID ↑", "Name", "Resident", "CPU", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID ↑", "", "Name", "Resident", "CPU", ""]
+    );
     assert!(e.checked(MV_SORT_PID) && !e.checked(MV_SORT_CPU));
     sort_by_cpu(&mut e);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↓", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↓", ""]
+    );
     assert_eq!(e.label(SORT_CPU), "Sort by CPU ↓");
     // The same column again: the direction reversed.
     sort_by_cpu(&mut e);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↑", ""]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↑", ""]
+    );
     assert_eq!(e.label(MV_SORT_CPU), "CPU ↑");
     // A sample does not take it off, and the tree's headings say the same.
     e.refresh_at(2_000);
-    assert_eq!(e.headings(TABLE), ["PID", "Name", "Resident", "CPU ↑", ""]);
-    assert_eq!(e.headings(TREE)[..4], ["PID", "Name", "Resident", "CPU ↑"]);
+    assert_eq!(
+        e.headings(TABLE),
+        ["PID", "", "Name", "Resident", "CPU ↑", ""]
+    );
+    assert_eq!(
+        e.headings(TREE)[..5],
+        ["PID", "", "Name", "Resident", "CPU ↑"]
+    );
     // The per-column lists keep one entry per heading.
     for property in [PropertyRef::COLUMN_UNITS, PropertyRef::COLUMN_SENSITIVITIES] {
         assert!(matches!(
             e.property(TABLE, property),
-            Some(Value::List(entries)) if entries.len() == 5
+            Some(Value::List(entries)) if entries.len() == 6
         ));
     }
-}
-
-/// Item 17: the History page's table states each fact alone in its cell,
-/// and its help says what the long cells said. The shell's table is as it
-/// was.
-#[test]
-fn the_history_pages_cells_are_the_fact_alone_and_the_help_says_the_rest() {
-    use srui_process_explorer::history_view::{
-        COLUMNS, HISTORY_MODEL, HISTORY_TABLE, WINDOW_COLUMNS,
-    };
-    let mut e = Explorer::start();
-    e.select_process(4410);
-    e.refresh_at(3_000);
-    e.refresh_at(4_000);
-    // The toolbar's History segment shows the page.
-    e.choose(TB_MODE, MODE_HISTORY);
-    assert_eq!(
-        e.property(window::PAGES, PropertyRef::VALUE),
-        Some(Value::ItemId(ItemId::new(window::PAGE_HISTORY.get())))
-    );
-    assert!(e.shown(HISTORY_TABLE) && e.under(HISTORY_TABLE, window::PAGE_HISTORY));
-    assert_eq!(e.headings(HISTORY_TABLE), WINDOW_COLUMNS);
-    let rows = e.rows_of(HISTORY_MODEL);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    let row = &rows[0];
-    assert_eq!(row.len(), WINDOW_COLUMNS.len());
-    assert_eq!(row[..2], ["4410", "rdash-busy"]);
-    // CPU and Memory are figures: a number and its unit, nothing around it.
-    assert!(
-        row[2].ends_with('%') && row[2].trim_end_matches('%').parse::<f64>().is_ok(),
-        "{}",
-        row[2]
-    );
-    assert!(
-        row[3].ends_with(" MiB") && row[3].trim_end_matches(" MiB").parse::<f64>().is_ok(),
-        "{}",
-        row[3]
-    );
-    // The run state is its word; when it was read is the next column's.
-    assert_eq!(row[4], "running");
-    assert!(row[5].ends_with(" UTC") && row[5].len() <= 16, "{}", row[5]);
-    assert!(row[6].ends_with(" UTC") && row[6].len() <= 16, "{}", row[6]);
-    assert_eq!(row[7].len(), 8, "the instance tag: {}", row[7]);
-    assert!(row[8].ends_with(" UTC"), "{}", row[8]);
-    // Nothing is missing at this time: nothing to note.
-    assert_eq!(row[9], "");
-    // No cell but Note is a sentence.
-    for (cell, heading) in row.iter().zip(WINDOW_COLUMNS).take(9) {
-        assert!(cell.chars().count() <= 24, "{heading}: {cell}");
-        for words in [
-            "of one CPU",
-            "recording ",
-            "resident",
-            "read at",
-            "instance ",
-        ] {
-            assert!(!cell.contains(words), "{heading}: {cell}");
-        }
-    }
-    // What the long cells explained is the table's help.
-    let help = e.help(HISTORY_TABLE);
-    for words in [
-        "share of one CPU",
-        "resident memory",
-        "State read says when",
-        "Every row is of recording ",
-        "A dash is",
-    ] {
-        assert!(help.contains(words), "{words}: {help}");
-    }
-
-    // The shell alone: PX-091's columns and sentences, unchanged.
-    let mut shell = Explorer::shell();
-    shell.select_process(4410);
-    shell.refresh_at(3_000);
-    shell.click(HISTORY_SHOW);
-    assert_eq!(shell.headings(HISTORY_TABLE), COLUMNS);
-    let rows = shell.rows_of(HISTORY_MODEL);
-    let process = rows
-        .iter()
-        .find(|row| row[0].contains("rdash-busy"))
-        .expect("the selected process is recorded");
-    assert!(process[3].ends_with(" of one CPU"), "{}", process[3]);
-    assert!(process[5].starts_with("recording "), "{}", process[5]);
 }
 
 /// Item 18: a page select and the filter-bar toggle sent back to back, the
@@ -3537,20 +3385,18 @@ fn is_number(text: &str) -> bool {
 
 /// Before any scan but the one srtop starts with, nothing is selected, and
 /// nothing that acts on a process is enabled: not Prepare, not one of the
-/// commands that open the Terminate sheet, not Tag.
+/// buttons that open the Terminate sheet, not Tag. (A menu's commands say in
+/// words that nothing is selected.)
 #[test]
 fn the_first_publication_enables_no_command_that_needs_a_process() {
     let e = Explorer::build(true, None);
     for node in [
         ACTION_PREPARE,
         TB_TERMINATE,
-        MP_TERMINATE,
-        CT_TERMINATE,
-        CR_TERMINATE,
         window::INSPECTOR_TERMINATE,
         TAG_TOGGLE,
         TB_TAG,
-        MP_TAG_DESCENDANTS,
+        TAG_DESCENDANTS,
     ] {
         assert!(!e.enabled(node), "{node:?}");
     }
@@ -3806,7 +3652,6 @@ fn a_request_for_a_process_a_filter_hides_is_withdrawn() {
     e.type_text(FILTER_INPUT, "rdash-busy");
     e.select_process(4410);
     e.click(TB_TERMINATE);
-    e.click(ACTION_PREPARE);
     assert!(e.enabled(ACTION_CANCEL), "a request waits for Confirm");
     e.alter(|snapshot| {
         for record in &mut snapshot.records {
@@ -4001,13 +3846,7 @@ fn the_window_follows_what_a_partly_failed_sample_committed() {
     assert!(e.shown(INSPECTOR_STATUS));
     assert_eq!(e.text(window::STATUS_LEFT), "35 processes · none selected");
     // Its record is no target: neither tag command applies to it.
-    for node in [
-        TAG_TOGGLE,
-        TB_TAG,
-        CR_TAG,
-        MP_TAG_DESCENDANTS,
-        ACTION_PREPARE,
-    ] {
+    for node in [TAG_TOGGLE, TB_TAG, TAG_DESCENDANTS, ACTION_PREPARE] {
         assert!(!e.enabled(node), "{node:?}");
     }
 }
@@ -4071,7 +3910,7 @@ fn tag_applies_to_shown_processes_and_threads_are_counted_apart() {
         e.text(window::STATUS_LEFT),
         "36 processes, 2 threads · 1 selected"
     );
-    let thread = e.row(MODEL, 1, &Value::from("worker-4411"));
+    let thread = e.row(MODEL, 2, &Value::from("worker-4411"));
     e.select(TABLE, thread);
     assert_eq!(
         e.text(window::STATUS_LEFT),
@@ -4080,33 +3919,22 @@ fn tag_applies_to_shown_processes_and_threads_are_counted_apart() {
     assert!(!e.enabled(TAG_TOGGLE) && !e.enabled(TAG_DESCENDANTS));
 }
 
-/// Choosing History, whose window commit is refused, is made good by the next
-/// command, paused or not: choosing it again is one.
+/// A recording that started though the window's commit that says so was
+/// refused is stated by the next command, paused or not.
 #[test]
-fn a_refused_history_tab_is_published_by_the_next_command() {
-    for again in [MV_HISTORY, TB_TAG] {
-        let mut e = Explorer::start();
-        e.select_process(4410);
-        e.click(TB_PAUSE);
-        e.refuse(|operation| sets(operation, window::PAGE_HISTORY, PropertyRef::VISIBILITY));
-        e.flip(MV_HISTORY);
-        assert!(!e.shown(window::PAGE_HISTORY));
-        assert!(lock_view(&e.view).window_due());
-        e.allow();
-        if again == MV_HISTORY {
-            e.flip(again);
-        } else {
-            e.click(again);
-        }
-        assert!(e.shown(window::PAGE_HISTORY), "{again:?}");
-        assert_eq!(
-            e.chosen(window::PAGES),
-            Some(window::PAGE_HISTORY.get()),
-            "{again:?}"
-        );
-        assert!(e.checked(MV_HISTORY));
-        assert!(!lock_view(&e.view).window_due());
-    }
+fn a_refused_recording_control_is_published_by_the_next_command() {
+    let mut e = Explorer::start();
+    e.select_process(4410);
+    e.click(TB_PAUSE);
+    e.refuse(|operation| sets(operation, recorded::RECORD_BUTTON, PropertyRef::LABEL));
+    e.click(recorded::RECORD_BUTTON);
+    assert_eq!(e.label(recorded::RECORD_BUTTON), "Start Recording");
+    assert!(lock_view(&e.view).window_due());
+    e.allow();
+    e.click(TB_TAG);
+    assert_eq!(e.label(recorded::RECORD_BUTTON), "Stop Recording");
+    assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 1");
+    assert!(!lock_view(&e.view).window_due());
 }
 
 /// A toolbar toggle whose change was refused is put back to the state the
@@ -4387,18 +4215,12 @@ fn a_long_filter_leaves_the_other_filters_and_the_mode_in_the_status_line() {
     e.type_text(FILTER_INPUT, LONG_FILTER);
     e.type_text(OWNER_INPUT, "srui");
     e.type_text(PID_SET_INPUT, "4410 4409 4405 4381 4380 4377 1 2 15");
-    e.flip(MV_HISTORY);
     let line = e.text(window::STATUS_LEFT);
     assert!(
         line.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS,
         "{line}"
     );
-    for part in [
-        " · filter \"wo",
-        " · user: srui",
-        " · PIDs: 4410",
-        "recorded history",
-    ] {
+    for part in [" · filter \"wo", " · user: srui", " · PIDs: 4410"] {
         assert!(line.contains(part), "{part} in {line}");
     }
 }
@@ -4461,12 +4283,17 @@ fn run_sh_removes_only_its_own_srtops_files() {
     assert_eq!(left, ["settings", "settings.tmp.1"]);
 }
 
-/// The caption under the history graphs says how long samples are kept:
-/// minutes only where they are whole.
+/// The title above the selected process's graphs and the Recorded page's line
+/// say how long samples are kept: minutes only where they are whole.
 #[test]
-fn the_history_caption_states_the_whole_retention() {
+fn the_titles_state_the_whole_retention() {
     let e = Explorer::start();
-    for (seconds, kept) in [(119, "kept 119 s"), (120, "kept 2 min"), (45, "kept 45 s")] {
+    for (seconds, kept) in [
+        (119, "119 seconds"),
+        (120, "2 minutes"),
+        (60, "1 minute"),
+        (45, "45 seconds"),
+    ] {
         let config = HistoryConfig::new(Duration::from_secs(seconds)).unwrap();
         let recording = Recording::new(
             RecordingId::new(0x0119),
@@ -4479,8 +4306,14 @@ fn the_history_caption_states_the_whole_retention() {
         lock_view(&e.view)
             .set_window(&e.session, dashboard::WindowChange::Refresh)
             .unwrap();
-        let caption = e.text(window::HISTORY_CAPTION);
-        assert!(caption.ends_with(kept), "{seconds}: {caption}");
+        assert_eq!(e.text(window::HISTORY_HEADING), format!("Last {kept}"));
+        assert_eq!(
+            e.text(recorded::RECORDED_NOTE),
+            format!(
+                "Keeps the last {kept} of up to 4 processes in srtop's memory. Nothing is \
+                 written to disk."
+            )
+        );
     }
 }
 

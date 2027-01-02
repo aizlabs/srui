@@ -252,20 +252,15 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
             let identifiers = TableCollectionAdapter.columnIdentifiers(for: columns)
             outlineColumn.identifier = identifiers[0]
             outlineColumn.title = columns[0]
-            var matched: [NSUserInterfaceItemIdentifier: NSTableColumn]
-            (matched, others) = TableCollectionAdapter.claimColumns(Array(identifiers.dropFirst()), from: others)
-            for (title, identifier) in zip(columns.dropFirst(), identifiers.dropFirst()) {
-                let column: NSTableColumn
-                if let match = matched.removeValue(forKey: identifier) {
-                    column = match
-                } else if !others.isEmpty {
-                    column = others.removeFirst()
-                    column.identifier = identifier
-                } else {
-                    column = NSTableColumn(identifier: identifier)
-                    column.width = max(80, 360 / CGFloat(columns.count))
-                }
-                column.title = title
+            let claimed: [NSTableColumn?]
+            (claimed, others) = TableCollectionAdapter.claimColumns(
+                Array(columns.dropFirst()), Array(identifiers.dropFirst()), from: others
+            )
+            for (index, claimed) in claimed.enumerated() {
+                let column = claimed ?? NSTableColumn(identifier: identifiers[index + 1])
+                if claimed == nil { column.width = max(80, 360 / CGFloat(columns.count)) }
+                column.identifier = identifiers[index + 1]
+                column.title = columns[index + 1]
                 ordered.append(column)
             }
             if outlineView.headerView == nil {
@@ -277,17 +272,7 @@ public final class OutlineCollectionAdapter: NSObject, NSOutlineViewDataSource, 
             outlineView.headerView = nil
         }
 
-        for leftover in others {
-            outlineView.removeTableColumn(leftover)
-        }
-        for column in ordered where outlineView.tableColumns.contains(column) == false {
-            outlineView.addTableColumn(column)
-        }
-        for (target, column) in ordered.enumerated() {
-            if let current = outlineView.tableColumns.firstIndex(of: column), current != target {
-                outlineView.moveColumn(current, toColumn: target)
-            }
-        }
+        TableCollectionAdapter.arrangeColumns(ordered, removing: others, in: outlineView)
     }
 
     /// Applies `columns` to the view and to the cell projection, then repaints. Unchanged

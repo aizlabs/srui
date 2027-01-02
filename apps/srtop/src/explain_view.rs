@@ -145,7 +145,7 @@ pub const GUIDE_STEPS: [[&str; 3]; 7] = [
     [
         "6",
         "Optional, only where srtop runs with --actions: select a worker and use the action controls as for any process.",
-        "The ordinary Prepare and Confirm, checked on the server; this guide prepares, confirms and sends nothing itself.",
+        "The ordinary request and its confirmation, checked on the server; this guide prepares, confirms and sends nothing itself.",
     ],
     [
         "7",
@@ -620,6 +620,7 @@ mod tests {
             key: key.clone(),
             subject: subject.into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: RunState::Gap(GapReason::NotProvided),
@@ -741,6 +742,7 @@ mod tests {
                     key: k.clone(),
                     subject: long.clone(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu,
                         resident,
                         state: RunState::Gap(GapReason::NotProvided),

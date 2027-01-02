@@ -78,6 +78,22 @@ public enum MetricsFormat {
         }
     }
 
+    /// The widest texts `value` has for a figure of `unit` at any magnitude up to its largest
+    /// prefix, as far as digits are as wide as one another: one per prefix, to be measured in the
+    /// font they are drawn in. A figure on a `share` axis is never above `rangeMax`.
+    public static func widestValues(unit: MetricsUnit, rangeMax: Double? = nil) -> [String] {
+        switch unit {
+        case .bytes, .bytesPerSecond:
+            return [value(1023, unit: unit)]
+                + (1...iec.count).map { value(1023.9 * pow(1024, Double($0)), unit: unit) }
+        case .percent:
+            return [value(rangeMax ?? 9999.9, unit: unit)]
+        default:
+            return [value(9999, unit: unit), value(9999.9, unit: unit)]
+                + (1...si.count).map { value(999.9 * pow(1000, Double($0)), unit: unit) }
+        }
+    }
+
     /// A gap duration, truncated to whole units (spec 8.2 F4): `Ns` below a minute, `Nm` below an
     /// hour, `Nh` below 100 hours, otherwise `>99h`.
     public static func duration(milliseconds ms: UInt64) -> String {

@@ -148,9 +148,6 @@ pub const COLUMNS: [&str; 7] = [
     "Source",
     "Run state",
 ];
-/// Whether the dashboard window's History page shows the fact alone in
-/// each cell ([`WINDOW_COLUMNS`]) where the shell's table shows sentences.
-const WINDOW_SHORT_CELLS: bool = true;
 /// The most rows: every process history and the host summary.
 pub const MAX_ROWS: usize = crate::history::MAX_HISTORY_PROCESSES + 1;
 /// The longest cell, cut mark included.
@@ -659,250 +656,6 @@ fn rows(history: &History, at: u64) -> Vec<Vec<String>> {
     cut_rows(rows)
 }
 
-/// The table's headings in the dashboard's window (PX-073-G15, second
-/// round): each cell there is the fact alone, so no cell is cut in a page
-/// that has the room.
-pub const WINDOW_COLUMNS: [&str; 10] = [
-    "PID",
-    "Process",
-    "CPU",
-    "Memory",
-    "Run state",
-    "Taken at",
-    "State read",
-    "Instance",
-    "Recorded from",
-    "Note",
-];
-/// What the window's table says where there is no figure, state or time to
-/// state at the chosen time; its Note cell says why.
-pub const WINDOW_NO_FIGURE: &str = "—";
-/// The longest cell of the window's table, and the longest Note, cut mark
-/// included: together never more than a shell row's cells.
-const MAX_WINDOW_CELL_BYTES: usize = 64;
-const MAX_WINDOW_NOTE_BYTES: usize = MAX_CELL_BYTES;
-const _: () = assert!(
-    (WINDOW_COLUMNS.len() - 1) * MAX_WINDOW_CELL_BYTES + MAX_WINDOW_NOTE_BYTES
-        <= COLUMNS.len() * MAX_CELL_BYTES
-);
-/// What the short cells leave out, as the window's table says it in its
-/// help: every explanation that was in a cell.
-pub const WINDOW_TABLE_HELP: &str = " In this window each cell is the fact alone. CPU is a \
-     share of one CPU for a process and the busy share of all logical CPUs for the host. \
-     Memory is resident memory for a process and memory used for the host. Run state is the \
-     state the latest scan up to the chosen time read; State read says when, and every later \
-     scan up to the chosen time read the same. Instance tells apart the instances recorded \
-     under one PID. A dash is a figure, state or time not stated at the chosen time: Note \
-     says why, and what else is known of the row.";
-
-/// The window's help for its table: the shell's, what the short cells
-/// leave out, and which recording every row is of (the source is the one
-/// the status bar names).
-pub fn window_table_description(history: &History) -> String {
-    format!(
-        "{TABLE_DESCRIPTION}{WINDOW_TABLE_HELP} Every row is of recording {}, of the source \
-         the status bar names.",
-        history.recording().id()
-    )
-}
-
-/// A reading as the window's cell and, for anything but a sample, as a
-/// clause of the row's Note.
-fn window_reading(
-    history: &History,
-    series: &Series,
-    at: u64,
-    unit: Unit,
-    what: &str,
-    notes: &mut Vec<String>,
-) -> (Option<u64>, String) {
-    match series.at_or_before(at) {
-        Some((offset, Reading::Sample(value))) => (Some(offset), format_value(unit, value)),
-        Some((offset, Reading::Gap(_))) => {
-            let (_, words) = reading_cell(history, series, at, unit, what);
-            notes.push(format!("{what} {words}"));
-            (Some(offset), WINDOW_NO_FIGURE.to_string())
-        }
-        None => {
-            notes.push(format!("no {what} sample kept at this time"));
-            (None, WINDOW_NO_FIGURE.to_string())
-        }
-    }
-}
-
-/// The window's rows at `at`: the same rows as [`rows`], in the same
-/// order, each cell the fact alone ([`WINDOW_COLUMNS`]).
-fn window_rows(history: &History, at: u64) -> Vec<Vec<String>> {
-    let none = || WINDOW_NO_FIGURE.to_string();
-    let taken_at =
-        |offset: Option<u64>| offset.map_or_else(none, |offset| clock(history, offset, false));
-    let processes = history.processes();
-    let mut rows = Vec::with_capacity(MAX_ROWS);
-    for entry in processes {
-        let key = entry.key();
-        let pid = match (&key.pid, &key.thread) {
-            (Observed::Known(pid), Some(thread)) => format!("{pid}/{}", thread.tid),
-            (Observed::Known(pid), None) => pid.to_string(),
-            (Observed::Missing(_), _) => none(),
-        };
-        // The subject is `PID 4421 · rdash-net`: the name is its own cell.
-        let name = match entry.subject().split_once(" · ") {
-            Some((_, name)) => name,
-            None => entry.subject(),
-        };
-        let since = clock(history, entry.since_ms(), false);
-        let mut notes = Vec::new();
-        let [cpu, memory, state, taken, state_at] = match entry.ended() {
-            _ if at < entry.since_ms() => {
-                notes.push("not recorded yet at this time".to_string());
-                [none(), none(), none(), none(), none()]
-            }
-            // An established exit, never its last run state.
-            Some((end, departure)) if at >= end => {
-                notes.push(format!(
-                    "a scan at {} found it {}; read-only",
-                    clock(history, end, false),
-                    departure.verdict()
-                ));
-                [
-                    none(),
-                    none(),
-                    departure.verdict().to_string(),
-                    none(),
-                    none(),
-                ]
-            }
-            ended => {
-                let (cpu_at, cpu) = window_reading(
-                    history,
-                    entry.series(ProcessSeries::CpuShare),
-                    at,
-                    Unit::Percent,
-                    "CPU",
-                    &mut notes,
-                );
-                let (memory_at, memory) = window_reading(
-                    history,
-                    entry.series(ProcessSeries::Resident),
-                    at,
-                    Unit::Bytes,
-                    "memory",
-                    &mut notes,
-                );
-                let log = entry.run_state();
-                let (state, state_at) = match log.at_or_before(at) {
-                    Some((offset, RunState::Read(state))) => {
-                        let read = state_read(history, log, offset);
-                        (
-                            match state.meaning() {
-                                Some(meaning) => meaning.to_string(),
-                                None => state_words(state),
-                            },
-                            read.strip_prefix("at ").unwrap_or(&read).to_string(),
-                        )
-                    }
-                    Some((offset, RunState::Gap(reason))) => {
-                        notes.push(format!(
-                            "run state {}",
-                            state_gap(history, log, offset, reason)
-                        ));
-                        (none(), none())
-                    }
-                    None => {
-                        notes.push("no run state kept at this time".to_string());
-                        (none(), none())
-                    }
-                };
-                if let Some((end, departure)) = ended {
-                    notes.push(format!(
-                        "recorded until a scan at {} found it {}; read-only",
-                        clock(history, end, false),
-                        departure.verdict()
-                    ));
-                }
-                [
-                    cpu,
-                    memory,
-                    state,
-                    taken_at(cpu_at.max(memory_at)),
-                    state_at,
-                ]
-            }
-        };
-        // A PID (or TID) reused by another recorded instance.
-        if let Some(clause) = reuse_clause(processes, key) {
-            notes.push(clause.trim_start_matches(" · ").to_string());
-        }
-        rows.push(vec![
-            pid,
-            name.to_string(),
-            cpu,
-            memory,
-            state,
-            taken,
-            state_at,
-            instance_tag(key),
-            since,
-            notes.join(" · "),
-        ]);
-    }
-    if let (Some(cpu), Some(memory)) = (
-        history.host(HostSeries::CpuBusy),
-        history.host(HostSeries::MemoryUsed),
-    ) {
-        let mut notes = Vec::new();
-        let (cpu_at, cpu) = window_reading(history, cpu, at, Unit::Percent, "CPU", &mut notes);
-        let (memory_at, memory) =
-            window_reading(history, memory, at, Unit::Bytes, "memory", &mut notes);
-        rows.push(vec![
-            none(),
-            "Host".to_string(),
-            cpu,
-            memory,
-            none(),
-            taken_at(cpu_at.max(memory_at)),
-            none(),
-            "this host".to_string(),
-            clock(history, 0, false),
-            notes.join(" · "),
-        ]);
-    }
-    rows.into_iter()
-        .map(|row| {
-            let last = row.len() - 1;
-            row.into_iter()
-                .enumerate()
-                .map(|(column, cell)| {
-                    cut(
-                        &cell,
-                        if column == last {
-                            MAX_WINDOW_NOTE_BYTES
-                        } else {
-                            MAX_WINDOW_CELL_BYTES
-                        },
-                    )
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// [`shown`] as the dashboard's window shows it: the same view with the
-/// table's rows as [`WINDOW_COLUMNS`] cells.
-pub fn shown_in_window(
-    history: &History,
-    mode: Mode,
-    at: Option<u64>,
-    baseline: Option<u64>,
-    now_ms: u64,
-) -> Shown {
-    let mut target = shown(history, mode, at, baseline, now_ms);
-    if let (false, Some(at)) = (target.rows.is_empty(), at) {
-        target.rows = window_rows(history, at);
-    }
-    target
-}
-
 fn row_value(cells: &[String]) -> Value {
     Value::List(
         cells
@@ -934,9 +687,6 @@ pub struct HistoryView {
     compare_items: Vec<ItemId>,
     /// The next free item ID, shared by both models.
     next_item: u64,
-    /// Whether the view is the History page of the dashboard's window,
-    /// whose table shows [`WINDOW_COLUMNS`].
-    window: bool,
 }
 
 /// What a failed change puts back.
@@ -1008,7 +758,6 @@ impl HistoryView {
         now_ms: u64,
     ) -> Result<Self, SessionError> {
         let shown = shown(history, Mode::Live, None, None, now_ms);
-        let window = WINDOW_SHORT_CELLS && crate::dashboard::is_installed(session);
         session.transaction(|ui| {
             ui.apply_op(&Operation::create_model(HISTORY_MODEL, TypeRef::TABLE, 0))?;
             ui.apply_op(&Operation::create_model(COMPARE_MODEL, TypeRef::TABLE, 0))?;
@@ -1076,23 +825,6 @@ impl HistoryView {
                     .property(PropertyRef::VISIBILITY, visibility(shown.expanded))
                     .into_operation(),
             )?;
-            // In the dashboard's window each cell is the fact alone, and
-            // the table's help says what the long cells said.
-            if window {
-                ui.apply_op(
-                    &Table::new(HISTORY_TABLE).op_set_columns(
-                        WINDOW_COLUMNS
-                            .iter()
-                            .map(|c| Value::from(*c))
-                            .collect::<Vec<_>>(),
-                    ),
-                )?;
-                ui.apply_op(&Operation::set_property(
-                    HISTORY_TABLE,
-                    PropertyRef::ACCESSIBLE_DESCRIPTION,
-                    window_table_description(history),
-                ))?;
-            }
             // The comparison (PX-092): a Row of two buttons and its status,
             // collapsed in Live, and its table, collapsed until a time is
             // kept.
@@ -1161,18 +893,7 @@ impl HistoryView {
             items: Vec::new(),
             compare_items: Vec::new(),
             next_item: 1,
-            window,
         })
-    }
-
-    /// What the view should show now: [`shown`], with the window's short
-    /// cells where the view is the dashboard window's History page.
-    fn target(&self, history: &History, now_ms: u64) -> Shown {
-        if self.window {
-            shown_in_window(history, self.mode, self.at, self.baseline, now_ms)
-        } else {
-            shown(history, self.mode, self.at, self.baseline, now_ms)
-        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -1266,7 +987,7 @@ impl HistoryView {
         history: &History,
         now_ms: u64,
     ) -> Result<bool, SessionError> {
-        let target = self.target(history, now_ms);
+        let target = shown(history, self.mode, self.at, self.baseline, now_ms);
         let planned = self.plan(&target);
         if planned.operations.is_empty() {
             return Ok(false);
@@ -1412,6 +1133,7 @@ mod tests {
             key: key.clone(),
             subject: "PID 300 · worker".into(),
             observation: Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: crate::history::RunState::Read(
@@ -1586,6 +1308,7 @@ mod tests {
                     key: pid.clone(),
                     subject: "PID 400 · w".into(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu: Reading::Gap(reason),
                         resident: Reading::Gap(reason),
                         state: crate::history::RunState::Gap(reason),
@@ -1762,7 +1485,6 @@ mod tests {
             items: Vec::new(),
             compare_items: Vec::new(),
             next_item: 1,
-            window: false,
         };
         assert!(!view.choose(&history, Mode::Live), "already Live");
         for step in Step::ALL {
@@ -1820,7 +1542,6 @@ mod tests {
             items: Vec::new(),
             compare_items: Vec::new(),
             next_item: 1,
-            window: false,
         };
         assert!(!view.mark(&history, 5000));
         assert!(!view.clear());
@@ -1864,6 +1585,7 @@ mod tests {
                     key: pid.clone(),
                     subject: "PID 300 · worker".into(),
                     observation: Observation::Read {
+                        cpu_over_ms: 1_000,
                         cpu: Reading::Gap(GapReason::Denied),
                         resident: Reading::Gap(GapReason::Denied),
                         state: RunState::Read(ProcessState::from_code(code).unwrap()),
@@ -1879,95 +1601,5 @@ mod tests {
             rows[0][6].starts_with("stopped (T): read at 08:00:02.000 UTC"),
             "{rows:?}"
         );
-    }
-    /// PX-073-G15, second round: the dashboard window's rows state each
-    /// fact alone, the same rows in the same order as the shell's, and
-    /// whatever is not a figure, a state or a time is a dash with its
-    /// reason in Note.
-    #[test]
-    fn the_windows_rows_are_the_fact_alone_and_note_what_is_missing() {
-        let (history, old, new) = reused();
-        let rows_at = |at| shown_in_window(&history, Mode::History, Some(at), None, 5000).rows;
-        for at in [0, 1000, 2000, 3000, 3500, 5000] {
-            let rows = rows_at(at);
-            let shell = shown(&history, Mode::History, Some(at), None, 5000).rows;
-            assert_eq!(rows.len(), shell.len(), "the same rows at {at}");
-            for row in &rows {
-                assert_eq!(row.len(), WINDOW_COLUMNS.len());
-                // No cell but Note is a sentence.
-                for cell in &row[..WINDOW_COLUMNS.len() - 1] {
-                    assert!(cell.len() <= MAX_WINDOW_CELL_BYTES, "{cell}");
-                    for words in ["of one CPU", "recording ", "resident", "read at", "gap:"] {
-                        assert!(!cell.contains(words), "{cell}");
-                    }
-                }
-            }
-        }
-        // The old instance at 1 s: every fact in its own cell, and the
-        // reused PID in Note.
-        let at_1 = rows_at(1000);
-        assert_eq!(
-            at_1[0],
-            [
-                "300",
-                "worker",
-                "2.5%",
-                "8.0 KiB",
-                "sleeping",
-                "08:00:01.000 UTC",
-                "08:00:00.000 UTC",
-                instance_tag(&old).as_str(),
-                "08:00:00.000 UTC",
-                "recorded until a scan at 08:00:02.000 UTC found it exited; read-only \u{b7} PID \
-                 reused: instance 1 of 2 recorded under it",
-            ]
-        );
-        // The new one is not recorded yet: dashes, and Note says why.
-        assert_eq!(at_1[1][..2], ["300", "worker"]);
-        assert_eq!(at_1[1][2..7], ["\u{2014}"; 5]);
-        assert_eq!(at_1[1][7], instance_tag(&new));
-        assert!(
-            at_1[1][9].starts_with("not recorded yet at this time"),
-            "{}",
-            at_1[1][9]
-        );
-        // The host summary: no PID and no run state.
-        assert_eq!(at_1[2][..2], ["\u{2014}", "Host"]);
-        assert_eq!(at_1[2][2], "30.0%");
-        assert_eq!(at_1[2][4], "\u{2014}");
-        assert_eq!(at_1[2][9], "");
-        // After its exit the old instance reads as that exit, never as
-        // its last state or figures.
-        let at_3 = rows_at(3000);
-        assert_eq!(
-            at_3[0][2..7],
-            ["\u{2014}", "\u{2014}", "exited", "\u{2014}", "\u{2014}"]
-        );
-        assert!(
-            at_3[0][9].starts_with("a scan at 08:00:02.000 UTC found it exited"),
-            "{}",
-            at_3[0][9]
-        );
-        // A pause: no figure and no state, and each gap is named in Note.
-        let paused = &rows_at(4000)[1];
-        assert_eq!(paused[2..5], ["\u{2014}"; 3]);
-        for gap in [
-            "CPU gap: paused, since 08:00:03.500 UTC",
-            "memory gap: paused, since 08:00:03.500 UTC",
-            "run state gap: paused, since 08:00:03.500 UTC",
-        ] {
-            assert!(paused[9].contains(gap), "{gap}: {}", paused[9]);
-        }
-        // The help says what the cells no longer say.
-        let help = window_table_description(&history);
-        assert!(help.starts_with(TABLE_DESCRIPTION));
-        assert!(
-            help.contains("share of one CPU") && help.contains("recording 00c0ffee"),
-            "{help}"
-        );
-        // Live shows no row either way.
-        assert!(shown_in_window(&history, Mode::Live, None, None, 5000)
-            .rows
-            .is_empty());
     }
 }

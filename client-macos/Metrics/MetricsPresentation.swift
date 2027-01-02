@@ -78,6 +78,30 @@ public struct MetricsSeriesSnapshot: Equatable, Sendable {
         }
         return next
     }
+
+    /// The offsets of the first and the last value: what a part of a figure draws of the series
+    /// (PX-073-G20), the gaps between them included, and nothing before or after. `nil` without a
+    /// value.
+    public var line: ClosedRange<Int64>? {
+        func isValue(_ sample: MetricsSample) -> Bool { if case .value = sample { true } else { false } }
+        guard let first = samples.first(where: isValue), let last = samples.last(where: isValue) else { return nil }
+        return Int64(clamping: first.offset)...Int64(clamping: last.offset)
+    }
+
+    /// Index of the item read at `offset` of a time axis that may go on past this series' end
+    /// (PX-073-G20): the one that covers it, but none where the series is over. Its newest value
+    /// covers no more than the three intervals after which one that goes on would be stale
+    /// (spec 5.7): where its line has ended it has no value. In a part of a figure whose time axis
+    /// is `figure` there is one where something is drawn, and only there (`line`).
+    public func sampleIndex(readAt offset: Int64, in figure: ClosedRange<Int64>? = nil) -> Int? {
+        if let figure {
+            guard figure.contains(offset), line?.contains(offset) == true else { return nil }
+        } else if intervalMs > 0, case .value(let newest, _)? = samples.last,
+           offset > Int64(clamping: newest) + 3 * Int64(clamping: intervalMs) {
+            return nil
+        }
+        return sampleIndex(covering: offset)
+    }
 }
 
 /// A `SeriesGraph` as the replica holds it.
@@ -94,6 +118,11 @@ public struct MetricsGraphSnapshot: Equatable, Sendable {
     /// The newest offset of any series: the graph's right edge (spec 5.1, 13 "no extrapolation").
     public var newestOffset: UInt64? {
         series.compactMap { $0.samples.last?.offset }.max()
+    }
+
+    /// The newest offset at which any series has a value: where the last line ends.
+    public var newestValueOffset: UInt64? {
+        series.compactMap(\.line?.upperBound).max().map(UInt64.init)
     }
 
     /// Reads a graph node; `nil` when it is not a well-formed graph of this namespace (a capable
@@ -244,6 +273,8 @@ public struct MetricsGapSpan: Equatable, Sendable {
     public var startX: Double
     public var endX: Double
     public var reason: GapReason
+    /// Whether the series has a value before the gap and one after it.
+    public var isInLine = false
 }
 
 public struct MetricsPlotSeries: Equatable, Sendable {
@@ -293,19 +324,18 @@ public struct MetricsPlotLayout: Equatable, Sendable {
 
     /// Lays `graph` out in a `width` x `height` plot (y grows upward from 0). `rightOffset` lets a
     /// scroll animation trail the newest offset; it is clamped to it, so nothing right of the newest
-    /// sample is ever drawn.
+    /// sample is ever drawn. `axisEnd` is where the time axis of the figure ends that this graph is
+    /// a part of, in place of its own newest offset.
     ///
     /// One clipping rule for both edges: each series draws the part of its trace that lies inside
     /// the window [left, right] (`trace(_:left:right:)`), and each axis range is chosen from exactly
     /// those drawn values. Each segment then keeps at most four points per whole pixel column
     /// (first, lowest, highest, last), which keeps every extreme and both edge points and never
     /// bridges a gap.
-    public init(graph: MetricsGraphSnapshot, width: Double, height: Double, rightOffset: UInt64? = nil) {
+    public init(graph: MetricsGraphSnapshot, width: Double, height: Double, rightOffset: UInt64? = nil, axisEnd: UInt64? = nil) {
         self.width = Swift.max(0, width)
         self.height = Swift.max(0, height)
-        let newest = graph.newestOffset ?? 0
-        let right = Int64(Swift.min(rightOffset ?? newest, newest))
-        let left = right - Int64(graph.windowMs)
+        let (left, right) = Self.edges(of: graph, rightOffset: rightOffset, axisEnd: axisEnd)
         self.leftOffset = left
         self.rightOffset = right
         let traces = graph.series.map { Self.trace($0, left: left, right: right) }
@@ -333,7 +363,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                 segments: trace.segments.map { segment in
                     Self.decimate(segment.map { MetricsPlotPoint(x: x($0.offset), y: range.fraction($0.value) * plotHeight) })
                 },
-                gaps: trace.gaps.map { MetricsGapSpan(startX: x($0.start), endX: x($0.end), reason: $0.reason) }
+                gaps: trace.gaps.map { MetricsGapSpan(startX: x($0.start), endX: x($0.end), reason: $0.reason, isInLine: $0.inLine) }
             )
         }
     }
@@ -348,7 +378,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
     struct Trace {
         /// Polylines; consecutive ones are separated by at least one gap.
         var segments: [[TracePoint]] = []
-        var gaps: [(start: Int64, end: Int64, reason: GapReason)] = []
+        var gaps: [(start: Int64, end: Int64, reason: GapReason, inLine: Bool)] = []
     }
 
     /// The part of `series`' trace inside the window [left, right]: the clip shared by both edges.
@@ -412,7 +442,7 @@ public struct MetricsPlotLayout: Equatable, Sendable {
                     trace.segments.append(current)
                     current = []
                 }
-                trace.gaps.append((start: Swift.max(left, offset), end: Swift.min(next ?? right, right), reason: reason))
+                trace.gaps.append((start: Swift.max(left, offset), end: Swift.min(next ?? right, right), reason: reason, inLine: series.line?.contains(offset) == true))
             }
         }
         if !current.isEmpty { trace.segments.append(current) }
@@ -458,9 +488,23 @@ public struct MetricsPlotLayout: Equatable, Sendable {
 
     /// The offset under a local crosshair at `x` (nothing is sent).
     public func offset(atX x: Double) -> Int64 {
-        let span = Double(rightOffset - leftOffset)
-        guard width > 0 else { return rightOffset }
-        return leftOffset + Int64((Swift.min(Swift.max(0, x), width) / width * span).rounded())
+        Self.offset(atX: x, width: width, edges: (leftOffset, rightOffset))
+    }
+
+    /// The offsets at a plot's two edges, without laying anything out: all a crosshair needs of
+    /// the time axis (PX-073-G19).
+    public static func edges(
+        of graph: MetricsGraphSnapshot, rightOffset: UInt64? = nil, axisEnd: UInt64? = nil
+    ) -> (left: Int64, right: Int64) {
+        let newest = axisEnd ?? graph.newestOffset ?? 0
+        let right = Int64(Swift.min(rightOffset ?? newest, newest))
+        return (right - Int64(graph.windowMs), right)
+    }
+
+    /// The offset at `x` of a plot `width` wide whose time axis ends at `edges`.
+    public static func offset(atX x: Double, width: Double, edges: (left: Int64, right: Int64)) -> Int64 {
+        guard width > 0 else { return edges.right }
+        return edges.left + Int64((Swift.min(Swift.max(0, x), width) / width * Double(edges.right - edges.left)).rounded())
     }
 }
 

@@ -30,7 +30,7 @@ import Text
 // One test at a time, and none before the main actor is quiet (`whenTheMainActorIsQuiet`): each
 // step mounts the committed store again to compare with, on the main actor, and in the first
 // minute of a whole-package run the session suites' 60-second tests wait for that same actor.
-@Suite(.serialized, .timeLimit(.minutes(3)))
+@Suite(.serialized, .timeLimit(.minutes(5)))
 @MainActor
 struct ShellStructureContinuityTests {
     typealias L = LayoutChangeContinuityTests

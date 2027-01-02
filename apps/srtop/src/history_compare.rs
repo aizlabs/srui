@@ -675,6 +675,7 @@ mod tests {
         watched(
             key,
             Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(resident),
                 state: crate::history::RunState::Read(
@@ -688,6 +689,7 @@ mod tests {
         watched(
             key,
             Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Gap(GapReason::Denied),
                 resident: Reading::Gap(GapReason::Denied),
                 state: crate::history::RunState::Gap(GapReason::Denied),
@@ -1005,6 +1007,7 @@ mod tests {
             watched(
                 &pid,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Gap(reason),
                     resident: Reading::Gap(reason),
                     state: crate::history::RunState::Gap(reason),
@@ -1291,6 +1294,7 @@ mod tests {
         watched(
             key,
             Observation::Read {
+                cpu_over_ms: 1_000,
                 cpu: Reading::Sample(cpu),
                 resident: Reading::Sample(4096.0),
                 state: crate::history::RunState::Read(
@@ -1385,6 +1389,7 @@ mod tests {
             watched(
                 key,
                 Observation::Read {
+                    cpu_over_ms: 1_000,
                     cpu: Reading::Sample(1.0),
                     resident: Reading::Sample(4096.0),
                     state: crate::history::RunState::Gap(reason),
@@ -1535,6 +1540,7 @@ mod tests {
                         &[watched(
                             &pid,
                             Observation::Read {
+                                cpu_over_ms: 1_000,
                                 cpu: Reading::Sample(1.0),
                                 resident: Reading::Sample(1.0),
                                 state,

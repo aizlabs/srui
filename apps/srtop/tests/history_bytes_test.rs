@@ -81,6 +81,7 @@ fn read(key: &ProcessKey, subject: &str, value: f64) -> Watched {
         key: key.clone(),
         subject: subject.into(),
         observation: Observation::Read {
+            cpu_over_ms: 1_000,
             cpu: Reading::Sample(value),
             resident: Reading::Sample(value * 4096.0),
             state: RunState::Read(ProcessState::from_code(b'S').unwrap()),

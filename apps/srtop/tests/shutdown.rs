@@ -570,7 +570,9 @@ fn the_dashboard_opens_by_cpu_with_and_without_a_settings_file() {
             })
             .flatten()
             .map(|item| match &item.value {
-                Value::List(cells) => (pid(&cells[0]), share(&cells[3])),
+                // The window's rows have the recording mark's place before
+                // the name (PX-073-G20).
+                Value::List(cells) => (pid(&cells[0]), share(&cells[3 + usize::from(dashboard)])),
                 other => panic!("{other:?}"),
             })
             .collect();

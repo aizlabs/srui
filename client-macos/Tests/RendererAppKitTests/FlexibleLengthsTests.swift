@@ -38,6 +38,52 @@ struct FlexibleLengthsTests {
         #expect(Self.close(widths, [60, 20, 360, 60]), "\(widths)")
     }
 
+    /// PX-073-G19: a Text is placed at a whole point, but never outside its size hints, which Auto
+    /// Layout holds it to whatever it is placed at.
+    @Test
+    func aTextIsPlacedAtAWholePointWithinItsBounds() {
+        func placed(_ width: CGFloat, _ minimum: CGFloat, _ maximum: CGFloat = .greatestFiniteMagnitude, room: CGFloat = 1000) -> CGFloat {
+            WrappingRowView.wholePoints([width], of: [Item(base: width, minimum: minimum, maximum: maximum)], texts: [true], available: room)[0]
+        }
+        #expect(placed(39.5, 0) == 39 && placed(39, 39) == 39 && placed(40 - 1e-9, 0) == 40)
+        #expect(placed(39.5, 39.5) == 40, "the point above, where the one below is less than its minimum")
+        #expect(placed(39.5, 39.5, 39.5) == 39.5, "no whole point is within its bounds")
+        #expect(placed(39.7, 39.5, 39.8) == 39.7 && placed(39.995, 39.995, 39.995) == 39.995)
+        #expect(placed(160.25, 160.25, room: 160.25) == 160.25, "the line has no room for the point above")
+        // What another Text gave up is room; a child that is no Text keeps its fraction.
+        let line = [Item(base: 50.9), Item(base: 160.25, minimum: 160.25), Item(base: 20.5)]
+        #expect(WrappingRowView.wholePoints([50.9, 160.25, 20.5], of: line, texts: [true, true, false], available: 231.65) == [50, 161, 20.5])
+        // No line is made wider, whatever the widths and bounds.
+        for step in 0..<400 {
+            let (a, b) = (30 + CGFloat(step) * 0.37, 60 + CGFloat(step) * 0.113)
+            let items = [Item(base: a, minimum: step % 3 == 0 ? a : 0), Item(base: b, minimum: step % 2 == 0 ? b : 0)]
+            let whole = WrappingRowView.wholePoints([a, b], of: items, texts: [true, true], available: a + b)
+            #expect(whole.reduce(0, +) <= a + b + 1e-5 && zip(whole, items).allSatisfy { $0 >= $1.minimum }, "\([a, b]) -> \(whole)")
+        }
+
+        let row = WrappingRowView()
+        row.spacing = 0
+        let labels = ["96.6", "of 4"].map { text in
+            let label = SizeReportingLabel(labelWithString: text)
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            row.addArrangedSubview(label)
+            return label
+        }
+        let hints = [labels[0].widthAnchor.constraint(greaterThanOrEqualToConstant: 39.5), labels[0].widthAnchor.constraint(lessThanOrEqualToConstant: 39.5)]
+        hints.forEach { $0.identifier = ControlFactory.sizeHintIdentifier }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        host.addSubview(row)
+        NSLayoutConstraint.activate(hints + [
+            row.leadingAnchor.constraint(equalTo: host.leadingAnchor), row.topAnchor.constraint(equalTo: host.topAnchor),
+            row.widthAnchor.constraint(equalToConstant: 300),
+        ])
+        host.layoutSubtreeIfNeeded()
+        #expect(labels[0].preferredMaxLayoutWidth == 39.5, "told the width it has")
+        let (first, second) = (labels[0].alignmentRect(forFrame: labels[0].frame), labels[1].alignmentRect(forFrame: labels[1].frame))
+        #expect(second.minX >= first.maxX - 0.01, "no overlap: \(first), \(second)")
+    }
+
     @Test
     func capsHitInSequenceAreEachFrozenAndTheRestRedistributed() {
         let widths = Self.resolve([
@@ -120,11 +166,18 @@ struct FlexibleLengthsTests {
 
     // MARK: - Flexibility classification
 
-    /// The two mutually recursive predicates as they were before the single walk (oracle).
+    /// The two mutually recursive predicates as they were before the single walk (oracle). A
+    /// wrapping Row grows by its node's `grow`: it hugs its content little by itself (PX-073-G20).
     enum Oracle {
+        @MainActor static func grows(_ view: NSView) -> Bool {
+            view is WrappingRowView
+                ? (WrappingRowView.growWeights.object(forKey: view)?.doubleValue ?? 0) > 0
+                : view.contentHuggingPriority(for: .horizontal) < .defaultLow
+        }
+
         @MainActor static func isFlexible(_ view: NSView, depth: Int = 0) -> Bool {
             guard depth < 64 else { return false }
-            if view.contentHuggingPriority(for: .horizontal) < .defaultLow || takes(view, depth: depth) { return true }
+            if grows(view) || takes(view, depth: depth) { return true }
             if let stack = view as? NSStackView {
                 return stack.arrangedSubviews.contains { !$0.isHidden && isFlexible($0, depth: depth + 1) }
             }
@@ -138,7 +191,7 @@ struct FlexibleLengthsTests {
 
         @MainActor static func takes(_ view: NSView, depth: Int = 0) -> Bool {
             guard depth < 64, !view.isHidden else { return false }
-            if view.contentHuggingPriority(for: .horizontal) < .defaultLow { return true }
+            if grows(view) { return true }
             if view is MetricsGraphView || view is NSScrollView || view is SemanticSplitView || view is TerminalView { return true }
             if let stack = view as? NSStackView {
                 if stack.orientation == .horizontal {
@@ -195,7 +248,10 @@ struct FlexibleLengthsTests {
                 view = leaf()
             }
             if next(5) == 0 { view.isHidden = true }
-            if next(4) == 0 { view.setContentHuggingPriority(.init(249), for: .horizontal) }
+            if next(4) == 0 {
+                view.setContentHuggingPriority(.init(249), for: .horizontal)
+                WrappingRowView.growWeights.setObject(1, forKey: view)
+            }
             all.append(view)
             return view
         }

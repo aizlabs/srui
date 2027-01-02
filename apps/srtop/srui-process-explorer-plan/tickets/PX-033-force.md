@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-033 — Add explicit force termination without automatic escalation
 
 **Phase:** D · **Scope size:** S · **Status:** planned · **Gate:** none
-**Dependencies:** PX-032
+**Dependencies:** PX-031, PX-073-G22
 **Read:** D1 §§7.7, 18.2, 27; D2 T24, T32
 
 ### Standing execution contract

@@ -158,6 +158,10 @@ public final class RenderHandle {
     /// The width constraints that hold a Scroll's container children to its visible width; their
     /// constant follows the Scroll's `padding_role`.
     var scrollFillConstraints: [NSLayoutConstraint] = []
+
+    /// Holds a Scroll's document to at least the height seen of it while a shown child grows
+    /// (`LayoutRenderer.reconcileScrollFill`).
+    var scrollHeightConstraint: NSLayoutConstraint?
     /// What holds the Texts of a one-line Row (a stack) on one first baseline (PX-073-G15,
     /// `LayoutRenderer.reconcileRowBaseline`).
     var rowBaselineConstraints: [NSLayoutConstraint] = []

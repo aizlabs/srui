@@ -14,8 +14,27 @@ raw logs stay outside the repository.
 | `box_helper.py` | The box side, run as `srui`: the section 11.2 workloads (bounded, owned, ended by `stop`), the harness's own `/proc` reads (`sampler`), CPU and memory of named processes (`usage`), the digest-checked btop download (`fetch-btop`), a clock for the offset |
 | `../../../client-macos/Tests/SRUITests/ProcessExplorerDashboardGateTests.swift` | E1-E4 through the in-process T35 driver in the unchanged generic client behind the real ConnectionManager, and two-host isolation; one configuration per run, every criterion recorded with its numbers |
 | `summarize.py` | The native runs' JSON files as the Markdown tables of the published summary |
-| `srtop-dashboard-launch.sh` | The dashboard package's Linux launcher (`--live-source --dashboard --process-history 900`) |
+| `srtop-dashboard-launch.sh` | The dashboard package's Linux launcher (`--live-source --dashboard --process-history 900 --actions terminate`; [below](#the-packages-launcher)) |
 | `CHECKLIST.md`, `checklist-session.sh` | The person's keyboard-only and VoiceOver runs of E1-E4, and the script that sets the boxes, relay, alias and client up for them and takes everything down afterwards |
+
+## The package's launcher
+
+`srtop-dashboard-launch.sh SOCKET [--read-only] [--no-dashboard] [--refresh-interval-ms MS]` is how
+the dashboard package starts srtop on the Linux side. Since PX-073-G21 (the user's decision of
+2027-01-01) the window it starts offers **Terminate…**: whoever uses the window can ask one process
+at a time to quit, with SIGTERM, after a question that names it. srtop does that with the rights of
+the account you start it as, never as root, and refuses every other account's processes, PID 1,
+itself and the processes that carry the connection
+([What srtop can do to processes](../README.md#what-srtop-can-do-to-processes)).
+
+- `--read-only`: the same window without it. srtop then holds no control and no handler that can
+  reach a process.
+- `--no-dashboard`: the R1 window, which is read-only too.
+- On a kernel before Linux 5.3 the window says that Terminate is not available; the rest works.
+
+The gate's own runs start srtop themselves, with `--actions dry-run` (`gate.sh`), so no run of the
+harness can send a signal from the window. This launch is part of the package the gate decides on:
+it ships when PX-073-G06 closes the gate, which is open.
 
 ## Run it
 

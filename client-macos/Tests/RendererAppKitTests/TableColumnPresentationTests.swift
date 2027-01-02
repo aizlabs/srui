@@ -232,6 +232,158 @@ struct TableColumnPresentationTests {
         }
     }
 
+    /// PX-073-G20: a narrow column of marks (its cells symbols or empty, whatever its heading is)
+    /// before the names stays as wide as its heading and its marks need; the spare width is the
+    /// column's that holds words.
+    @Test(arguments: ["Rec", "\u{25CF}", ""])
+    func aColumnOfMarksNeverTakesTheSpareWidth(heading: String) throws {
+        // As a server adds a mark: the column is there with empty cells, then it is named and one
+        // row has its symbol.
+        var store = try Self.store(columns: ["", "Name", "Resident", "CPU"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<30).map { Self.row($0, pid: .string("")) })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        try harness.commit([
+            .setProperty(id: Self.collectionID, property: .columns, value: .list([heading, "Name", "Resident", "CPU"].map { .string($0) })),
+            .modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string("\u{1F534}"))]),
+        ])
+        #expect(harness.columnLayout.numericColumns.prefix(2) == [false, false])
+        #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
+        let widths = harness.widths
+        #expect(widths[0] < 60 && widths[1] > 3 * widths[0], "\(widths)")
+        // Also where no row in view has the mark.
+        try harness.commit([.modelUpdate(id: Self.modelID, index: 0, items: [Self.row(0, pid: .string(""))])])
+        #expect(harness.columnLayout.flexibleColumn(of: 4) == 1)
+    }
+
+    /// Two columns without a heading side by side, as where the names are not shown: the first is
+    /// named and unnamed again. Each keeps its native column and the width the user gave it.
+    @Test(arguments: [TypeRef.table, .tree])
+    func adjacentUnnamedColumnsKeepTheirPlaces(nodeType: TypeRef) throws {
+        func item(_ i: UInt64, mark: String, tag: String) -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([.string("process-\(i)"), .unsignedInt(4400 + i), .string(mark), .string(tag)]))
+        }
+        var store = try Self.store(nodeType, columns: ["Command", "PID", "Rec", "Tag"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<20).map { item($0, mark: "\u{1F534}", tag: "Tagged") })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        let native = harness.tableView.tableColumns
+        Self.resizeByHand(harness, column: 2, by: 23)
+        Self.resizeByHand(harness, column: 3, by: 71)
+        let widths = harness.widths
+        try #require(harness.columnLayout.userSized && widths[2] != widths[3])
+        func headings(_ titles: [String]) -> SemanticModel.Operation {
+            .setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))
+        }
+        for titles in [["Rec", ""], ["", ""], ["", "Tag"], ["", ""], ["Rec", ""], ["Rec", "Tag"]] {
+            try harness.commit([headings(["Command", "PID"] + titles)])
+            #expect(harness.tableView.tableColumns == native, "\(titles)")
+            #expect(harness.widths == widths, "\(titles): \(harness.widths) for \(widths)")
+        }
+    }
+
+    /// Another layout in which the column of marks stands elsewhere, with nothing in it: its own
+    /// width goes with it, and not that of the column whose place it takes.
+    @Test(arguments: [TypeRef.table, .tree])
+    func anUnnamedColumnKeepsItsWidthInAnotherLayout(nodeType: TypeRef) throws {
+        func item(_ i: UInt64, _ cells: [String]) -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([.unsignedInt(4400 + i)] + cells.map { .string($0) }))
+        }
+        var store = try Self.store(nodeType, columns: ["PID", "Rec", "Name", "Tag"], units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<20).map { item($0, ["\u{1F534}", "process-\($0)", "Tagged"]) })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        Self.resizeByHand(harness, column: 1, by: 23)
+        Self.resizeByHand(harness, column: 2, by: 60)
+        Self.resizeByHand(harness, column: 3, by: 41)
+        let (marks, names, tags) = (harness.widths[1], harness.widths[2], harness.widths[3])
+        try #require(harness.columnLayout.userSized && Set([marks, names, tags]).count == 3)
+        for titles in [["PID", "", "Name", ""], ["PID", "Resident", "", ""], ["PID", "Resident", "Rec", "Tag"]] {
+            try harness.commit([.setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))])
+        }
+        #expect(harness.widths[2] == marks && harness.widths[3] == tags, "\(harness.widths) for \(marks), \(names), \(tags)")
+    }
+
+    /// The pairing by itself: by name, then by place between the same neighbours, with the work of
+    /// one walk. The widest table would otherwise hold the main thread for minutes.
+    @Test
+    func columnsArePairedByNameAndThenByPlace() {
+        func paired(_ new: [String], with old: [String]) -> [Int?] {
+            func names(_ titles: [String]) -> [NSUserInterfaceItemIdentifier?] {
+                titles.map { $0.isEmpty ? nil : NSUserInterfaceItemIdentifier($0) }
+            }
+            return TableCollectionAdapter.pairedColumns(names(new), with: names(old))
+        }
+        #expect(paired(["PID", "", ""], with: ["PID", "Rec", ""]) == [0, 1, 2])
+        #expect(paired(["PID", "Rec", ""], with: ["PID", "", ""]) == [0, 1, 2])
+        #expect(paired(["PID", "CPU \u{2193}"], with: ["PID", "CPU"]) == [0, 1], "a heading that changed")
+        #expect(paired(["PID", "Resident", "", "Name"], with: ["PID", "", "Name"]) == [0, nil, 1, 2], "one that came")
+        #expect(paired(["PID", "", "Name"], with: ["PID", "Resident", "", "Name"]) == [0, 2, 3], "one that went")
+        #expect(paired(["PID", "CPU", "", "Name"], with: ["PID", "", "Name", "CPU"]) == [0, 3, 1, 2], "one that moved with its neighbour")
+        #expect(paired(["PID", "Resident", "", ""], with: ["PID", "", "Name", ""]) == [0, 2, 1, 3], "the unnamed ones moved up, another one is named")
+        #expect(paired(["PID", "", "Name", ""], with: ["PID", "Resident", "", ""]) == [0, 2, 1, 3], "and back")
+        #expect(paired(["", "", "A"], with: []) == [nil, nil, nil])
+        let many = [String](repeating: "", count: 20_000)
+        let clock = ContinuousClock()
+        let taken = clock.measure { #expect(paired(["B"] + many, with: ["A"] + many) == Array(0...20_000)) }
+        #expect(taken < .seconds(20), "\(taken)")
+    }
+
+    /// A column of marks that is named when its first mark comes, beside another column without a
+    /// name: no native column changes places, the flexible column gives exactly what the marks
+    /// take and has it back with the last one, and the column that still has nothing in it is
+    /// not shown. In one commit, and cells first.
+    @Test(arguments: [TypeRef.table, .tree], [true, false])
+    func anUnnamedColumnIsKnownByItsPlace(nodeType: TypeRef, atOnce: Bool) throws {
+        let names = ["PID", "", "Name", "Resident", "CPU", ""]
+        func item(_ i: UInt64, mark: String = "", tag: String = "") -> ModelItem {
+            ModelItem(itemID: ItemId(i + 1), value: .list([
+                .unsignedInt(4400 + i), .string(mark), .string("process-\(i)"), .string("\(i + 1).2 MiB"), .string("\(i % 9).0%"), .string(tag),
+            ]))
+        }
+        var store = try Self.store(nodeType, columns: names, units: nil, rows: 0)
+        try store.modelInsert(id: Self.modelID, index: 0, items: (0..<30).map { item($0) })
+        let harness = try Harness(store: store)
+        defer { harness.window.close() }
+        let native = harness.tableView.tableColumns
+        func shown() -> [String] { harness.tableView.tableColumns.filter { !$0.isHidden }.map(\.title) }
+        /// What the columns leave free beside them.
+        func spare() -> CGFloat {
+            let shown = harness.tableView.tableColumns.filter { !$0.isHidden }
+            let taken = shown.map { $0.width + harness.tableView.intercellSpacing.width }.reduce(0, +)
+            return harness.scrollView.contentView.bounds.width - 2 * harness.tableView.rect(ofColumn: 0).minX - taken
+        }
+        func commit(_ titles: [String], _ row: ModelItem) throws {
+            let cells = SemanticModel.Operation.modelUpdate(id: Self.modelID, index: 0, items: [row])
+            let headings = SemanticModel.Operation.setProperty(id: Self.collectionID, property: .columns, value: .list(titles.map { .string($0) }))
+            if atOnce {
+                try harness.commit([cells, headings])
+            } else {
+                try harness.commit([cells])
+                try harness.commit([headings])
+            }
+            #expect(harness.tableView.tableColumns == native, "no column changes places for \(titles)")
+            #expect((0..<1.001).contains(spare()), "\(spare()) points free beside \(shown())")
+        }
+        let before = harness.widths
+        #expect(shown() == ["PID", "Name", "Resident", "CPU"])
+        for _ in 0..<2 {
+            try commit(["PID", "Rec", "Name", "Resident", "CPU", ""], item(0, mark: "\u{1F534}"))
+            #expect(shown() == ["PID", "Rec", "Name", "Resident", "CPU"])
+            let marked = harness.widths
+            #expect(before[2] - marked[2] == marked[1] + harness.tableView.intercellSpacing.width, "\(before) \(marked)")
+            #expect([0, 3, 4].allSatisfy { before[$0] == marked[$0] })
+            #expect(try harness.cell(row: 0, column: 1).stringValue == "\u{1F534}" && harness.cell(row: 0, column: 2).stringValue == "process-0")
+            try commit(["PID", "Rec", "Name", "Resident", "CPU", "Tag"], item(0, mark: "\u{1F534}", tag: "Tagged"))
+            #expect(shown() == ["PID", "Rec", "Name", "Resident", "CPU", "Tag"])
+            try commit(["PID", "", "Name", "Resident", "CPU", "Tag"], item(0, tag: "Tagged"))
+            #expect(shown() == ["PID", "Name", "Resident", "CPU", "Tag"])
+            try commit(names, item(0))
+            #expect(shown() == ["PID", "Name", "Resident", "CPU"])
+            #expect([0, 2, 3, 4].allSatisfy { harness.widths[$0] == before[$0] }, "\(harness.widths) was \(before)")
+        }
+    }
+
     @Test
     func whenEveryColumnIsNumericTheLastTakesTheSpareWidth() throws {
         let harness = try Harness(store: Self.store(units: ["count", "count", "bytes", "percent"]))

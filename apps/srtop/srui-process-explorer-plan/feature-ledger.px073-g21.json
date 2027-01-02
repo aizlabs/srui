@@ -1,0 +1,86 @@
+{
+ "schema_version": 1,
+ "ticket": "PX-073-G21",
+ "upstream": {
+  "project": "SRUI",
+  "version": "0.6",
+  "scope": "how the dashboard's window asks before it terminates a process, and what the dashboard package starts with (D1 §§6.2, 7.2, 7.5, 7.7, 18.2, 22.8, 27); no protocol, registry or node change, no change to the shell without --dashboard or to R1's package",
+  "references": {
+   "D1": "../../../SRUI_Semantic_Remote_UI_Design_v0.6.md",
+   "WC": "docs/process-explorer/design/window-chrome.md",
+   "DB": "docs/process-explorer/design/dashboard.md"
+  }
+ },
+ "entries": [
+  {
+   "feature_id": "SRUI-PX073G21-001",
+   "feature": "Every Terminate… of the dashboard's window opens the sheet with its question: the process by name and PID, one line with its owner and what Terminate does, Cancel (Escape) and Terminate, which has the destructive role and no key; a dry run adds one line that it is a test. The intent is PX-028's, built on the server as the sheet opens for the process selected when the click arrives, and the sheet's words are published in the transaction that creates or deletes that intent's own button",
+   "scope": "apps/srtop/src/actions.rs question_requested, question_answered, question_left, ActionGate::sheet_view, set_sheet; apps/srtop/src/question.rs; apps/srtop/src/lib.rs install_window_commands, install_actions",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G21",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G21.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G21-002",
+   "feature": "A question that cannot be answered any more says why in one plain sentence and never leaves a dead button: expired after 30 s (withdrawn by the refresh loop's timer whatever the sampling interval, paused or not), with Ask Again for the same process instance alone; another row selected; the process ended or replaced; held while updates are paused, resuming or stale by the rule that marks the figures; an event of the sheet accepted only for the question presented now and only from its presentation on; the question withdrawn with its sheet, whatever dismissed it; a request refused when the requesting client shows another process selected than the one it would ask about, and never when it shows that one or none; another client's answer refused; another client's Terminate… without effect while a sheet is open",
+   "scope": "apps/srtop/src/actions.rs ActionGate::observation_due, ask_again, askable_again, still_named, present, presents, sheet_gone, of_presented_question, question_repeated; apps/srtop/src/refresh.rs selection_shown_to, dismiss_terminate, follow_question; apps/srtop/src/dashboard.rs figures_stale",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G21",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G21.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G21-003",
+   "feature": "What became of the process is one plain line under the inspector's Terminate…: asked to quit, then ended, still running after 10 s, or not known. It names the process, stays until another process is selected once the outcome is known or the next question is asked, and says that this server cannot terminate where it cannot",
+   "scope": "apps/srtop/src/question.rs Aftermath; apps/srtop/src/actions.rs ActionGate::follow_aftermath; apps/srtop/src/chrome.rs targets",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G21",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G21.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G21-004",
+   "feature": "A disabled Terminate… says why, in the user's words, as its help: nothing selected, updates paused, the process ended, not supported on this server, read-only. The generic client shows the accessible_description of a Button that is not enabled as its tooltip, and draws the title of an enabled destructive Button in red, with AppKit's own destructive mark",
+   "scope": "apps/srtop/src/actions.rs ActionGate::unavailable_because; client-macos/RendererAppKit/ShortcutRouting.swift refreshShortcutDiscoverability; client-macos/RendererAppKit/IconRendering.swift explainsItselfWhileDisabled, isDestructive, refreshButtonFace",
+   "source_refs": [
+    "D1",
+    "WC"
+   ],
+   "owner": "PX-073-G21",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G21.md"
+   ]
+  },
+  {
+   "feature_id": "SRUI-PX073G21-005",
+   "feature": "The dashboard package's launcher starts srtop with --actions terminate; --read-only starts the same window without it and --no-dashboard the R1 window. The READMEs say what srtop can do to a process, with whose rights, what it refuses and how to turn it off",
+   "scope": "apps/srtop/rdash/srtop-dashboard-launch.sh, selftest.sh, README.md; apps/srtop/README.md; apps/srtop/r1/README.md",
+   "source_refs": [
+    "D1",
+    "DB"
+   ],
+   "owner": "PX-073-G21",
+   "status": "in_progress",
+   "evidence": [
+    "docs/process-explorer/completions/PX-073-G21.md"
+   ]
+  }
+ ]
+}

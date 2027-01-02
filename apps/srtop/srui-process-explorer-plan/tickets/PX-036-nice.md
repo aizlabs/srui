@@ -5,7 +5,7 @@ Edition 1.2 · 12 September 2026. Use the authoritative SRUI v0.6 design and the
 ## PX-036 — Read and change nice values with operation-specific safety
 
 **Phase:** D · **Scope size:** M · **Status:** planned · **Gate:** none
-**Dependencies:** PX-035, PX-035-G01
+**Dependencies:** PX-034, PX-035-G01
 **Read:** D1 §27; D2 T32; sources K5
 
 ### Standing execution contract

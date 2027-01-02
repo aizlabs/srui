@@ -849,7 +849,8 @@ fn the_dashboard_reserves_lower_the_ceiling_only_once_installed() {
     let outcome = view.refresh(&session, &mut source).unwrap();
     let kept = published(&session).len();
     println!("PX-073-G01 widest-row ceiling with the dashboard: {kept} rows");
-    assert_eq!(kept, 22_659);
+    // 22,659 before every row had the place of a recording mark (PX-073-G20).
+    assert_eq!(kept, 22_420);
     assert_eq!(outcome.truncated, rows as usize - kept);
     assert!(
         status_text(&session).contains(&format!("{} ", rows as usize - kept)),

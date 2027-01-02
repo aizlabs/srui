@@ -15,10 +15,17 @@ better than btop: each comparison below is a measured number under named, matche
   (`apps/srtop/r1/srui-r1-install.sh install|update|rollback`). Nothing in it is specific to the
   dashboard: it draws the metrics-profile graphs (PX-073) or, without the profile, their Standard
   Widget fallback tables.
-- **Linux side.** `apps/srtop/rdash/srtop-dashboard-launch.sh SOCKET [--refresh-interval-ms MS]`
-  starts `srtop --live-source --dashboard --process-history 900` as your own user, with the R1
-  package's `sshd_config` subsystem line. It offers no process action. Without it srtop publishes
-  the R1 shell, unchanged.
+- **Linux side.** `apps/srtop/rdash/srtop-dashboard-launch.sh SOCKET [--read-only] [--no-dashboard]
+  [--refresh-interval-ms MS]` starts `srtop --live-source --dashboard --process-history 900
+  --actions terminate` as your own user, with the R1 package's `sshd_config` subsystem line: the
+  window can ask one process of your own account at a time to quit (SIGTERM), after a question that
+  names it ([what it can do and what it refuses](../../../../README.md#what-srtop-can-do-to-processes)).
+  `--read-only` starts the same window without `--actions`, and then it can do nothing to a process;
+  `--no-dashboard` starts the R1 window, unchanged and read-only.
+  **The runs below are of an earlier launcher.** Until 2027-01-01 (PX-073-G21, the user's decision)
+  it had neither option, started srtop without `--actions` and offered no process action. The
+  recorded runs used `--actions dry-run` and the earlier sheet with its Prepare button; they are not
+  evidence for this change, and the gate stays open.
 - **What it shows.** The four core panels (CPU, memory and swap, disk, network) above the
   searchable process table, the inspector with the selected process's sampled history (drill-down),
   panel configuration (PX-073-G03), and, per window, the client-owned host, account and session

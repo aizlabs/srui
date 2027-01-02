@@ -24,8 +24,10 @@
 //   cells in place.
 // - Column widths: each column is as wide as its heading and the cells of the rows in view
 //   (the first rows before the table is laid out); a text column at most
-//   `maximumMeasuredWidth`. The first column that is not numeric takes the spare width; when
-//   every column is numeric the last one does.
+//   `maximumMeasuredWidth`. The first column that is not numeric and holds words takes the
+//   spare width, so a column of marks ahead of the names (its cells are symbols or empty)
+//   stays as narrow as its heading and its marks (PX-073-G20); when every column is numeric
+//   the last one does.
 // - No figure is ever cut (`TableColumnLayout.ColumnDemand`, `distribute`): a numeric column
 //   is never narrower than its heading, nor than its widest measured figure with one digit of
 //   headroom, and it gives up no width, however narrow the table. A column of dashes only is
@@ -251,6 +253,9 @@ public final class TableColumnLayout: NSObject {
         var numeric = false
         /// Whether a cell that was read showed anything.
         var hasContent = false
+        /// Whether a cell that was read held a letter or a digit: a column without one holds
+        /// marks beside the names.
+        var hasWords = false
         /// The width it was last given, by this layout or by the user; `nil` until it is shown.
         /// Once the user has sized a column this is the user's: only a column without one is
         /// still measured, and only a changed heading widens it.
@@ -303,11 +308,19 @@ public final class TableColumnLayout: NSObject {
         places[column.identifier].map { columns[$0].numeric } ?? false
     }
 
-    /// The column that takes the spare width: the first declared that is not numeric, else the
-    /// last.
+    /// The column that takes the spare width: the first declared that is not numeric, has a
+    /// heading and holds words, else the first that is not numeric and has a heading, else the
+    /// first that is not numeric, else the last. Cells without a letter or a digit are marks
+    /// beside the names, and the spare width would push the names away from them.
     public func flexibleColumn(of count: Int) -> Int? {
         guard count > 0 else { return nil }
-        return (0..<count).first { !isNumeric(column: $0) } ?? count - 1
+        let texts = (0..<count).filter { !isNumeric(column: $0) }
+        let named = texts.filter { columns.indices.contains($0) && Self.holdsWords(columns[$0].title) }
+        return named.first { columns[$0].hasWords } ?? named.first ?? texts.first ?? count - 1
+    }
+
+    private static func holdsWords(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
     }
 
     /// Whether the column a reusable cell identifier belongs to is numeric; `nil` when it is no
@@ -429,18 +442,25 @@ public final class TableColumnLayout: NSObject {
     /// Takes the collection as it is after its rows, headings or units changed.
     func update(_ source: TableColumnSource, in table: NSTableView) {
         let sameRows = self.source.map { $0.modelID == source.modelID } ?? false
-        let previous = columns, previousPlaces = places
+        let previous = columns
         self.source = source
         isReplacing = false
         let native = Dictionary(table.tableColumns.map { ($0.identifier, $0) }) { first, _ in first }
-        let renamed = Self.renamedColumns(from: previous.map(\.identifier), to: source.columns)
+        // The adapters give each heading its native column by the same rule (`claimColumns`).
+        // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts
+        // as a new one and is sized afresh: nothing but the wording ties the two headings together;
+        // upgrade path: column identities declared by the server, apart from the headings.
+        let paired = TableCollectionAdapter.pairedColumns(
+            source.columns.map { native[$0]?.title.isEmpty == false ? $0 : nil },
+            with: previous.map { $0.title.isEmpty ? nil : $0.identifier }
+        )
         columns = source.columns.enumerated().compactMap { index, identifier in
             guard let native = native[identifier] else { return nil }
             var column = Column(
                 identifier: identifier, native: native, title: native.title,
                 unit: index < source.units.count && source.units[index]
             )
-            guard let known = (previousPlaces[identifier] ?? renamed[identifier]).map({ previous[$0] }) else { return column }
+            guard let known = paired[index].map({ previous[$0] }) else { return column }
             column.width = known.width
             // The user's widths stay the user's, but a heading that changed is not cut for it,
             // now or when the column is shown again: a sort arrow the server wrote into it is
@@ -450,7 +470,7 @@ public final class TableColumnLayout: NSObject {
                 if userSized, let width = known.width { column.width = max(width, ceil(native.headerCell.cellSize.width)) }
                 return column
             }
-            (column.numeric, column.hasContent) = (known.numeric, known.hasContent)
+            (column.numeric, column.hasContent, column.hasWords) = (known.numeric, known.hasContent, known.hasWords)
             (column.content, column.figure) = (known.content, known.figure)
             guard sameRows else { return column }
             column.evidence.figures = known.evidence.figures
@@ -491,35 +511,6 @@ public final class TableColumnLayout: NSObject {
         present(in: table)
     }
 
-    /// Which of the columns that are no longer declared each new one was: the one that stood in
-    /// its place, after the same column that is still declared. A heading that changes (a sort
-    /// arrow) keeps its column's width; a column inserted elsewhere is a new one.
-    // lc-debt: a column renamed and moved in one commit (`CPU` second to `CPU ↓` first) counts as
-    // a new one and is sized afresh: nothing but the wording ties the two headings together;
-    // upgrade path: column identities declared by the server, apart from the headings.
-    static func renamedColumns(
-        from old: [NSUserInterfaceItemIdentifier], to new: [NSUserInterfaceItemIdentifier]
-    ) -> [NSUserInterfaceItemIdentifier: Int] {
-        let kept = Set(old).intersection(new)
-        var gone: [NSUserInterfaceItemIdentifier?: [Int]] = [:]
-        var before: NSUserInterfaceItemIdentifier?
-        for (place, identifier) in old.enumerated() {
-            if kept.contains(identifier) { before = identifier } else { gone[before, default: []].append(place) }
-        }
-        var renamed: [NSUserInterfaceItemIdentifier: Int] = [:]
-        var taken = 0
-        before = nil
-        for identifier in new {
-            if kept.contains(identifier) {
-                (before, taken) = (identifier, 0)
-            } else if let places = gone[before], taken < places.count {
-                renamed[identifier] = places[taken]
-                taken += 1
-            }
-        }
-        return renamed
-    }
-
     /// Reads what `rows` say of each column's kind; returns the columns whose kind changed.
     private func classify(_ rows: [TableColumnSource.Row]) -> Set<Int> {
         var changed: Set<Int> = []
@@ -527,7 +518,10 @@ public final class TableColumnLayout: NSObject {
             var column = columns[index]
             for row in rows where index < row.cells.count {
                 column.evidence.note(row.cells[index], in: row.key)
-                if !column.hasContent, !CollectionCells.cellString(from: row.cells[index]).isEmpty { column.hasContent = true }
+                guard !column.hasWords else { continue }
+                let text = CollectionCells.cellString(from: row.cells[index])
+                column.hasContent = column.hasContent || !text.isEmpty
+                column.hasWords = Self.holdsWords(text)
             }
             let numeric = column.unit || column.evidence.holdsFigures
             if numeric != column.numeric {

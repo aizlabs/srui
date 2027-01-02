@@ -94,6 +94,9 @@ public final class SplitPaneView: NSView {
     /// flexible content fills its pane, rigid content keeps its natural size, neither moves a
     /// divider.
     static let fillPriority = NSLayoutConstraint.Priority(rawValue: 249.5)
+    /// The hugging of content that fills its pane: what `grow` gives a view, and what a graph and
+    /// a wrapping Row have by themselves.
+    static let flexibleHuggingPriority = NSLayoutConstraint.Priority(rawValue: 249)
     /// Keeps the child inside the pane when it fits, without letting its compression resistance
     /// widen the pane.
     static let containPriority = NSLayoutConstraint.Priority(rawValue: 249.8)
@@ -394,7 +397,9 @@ public final class SemanticSplitView: NSSplitView, NSSplitViewDelegate {
         var position: CGFloat = 0
         for index in 0..<(visible.count - 1) {
             position += available * CGFloat(fractions[index])
-            setPosition(position, ofDividerAt: index)
+            // A whole point (PX-073-G19): half a point went to one pane or the other depending on
+            // how the window came to its size, on a display of one pixel per point.
+            setPosition(position.rounded(.down), ofDividerAt: index)
             position += dividerThickness
         }
         super.layout()

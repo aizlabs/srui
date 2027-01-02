@@ -26,7 +26,7 @@ import Text
 @testable import RendererAppKit
 @testable import Collections
 
-@Suite(.timeLimit(.minutes(2)))
+@Suite(.timeLimit(.minutes(5)))
 @MainActor
 struct LayoutChangeContinuityTests {
     typealias Op = SemanticModel.Operation

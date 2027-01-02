@@ -33,7 +33,9 @@
 // again once it is enabled; for one that is not shown any more, with the shown control of its type
 // nearest to its place, in its own container first and then in those around it up to what scrolls,
 // the following ones before the preceding ones. Until that one is enabled nothing has the focus,
-// and the user's own choice meanwhile ends the wait.
+// and the user's own choice meanwhile ends the wait. Where a commit takes away or replaces the
+// control that is waited for, the same rule finds another one at once, or ends the wait: a control
+// that comes back later, for something else, is not the one it was.
 //
 // A window that opens for the first time has no predecessor, and AppKit's own choice stands.
 // A structural commit applied in place keeps the focus itself (`LayoutRenderer.applyStructure`).
@@ -167,7 +169,12 @@ extension LayoutRenderer {
     /// it, `focused`, or gives it to the control that waited for it (see the file header).
     func keepFocus(of focused: [Focus], in store: SemanticStore) {
         for (owner, window) in ownedWindows {
-            var wanted = focusWaits[owner] == nil ? nil : focusMemory[owner]?.nodeID
+            var wanted: NodeId?
+            if focusWaits[owner] != nil, let waiting = focusMemory[owner], let nodeID = waiting.nodeID {
+                let hasPlace = waiting.nodeType == .button || waiting.nodeType == .toggle
+                wanted = hasPlace ? shownControl(nearestTo: nodeID, in: store) : nodeID
+                if wanted == nil { forgetFocus(of: owner) }
+            }
             if let before = focused.first(where: { $0.window === window }), window.firstResponder !== before.responder,
                let held = registry.handle(for: before.nodeID), held.nodeType == .button || held.nodeType == .toggle {
                 wanted = shownControl(nearestTo: before.nodeID, in: store)
@@ -180,6 +187,8 @@ extension LayoutRenderer {
                 window.makeFirstResponder(nil)
                 focusMemory[owner] = RememberedFocus(nodeID: wanted, nodeType: handle.nodeType)
                 awaitFocus(of: owner, in: window)
+            } else if focusMemory[owner]?.nodeID != wanted {
+                focusMemory[owner] = RememberedFocus(nodeID: wanted, nodeType: handle.nodeType)
             }
         }
     }

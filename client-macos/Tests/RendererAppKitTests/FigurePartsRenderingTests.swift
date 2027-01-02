@@ -14,7 +14,8 @@
 //  - The columns of the rows, the headings and the axis stay in line at every width, whatever the
 //    texts say and also where the system's scroll bar takes room.
 //  - A Text whose role is an Importance is body text with that emphasis.
-//  - A button that a commit replaces, disables or takes away leaves the keyboard focus in its place.
+//  - A button that a commit replaces, disables or takes away leaves the keyboard focus in its place,
+//    also while the focus waits for it.
 //
 
 import AppKit
@@ -582,5 +583,47 @@ struct FigurePartsRenderingTests {
         #expect(focused() == nil && focus(first.remove))
         _ = try harness.commit([enabled(second.stop, true)])
         #expect(focused() == first.remove)
+    }
+
+    /// The focus that waits for a button follows what becomes of it: to the one that replaces it or,
+    /// where its row goes, to the next row's. Where there is none the wait is over, and a button that
+    /// comes up in that place later, of something else, does not take it.
+    @Test
+    func aWaitingFocusFollowsWhatBecomesOfItsButton() throws {
+        let harness = try Self.harness(3, size: NSSize(width: 1280, height: 852))
+        defer { harness.window.close() }
+        harness.renderer.showWindows()
+        func set(_ id: NodeId, _ property: PropertyRef, _ value: Value) -> Op { .setProperty(id: id, property: property, value: value) }
+        func shown(_ id: NodeId, _ on: Bool) -> Op { set(id, .visibility, .enumToken(on ? .visibilityVisible : .visibilityCollapsed)) }
+        func enabled(_ id: NodeId, _ on: Bool) -> Op { set(id, .enabled, .bool(on)) }
+        func focused() -> NodeId? {
+            harness.renderer.registry.allHandles.first { $0.view === harness.window.firstResponder && $0.nodeType == .button }?.nodeID
+        }
+        let (first, second, third) = (Row(0), Row(1), Row(2))
+        _ = try harness.commit([shown(first.stop, false), shown(first.remove, true)])
+        try #require(harness.window.makeFirstResponder(harness.view(first.remove.value)))
+        // The first row is removed; the next one's button has moved, and waits.
+        _ = try harness.commit([shown(first.row, false), enabled(second.stop, false)])
+        #expect(focused() == nil)
+        // Its process ends before that is over: another button stands there, which waits too.
+        _ = try harness.commit([shown(second.stop, false), shown(second.remove, true), enabled(second.remove, false)])
+        #expect(focused() == nil && !(harness.window.firstResponder is NSText))
+        _ = try harness.commit([enabled(second.remove, true)])
+        #expect(focused() == second.remove)
+        // Another window's user removes the row while the focus waits: the next row's button, which
+        // has moved too. A recording that comes up in the free place meanwhile is another one.
+        _ = try harness.commit([enabled(second.remove, false)])
+        _ = try harness.commit([shown(second.row, false), enabled(third.stop, false)])
+        _ = try harness.commit([shown(second.row, true), enabled(second.remove, true), set(second.name, .text, .string("another"))])
+        #expect(focused() == nil)
+        _ = try harness.commit([enabled(third.stop, true)])
+        #expect(focused() == third.stop)
+        _ = try harness.commit([shown(second.row, false)])
+        // The last one goes: nothing is left to wait for, whatever comes up there.
+        _ = try harness.commit([enabled(third.stop, false)])
+        #expect(focused() == nil)
+        _ = try harness.commit([shown(third.row, false)])
+        _ = try harness.commit([shown(third.row, true), enabled(third.stop, true), set(third.name, .text, .string("another"))])
+        #expect(focused() == nil, "not in another recording's row")
     }
 }

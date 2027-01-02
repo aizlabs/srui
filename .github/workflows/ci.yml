@@ -358,7 +358,7 @@ jobs:
       # are still in flight. The script documents the measurement.
       - name: Verify tests do not nest the main run loop
         run: scripts/check-test-main-runloop-nesting.sh
-      # Compile the test targets outside the wedge watchdog below. Its 300 s budget is for the
+      # Compile the test targets outside the wedge watchdog below. Its budget is for the
       # tests; on a cold cache this build alone took 234 s, leaving about a minute for the whole
       # suite, and the watchdog killed a run that was still progressing. `swift test` reuses this
       # build: same package, same debug configuration, no extra flags.
@@ -374,8 +374,14 @@ jobs:
       # the time-bound waits of the session and Process Explorer suites when they run beside them
       # (`.githooks/pre-push-full` has the measurement). Together the passes run every test once.
       - name: Build and test client-macos
+        # 900 s, as in the pre-push hook: the watchdog is for a run that hangs, and the session and
+        # Process Explorer suites were at 300 s with 989 of 1018 tests done and passing (PR #172).
+        env:
+          SRUI_TEST_TIMEOUT: 900
         run: scripts/assert-swift-test-run-complete.sh --skip '^RendererAppKitTests\.'
       - name: Test client-macos AppKit renderer
+        env:
+          SRUI_TEST_TIMEOUT: 900
         run: scripts/assert-swift-test-run-complete.sh --filter '^RendererAppKitTests\.'
       # PX-026: the full run above shares one test process between suites that open listeners,
       # so the automation test there only reports its lsof listener diff. Run those three tests

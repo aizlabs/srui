@@ -2083,6 +2083,50 @@ fn every_graph_and_button_says_whose_it_is() {
     );
 }
 
+/// A thread is told from every other by two numbers, and a graph's label has
+/// both whole, however long they and its name are.
+#[test]
+fn a_recorded_thread_is_called_by_its_whole_numbers() {
+    for [tid, pid] in [[1_234_567, 1_234_560], [u32::MAX, u32::MAX - 1]] {
+        let mut host = Host::default();
+        host.start(1, "i", "init");
+        host.start(pid, "first", "postgres");
+        let long = "background-writer-of-postgres";
+        host.threads = vec![(pid, tid, long.into())];
+        let mut e = Explorer::on(host, 900);
+        lock_view(&e.view)
+            .set_user_threads(&e.session, Some(true))
+            .unwrap();
+        e.scan(1);
+        let thread = e.session.with_store(|store| {
+            let named = |value: &Value| match value {
+                Value::List(cells) => cells.contains(&Value::from(long)),
+                _ => false,
+            };
+            let model = store.get_model(MODEL).unwrap();
+            let row = model.items.values().find(|item| named(&item.value));
+            row.expect("the thread is listed").item_id
+        });
+        e.select_in(TABLE, thread);
+        e.click(RECORD_BUTTON);
+        e.scan(2);
+        let ids = recorded::entry(0);
+        let whose = format!("TID {tid} of PID {pid}");
+        assert_eq!(e.text(ids.process), whose);
+        for (cell, what) in [(ids.cpu, "CPU"), (ids.resident, "Resident memory")] {
+            let label = e.label(cell.graph);
+            assert!(
+                label.starts_with(&format!("{what} of backgrou"))
+                    && label.ends_with(&format!(", {whose}"))
+                    && label.len() <= 64,
+                "{label}"
+            );
+            let table = e.label(cell.fallback);
+            assert_eq!(table, format!("{label}: samples, times in UTC"));
+        }
+    }
+}
+
 /// What stands over the graphs: the newest value, average and peak, and the
 /// value of the top line, which is what the graph is drawn to; for a process
 /// with no sample yet, over 100% of one CPU, and when its recording is over.

@@ -5296,8 +5296,12 @@ fn recorded_summary(
     cut(&said.join(", "), MAX_RECORDED_SUMMARY_BYTES)
 }
 
+/// The longest a process is told from the others by.
+const LONGEST_PROCESS: &str = "TID 4294967295 of PID 4294967295";
+
 /// The label of a graph of the Recorded page: what it shows, and of which
-/// process, whose PID is never cut (the profile's 64 bytes).
+/// process: in the profile's 64 bytes the name is cut, and what tells it from
+/// every other, `TID 1234567 of PID 1234560`, never.
 fn recorded_graph_label(series: ProcessSeries, subject: Option<&str>) -> String {
     let what = match series {
         ProcessSeries::CpuShare => "CPU",
@@ -5307,7 +5311,7 @@ fn recorded_graph_label(series: ProcessSeries, subject: Option<&str>) -> String 
         return format!("{what} of a recorded process");
     };
     let (process, name) = crate::recorded::subject_parts(subject);
-    let process = cut(process, 24);
+    let process = cut(process, LONGEST_PROCESS.len());
     let room = MAX_LABEL_BYTES - what.len() - " of , ".len() - process.len();
     format!("{what} of {}, {process}", cut(name, room))
 }

@@ -343,8 +343,8 @@ pub fn state_line(state: RecordedState, since_ms: u64, epoch_unix_ms: u64) -> St
 }
 
 /// The words at the two ends of the time axis, in the client's own for a graph
-/// that has one (`15 min ago`, `now`). `until` is when the last line ends where
-/// none goes on: the graphs then end there, not now.
+/// that has one (`15 min ago`, `now`). `until` is when the last sample was where
+/// none of the graphs goes on: they then end there, not now.
 pub fn axis_words(window_ms: u64, until: Option<u64>, epoch_unix_ms: u64) -> [String; 2] {
     let seconds = window_ms / 1000;
     let length = if seconds >= 60 && seconds.is_multiple_of(60) {

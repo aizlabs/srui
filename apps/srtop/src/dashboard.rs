@@ -1832,27 +1832,25 @@ impl Dashboard {
         })
     }
 
-    /// Where the Recorded page's lines end, if that is not now: the offset of
-    /// the newest item on the history's timeline once no recording goes on, or
-    /// while none of them is read.
+    /// Where the Recorded page's graphs end, if that is not now: at the newest
+    /// sample (or the newest gap, without any) while none of them goes on. One
+    /// does while a sample of a recording is the last thing read of it: no gap
+    /// is written twice, whatever its reason, so a graph that ends in one
+    /// stands still, and one that is empty has not begun.
     pub fn recorded_until(&self) -> Option<u64> {
-        let idle = [GapReason::Stale, GapReason::Paused, GapReason::Unavailable].map(Reading::Gap);
         let shown = || self.recorded.iter().flat_map(|graphs| &graphs.shown);
         let goes_on = shown().any(|shown| {
-            shown.settled.is_none()
-                && shown
-                    .ends
-                    .iter()
-                    .any(|end| end.is_none_or(|(_, reading)| !idle.contains(&reading)))
+            let read = |end: &Option<(u64, Reading)>| matches!(end, Some((_, Reading::Sample(_))));
+            shown.settled.is_none() && shown.ends.iter().any(read)
         });
         if goes_on {
             return None;
         }
-        shown()
-            .flat_map(|shown| shown.ends)
-            .flatten()
-            .map(|(offset, _)| offset)
-            .max()
+        let samples = shown().flat_map(|shown| shown.spans).flatten();
+        samples.map(|span| span.newest).max().or_else(|| {
+            let ends = shown().flat_map(|shown| shown.ends).flatten();
+            ends.map(|(offset, _)| offset).max()
+        })
     }
 
     fn offset(&self, now: Duration) -> u64 {

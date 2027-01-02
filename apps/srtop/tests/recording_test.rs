@@ -2379,7 +2379,7 @@ fn the_time_axis_says_where_it_ends() {
         cpu
     };
     e.record(300);
-    assert_eq!(axis(&e), ["15 min ago", "now"], "before the first sample");
+    assert_eq!(axis(&e), ["15 min ago", "now"], "nothing is there yet");
     e.record(301);
     e.scans(1..=5);
     e.click(recorded::entry(0).stop);
@@ -2390,8 +2390,46 @@ fn the_time_axis_says_where_it_ends() {
     assert_eq!(axis(&e), ["15 min before", "14:00:06 UTC"]);
     e.select(302);
     e.click(RECORD_BUTTON);
+    assert_eq!(
+        axis(&e),
+        ["15 min before", "14:00:06 UTC"],
+        "the graphs still end there"
+    );
+    e.scan(10);
     assert_eq!(axis(&e), ["15 min ago", "now"]);
     assert_eq!(recorded::axis_words(45_000, None, 0), ["45 s ago", "now"]);
+}
+
+/// Where nothing can be read the graphs stand still, whatever the reason and
+/// however often it changes: the axis then says when the last sample was, and
+/// `now` again with the next one.
+#[test]
+fn a_time_axis_that_stands_still_never_says_now() {
+    let end = |e: &Explorer| e.text(RECORDED_CPU_AXIS.end);
+    let mut e = Explorer::start();
+    e.record(300);
+    e.record(301);
+    e.scans(1..=5);
+    e.host.unreadable = true;
+    for second in 6..=20 {
+        e.scan(second);
+        assert_eq!(end(&e), "14:00:05 UTC", "a scan failed at {second} s");
+    }
+    e.host.unreadable = false;
+    e.scan(21);
+    assert_eq!(end(&e), "now");
+    e.tick(30 * SECOND);
+    assert_eq!(end(&e), "14:00:21 UTC", "no scan comes");
+    e.scan(31);
+    assert_eq!(end(&e), "now");
+    e.click(SAMPLING_PAUSE);
+    assert_eq!(end(&e), "14:00:31 UTC", "paused");
+    // Another recording that has read nothing yet moves nothing either.
+    e.record(302);
+    assert_eq!(end(&e), "14:00:31 UTC", "paused");
+    e.click(SAMPLING_PAUSE);
+    e.scan(40);
+    assert_eq!(end(&e), "now");
 }
 
 /// Starting, stopping or an exit moves no other row, and neither does a

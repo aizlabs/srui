@@ -3948,6 +3948,9 @@ struct ProcessExplorerShellTests {
         try await waitFor("the other one's process") { text(recorder.renderer, inspectorTitle) == "systemd" }
         #expect(selected() == (journal == 1 ? ["sshd"] : []))
         for menu in journal == 1 ? [contextMenu, processMenu] : [processMenu] {
+            // What the status bar says then is the answer to this command, and not still the one
+            // before it, which goes after ten seconds.
+            try await waitFor("no answer yet") { !text(recorder.renderer, statusLeft).hasPrefix("The selection has changed") }
             if menu == contextMenu { try rightClick("sshd") }
             try choose(menu)
             try await waitFor("it says so") { text(recorder.renderer, statusLeft).hasPrefix("The selection has changed") }

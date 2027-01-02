@@ -5258,16 +5258,17 @@ extension ProcessExplorerShellTests {
             let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name }, "\(name) is listed")
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
-        /// The name in each shown row of the Recorded page with its number of items, in both graphs.
-        @MainActor func lines() -> [[String: Int]] {
+        /// The name in each shown row of the Recorded page with its items, in both graphs: each one's
+        /// own, and not their number, which a table's 60 rows or the window keep the same.
+        @MainActor func lines() -> [[String: [String]]] {
             [0, 1].map { column in
                 let shown = (0..<4).filter { registry.view(for: recordedEntryID($0, 0))?.isHidden == false }
                 return Dictionary(uniqueKeysWithValues: shown.map { slot in
                     let graph = recordedGraphIDs(slot)[column]
                     let series = (registry.view(for: graph) as? MetricsGraphView)?.snapshot?.series ?? []
-                    let count = metrics ? series.first?.samples.count ?? 0
-                        : ((try? client.semanticRows(of: NodeId(graph.value + 1))) ?? []).count
-                    return (text(recordedEntryID(slot, 5)), count)
+                    let items = metrics ? (series.first?.samples ?? []).map { "\($0)" }
+                        : ((try? client.semanticRows(of: NodeId(graph.value + 1))) ?? []).map { "\($0.itemID.value) \($0.cells)" }
+                    return (text(recordedEntryID(slot, 5)), items)
                 })
             }
         }
@@ -5339,7 +5340,7 @@ extension ProcessExplorerShellTests {
         try chooseMenuItem(client, recordMenuItems.show)
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "both on the page with their lines") {
             tabs.shownPageID == recordedPageID && recordedEntries(client).count == 2
-                && lines().allSatisfy { $0.count == 2 && $0.values.allSatisfy { $0 > 2 } }
+                && lines().allSatisfy { $0.count == 2 && $0.values.allSatisfy { $0.count > 2 } }
         }
         let running = recordedEntries(client)
         #expect(running.allSatisfy { $0.contains(" | \(recordedMark) Recording since ") && $0.contains("UTC | ") && $0.hasSuffix(" | Stop") }, "\(running)")
@@ -5366,11 +5367,12 @@ extension ProcessExplorerShellTests {
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the first is stopped") {
             recordedEntries(client).first?.contains(" | Stopped ") == true && marked() == ["sshd"]
         }
-        let stopped = lines()[0]
+        let stopped = lines()
         try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "only the other goes on") {
-            lines()[0]["sshd"] ?? 0 > (stopped["sshd"] ?? 0) + 2
+            zip(lines(), stopped).allSatisfy { Set($0["sshd"] ?? []).subtracting($1["sshd"] ?? []).count > 2 }
         }
-        #expect(lines()[0]["rdash-busy"] == stopped["rdash-busy"], "no value is added after Stop")
+        #expect(stopped.allSatisfy { ($0["rdash-busy"] ?? []).count > 2 })
+        #expect(lines().map { $0["rdash-busy"] } == stopped.map { $0["rdash-busy"] }, "no value is added after Stop, and none goes")
         #expect(text(recordedEntryID(0, 13)).isEmpty && text(recordedEntryID(0, 14)).hasPrefix("average "), "no present value; what it came to stays")
         #expect((registry.view(for: prepare) as? NSButton)?.isEnabled == true, "no page switches a process action off")
         // Nothing on the page is a process action: its buttons are Stop and Remove.
@@ -5392,12 +5394,12 @@ extension ProcessExplorerShellTests {
             registry.view(for: recordedEmptyID)?.isHiddenOrHasHiddenAncestor == false
                 && inspector.snapshot().node(recordedPageID)?.label == "Recorded"
         }
-        print("PX-073-G20 \(metrics ? "native graphs" : "fallback tables"): running \(running); at the stop \(stopped)")
+        print("PX-073-G20 \(metrics ? "native graphs" : "fallback tables"): running \(running); at the stop \(stopped.map { $0.mapValues(\.count) })")
     }
 
     /// The Recorded page over srtop, in its four rows and with fewer (PX-073-G20): at the window's
     /// least size the rows are at their least height and they alone scroll; in a larger one they
-    /// fill the page, also when there are two and when there is one; the columns stand under their
+    /// fill the page where they fit what the screen allows of it, which two and one always do; the columns stand under their
     /// headings and over the axis; no text is cut; and a Stop moves no row and no column.
     @Test(.timeLimit(.minutes(3)))
     @MainActor
@@ -5462,6 +5464,7 @@ extension ProcessExplorerShellTests {
 
             // A Stop, where each row is as high as it has to be: nothing else has moved.
             try await settle(small)
+            let least = document.frame.height, step = try rect(Self.recordedEntryID(0, 0)).minY - rect(Self.recordedEntryID(1, 0)).minY
             let places = try rows().flatMap { slot in try [0, 2, 11, 19, 17].map { try rect(Self.recordedEntryID(slot, $0)) } }
             NativeActivation.click(try #require(registry.view(for: Self.recordedStopID(1)) as? NSButton))
             try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "the second is stopped") {
@@ -5474,6 +5477,15 @@ extension ProcessExplorerShellTests {
             @MainActor func fills(_ when: String) async throws {
                 try await settle(usual)
                 try check(usual, when)
+                // A screen may be lower than the window asked for (AppKit then cuts it: about 650
+                // points on a CI machine): rows that do not fit what there is scroll, as above.
+                let needed = least - CGFloat(4 - rows().count) * step, room = list.contentView.bounds.height
+                guard needed <= room else {
+                    #expect(rows().count > 2, "\(when): two rows fit every window: \(needed) in \(room)")
+                    #expect(abs(document.frame.height - needed) <= 1, "\(when): \(document.frame.height), not \(needed)")
+                    for graph in rows().flatMap(Self.recordedGraphIDs) { #expect(registry.view(for: graph)?.bounds.height == 62, "\(when)") }
+                    return
+                }
                 #expect(document.frame.height <= list.contentView.bounds.height + 1, "\(when): nothing to scroll")
                 let heights = try rows().map { try rect(Self.recordedEntryID($0, 0)).height }
                 #expect(heights.max()! - heights.min()! <= 1.5, "\(when): \(heights)")

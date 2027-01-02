@@ -2515,6 +2515,9 @@ impl Dashboard {
             window::HISTORY_GROUP,
             window::HISTORY_HEADING_TEXT,
         ));
+        // Over the graphs, under the title's line with the button: where that
+        // is off, why is right there.
+        operations.push(caption(window::HISTORY_CAPTION, window::HISTORY_GROUP, ""));
         for (row, line, words, spacer, value) in [
             (
                 window::HISTORY_CPU_ROW,
@@ -2541,7 +2544,6 @@ impl Dashboard {
             operations.push(node(spacer, TypeRef::SPACER, row, vec![grow.clone()]));
             operations.push(text(value, row, TextRole::Body));
         }
-        operations.push(caption(window::HISTORY_CAPTION, window::HISTORY_GROUP, ""));
         // Filled, with the line of their title, by `recorded`, below.
         operations.push(move_to(crate::TAG_TOGGLE, window::INSPECTOR_ACTIONS));
         // Terminate… opens the Terminate sheet: collapsed until the action

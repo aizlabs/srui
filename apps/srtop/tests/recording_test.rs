@@ -1037,8 +1037,13 @@ fn an_ended_process_stays_and_its_reused_pid_is_not_recorded() {
     assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 2");
 }
 
+/// What the window says at the limit: at the button, its help and the menus.
+const FULL: &str =
+    "4 of 4 recordings in use. Remove one on the Recorded page to record this process.";
+
 /// Rule 6: at most four, stopped and ended ones included; the fifth is refused
-/// with the reason and what to do, and nothing is dropped to make room.
+/// with the reason and what to do, and nothing is dropped to make room. The
+/// reason is the line under the button, in the same words.
 #[test]
 fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     let mut e = Explorer::start();
@@ -1065,7 +1070,7 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
         ("worker-303".to_string(), "Stop"),
     ];
     assert_eq!(held(&e), four);
-    assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 4");
+    assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 4 of 4");
     for control in RECORD_CONTROLS {
         assert_eq!(e.label(control), "Start Recording");
         if control != RECORD_BUTTON {
@@ -1076,16 +1081,9 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
         } else {
             assert!(!e.enabled(control) && e.refused(control), "{control:?}");
         }
-        let help = e.help(control);
-        assert!(help.contains("4 recordings are held"), "{help}");
-        assert!(help.contains("remove one"), "{help}");
+        assert_eq!(e.help(control), FULL, "{control:?}");
     }
-    let caption = e.text(window::HISTORY_CAPTION);
-    assert!(
-        caption.starts_with("Live: not recorded.") && caption.contains("remove one"),
-        "{caption}"
-    );
-    assert!(caption.chars().count() <= window::MAX_VISIBLE_TEXT_CHARS);
+    assert_eq!(e.text(window::HISTORY_CAPTION), FULL);
     // Asked past the control: still refused.
     let revision = e.session.current_revision();
     assert!(!lock_view(&e.view)
@@ -1098,6 +1096,8 @@ fn a_fifth_recording_is_refused_and_nothing_is_dropped() {
     assert_eq!(held(&e), four);
     // One removed: there is room, and the others keep their order.
     e.click(recorded::entry(1).remove);
+    assert_eq!(e.label(window::PAGE_RECORDED), "Recorded 3");
+    assert_eq!(e.text(window::HISTORY_CAPTION), "Live: not recorded.");
     assert_eq!(
         held(&e),
         [four[0].clone(), four[2].clone(), four[3].clone()]
@@ -2936,12 +2936,14 @@ fn what_identifies_a_process_counts_against_the_memory_bound() {
         "refused at once, without a sample"
     );
     assert_eq!(e.help(RECORD_BUTTON), TOO_LARGE);
+    assert_eq!(e.text(window::HISTORY_CAPTION), TOO_LARGE);
     e.record(300);
     e.scans(1..=2);
     assert!(held(&e) <= MAX_RECORDINGS_BYTES);
     e.select(301);
     assert!(!e.enabled(RECORD_BUTTON));
     assert_eq!(e.help(RECORD_BUTTON), MEMORY_FULL);
+    assert_eq!(e.text(window::HISTORY_CAPTION), MEMORY_FULL);
     // The room for it was kept when the recording was started.
     e.select(300);
     e.click(RECORD_BUTTON);

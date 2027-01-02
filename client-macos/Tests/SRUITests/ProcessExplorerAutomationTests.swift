@@ -5397,6 +5397,95 @@ extension ProcessExplorerShellTests {
         print("PX-073-G20 \(metrics ? "native graphs" : "fallback tables"): running \(running); at the stop \(stopped.map { $0.mapValues(\.count) })")
     }
 
+    /// Where Start Recording is off the window says why, right there: in the line under the button,
+    /// over the graphs, in sight without scrolling from a window 630 points high on, and in the
+    /// button's tooltip, which AppKit shows over a disabled button as well. (In the least window, 560
+    /// points high, the button itself is cut: one scroll brings both.) The tab says that there is no
+    /// room too. The line keeps its room where it says other words of one line: the graphs stay.
+    @Test(.timeLimit(.minutes(3)))
+    @MainActor
+    func whyStartRecordingIsOffStandsUnderTheButton() async throws {
+        try await Self.withAutomationExplorer(
+            arguments: [
+                "--fake-host", "--process-history", "900", "--dashboard", "--actions", "dry-run",
+                "--refresh-interval-ms", "500", "--prefill-history", "60", "--prefill-recordings", "4",
+            ],
+            socketTimeout: .seconds(120)
+        ) { client in
+            try await client.waitUntilReady(NodeId(5), Self.windowPagesID, Self.recordButtonID, Self.windowHistoryCaptionID)
+            client.inspector = client.controller.makeSemanticInspector()
+            let registry = client.renderer.registry
+            let window = try #require(registry.allHandles.compactMap(\.window).first)
+            SurfacePresentation.forHostApplication().present(window)
+            let table = try #require((registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView)
+            let tabs = try #require(registry.view(for: Self.windowPagesID) as? SemanticTabsView)
+            let button = try #require(registry.view(for: Self.recordButtonID) as? NSButton)
+            let caption = try #require(registry.view(for: Self.windowHistoryCaptionID) as? NSTextField)
+            let pane = try #require(registry.view(for: Self.windowProcessInspectorID) as? NSScrollView)
+            let graph = try #require(registry.view(for: Self.dashboardDrillGraphID))
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "process rows") { table.numberOfRows > 1 }
+            @MainActor func select(_ name: String) throws {
+                let row = try #require(try client.semanticRows(of: NodeId(5)).firstIndex { $0.cells.count > 2 && $0.cells[2] == name })
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            @MainActor func rect(_ view: NSView) -> NSRect { view.convert(view.bounds, to: nil) }
+            @MainActor func settle(_ size: NSSize) async throws {
+                window.setFrame(NSRect(origin: NSPoint(x: 40, y: 40), size: size), display: true)
+                try await Task.sleep(for: .milliseconds(300))
+                window.contentView?.layoutSubtreeIfNeeded()
+                // A Scroll keeps its largest leaf in view through a resize: back to its top.
+                let document = try #require(pane.documentView)
+                document.scroll(document.isFlipped ? .zero : NSPoint(x: 0, y: document.bounds.maxY))
+            }
+            let full = "4 of 4 recordings in use. Remove one on the Recorded page to record this process."
+            try select("sshd")
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "no room for another") {
+                caption.stringValue == full && !button.isEnabled && button.title == "Start Recording"
+            }
+            let recordedTab = try #require(tabs.tabPageIDs.firstIndex(of: Self.recordedPageID))
+            #expect(tabs.strip.label(forSegment: recordedTab) == "Recorded 4 of 4")
+            for size in [NSSize(width: 1145, height: 792), NSSize(width: 760, height: 630), NSSize(width: 760, height: 560)] {
+                try await settle(size)
+                // The screen may have made the window lower.
+                if window.frame.height < 630 {
+                    caption.scrollToVisible(caption.bounds)
+                    window.contentView?.layoutSubtreeIfNeeded()
+                }
+                let seen = pane.contentView.convert(pane.contentView.bounds, to: nil).insetBy(dx: -0.5, dy: -0.5)
+                let (reason, over, under) = (rect(caption), rect(button), rect(graph))
+                #expect(seen.contains(reason) && seen.contains(over), "\(window.frame.size): \(over) and \(reason) in \(seen)")
+                #expect(reason.maxY <= over.minY + 0.5 && reason.minY >= under.maxY - 0.5, "\(size): under the button and over the graphs")
+                let needed = try #require(caption.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: caption.bounds.width, height: 10_000)).height
+                #expect(needed <= caption.bounds.height + 0.5, "\(size): whole")
+                #expect(button.toolTip == full)
+                let tracked = button.trackingAreas.filter { String(describing: $0.owner.map { type(of: $0) }).contains("ToolTip") }
+                #expect(tracked.contains { $0.rect.insetBy(dx: -1, dy: -1).contains(NSPoint(x: button.bounds.midX, y: button.bounds.midY)) }, "the pointer over it is waited for")
+            }
+
+            // One goes: there is room, and the words change in their place.
+            try await settle(NSSize(width: 1145, height: 792))
+            try await Self.showPage(client, Self.recordedPageID)
+            let ended = try #require((0..<4).first { registry.view(for: Self.recordedRemoveID($0))?.isHidden == false })
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "Remove is enabled") {
+                (registry.view(for: Self.recordedRemoveID(ended)) as? NSButton)?.isEnabled == true
+            }
+            NativeActivation.click(try #require(registry.view(for: Self.recordedRemoveID(ended)) as? NSButton))
+            try await Self.showPage(client, Self.windowProcessesPageID)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "room for one") {
+                caption.stringValue == "Live: not recorded." && button.isEnabled && tabs.strip.label(forSegment: recordedTab) == "Recorded 3"
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            let place = rect(graph)
+            NativeActivation.click(button)
+            try await AsyncTestSupport.eventually(timeout: .seconds(20), description: "recorded") {
+                caption.stringValue.hasPrefix("Recording since ") && button.title == "Stop Recording"
+                    && tabs.strip.label(forSegment: recordedTab) == "Recorded 4 of 4"
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(rect(graph) == place, "the graphs stay where they are")
+        }
+    }
+
     /// The Recorded page over srtop, in its four rows and with fewer (PX-073-G20): at the window's
     /// least size the rows are at their least height and they alone scroll; in a larger one they
     /// fill the page where they fit what the screen allows of it, which two and one always do; the columns stand under their

@@ -812,11 +812,11 @@ fn the_window_holds_the_cards_the_process_page_and_the_history_and_parks_what_it
             store.children_of(window::HISTORY_GROUP).unwrap(),
             [
                 srui_process_explorer::recorded::HISTORY_HEADER,
+                window::HISTORY_CAPTION,
                 window::HISTORY_CPU_ROW,
                 DRILL_GRAPH,
                 window::HISTORY_RESIDENT_ROW,
                 DRILL_RESIDENT_GRAPH,
-                window::HISTORY_CAPTION,
             ]
             .as_slice()
         );

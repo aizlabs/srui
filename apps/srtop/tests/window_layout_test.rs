@@ -755,11 +755,11 @@ fn the_regions_are_section_4s_in_order_with_its_node_types() {
         e.children(window::HISTORY_GROUP),
         [
             recorded::HISTORY_HEADER,
+            window::HISTORY_CAPTION,
             window::HISTORY_CPU_ROW,
             DRILL_GRAPH,
             window::HISTORY_RESIDENT_ROW,
             window::DRILL_RESIDENT_GRAPH,
-            window::HISTORY_CAPTION,
         ]
     );
     assert_eq!(

@@ -6373,7 +6373,6 @@ impl ProcessView {
         self.dashboard.as_ref()?;
         let epoch = history.recording().epoch_unix_ms()?;
         let selected = self.inspector.selected_row().map(|row| &row.key);
-        let refused = selected.and_then(|key| history.start_refusal(key));
         let offer = self.recording_offer(history);
         let caption = recorded::caption(
             selected
@@ -6386,7 +6385,6 @@ impl ProcessView {
                 .and_then(|key| history.get(key))
                 .map_or(0, |entry| entry.since_ms()),
             &offer,
-            refused == Some(crate::history::StartRefusal::Full),
             epoch,
         );
         let entries = history

@@ -265,8 +265,8 @@ pub const MEMORY_FULL: &str = "The memory for recordings is full: remove one on 
 /// Why Start Recording is off while every place is taken, and what to do.
 pub fn all_held() -> String {
     format!(
-        "{MAX_RECORDINGS} recordings are held, the most there can be: remove one on the Recorded \
-         page to start another."
+        "{MAX_RECORDINGS} of {MAX_RECORDINGS} recordings in use. Remove one on the Recorded page \
+         to record this process."
     )
 }
 
@@ -313,10 +313,15 @@ pub fn note(window_ms: u64) -> String {
     )
 }
 
-/// The page's tab: its name, and how many recordings are held.
+/// The page's tab: its name, and how many recordings are held, of how many
+/// where there is no room for another.
 pub fn tab_title(held: usize) -> String {
     match held {
         0 => window::Page::Recorded.title().to_string(),
+        MAX_RECORDINGS => format!(
+            "{} {MAX_RECORDINGS} of {MAX_RECORDINGS}",
+            window::Page::Recorded.title()
+        ),
         held => format!("{} {held}", window::Page::Recorded.title()),
     }
 }
@@ -369,14 +374,14 @@ pub fn subject_parts(subject: &str) -> (&str, &str) {
     subject.split_once(" · ").unwrap_or((subject, subject))
 }
 
-/// The caption under the selected process's graphs. `ended` is when a process
-/// that is not recorded ended.
+/// The caption under the title of the selected process's graphs and the
+/// button: what the graphs are, or why Start Recording is off. `ended` is when
+/// a process that is not recorded ended.
 pub fn caption(
     state: Option<RecordedState>,
     ended: Option<u64>,
     since_ms: u64,
     offer: &Offer,
-    full: bool,
     epoch_unix_ms: u64,
 ) -> String {
     let at = |offset: u64| format_clock(epoch_unix_ms.saturating_add(offset), 0);
@@ -389,11 +394,10 @@ pub fn caption(
         Some(RecordedState::Stopped(_)) | None => match ended {
             // First: no place made free would let one start that has ended.
             Some(offset) => format!("Not recorded. The process ended at {} UTC.", at(offset)),
-            None if full && offer.refusal.is_some() => format!(
-                "Live: not recorded. {MAX_RECORDINGS} recordings are held: remove one to start \
-                 another."
-            ),
-            None => "Live: not recorded.".to_string(),
+            None => match &offer.refusal {
+                Some(why) => why.clone(),
+                None => "Live: not recorded.".to_string(),
+            },
         },
     }
 }

@@ -1119,6 +1119,9 @@ struct ProcessGraphs {
     tops: [Option<f64>; 2],
     /// Who the two graphs are said to be of, as published: a recording's.
     who: Option<String>,
+    /// A recording's state as the page says it ([`crate::recorded::state_line`]),
+    /// and whether it goes on.
+    state: (String, bool),
     /// How many series were compared with their history so far: what a sample
     /// costs, which a test bounds.
     compared: u64,
@@ -1160,6 +1163,8 @@ pub struct Dashboard {
     /// The Recorded page's graphs (PX-073-G20), two for each place, with the
     /// process history.
     recorded: Vec<ProcessGraphs>,
+    /// The words at the two ends of their time axis.
+    recorded_axis: [String; 2],
     /// Set by a pause: the next accepted read of every rate series is a new
     /// baseline, never a mean across the pause (metrics-profile.md §5.2).
     rebaseline: bool,
@@ -1428,31 +1433,6 @@ impl ProcessGraphs {
             .unwrap_or_default()
     }
 
-    /// Has the Texts over the two graphs of place `slot` of the Recorded page
-    /// say what the graphs are drawn to, in the commit that changes it.
-    /// `window` is what the window's texts say as published.
-    fn state_scales(
-        &self,
-        m: &mut MetricsTxn<'_>,
-        slot: usize,
-        window: &mut WindowState,
-    ) -> Result<(), StoreError> {
-        let ids = crate::recorded::entry(slot);
-        for (series, cell) in ProcessSeries::ALL.into_iter().zip([ids.cpu, ids.resident]) {
-            let property = (cell.top, PropertyRef::TEXT);
-            let words = Value::String(self.scale_text(series));
-            if window.get(&property) != Some(&words) {
-                m.apply(Operation::set_property(
-                    property.0,
-                    property.1,
-                    words.clone(),
-                ))?;
-                window.insert(property, words);
-            }
-        }
-        Ok(())
-    }
-
     /// Says whose the two graphs of a place of the Recorded page are: a
     /// process's whole name and PID, in the graphs' and the tables' labels.
     fn name(&mut self, m: &mut MetricsTxn<'_>, subject: Option<&str>) -> Result<(), StoreError> {
@@ -1709,6 +1689,7 @@ impl Dashboard {
             panels: Vec::with_capacity(Panel::ALL.len()),
             drill: None,
             recorded: Vec::new(),
+            recorded_axis: Default::default(),
             rebaseline: false,
             freshness: Freshness::default(),
             order: Panel::ALL,
@@ -3126,6 +3107,7 @@ impl Dashboard {
             marked: Vec::new(),
             tops: [Some(ONE_CPU_PERCENT), None],
             who: None,
+            state: Default::default(),
             compared: 0,
         });
         Ok(())
@@ -3190,6 +3172,7 @@ impl Dashboard {
                 marked: Vec::new(),
                 tops: [Some(ONE_CPU_PERCENT), None],
                 who: None,
+                state: Default::default(),
                 compared: 0,
             });
         }
@@ -4070,6 +4053,7 @@ impl Dashboard {
         };
         let interval_ms = interval_ms(interval);
         let namespace = self.namespace();
+        let epoch = history.recording().epoch_unix_ms().unwrap_or(0);
         if let Some(drill) = &mut self.drill {
             let wanted: Vec<Wanted<'_>> = target
                 .and_then(|target| history.get(target.key).map(|entry| (target, entry)))
@@ -4093,6 +4077,11 @@ impl Dashboard {
                 .iter()
                 .find(|entry| entry.slot() == slot);
             graphs.name(m, entry.map(|entry| entry.history().subject()))?;
+            graphs.state = entry.map_or_else(Default::default, |entry| {
+                let (state, since) = (entry.state(), entry.history().since_ms());
+                let words = crate::recorded::state_line(state, since, epoch);
+                (words, entry.is_recording())
+            });
             let wanted: Vec<Wanted<'_>> = entry
                 .map(|entry| Wanted {
                     key: entry.key(),
@@ -4111,11 +4100,48 @@ impl Dashboard {
                 .into_iter()
                 .collect();
             let newest = graphs.sync(m, &wanted, interval_ms, namespace)?;
-            graphs.state_scales(m, slot, &mut self.window)?;
             let summaries = graphs.summaries(history, &newest, interval_ms);
             graphs.summarize(m, summaries)?;
         }
+        self.state_recorded(m, history)
+    }
+
+    /// Has the Recorded page say what its graphs hold, in the commit `m` that
+    /// changes them: no client ever shows a graph beside the words for
+    /// another. The window's own commits find nothing left to change.
+    fn state_recorded(
+        &mut self,
+        m: &mut MetricsTxn<'_>,
+        history: &History,
+    ) -> Result<(), StoreError> {
+        if self.recorded.is_empty() {
+            return Ok(());
+        }
+        let epoch = history.recording().epoch_unix_ms().unwrap_or(0);
+        let until = self.recorded_until();
+        self.recorded_axis = crate::recorded::axis_words(history.window_ms(), until, epoch);
+        for (node, property, value) in self.recorded_words() {
+            if self.window.get(&(node, property)) != Some(&value) {
+                m.apply(Operation::set_property(node, property, value.clone()))?;
+                self.window.insert((node, property), value);
+            }
+        }
         Ok(())
+    }
+
+    /// Every text of the Recorded page that states its graphs, with its value
+    /// for what they hold.
+    fn recorded_words(&self) -> Vec<(NodeId, PropertyRef, Value)> {
+        let rows = self.recorded.iter().enumerate().map(|(slot, graphs)| {
+            let (state, recording) = graphs.state.clone();
+            crate::recorded::RowWords {
+                subject: graphs.who.clone().unwrap_or_default(),
+                state,
+                recording,
+                figures: self.recorded_figures(slot),
+            }
+        });
+        crate::recorded::graph_targets(&self.recorded_axis, rows)
     }
 
     /// How long until the earliest `stale` deadline of any series the
@@ -4251,10 +4277,8 @@ impl Dashboard {
                     for graphs in staged.drill.iter_mut().chain(&mut staged.recorded) {
                         marked +=
                             graphs.mark_stale(m, history, &drill_due, interval_ms, namespace)?;
-                        if let Subjects::Recorded(slot) = graphs.subjects {
-                            graphs.state_scales(m, slot, &mut staged.window)?;
-                        }
                     }
+                    staged.state_recorded(m, history)?;
                 }
                 Ok(marked)
             })?;
@@ -6325,6 +6349,9 @@ impl Dashboard {
             targets.push((window::HISTORY_GROUP, property, Value::from(words)));
         }
         targets.extend(crate::recorded::targets(recorded));
+        if recorded.is_some() {
+            targets.extend(self.recorded_words());
+        }
 
         // The Disks and Network pages: the status line and the inspector of
         // the device whose series the page's graph shows.

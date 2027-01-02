@@ -414,11 +414,7 @@ pub struct EntryView {
     pub name: String,
     /// `PID 4410`.
     pub process: String,
-    /// [`state_line`].
-    pub state: String,
     pub recording: bool,
-    /// CPU, then resident memory.
-    pub figures: [Figures; 2],
     /// Whether its button has stood long enough to be enabled
     /// ([`crate::refresh::MOVED_GUARD`]).
     pub ready: bool,
@@ -433,8 +429,6 @@ pub struct RecordedView {
     pub title: String,
     pub help: String,
     pub note: String,
-    /// The two ends of the time axis ([`axis_words`]).
-    pub axis: [String; 2],
     /// In the order they were started.
     pub entries: Vec<EntryView>,
 }
@@ -786,8 +780,8 @@ pub fn create_menu_items() -> Vec<Operation> {
     operations
 }
 
-/// Every property of this module's nodes that follows the recordings, with
-/// its value now. Without a process history (`None`) the page has no tab and
+/// Every property of this module's nodes that follows the recordings, but for
+/// what states the graphs ([`graph_targets`]), with its value now. Without a process history (`None`) the page has no tab and
 /// the controls are not shown.
 pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)> {
     let mut targets = Vec::new();
@@ -836,10 +830,6 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
     targets.push(shown(RECORDED_EMPTY, held == 0));
     targets.push(shown(RECORDED_FIGURE, held > 0));
     targets.push(text(RECORDED_NOTE, &view.note));
-    for axis in [RECORDED_CPU_AXIS, RECORDED_RESIDENT_AXIS] {
-        targets.push(text(axis.start, &view.axis[0]));
-        targets.push(text(axis.end, &view.axis[1]));
-    }
     for slot in 0..MAX_RECORDINGS {
         let ids = entry(slot);
         let held = view.entries.iter().find(|entry| entry.slot == slot);
@@ -867,25 +857,57 @@ pub fn targets(view: Option<&RecordedView>) -> Vec<(NodeId, PropertyRef, Value)>
                 Value::String(help),
             ));
         }
+        targets.push(text(ids.name, held.map_or("", |held| &held.name)));
+        targets.push(text(ids.process, held.map_or("", |held| &held.process)));
+    }
+    targets
+}
+
+/// What the page says of the two graphs in a place: who they are of and since
+/// when or until when, and the line over each. Empty where nothing is recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowWords {
+    /// The history's subject ([`subject_parts`]).
+    pub subject: String,
+    /// [`state_line`].
+    pub state: String,
+    pub recording: bool,
+    /// CPU, then resident memory.
+    pub figures: [Figures; 2],
+}
+
+/// Every text that states what the page's graphs hold, with its value: `axis`
+/// under all of them ([`axis_words`]), and `rows` by their places. The
+/// dashboard publishes them in the commit that changes the graphs.
+pub fn graph_targets(
+    axis: &[String; 2],
+    rows: impl Iterator<Item = RowWords>,
+) -> Vec<(NodeId, PropertyRef, Value)> {
+    let text = |node: NodeId, words: &str| {
+        let words = window::cut_chars(words, window::MAX_VISIBLE_TEXT_CHARS);
+        (node, PropertyRef::TEXT, Value::String(words))
+    };
+    let mut targets = Vec::new();
+    for ends in [RECORDED_CPU_AXIS, RECORDED_RESIDENT_AXIS] {
+        targets.push(text(ends.start, &axis[0]));
+        targets.push(text(ends.end, &axis[1]));
+    }
+    for (slot, row) in rows.enumerate() {
+        let ids = entry(slot);
         let (mut named, mut state) = (String::new(), String::new());
-        if let Some(held) = held {
-            let (first, rest) = held.state.split_at(1);
-            let said = format!("{}{rest}", first.to_lowercase());
-            named = format!("{}, {}, {said}", held.name, held.process);
-            state = if held.recording {
-                format!("{MARK_CELL} {}", held.state)
+        if !row.state.is_empty() {
+            let (process, name) = subject_parts(&row.subject);
+            let (first, rest) = row.state.split_at(1);
+            named = format!("{name}, {process}, {}{rest}", first.to_lowercase());
+            state = if row.recording {
+                format!("{MARK_CELL} {}", row.state)
             } else {
-                held.state.clone()
+                row.state
             };
         }
         targets.push((ids.row, PropertyRef::LABEL, Value::String(named)));
-        targets.push(text(ids.name, held.map_or("", |held| &held.name)));
-        targets.push(text(ids.process, held.map_or("", |held| &held.process)));
         targets.push(text(ids.state, &state));
-        for (index, cell) in [ids.cpu, ids.resident].into_iter().enumerate() {
-            let figures = held
-                .map(|held| held.figures[index].clone())
-                .unwrap_or_default();
+        for (cell, figures) in [ids.cpu, ids.resident].into_iter().zip(&row.figures) {
             targets.push(text(cell.now, &figures.now));
             targets.push(text(cell.summary, &figures.summary));
             targets.push(text(cell.top, &figures.top));

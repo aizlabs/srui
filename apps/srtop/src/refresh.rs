@@ -6370,7 +6370,7 @@ impl ProcessView {
             .history
             .as_ref()
             .filter(|history| history.is_by_hand())?;
-        let dashboard = self.dashboard.as_ref()?;
+        self.dashboard.as_ref()?;
         let epoch = history.recording().epoch_unix_ms()?;
         let selected = self.inspector.selected_row().map(|row| &row.key);
         let refused = selected.and_then(|key| history.start_refusal(key));
@@ -6398,9 +6398,7 @@ impl ProcessView {
                     slot: entry.slot(),
                     name: name.to_string(),
                     process: process.to_string(),
-                    state: recorded::state_line(entry.state(), entry.history().since_ms(), epoch),
                     recording: entry.is_recording(),
-                    figures: dashboard.recorded_figures(entry.slot()),
                     ready: offers[entry.slot()].ready,
                 }
             })
@@ -6411,7 +6409,6 @@ impl ProcessView {
             title: recorded::graphs_title(history.window_ms()),
             help: self.history_line(),
             note: recorded::note(history.window_ms()),
-            axis: recorded::axis_words(history.window_ms(), dashboard.recorded_until(), epoch),
             entries,
         })
     }

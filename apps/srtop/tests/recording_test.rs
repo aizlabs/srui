@@ -635,9 +635,13 @@ impl Explorer {
     /// The lines of the graph in `slot` of the dashboard's: each one's label
     /// and items.
     fn lines(&self, slot: u64) -> Vec<(String, Vec<(u64, Reading)>)> {
+        self.session.with_store(|store| Self::lines_in(store, slot))
+    }
+
+    fn lines_in(store: &SemanticStore, slot: u64) -> Vec<(String, Vec<(u64, Reading)>)> {
         use srui_sdk::metrics::props;
         let first = FIRST_MODEL + slot * MODELS_PER_GRAPH;
-        self.session.with_store(|store| {
+        {
             let set = store.get_model(ModelId::new(first)).unwrap();
             (0..set.item_count())
                 .map(|index| {
@@ -673,7 +677,7 @@ impl Explorer {
                     (label, items)
                 })
                 .collect()
-        })
+        }
     }
 
     /// The CPU line of each row of the Recorded page, by its process's name.
@@ -2309,81 +2313,189 @@ fn another_interval_leaves_an_average_as_it_is() {
     assert_eq!(over(&e), "average 18% · peak 90%", "ten seconds of them");
 }
 
-/// What a graph is drawn to and the Text over it change in one commit, as the
-/// scale grows and as a peak leaves the window: no client ever shows one of
-/// them without the other.
+/// What one commit leaves of the first place of the page and of the time axis:
+/// what the two graphs hold and are drawn to, and every text that states them.
+#[derive(Debug, Clone, PartialEq)]
+struct Said {
+    items: [Vec<(u64, Reading)>; 2],
+    tops: [f64; 2],
+    /// Over each graph: the newest value, what the samples come to, the scale.
+    over: [[String; 3]; 2],
+    /// A graph's sentence, the state beside it and the row's name.
+    said: [String; 3],
+    axis: [String; 2],
+}
+
+/// Every [`Said`] there was, as the commits left it.
+#[derive(Debug)]
+struct Pages {
+    axis: PropertyRef,
+    seen: Mutex<Vec<Said>>,
+}
+
+impl CommitValidator for Pages {
+    fn check(
+        &self,
+        _: &SemanticStore,
+        _: &[Operation],
+        after: &SemanticStore,
+    ) -> Result<(), StoreError> {
+        use srui_sdk::metrics::props;
+        let held = |node, property| after.get_node(node).unwrap().get_property(property);
+        let string = |node, property| {
+            let held = held(node, property).and_then(Value::as_string);
+            held.unwrap_or_default().to_string()
+        };
+        let ids = recorded::entry(0);
+        let cells = [ids.cpu, ids.resident];
+        let page = Said {
+            items: Explorer::graph_slots(0).map(|slot| {
+                let line = Explorer::lines_in(after, slot).pop();
+                line.map(|(_, items)| items).unwrap_or_default()
+            }),
+            tops: cells.map(|cell| match held(cell.graph, self.axis) {
+                Some(Value::Record(axis)) => axis
+                    .properties
+                    .iter()
+                    .find(|held| held.property.local_id == props::RANGE_MAX)
+                    .map_or(0.0, |held| held.value.as_float64().unwrap()),
+                other => panic!("{other:?}"),
+            }),
+            over: cells
+                .map(|cell| [cell.now, cell.summary, cell.top].map(|node| string(node, TEXT))),
+            said: [
+                string(ids.cpu.graph, PropertyRef::VALUE_DESCRIPTION),
+                string(ids.state, TEXT),
+                string(ids.row, PropertyRef::LABEL),
+            ],
+            axis: [RECORDED_CPU_AXIS.end, RECORDED_RESIDENT_AXIS.end]
+                .map(|node| string(node, TEXT)),
+        };
+        let mut seen = self.seen.lock().unwrap();
+        if seen.last() != Some(&page) {
+            seen.push(page);
+        }
+        Ok(())
+    }
+}
+
+/// A value as the page says it: of CPU a share, of memory MiB.
+fn stated(series: usize, value: f64) -> String {
+    match series {
+        0 => format!("{value:.1}%"),
+        _ => format!("{:.1} MiB", value / f64::from(1 << 20)),
+    }
+}
+
+/// What the page says of its graphs changes in the commit that changes them,
+/// whatever it is: a sample, a peak that comes and one that leaves the window
+/// with a sample or with a gap, a scan that fails and the next that does not, a
+/// pause, a Stop, an exit. No client ever shows a graph beside the value, the
+/// average, the peak, the scale, the time axis or the state of another.
 #[test]
-fn a_scale_and_its_text_change_in_one_commit() {
-    /// What every commit leaves the scales of the two graphs of the first
-    /// place at, by axis and by Text.
-    #[derive(Debug)]
-    struct Scales {
-        axis: PropertyRef,
-        seen: Mutex<Vec<[(f64, String); 2]>>,
-    }
-    impl CommitValidator for Scales {
-        fn check(
-            &self,
-            _: &SemanticStore,
-            _: &[Operation],
-            after: &SemanticStore,
-        ) -> Result<(), StoreError> {
-            use srui_sdk::metrics::props;
-            let ids = recorded::entry(0);
-            let scales = [ids.cpu, ids.resident].map(|cell| {
-                let held = |node, property| after.get_node(node).unwrap().get_property(property);
-                let top = match held(cell.graph, self.axis) {
-                    Some(Value::Record(axis)) => axis
-                        .properties
-                        .iter()
-                        .find(|held| held.property.local_id == props::RANGE_MAX)
-                        .map_or(0.0, |held| held.value.as_float64().unwrap()),
-                    other => panic!("{other:?}"),
-                };
-                let text = held(cell.top, TEXT).and_then(Value::as_string);
-                (top, text.unwrap().to_string())
-            });
-            let mut seen = self.seen.lock().unwrap();
-            if seen.last() != Some(&scales) {
-                seen.push(scales);
-            }
-            Ok(())
-        }
-    }
+fn the_page_says_what_its_graphs_hold_in_every_commit() {
     const MIB: u64 = 1 << 20;
-    // The peak leaves with a sample, and with the gap that no sample came.
     for stale in [false, true] {
-        let mut e = Explorer::with_window(10);
-        e.host.ticks.insert(300, 40);
-        e.host.resident.insert(300, 2 * MIB);
-        e.record(300);
-        e.scans(1..=2);
-        let namespace = lock_view(&e.view).dashboard().unwrap().namespace();
-        let scales = Arc::new(Scales {
-            axis: namespace.prop(srui_sdk::metrics::props::PRIMARY_AXIS),
-            seen: Mutex::default(),
-        });
-        e.session
-            .add_commit_validator(Arc::clone(&scales) as Arc<dyn CommitValidator>);
-        e.host.ticks.insert(300, 250);
-        e.host.resident.insert(300, 88 * MIB);
-        e.scan(3);
-        e.host.ticks.insert(300, 40);
-        e.host.resident.insert(300, 2 * MIB);
-        e.scans(4..=11);
-        if stale {
-            e.tick(15 * SECOND);
-        } else {
-            e.scans(12..=14);
+        for exit in [false, true] {
+            let mut e = Explorer::with_window(10);
+            let namespace = lock_view(&e.view).dashboard().unwrap().namespace();
+            let pages = Arc::new(Pages {
+                axis: namespace.prop(srui_sdk::metrics::props::PRIMARY_AXIS),
+                seen: Mutex::default(),
+            });
+            e.session
+                .add_commit_validator(Arc::clone(&pages) as Arc<dyn CommitValidator>);
+            e.host.ticks.insert(300, 40);
+            e.host.resident.insert(300, 2 * MIB);
+            e.record(300);
+            e.scans(1..=2);
+            e.host.ticks.insert(300, 250);
+            e.host.resident.insert(300, 88 * MIB);
+            e.scan(3);
+            e.host.ticks.insert(300, 40);
+            e.host.resident.insert(300, 2 * MIB);
+            e.scans(4..=11);
+            if stale {
+                e.tick(15 * SECOND);
+            } else {
+                e.scans(12..=14);
+            }
+            e.host.unreadable = true;
+            e.scans(16..=17);
+            e.host.unreadable = false;
+            e.scans(18..=19);
+            e.click(SAMPLING_PAUSE);
+            e.click(SAMPLING_PAUSE);
+            e.scans(20..=21);
+            if exit {
+                e.host.end(300);
+                e.scan(22);
+            } else {
+                e.click(RECORD_BUTTON);
+            }
+            let pages = pages.seen.lock().unwrap().clone();
+            // The bare page before the first sample, then what was done.
+            assert!(pages.len() > 20, "{}", pages.len());
+            let mut peaks = Vec::new();
+            for page in &pages {
+                let Some((_, newest)) = page.items[0].last() else {
+                    continue;
+                };
+                let [sentence, state, named] = &page.said;
+                let over = [" stopped ", " ended "]
+                    .into_iter()
+                    .find(|word| sentence.contains(word));
+                let word = over.unwrap_or(" recording since ");
+                assert!(
+                    named.contains(word) && state.to_lowercase().contains(word.trim_ascii()),
+                    "{page:#?}"
+                );
+                for (series, items) in page.items.iter().enumerate() {
+                    let samples = || {
+                        items.iter().filter_map(|(at, reading)| match reading {
+                            Reading::Sample(value) => Some((*at, *value)),
+                            Reading::Gap(_) => None,
+                        })
+                    };
+                    let [now, summary, scale] = &page.over[series];
+                    // A pause keeps the value it found.
+                    let read = items
+                        .iter()
+                        .rev()
+                        .find(|(_, reading)| *reading != Reading::Gap(GapReason::Paused));
+                    let value = match read.unwrap().1 {
+                        _ if over.is_some() => String::new(),
+                        Reading::Sample(value) => stated(series, value),
+                        Reading::Gap(GapReason::Stale) => "Stale".to_string(),
+                        Reading::Gap(GapReason::CollectorError) => "Error".to_string(),
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(*now, value, "{page:#?}");
+                    let peak = samples().map(|(_, value)| value).fold(0.0, f64::max);
+                    let peak = stated(series, peak);
+                    let peak = if series == 0 {
+                        peak.replace(".0", "")
+                    } else {
+                        peak
+                    };
+                    assert!(summary.ends_with(&format!("peak {peak}")), "{page:#?}");
+                    let top = stated(series, page.tops[series]).replace(".0", "");
+                    assert_eq!(*scale, top, "{page:#?}");
+                    let last = samples().next_back().unwrap().0 / SECOND;
+                    let goes_on = over.is_none() && matches!(newest, Reading::Sample(_));
+                    let end = if goes_on {
+                        "now".to_string()
+                    } else {
+                        format!("14:00:{last:02} UTC")
+                    };
+                    assert_eq!(page.axis[series], end, "{page:#?}");
+                    if series == 0 && peaks.last() != Some(&peak) {
+                        peaks.push(peak);
+                    }
+                }
+            }
+            assert_eq!(peaks, ["40%", "250%", "40%"]);
         }
-        let small = [(100.0, "100%"), (2.5 * MIB as f64, "2.5 MiB")];
-        let large = [(400.0, "400%"), (100.0 * MIB as f64, "100 MiB")];
-        let said = scales.seen.lock().unwrap().clone();
-        let said: Vec<[(f64, &str); 2]> = said
-            .iter()
-            .map(|scales| [0, 1].map(|at| (scales[at].0, &*scales[at].1)))
-            .collect();
-        assert_eq!(said, [small, large, small], "stale: {stale}");
     }
 }
 

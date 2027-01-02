@@ -3821,6 +3821,143 @@ struct ProcessExplorerShellTests {
         return server
     }
 
+    /// PX-073-G20, window-chrome.md section 12, R4: a real lost transport and a real reconnect, with
+    /// every missed commit replayed, or, where the journal holds one commit only, by a snapshot.
+    /// The row selected before is selected still, and a command given then, with nothing selected
+    /// anew, is for it. Then another window searches and selects while this one is away: the match
+    /// came and went, and this window either shows nothing selected or, brought up by a snapshot
+    /// that leaves that out, its own row still, beside the inspector of another process. Neither
+    /// menu records anything then, and both say so; a right-click on a row that is not selected
+    /// records that one.
+    @Test(.timeLimit(.minutes(3)), arguments: [1024, 1])
+    @MainActor
+    func aCommandAfterAReconnectIsForTheProcessTheWindowShows(journal: Int) async throws {
+        let harness = try await Self.launch(arguments: [
+            "--fake-host", "--dashboard", "--process-history", "60", "--refresh-interval-ms", "200",
+            "--journal-capacity", "\(journal)",
+        ])
+        defer { Self.shutDown(harness) }
+        _ = NSApplication.shared
+        let socket = harness.temp.appendingPathComponent("s.sock").path
+        let configuration = harness.configuration
+        let recorder = ContinuityRecorder()
+        let manager = ConnectionManager(
+            store: SavedConnectionStore(url: harness.temp.appendingPathComponent("connections.json")),
+            sessionWindowAlertPresenter: RecordingWindowAlertPresenter(),
+            attemptFactory: { request in
+                let generation = recorder.adopt(request.context)
+                return RecordingConnectionAttempt(
+                    inner: ConnectionManager.makeSessionControllerAttempt(
+                        request: request, transport: SSHTransport(configuration: configuration)),
+                    generation: generation, recorder: recorder)
+            })
+        defer {
+            recorder.closeWindows()
+            Task { @MainActor in await manager.shutdown() }
+        }
+        // The list, its marks and the commands for a process as AppKit shows them.
+        func table(_ renderer: AppKitRenderer?) -> NSTableView? {
+            (renderer?.registry.view(for: NodeId(5)) as? NSScrollView)?.documentView as? NSTableView
+        }
+        func rows(_ renderer: AppKitRenderer?) -> [[String]] { table(renderer).map(Self.nativeRows) ?? [] }
+        func text(_ renderer: AppKitRenderer?, _ id: UInt64) -> String {
+            (renderer?.registry.view(for: NodeId(id)) as? NSTextField)?.stringValue ?? ""
+        }
+        func selected() -> [String] {
+            let shown = rows(recorder.renderer)
+            return table(recorder.renderer)?.selectedRowIndexes.compactMap { $0 < shown.count ? shown[$0][2] : nil } ?? []
+        }
+        func marked() -> [String] { rows(recorder.renderer).filter { $0[1] == "\u{1F534}" }.map { $0[2] } }
+        func status() -> ConnectionStatus? { manager.entries.first.map { manager.status(for: $0.id) } }
+        func waitFor(_ description: String, _ condition: @MainActor () -> Bool) async throws {
+            try await AsyncTestSupport.eventually(timeout: .seconds(30), description: description) { condition() }
+        }
+        func choose(_ id: UInt64, in renderer: AppKitRenderer? = nil) throws {
+            let item = try #require((renderer ?? recorder.renderer)?.registry.handle(for: NodeId(id))?.menuItem)
+            try #require(item.isEnabled)
+            #expect(NSApp.sendAction(try #require(item.action), to: item.target, from: item))
+        }
+        func rightClick(_ name: String) throws {
+            let table = try #require(table(recorder.renderer))
+            let row = try #require(rows(recorder.renderer).firstIndex { $0[2] == name })
+            table.scrollRowToVisible(row)
+            let rect = table.rect(ofRow: row)
+            let click = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown, location: table.convert(NSPoint(x: rect.minX + 20, y: rect.midY), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: table.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: 1))
+            let menu = try #require(table.menu(for: click))
+            menu.delegate?.menuNeedsUpdate?(menu)
+            #expect(table.selectedRowIndexes == IndexSet(integer: row))
+        }
+        let connection = try #require(manager.connect(ConnectDraft(label: "srtop", host: "127.0.0.1", user: NSUserName())))
+        func cut() async throws {
+            try await Self.killBridges(serving: socket)
+            try await waitFor("disconnected") { status() == .disconnected(resumeAvailable: true) }
+        }
+        func reconnect(attempt: Int) async throws {
+            manager.connect(id: connection)
+            try await waitFor("connected again") { status() == .connected && !rows(recorder.renderer).isEmpty }
+            #expect(recorder.events(of: attempt).contains("resynchronizing") == (journal == 1), "\(recorder.events(of: attempt))")
+        }
+        let processMenu: UInt64 = 622, contextMenu: UInt64 = 624, inspectorTitle: UInt64 = 487, statusLeft: UInt64 = 312
+        try await waitFor("the first connection") { status() == .connected && rows(recorder.renderer).count > 2 }
+        let window = try #require(recorder.renderer?.registry.handle(for: NodeId(1))?.window)
+        SurfacePresentation.forHostApplication().present(window)
+
+        // One user: the row selected before the transport is lost.
+        try rightClick("sshd")
+        try await waitFor("the inspector on sshd") { text(recorder.renderer, inspectorTitle) == "sshd" }
+        for (attempt, menu) in [(2, processMenu), (3, contextMenu)] {
+            try await cut()
+            // More commits than a journal of one holds.
+            try await Task.sleep(for: .seconds(2))
+            try await reconnect(attempt: attempt)
+            #expect(selected() == ["sshd"])
+            let recorded = marked() == ["sshd"]
+            try choose(menu)
+            try await waitFor("the command was for sshd") { marked() == (recorded ? [] : ["sshd"]) }
+            #expect(text(recorder.renderer, inspectorTitle) == "sshd")
+        }
+
+        // Another window, while this one is away: a search and then a row.
+        try await cut()
+        let transport = SSHTransport(configuration: configuration)
+        let applier = TransactionApplier(), renderer = AppKitRenderer()
+        let other = SessionController(transport: transport, applier: applier, renderer: renderer, sessionId: "srtop")
+        other.attachRenderer(renderer)
+        try await other.start()
+        try await waitFor("the other window") { rows(renderer).count > 2 }
+        let otherWindow = try #require(renderer.registry.handle(for: NodeId(1))?.window)
+        defer { otherWindow.orderOut(nil); otherWindow.close() }
+        let find = try #require(renderer.registry.handle(for: NodeId(Self.searchInputID)))
+        let field = try #require(find.view as? NSTextField), adapter = try #require(find.textAdapter)
+        // Process › Show Filter Bar, where the Find field is.
+        try choose(430, in: renderer)
+        try await waitFor("the Find field") { !field.isHiddenOrHasHiddenAncestor }
+        field.stringValue = "rdash-busy"
+        adapter.notifyTextDidChangeForTests()
+        adapter.notifyEndEditingForTests()
+        try await waitFor("its match") { text(renderer, inspectorTitle) == "rdash-busy" }
+        let systemd = try #require(rows(renderer).firstIndex { $0[2] == "systemd" })
+        table(renderer)?.selectRowIndexes(IndexSet(integer: systemd), byExtendingSelection: false)
+        try await waitFor("its row") { text(renderer, inspectorTitle) == "systemd" }
+        try await Task.sleep(for: .seconds(2))
+        await other.stop()
+        try await reconnect(attempt: 4)
+        try await waitFor("the other one's process") { text(recorder.renderer, inspectorTitle) == "systemd" }
+        #expect(selected() == (journal == 1 ? ["sshd"] : []))
+        for menu in journal == 1 ? [contextMenu, processMenu] : [processMenu] {
+            if menu == contextMenu { try rightClick("sshd") }
+            try choose(menu)
+            try await waitFor("it says so") { text(recorder.renderer, statusLeft).hasPrefix("The selection has changed") }
+            #expect(marked().isEmpty)
+        }
+        try rightClick("rdash-net")
+        try choose(contextMenu)
+        try await waitFor("the row right-clicked") { marked() == ["rdash-net"] }
+    }
+
     /// PX-073-G07 (PX-073-G06 checklist items 12, 14, 15): the dashboard explorer's window keeps
     /// the frame and the Split divider (the Processes page's, between the table and the inspector:
     /// PX-073-G16) the user gave it through a resume that rebuilds it from a
